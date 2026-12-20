@@ -201,11 +201,13 @@ Milestone: Release
 
 Goal: Package, test and recover the first release on all supported systems.
 
-Exit: Pass the release checklist with install, upgrade, rollback and restore evidence for every supported target.
+Exit: Demonstrate one-command URL installation, verified self-update, rollback and recovery on every supported target.
 
-Design: [docs/delivery.md](../delivery.md)
+Design: [docs/delivery.md](../delivery.md) and [installation requirements](../installation.md)
 
 - F-057 · Cross-platform packaging and upgrades (M)
 - F-058 · Terminal accessibility and fault handling (S)
 - F-059 · Operational drills and diagnostic redaction (M)
+- F-061 · One-command installation from a stable URL (S)
+- F-062 · Verified client self-update and rollback (M)
 - F-060 · Release candidate and operator guide (M)

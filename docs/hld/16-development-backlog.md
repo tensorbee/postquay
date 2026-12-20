@@ -380,6 +380,18 @@ Exercise disk limits, key recovery, login expiry, structured diagnostics and tra
 
 **Acceptance**  Run 25 channels and concurrent large transfers. Record control latency and backup recovery targets. Check diagnostics exclude credentials and content.
 
+### F-061, One-command installation from a stable URL
+
+Deliver the [installer contract](../installation.md) for a stable HTTPS URL, signed native releases, OS and architecture detection, per-user PATH setup, version selection and safe reruns.
+
+**Acceptance**  Test both shell and PowerShell entry points from a clean account on every supported target without development tools. Verify repeat installation, invalid artefact refusal and uninstall without data loss.
+
+### F-062, Verified client self-update and rollback
+
+Implement `postquay self update --check`, `postquay self update`, version pinning and `postquay self rollback` with matching TUI controls. Follow the [update and recovery contract](../installation.md).
+
+**Acceptance**  Upgrade a running installation while preserving queued messages and stopped channels. Prove no-op behaviour, reject invalid metadata and restore the previous working version after an interrupted update or failed migration on every supported platform.
+
 ### F-060, Release candidate and operator guide
 
 Consolidate support matrix, residual risks, upgrade notes, migration gate and release verification.
