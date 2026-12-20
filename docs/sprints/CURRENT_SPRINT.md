@@ -16,6 +16,7 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
+| F-063 | [plan](../../.claude/plans/F-063-design.md) | Identify people and hosts in the terminal preview | S | done | - | F-004, F-005 |
 | F-008 | - | Separate demo and production entry points | S | pending | - | F-004, F-007 |
 | F-009 | - | SQLite journal and schema baseline | M | pending | - | F-008 |
 | F-010 | - | Run one foreground daemon per user | M | pending | - | F-009 |

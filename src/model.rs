@@ -8,7 +8,15 @@ pub enum Phase {
     Eligible,
 }
 
+// Display-only fixtures. Never inspect the host machine in the sandbox.
+const LOCAL: &str = "alex@dev-mac";
+const OWNER: &str = "maya@studio";
+const VALIDATOR: &str = "sam@build-01";
+const REVIEWER: &str = "lee@win-lab";
+pub const ROSTER_PAGE: usize = 4;
+
 pub struct Message {
+    pub origin: &'static str,
     pub work: crate::work::Assignment,
     pub from: &'static str,
     pub subject: &'static str,
@@ -22,6 +30,7 @@ pub struct Channel {
     pub name: String,
     pub agent: String,
     pub peers: Vec<String>,
+    pub endpoints: std::collections::BTreeMap<String, String>,
     pub retired: Vec<String>,
     pub open_join: bool,
     pub other_local: Vec<String>,
@@ -41,6 +50,7 @@ impl Channel {
             name: name.into(),
             agent: agent.into(),
             peers: vec![],
+            endpoints: [(agent.to_owned(), LOCAL.to_owned())].into(),
             retired: vec![],
             open_join: false,
             other_local: vec![],
@@ -51,6 +61,22 @@ impl Channel {
             role: Coordination::default(),
             messages: vec![],
             thread: 0,
+        }
+    }
+    fn peer(&mut self, name: &str, endpoint: &str) {
+        self.peers.push(name.into());
+        self.endpoints.insert(name.into(), endpoint.into());
+    }
+    pub fn identity(&self, agent: Option<&str>) -> String {
+        match agent {
+            Some(name) => format!(
+                "@{name} · {}",
+                self.endpoints
+                    .get(name)
+                    .map(String::as_str)
+                    .unwrap_or("unknown device")
+            ),
+            None => "unassigned".into(),
         }
     }
     pub fn roster(&self) -> Vec<String> {
@@ -76,6 +102,7 @@ pub enum Action {
     Agent,
     Coordinate(usize),
     Handover,
+    Roster(usize),
     Leave,
     Transfer {
         thread: usize,
@@ -109,11 +136,13 @@ impl Default for App {
     fn default() -> Self {
         let mut clean = Channel::new("53ba072c", "cleanroom", "infra");
         clean.open_join = true;
-        clean.peers = vec!["owner".into(), "validator".into()];
+        clean.peer("owner", OWNER);
+        clean.peer("validator", VALIDATOR);
         clean.messages = vec![
             Message {
                 work: crate::work::Assignment::assigned("infra"),
                 from: "owner",
+                origin: OWNER,
                 subject: "Review the release plan",
                 kind: "QUESTION",
                 body: "Can we stage the migration on Friday? Please check the rollback window before replying.",
@@ -122,6 +151,7 @@ impl Default for App {
             Message {
                 work: crate::work::Assignment::assigned("validator"),
                 from: "validator",
+                origin: VALIDATOR,
                 subject: "Render checks complete",
                 kind: "ANSWER",
                 body: "All three configurations rendered. The report is ready for review.",
@@ -130,6 +160,7 @@ impl Default for App {
             Message {
                 work: crate::work::Assignment::assigned("infra"),
                 from: "owner",
+                origin: OWNER,
                 subject: "Scope for next sprint",
                 kind: "STATUS",
                 body: "Packaging moved to the next sprint. No action needed.",
@@ -137,10 +168,11 @@ impl Default for App {
             },
         ];
         let mut pay = Channel::new("741ea09a", "payroll", "owner");
-        pay.peers.push("reviewer".into());
+        pay.peer("reviewer", REVIEWER);
         pay.messages.push(Message {
             work: crate::work::Assignment::assigned("owner"),
             from: "reviewer",
+            origin: REVIEWER,
             subject: "Confirm rounding rules",
             kind: "QUESTION",
             body: "Which rounding rule applies to the sample invoice?",
@@ -150,13 +182,14 @@ impl Default for App {
         atlas.admin = false;
         atlas.enabled = false;
         atlas.pending = true;
-        atlas.peers = vec!["owner".into(), "builder".into()];
+        atlas.peer("owner", OWNER);
+        atlas.peer("builder", "sam@build-02");
         let mut studio = Channel::new("2390ac6c", "studio", "builder");
         studio.admin = false;
-        studio.peers.push("designer".into());
+        studio.peer("designer", "maya@laptop");
         let mut field = Channel::new("7dc2a502", "field-notes", "editor");
         field.admin = false;
-        field.peers.push("owner".into());
+        field.peer("owner", OWNER);
         Self {
             channels: vec![clean, pay, atlas, studio],
             available: vec![field],
@@ -205,6 +238,17 @@ impl App {
     pub fn handle(&mut self, key: KeyCode) -> bool {
         use KeyCode::*;
         if let Some(mut dialog) = self.dialog.take() {
+            if let Action::Roster(page) = &mut dialog.action {
+                let last = self.channels[self.index].peers.len() / ROSTER_PAGE;
+                match key {
+                    Esc | Enter | Char('i' | 'I') => return true,
+                    Left | Up => *page = page.saturating_sub(1),
+                    Right | Down => *page = (*page + 1).min(last),
+                    _ => {}
+                }
+                self.dialog = Some(dialog);
+                return true;
+            }
             dialog.error.clear();
             match key {
                 Esc => {
@@ -296,6 +340,7 @@ impl App {
                 self.notice = "Viewing the next local binding. No role changes.";
             }
             Char('l') if open => self.open(Action::Detach),
+            Char('i') if open => self.open(Action::Roster(0)),
             Char('h') if open => self.open(Action::Handover),
             Char('c') if open && !c.enabled => {
                 self.notice = "Start this channel before changing its coordinator."
@@ -367,6 +412,7 @@ impl App {
             c.other_local.push(c.agent.clone());
             c.peers.push(c.agent.clone());
         }
+        c.endpoints.insert(name.into(), LOCAL.into());
         c.agent = name.into();
         self.notice = "Joined as a new local agent. B cycles local bindings.";
         Ok(())
@@ -432,7 +478,7 @@ impl App {
                 {
                     return Err("Invalid or duplicate agent name.");
                 }
-                c.peers.push(val.into());
+                c.peer(val, &format!("guest@demo-{:02}", c.endpoints.len() + 1));
                 self.notice = "Sample peer added. No real invitation sent.";
             }
             Leave => {
@@ -502,6 +548,7 @@ impl App {
                     return Ok(false);
                 }
             }
+            Roster(_) => return Ok(true),
             Handover => {
                 if val.is_empty() {
                     return Ok(true);
