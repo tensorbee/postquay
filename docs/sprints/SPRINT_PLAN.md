@@ -46,6 +46,7 @@ Exit: Two CLI sessions exchange a question and reply through the service. A rest
 
 Design: [docs/system.md](../system.md)
 
+- F-063 · Identify people and hosts in the terminal preview (S)
 - F-008 · Separate demo and production entry points (S)
 - F-009 · SQLite journal and schema baseline (M)
 - F-010 · Run one foreground daemon per user (M)
@@ -83,6 +84,7 @@ Design: [docs/digitalocean.md](../digitalocean.md)
 - F-020 · Organisation and administrator grants (M)
 - F-021 · Private invitations and team-open membership (M)
 - F-022 · Profile and channel registry (S)
+- F-064 · Attribute live agent sessions to users and devices (M)
 
 ## S04, Reliable remote messaging
 

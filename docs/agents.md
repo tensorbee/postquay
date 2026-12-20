@@ -57,6 +57,7 @@ Example context result, with illustrative abbreviated identifiers
   "version": 1, "ok": true, "request_id": "r17",
   "context": {
     "organisation": "example", "profile": "engineering", "channel_id": "c17", "channel": "cleanroom",
+    "username": "alex", "hostname": "dev-mac", "device_id": "d3", "session_id": "s9", "agent_id": "a2",
     "generation": 4, "agent": "infra", "binding": "cleanroom-infra",
     "allowed": ["inbox", "thread", "send", "claim", "reply"],
     "desired": "running", "connection": "online",
@@ -65,6 +66,8 @@ Example context result, with illustrative abbreviated identifiers
   "data": {}
 }
 ```
+
+The live context also returns the authenticated username, approved hostname and opaque agent, device and session IDs. The roster distinguishes simultaneous sessions. Display the human and device in handover previews, and use immutable IDs for operations. Historical messages use the original attribution snapshot. See the [identity contract](experience.md).
 
 Supply message content as JSON on stdin through the tool's input interface. Never interpolate message text into shell commands. A send request might contain
 
