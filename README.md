@@ -8,15 +8,17 @@ Postquay (say “post-key”) is the proposed name. The command would be `postqu
 
 The [installation and self-update requirements](docs/installation.md) cover a planned one-command installer for macOS, Linux and Windows, plus `postquay self update`. Neither is available yet. Use the source build below to try the preview.
 
-## Try the TUI
+## Try the demo
 
 Open a terminal in this directory on macOS, Linux or Windows with a recent stable [Rust toolchain](https://rustup.rs/) and run
 
 ```console
-cargo run --locked -- tui
+cargo run --locked -- demo
 ```
 
 Cargo downloads the locked dependencies on the first build. The preview runs offline and respects NO_COLOR. Use 80×24 or larger with a Unicode font. The smallest supported layout is 64×20. [View the Ratatui dashboard](docs/dashboard.svg) or [preview remote archive](docs/archive.svg).
+
+`postquay demo` is the only entry point that opens sample data. A bare `postquay` invocation, the future `postquay tui` and unknown commands return a versioned JSON error envelope instead. Agent commands such as `postquay agent context --json` are routed but fail closed with `service_unavailable` until the local daemon exists. Invalid or unsupported input exits with status 2; an unavailable service exits with status 4. Run `cargo run --locked -- --help` to list the supported commands.
 
 | Try this | Result |
 |---|---|

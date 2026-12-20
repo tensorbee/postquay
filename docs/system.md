@@ -21,6 +21,8 @@
 
 Use one signed native executable for CLI, service and production TUI. Use Rust with [Ratatui](https://docs.rs/ratatui/latest/ratatui/) and Crossterm for terminal interaction. The working prototype separates state transitions from rendering. In production the TUI should render daemon snapshots and submit typed commands over local IPC. Run blocking SQLite work on a dedicated worker. Keep the UI responsive during transfers. A terminal, CLI invocation or optional agent bridge is a client. No extra background worker per repository, channel or AI model.
 
+The current prototype exposes only `postquay demo` as an interactive entry point. Bare invocation, the future `postquay tui` and unknown commands return a version 1 JSON error envelope with a UUID `request_id` and never open sample data. Agent commands are routed with `postquay agent <command> --json` but fail closed with `service_unavailable` until the daemon exists.
+
 A process lock in an OS-private runtime directory and a startup handshake prevent double scheduling. Check the peer and protocol version before connecting. Never kill a process based only on a stale PID. The service owns all database writes. A bounded shutdown records unfinished operations, closes streams and commits before releasing the lock. Handle normal termination, sleep, network changes and clock drift. Timers use monotonic time, persisted deadlines use server UTC.
 
 | OS | Startup and local connection | Secret storage | Local data |

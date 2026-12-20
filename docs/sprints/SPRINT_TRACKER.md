@@ -11,3 +11,4 @@ Generated from done stories and completion records.
 | F-005 | Coordinator and takeover simulation | S00 | M | not measured | 2026-12-20 |
 | F-006 | Portable agent instructions | S00 | S | not measured | 2026-12-20 |
 | F-007 | Repository and sprint workflow | S00 | M | not measured | 2026-12-20 |
+| F-008 | Separate demo and production entry points | S01 | S | not measured | 2026-12-20 |

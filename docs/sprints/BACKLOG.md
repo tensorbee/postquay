@@ -13,7 +13,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-005 | Coordinator and takeover simulation | S00 | M | done | - | F-004 |
 | F-006 | Portable agent instructions | S00 | S | done | - | F-002, F-005 |
 | F-007 | Repository and sprint workflow | S00 | M | done | - | F-003, F-004, F-005, F-006 |
-| F-008 | Separate demo and production entry points | S01 | S | in-progress | deepseek | F-004, F-007 |
+| F-008 | Separate demo and production entry points | S01 | S | done | - | F-004, F-007 |
 | F-009 | SQLite journal and schema baseline | S01 | M | pending | - | F-008 |
 | F-010 | Run one foreground daemon per user | S01 | M | pending | - | F-009 |
 | F-011 | Local channels and workspace bindings | S01 | M | pending | - | F-010 |
