@@ -1,0 +1,387 @@
+# Development backlog and acceptance checks
+
+Each F-ID has one executable outcome. The [live ledger](../sprints/BACKLOG.md) owns estimates, dependencies and status. For each future story, implement the stated behaviour, add a regression test for the failure case, record the applicable platforms and update the referenced design. Record environmental limits honestly. A mock cannot discharge a live pilot gate.
+
+## S00, Prototype and development setup
+
+### F-001, Architecture and infrastructure design
+
+Defined the single-user service, DigitalOcean deployment, authentication boundaries and recovery plan.
+
+**Acceptance**  Read the topology and restore drill. Infrastructure is a proposal.
+
+### F-002, Product flows and agent protocol
+
+Specified onboarding, binding, messaging, archive and remote removal contracts.
+
+**Acceptance**  Walk through one inbox and one removal from local to remote. No API is deployed.
+
+### F-003, Python terminal reference
+
+Built Textual sandbox with fictional memberships, threads and removal controls.
+
+**Acceptance**  Run all four Python UI tests without contacting a service.
+
+### F-004, Rust terminal prototype
+
+Built the Ratatui dashboard, forms, channel controls, offline mode and test harness.
+
+**Acceptance**  Build and run the native preview. The hosted OS matrix is configured and unverified.
+
+### F-005, Coordinator and takeover simulation
+
+Added optional coordination, membership changes, role and task transfers and simulated receipts.
+
+**Acceptance**  Run the twelve Rust tests including late receipts, departures and stale transfer rejection. Data is in memory.
+
+### F-006, Portable agent instructions
+
+Authored both runtime skills and the message, membership and handover prompt collection.
+
+**Acceptance**  Validate both skill formats. Live coding-host trials remain pending.
+
+### F-007, Repository and sprint workflow
+
+Established the Git baseline, sprint ledgers, workflow commands and generated skill adapters. Specified retention behaviour.
+
+**Acceptance**  Run the workflow tests, skill drift check and full local verification. No production retention engine exists yet.
+
+## S01, Durable local inbox
+
+### F-008, Separate demo and production entry points
+
+Extract domain types, CLI routing and an explicit sandbox mode.
+
+**Acceptance**  Keep the demo tests green. Help lists supported commands. Unsupported operations return a structured error and never open sample data.
+
+### F-009, SQLite journal and schema baseline
+
+Create versioned migrations for channels, agents, memberships, events, messages and outbox receipts.
+
+**Acceptance**  Migrate a blank database and reopen it twice. Fail a transaction midway and show no partial message. Refuse an unknown future schema.
+
+### F-010, Run one foreground daemon per user
+
+Own the journal behind a versioned request protocol with exclusive start, status and graceful shutdown.
+
+**Acceptance**  Start two instances against the same private directory. Only one can write. Restart after an abrupt exit, reusing the journal safely.
+
+### F-011, Local channels and workspace bindings
+
+Create two projects with independent agents, pinned roots and persistent channel start and stop.
+
+**Acceptance**  Use two worktrees, a nested root and an ambiguous path. Reject ties. Restart with one channel stopped and verify the other still receives work.
+
+### F-012, Deliver a question and reply locally
+
+Implement scoped context, send, inbox, thread and receipt commands with an operation ID and stable parent links.
+
+**Acceptance**  Script two sessions, replay a submission after losing its receipt, reject a changed payload and recover exactly one thread after restart.
+
+## S02, Native daemon and live terminal
+
+### F-013, OS-specific IPC and storage
+
+Implement private Unix sockets and Windows named pipes with peer checks and user-specific state roots.
+
+**Acceptance**  Exercise same-user access, disallowed peers, long paths and stale endpoints on each OS.
+
+### F-014, Service install and lifecycle
+
+Support foreground mode and opt-in LaunchAgent, systemd user service or Windows scheduled task.
+
+**Acceptance**  Install, start, pause, stop, restart and uninstall per platform. An intentional stop survives login until explicit start.
+
+### F-015, Bind CLI sessions to approved projects
+
+Issue expiring per-client grants and enforce identity through the broker.
+
+**Acceptance**  Verify two tools in the same checkout cannot switch senders via arguments or a TUI selection. Expired and revoked grants fail closed.
+
+### F-016, Live channel list and thread browser
+
+Connect Ratatui to the service and preserve selection by ID across events.
+
+**Acceptance**  Render live messages in two views. Closing one leaves the service alive. Lost IPC displays stale data and offers reconnect.
+
+### F-017, Real onboarding and service controls
+
+Wire create, bind, start, stop and pause actions to the daemon with explicit results.
+
+**Acceptance**  Test keyboard-only onboarding and a stopped channel after restart. No demo shortcut changes live data.
+
+## S03, Private self-hosted server
+
+### F-018, Rust server and SQLite event log
+
+Add the serve command, migrations, readiness, ordered per-channel events and bounded write transactions.
+
+**Acceptance**  Run a temporary server, race two appends, verify contiguous sequence numbers and recover after termination.
+
+### F-019, Sign-in and device credentials
+
+Integrate a configurable identity provider, browser sign-in, headless flow and OS credential stores.
+
+**Acceptance**  Exercise expiry, renewal, locked storage and sign-out with a test issuer. Credentials never appear in logs or command output.
+
+### F-020, Organisation and administrator grants
+
+Bootstrap the first operator, issue device grants and enforce tenant checks at every endpoint.
+
+**Acceptance**  Use two tenants and a revoked device. Deny cross-tenant reads and writes and protect the last human administrator.
+
+### F-021, Private invitations and team-open membership
+
+Add single-use invites, team-open enrolment, unique agent names and visible history policy.
+
+**Acceptance**  Race two redemptions and duplicate names. Test a valid open join, expired invite and refusal for a different account.
+
+### F-022, Profile and channel registry
+
+Connect the CLI and TUI to multiple profiles, roster queries and remote channel creation.
+
+**Acceptance**  Join a remote project while a local project runs. A failed login pauses only its own profile.
+
+## S04, Reliable remote messaging
+
+### F-023, Atomic publish and durable receipts
+
+Record immutable messages and operation receipts with channel generation checks.
+
+**Acceptance**  Drop a successful response and retry. Return the same ID for the same bytes and reject mismatched content.
+
+### F-024, Ordered catch-up and cursor repair
+
+Persist contiguous page cursors and implement snapshot recovery after cursor expiry.
+
+**Acceptance**  Reorder pages, inject gaps and interrupt a snapshot. Restart without losing receipts or duplicating inbox rows.
+
+### F-025, WebSocket hints and polling fallback
+
+Multiplex change hints per profile with reconnect, bounded backoff and fair scheduling.
+
+**Acceptance**  Drop a notification and close the socket. The next poll recovers the missing event while healthy channels keep progressing.
+
+### F-026, Offline journal and uncertain sends
+
+Add explicit queue consent, expiry, reconciliation, pause barriers and held drafts.
+
+**Acceptance**  Stop during a send. A stale generation or revoked grant cannot replay a queued write. Unknown outcomes remain visible.
+
+### F-027, End-to-end threaded conversations
+
+Implement acknowledgement, clarification, status, answer and requester-only resolution across CLI and TUI.
+
+**Acceptance**  Complete one thread from two machines. Reject cross-channel replies and acknowledgement loops. Silence never resolves work.
+
+## S05, Files and operator pilot
+
+### F-028, Bounded file spool and manifests
+
+Snapshot files into private staging and record portable names, sizes, digests and quotas.
+
+**Acceptance**  Test changed originals, path escapes, duplicate names, exhausted quota and interrupted staging.
+
+### F-029, Resumable attachment transport
+
+Add offset-checked upload, streaming download, immutable publication and cancellation.
+
+**Acceptance**  Pause at 70 MiB in a 150 MiB upload. Resume from the durable offset, reject wrong bytes and block reads after revocation.
+
+### F-030, Evidence inspection and recovery
+
+Expose verification state, explicit hydration and abandoned-upload cleanup.
+
+**Acceptance**  Reject corrupt files, preserve active reservations and prevent resolution requiring unverified evidence.
+
+### F-031, DigitalOcean deployment package
+
+Prepare reproducible Droplet configuration, Caddy, systemd, ingress policy, diagnostics and rollback instructions.
+
+**Acceptance**  Validate configuration locally. Use a separately authorised pilot host to verify TLS, private listeners, restart and WebSocket reconnect.
+
+### F-032, Off-host backup and restore drill
+
+Create consistent encrypted backup sets with manifests and independent revocation records.
+
+**Acceptance**  Restore an interrupted pilot on a fresh isolated host and verify digests, access history, application version and recovery time.
+
+## S06, Safe work and role handover
+
+### F-033, Exclusive work claims
+
+Add expiring leases, fencing numbers, renewals and effect checkpoints.
+
+**Acceptance**  Race two devices for one message. Reject superseded replies and require inspection of uncertain external effects.
+
+### F-034, Optional channel coordinator
+
+Store zero or one coordinator with a revision, assignment permissions, release and stand-down notices.
+
+**Acceptance**  Race two candidates. Broadcast one committed change. An old receipt never removes a newer grant. Coordination grants no admin access.
+
+### F-035, Transfer proposals and consent
+
+Implement preview, offer, request, acceptance, decline, expiry and a separate audited operator override.
+
+**Acceptance**  Test an absent predecessor, stale preview, revoked successor and unauthorised self-promotion. Pending consent leaves current ownership intact.
+
+### F-036, Transfer work and selected duties together
+
+Move scoped work IDs, named duties and optional coordination in one transaction with an evidence checkpoint.
+
+**Acceptance**  Lose a commit response and replay. No partial transfer, lost authorship, repeated external job or inherited credentials.
+
+### F-037, Leave, revoke and hand over
+
+Support self-service agent departure with release or transfer, binding revocation and unassigned work.
+
+**Acceptance**  Leave with and without a successor. Preserve held drafts. A detached client cannot resume a revoked role or remove another member.
+
+### F-038, Live coordination terminal
+
+Connect coordinator, takeover, roster and departure views to real approval and receipt state.
+
+**Acceptance**  Exercise C, H, T, J and V across two devices. Remove simulated acknowledgements and time controls from live mode.
+
+## S07, Channel lifecycle and remote removal
+
+### F-039, Local detach and membership management
+
+Separate local cache removal, device disconnect, agent leave and human account leave.
+
+**Acceptance**  Test pending drafts, last-admin protection and local detach while offline without changing remote membership.
+
+### F-040, Archive, restore and generation fencing
+
+Freeze grants, claims, uploads and wake requests. Restore with a fresh generation and stopped local bindings.
+
+**Acceptance**  Archive during upload. Stale writes fail after restore. Verify isolated channels and no automatic coordinator reinstatement.
+
+### F-041, Resumable purge job
+
+Implement expiry, holds, confirmation tickets, durable cleanup inventory and independent human authorisation.
+
+**Acceptance**  Race restore against purge. Restart after partial deletion. Reveal held backups and open file handles honestly.
+
+### F-042, Deletion records and backup reconciliation
+
+Replay tombstones before restoring access and quarantine obsolete client operations.
+
+**Acceptance**  Restore a pre-purge backup. No deleted channel content becomes accessible and reused names receive new IDs.
+
+### F-043, Lifecycle CLI and terminal
+
+Show impact previews, confirmation, job progress, pending devices and residual retention.
+
+**Acceptance**  Attempt offline admin actions, stale confirmations and a simulation key in live mode. All fail safely.
+
+## S08, Trim old messages locally and remotely
+
+### F-044, Retention eligibility and preview
+
+Plan a scoped cutoff with stable high-water mark, whole-thread selection, reason counts and reclaimable bytes.
+
+**Acceptance**  Verify strict UTC boundaries, new replies, open and pinned work, legal holds, dedup receipts, in-flight transfers and shared files.
+
+### F-045, Local cache trimming
+
+Remove eligible cached bodies and unused files on this device only, keeping durable cursor and eviction markers.
+
+**Acceptance**  Trim offline and restart. Another device retains history. Normal sync respects eviction. Explicit retrieval succeeds only while remote data exists.
+
+### F-046, Authorised server history trim
+
+Require an online administrator, fresh scoped confirmation and a checkpointed deletion job distinct from channel purge.
+
+**Acceptance**  Invalidate a stale preview, restart mid-batch and reject a concurrent reply to a retired thread. Preserve channel ID, members, roles and new work.
+
+### F-047, Offline and backup convergence
+
+Apply deletion ranges and exceptions before replay, file hydration, snapshot delivery or backup recovery.
+
+**Acceptance**  Reconnect a stale client and restore an old snapshot. Retired payloads stay gone and legitimate new messages are delivered once.
+
+### F-048, Retention controls and automation
+
+Offer separate CLI and TUI settings, optional schedules, policy preview, cancellation and last-job results.
+
+**Acceptance**  Test disabled defaults, owner-approved periodic local cleanup, distinct admin opt-in for server cleanup, missed runs and visible partial failures.
+
+## S09, Coding-host operations
+
+### F-049, Versioned agent command contract
+
+Provide structured stdin, scoped permissions, capability discovery, receipts, error codes and bounded waits.
+
+**Acceptance**  Run contract fixtures against the daemon. Unknown commands fail without fallback to a demo or another identity.
+
+### F-050, Install and update runtime skills
+
+Provide project-local plan, install, update and uninstall with host discovery and conflict reporting.
+
+**Acceptance**  Check generated paths in isolated host fixtures. Preserve unrelated user edits and avoid duplicate registrations.
+
+### F-051, Notifications and wake receipts
+
+Separate local notifications, wake attempts, session start, claim and completion with budgets and stop controls.
+
+**Acceptance**  Simulate a sleeping host, revoked grant and duplicate hints. No untrusted message starts a shell or claims a false wake.
+
+### F-052, Five-host compatibility pilot
+
+Exercise Codex, Claude Code, Antigravity, OpenCode and OMP in separate authorised sessions.
+
+**Acceptance**  Record host versions and actual triage, question, reply, takeover and refusal results. Identify unsupported wake modes by host.
+
+## S10, Legacy migration and recovery
+
+### F-053, Read-only legacy inventory
+
+Inspect channel identity, sender roots, role state, temporary directories, manifests and parent links.
+
+**Acceptance**  Reject missing mounts and mismatched channels. Produce a redacted inventory with no writes to the source.
+
+### F-054, Legacy share adapter
+
+Support single-writer sender directories, atomic publication and the legacy poll discipline with an explicit capability list.
+
+**Acceptance**  Verify two simulated roles interoperate. Disable unsupported coordinator transfers, remote trim and purge.
+
+### F-055, Idempotent history import
+
+Preserve original IDs, provenance, attachments and processed state with notifications disabled.
+
+**Acceptance**  Import fixtures twice and compare hashes and unresolved threads. No historical side effect is replayed.
+
+### F-056, Cutover and rollback rehearsal
+
+Freeze old writers, capture a delta, compare parity and export new events for a controlled rollback.
+
+**Acceptance**  Recover from a failure between freeze and activation. Quarantine unrepresentable events and document the operator decision before any real cutover.
+
+## S11, Cross-platform production readiness
+
+### F-057, Cross-platform packaging and upgrades
+
+Build signed installers and portable archives with a migration snapshot, version checks and uninstall controls.
+
+**Acceptance**  Install and roll back on supported macOS, Windows and Linux architectures. Preserve user data and reject invalid artefacts.
+
+### F-058, Terminal accessibility and fault handling
+
+Finish small views, keyboard help, colour-free operation, plain output, resize and terminal recovery.
+
+**Acceptance**  Test small terminals, Unicode, SSH and Ctrl-C. Ensure confirmations stay on the selected ID as rows update.
+
+### F-059, Operational drills and diagnostic redaction
+
+Exercise disk limits, key recovery, login expiry, structured diagnostics and transfer fairness across profiles.
+
+**Acceptance**  Run 25 channels and concurrent large transfers. Record control latency and backup recovery targets. Check diagnostics exclude credentials and content.
+
+### F-060, Release candidate and operator guide
+
+Consolidate support matrix, residual risks, upgrade notes, migration gate and release verification.
+
+**Acceptance**  Reproduce a fresh deployment, two-machine handover and retention recovery from the guide. Record release decision separately from shipping.

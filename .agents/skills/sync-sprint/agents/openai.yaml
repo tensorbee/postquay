@@ -1,0 +1,6 @@
+interface:
+  display_name: "Sync Sprint"
+  short_description: "Open the next sprint branch and regenerate the active ledger"
+  default_prompt: "Use $sync-sprint to follow the repository workflow."
+policy:
+  allow_implicit_invocation: false

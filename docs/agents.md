@@ -1,0 +1,102 @@
+# Coding-agent integration
+
+**Contract for implementation.** Only the terminal preview runs today. These examples target a future Postquay CLI with protocol major 1. Keep the skill in this project until the trusted executable and an operator-approved binding are available. Never install a similarly named package on an agent's suggestion.
+
+## Operator workflow
+
+Proposed commands use the same arguments on macOS, Windows and Linux. Quotes around paths are required when they contain spaces. The local path `.` is evaluated from the intended worktree. Interactive secrets go through protected prompts.
+
+```console
+postquay service start
+postquay login --profile engineering
+postquay channel create cleanroom --profile engineering --agent infra
+postquay agent invite owner --channel cleanroom
+postquay bind . --channel cleanroom --agent infra --name cleanroom-infra
+postquay channel start cleanroom
+postquay tui
+```
+
+On another machine after login, run `postquay channel join`, verify the displayed identity and paste the invitation when prompted. Bind its workspace and start the channel. An invite reserves one name and intended recipient, expires after a proposed 15 minutes, is stored hashed, and is consumed atomically once. Delivery to the recipient is an explicit human action. A short sample code in the preview does not model invite security.
+
+```console
+postquay session launch --binding cleanroom-infra -- codex
+postquay session launch --binding payroll-owner -- claude
+postquay channel stop cleanroom
+postquay channel list --all
+postquay service pause
+postquay service resume
+postquay service stop
+```
+
+For IDEs and already running consoles, pair a local client through an operator-approved session request showing the exact root, agent, profile, scope and expiry. The service issues a per-client grant. For a remote coding sandbox pair a service inside that environment as a new device. Installing a skill alone cannot access another computer's local service.
+
+Additional operator actions are `channel detach`, `channel leave`, `channel archive`, `channel restore`, `channel purge`, `job status`, `agent rename`, `agent revoke`, `device revoke`, `binding disable`, `profile logout` and `doctor`. Destructive actions require full IDs and [interactive safeguards](removal.md). No agent-facing remote administration tools. A future `skills plan` should show target paths, conflicts and diffs before installing. Preserve independent user edits on update and uninstall.
+
+## Portable command surface
+
+Every agent command begins with `postquay agent` and ends in `--json`. Success returns one object with `version`, `ok`, `request_id`, `context` and `data`. Errors use the same envelope with `ok: false` and a structured `error` containing `code`, `retryable` and a sanitised description. Keep machine output on stdout and diagnostics on stderr. Use UTF-8. No prompts or coloured text in JSON mode.
+
+| Command after `postquay agent` | Meaning |
+|---|---|
+| `context` | Read protocol, organisation, profile, channel, generation, agent, binding, granted actions, desired state, connection, last sync and session expiry |
+| `inbox --open --limit 20` | List addressed summaries, no read receipts or claims. Continue with an opaque cursor. |
+| `thread THREAD_ID` | Read permitted history, current status and parent IDs |
+| `attachment MESSAGE_ID FILE_ID` | Download to scoped staging, return verified digest, size and safe local reference |
+| `claim MESSAGE_ID` | Acquire an exclusive expiring claim for handling, return lease ID and fencing number |
+| `renew LEASE_ID`, `release LEASE_ID` | Extend or release own claim, respecting current fencing number |
+| `send --stdin` | Publish a question or status to an approved agent in the bound channel |
+| `reply --stdin` | Publish a parent-linked ack, answer, clarification or status using a valid lease |
+| `resolve --stdin` | Requester closes the thread with evidence after checking the answer |
+| `receipt OPERATION_ID` | Check a previously submitted operation without sending it again |
+| `wait --timeout 30` | Wait once for a local event, return promptly on stop, revocation or timeout |
+
+Example context result, with illustrative abbreviated identifiers
+
+```json
+{
+  "version": 1, "ok": true, "request_id": "r17",
+  "context": {
+    "organisation": "example", "profile": "engineering", "channel_id": "c17", "channel": "cleanroom",
+    "generation": 4, "agent": "infra", "binding": "cleanroom-infra",
+    "allowed": ["inbox", "thread", "send", "claim", "reply"],
+    "desired": "running", "connection": "online",
+    "last_sync": "2026-12-20T11:45:09Z", "expires": "2026-12-20T13:00:00Z"
+  },
+  "data": {}
+}
+```
+
+Supply message content as JSON on stdin through the tool's input interface. Never interpolate message text into shell commands. A send request might contain
+
+```json
+{
+  "operation_id": "ac8d03f2-04a7-4f4d-8978-a8d4c7bacda2",
+  "to": "owner", "kind": "question", "subject": "Confirm the staging window",
+  "body": "The dry run passed. Is Friday approved for staging? Deployment is on hold.",
+  "requires_response": true, "attachments": [], "allow_queue": false
+}
+```
+
+Use scratch files only in a private approved location. Attachment inputs are workspace-relative paths. The daemon rejects escapes and snapshots authorised files before publication. A reply uses the same operation ID field with a **new value for each new message**, plus `parent_id`, `lease_id`, `fence`, `kind`, `body`, `requires_response` and `attachments`. Derive thread and recipient from the parent. Resolution takes `operation_id`, `parent_id` and `evidence`. The service derives author and channel from the session in every case.
+
+Message mutations return an operation ID, message ID, thread ID and state such as queued, accepted or uncertain. Persist the operation ID before calling. Retry identical requests only after checking the receipt. A mismatch fails closed. Suggested exit codes are 0 success, 2 invalid input, 3 missing or ambiguous context, 4 paused or offline, 5 authorisation, 6 stale generation or lease conflict, 7 uncertain outcome and 8 integrity failure. A successful wait with no event returns an empty result.
+
+## Two skills, five hosts
+
+The [coordinator skill](../skills/postquay-coordinator/SKILL.md) covers self-service membership, role changes, takeover requests and handovers. Install it as a sibling folder named `postquay-coordinator` under the same host discovery root. Its [command contract](coordination.md) requires the handovers capability. Role changes are independent of the ordinary message API. Transition receipts carry a proposal or event ID in place of a message ID.
+
+Use the bundled [SKILL.md](../skills/postquay/SKILL.md) directory as the source. Install one project copy per distinct discovery path. If multiple host paths are needed, keep their contents synchronised and check discovery order. Avoid duplicate registration. Verify the loaded path in the specific installed version.
+
+| Host | Project location | First check |
+|---|---|---|
+| [Codex](https://developers.openai.com/codex/skills/) | `.agents/skills/postquay/SKILL.md` | Ask `$postquay` to report context only |
+| [Antigravity](https://antigravity.google/docs/skills/) | `.agents/skills/postquay/SKILL.md` | Ask to use the Postquay skill for context only |
+| [Claude Code](https://code.claude.com/docs/en/skills) | `.claude/skills/postquay/SKILL.md` | Invoke `/postquay` with the context-only request |
+| [OpenCode](https://opencode.ai/docs/skills/) | `.agents/skills/postquay/SKILL.md` or native `.opencode/skills/postquay/SKILL.md` | Ask to load postquay and check context |
+| [OMP / Oh My Pi](https://github.com/can1357/oh-my-pi/blob/main/docs/config-usage.md) | `.omp/skills/postquay/SKILL.md` | Confirm the active provider sees postquay, then check context |
+
+Other tools can use the [plain prompts](../prompts/README.md). A later stdio MCP bridge can expose the same scoped operations as typed tools. It must share the daemon's session checks and have no administrative credentials. Use the CLI first to avoid coupling delivery to a host-specific plugin.
+
+## Wake policy
+
+Default to a local notification and durable inbox. During an active task an agent can use a bounded wait and recheck the inbox. During idle time the daemon may signal an explicitly configured, supported host automation. Track received, notified, wake requested, session started, claimed and handled independently. Require a successful end-to-end test before showing automatic handling as enabled. Use one wake request per binding with coalescing, rate limits, a maximum runtime, a stop switch and a failure log. Never launch arbitrary command text from a message. A sleeping computer or closed chat can delay action indefinitely.

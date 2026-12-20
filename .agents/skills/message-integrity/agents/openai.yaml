@@ -1,0 +1,6 @@
+interface:
+  display_name: "Message Integrity"
+  short_description: "Apply Postquay identity, delivery and handover invariants"
+  default_prompt: "Use $message-integrity to follow the repository workflow."
+policy:
+  allow_implicit_invocation: true

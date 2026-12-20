@@ -1,0 +1,6 @@
+interface:
+  display_name: "Run Sprint"
+  short_description: "Run the active sprint through design, delivery, verification..."
+  default_prompt: "Use $run-sprint to follow the repository workflow."
+policy:
+  allow_implicit_invocation: false

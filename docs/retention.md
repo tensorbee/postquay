@@ -1,0 +1,37 @@
+# Trim older messages without removing the channel
+
+Proposed in [Sprint 8](sprints/SPRINT_PLAN.md). Keep unlimited history until an explicit action or policy applies. A local trim affects one device. A server trim retires history across the channel. Neither operation changes its identity, membership, coordinator, configuration or new messages.
+
+| Choice | Who can initiate | What happens |
+|---|---|---|
+| Free space here | Local operator, even offline | Evict downloaded attachments alone or eligible cached threads on this device. Remote content stays available subject to permissions and retention. |
+| Trim channel history | Online human channel administrator | Remove eligible older threads and their unreferenced attachments from the server. Reconcile every connected copy. |
+| Schedule cleanup | Local operator or channel administrator within their respective scope | Separate disabled-by-default policies, audit records and cutoff settings. Never promote a local rule to server scope. |
+
+## Decide what qualifies
+
+Choose the exact profile and channel. Select a UTC instant or an age such as 90 days. Resolve relative ages at preview time and show the resulting UTC boundary in local time too. Use server-accepted timestamps and event order. Exclude a thread if any activity is at or after the cutoff. Default to whole resolved threads and standalone informational messages requiring no reply. A recent reply keeps its entire parent chain. Never trim open, blocked, held, pinned or disputed work, evidence needed by a current handover, drafts, queued or uncertain operations, active claims, active transfers or files still referenced by retained messages. Retain the minimal non-content receipts required for replay protection. Exclude the only copy of local-only history from cache eviction.
+
+## Preview and commit
+
+In the terminal, select History then Free space here or Trim server history. Always show the scope, immutable channel ID, cutoff, retained reasons, candidate thread and message counts, unique reclaimable bytes, estimated delay, active backup retention and disconnected devices. An empty preview is a no-op. The following commands describe the proposed operator surface.
+
+```console
+postquay history preview --channel CHANNEL_ID --scope local --older-than 90d
+postquay history preview --channel CHANNEL_ID --scope server --before 2026-01-01T00:00:00Z
+postquay history apply --preview PREVIEW_ID
+postquay history status JOB_ID
+```
+
+Bind the preview to actor, scope, device where applicable, channel generation, policy revision, high-water sequence, eligible IDs, cutoff and expiry. A server action requires fresh authentication and explicit confirmation naming the channel and count. Keep this outside the agent API. A scheduled server job needs a separate, revocable standing policy with a minimum age and maximum batch size. Pause on unexpected volume or an expired grant. Never queue a server deletion offline.
+
+Recheck membership, holds, references and thread revisions within the write transaction. Invalidate a stale candidate instead of widening the approved scope. A new reply wins if it commits first. A reply to an already retired parent fails with a clear reason and can be redrafted as a new topic. Keep a durable progress record for retries. Cancellation stops future batches and reports committed changes. Never promise undo.
+
+## Synchronisation and recovery
+
+- **Local.** Keep the contiguous cursor, deduplication receipts and compact eviction markers. Normal catch-up must not immediately download evicted content. Only an explicit retrieval may rehydrate it after checking membership and remote availability. The device can remove a local cache without a network connection.
+- **Server.** Commit a content-free retirement record and remove access to selected bodies together. Include exact exceptions for protected threads in any compressed ranges. File reclamation follows reference checks. Publish a new retention revision. Do not reset the whole channel generation or invalidate unrelated assignments.
+- **Reconnect.** Apply deletion records before inbox display, snapshot hydration or replay. Never re-upload missing cached messages. An expired cursor requires an authorised snapshot that respects local eviction. A stale device may still hold copies until it reconnects. A restored backup must apply the independent deletion log before serving reads.
+- **Report.** Distinguish inaccessible live content, files actually reclaimed, SQLite space reusable inside the database, offline copies and dated backup expiry. Keep content out of the audit record. Previously exported files and third-party agent conversations cannot be recalled.
+
+The legacy share adapter never performs server trimming. Migration must preserve the original share and honour retirement records on repeat imports.

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Sync Status"
+  short_description: "Audit sprint ledgers and generated skills without changing st..."
+  default_prompt: "Use $sync-status to follow the repository workflow."
+policy:
+  allow_implicit_invocation: false

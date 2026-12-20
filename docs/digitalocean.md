@@ -1,0 +1,88 @@
+# DigitalOcean deployment design
+
+**Target for the first self-hosted pilot.** No infrastructure has been created. The current Rust binary implements the offline terminal preview. The server, service commands and endpoints below are implementation contracts.
+
+## One host, one owner of the data
+
+```text
+macOS / Windows / Linux
+  Postquay desktop service  ─── HTTPS + WSS / 443 ───┐
+                                                     │
+ DigitalOcean · London LON1 · one Linux Droplet       │
+ ┌───────────────────────────────────────────────────▼──┐
+ │ Caddy · public TLS endpoint                          │
+ │     └── loopback 127.0.0.1:8787                     │
+ │          postquay serve · Rust / Tokio / Axum        │
+ │           ├── SQLite · accounts, grants, events      │
+ │           ├── immutable files · bodies, attachments   │
+ │           └── maintenance · recovery, purge, backup   │
+ └─────────────────────────┬────────────────────────────┘
+                           └── encrypted off-host backups
+```
+
+Start with a Linux LTS image on one general-purpose or basic Droplet in [London LON1](https://docs.digitalocean.com/platform/regional-availability/). A pilot sizing hypothesis is 2 vCPUs, 2–4 GiB RAM and at least 50 GiB local SSD. Verify capacity and price when provisioning. Benchmark with several simultaneous 150 MiB transfers. Reserve space for temporary uploads, WAL, backup staging and operating system updates. Start alerting at 70% used, stop admitting new bulk transfers at 85% and reserve capacity for control records. Revisit after observing actual retention and growth.
+
+The Droplet is a single point of failure. If it goes offline, each workstation keeps its durable inbox and holds authorised pending sends. No new claims or remote administration until recovery. An operator can move the server by restoring the data directory on another compatible host. A second active writer against the same database is unsafe. If busy writers become a measured bottleneck or failover becomes essential, move the server's record store to PostgreSQL behind the same API.
+
+## Deployment boundary
+
+- Create a separate engineering project. Pick a domain owned by the operator and point its DNS at the Droplet. Provide IPv6 records only if the service and firewall are configured for IPv6. Accept HTTPS and secure WebSocket traffic on TCP 443. If using HTTP validation or redirects, allow TCP 80 to Caddy. Limit SSH to operator addresses or a private administration network. Apply the [DigitalOcean Cloud Firewall](https://docs.digitalocean.com/products/networking/firewalls/) to the actual Droplet. Keep the application listener, database, diagnostics and metrics private.
+- Use key-based administration and a dedicated unprivileged service user. Run the server under systemd with restart on failure, a bounded shutdown, a restrictive file creation mask and write access limited to its state directory. Keep configuration in /etc/postquay. Use service credentials or another protected secret source. Never put secrets into command-line options or public logs.
+- Use Caddy for TLS and [WebSocket upgrades](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy). Accept forwarded addresses only from the local proxy. Stream large file requests in bounded chunks. Disable caching of private data. Redact headers, body, query parameters, invitation codes and file names from logs. Expose a minimal liveness response and keep detailed readiness checks internal.
+- Each operator signs in to Postquay through the configured OIDC provider. Bootstrap the first admin by pinning the expected issuer and subject during server setup. Never grant admin to the first anonymous arrival. Invite additional accounts privately. Keep a tested operator recovery path. Neither the server process nor any coding workstation needs a DigitalOcean control-plane token for normal operation.
+- Track TLS renewal, memory, disk headroom, failed logins, queue age, SQLite write latency, WAL growth, open transfers, backup age and most recent restore test. Give on-call staff clear alarms for stale backups and a held purge.
+
+Example Caddy site once the server exists. Replace the reserved example name with the real host.
+
+```caddyfile
+comms.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+## Server data layout
+
+```text
+/var/lib/postquay/
+  server.sqlite3                 channel catalogue and ordered events
+  files/<channel-id>/<blob-id>   immutable bytes
+  stage/<channel-id>/<upload-id> resumable writes on the same filesystem
+  maintenance/                   durable job state and checkpoints
+```
+
+Represent every path component with a server-generated opaque ID. Forbid executable permissions on uploads. Keep the entire tree outside the web root. Authorise downloads by channel, membership, agent grant and message association. An ID alone grants no access. Encrypt stored message content and attachments with a vetted library, protect the wrapping keys separately, and test recovery with the necessary key versions. The service can read the data.
+
+### Proposed wire contract
+
+| Request | Responsibility |
+|---|---|
+| GET /v1/session | Verify subject, device approval, expiry and permitted profiles |
+| GET /v1/channels | List authorised memberships, generations, roles and lifecycle state |
+| POST /v1/channels and POST /v1/invitations/redeem | Create a private channel or redeem a one-use grant transactionally |
+| GET /v1/events over WSS | Authenticated change hints for authorised channels, multiplexed per profile |
+| GET /v1/channels/{id}/changes?after=N | Fetch an ordered, bounded page after the last durable sequence |
+| POST /v1/channels/{id}/uploads | Reserve bytes and return an expiring upload ID |
+| PATCH /v1/uploads/{id} | Append at a checked offset, return the durable next offset, reject overlap |
+| POST /v1/channels/{id}/messages | Validate immutable files, generation, sender and operation ID before commit |
+| GET /v1/operations/{id} | Reconcile an uncertain operation for its authorised submitter |
+| POST /v1/messages/{id}/claims | Issue or renew a fenced work lease |
+| GET /v1/channels/{id}/coordination | Read scoped assignments, revisions, membership and handover receipts |
+| POST /v1/join-preview | Validate an enrolment session, target identity and invitation or team-open policy |
+| POST /v1/channels/{id}/transition-preview | Preview a [membership or assignment change](coordination.md) with required consent |
+| POST /v1/transitions | Submit an actor-bound preview and correlate pending or committed results |
+| POST /v1/admin/channels/{id}/preview | Return current impact and a time-limited action ticket |
+| POST /v1/admin/channels/{id}/{action} | Archive, restore or start a purge under a freshly authenticated human grant |
+
+Use authenticated headers, including the WebSocket opening handshake. Keep credentials out of URLs. A stream indicates that a channel changed. The durable changes feed carries the actual messages. Drop subscriptions when membership lapses. On reconnect check permissions and generation before sending any queued operation. A dropped notification cannot lose a committed message.
+
+## Backup and restore runbook
+
+1. Define recovery objectives with the operator. Pilot targets are at most 24 hours of lost history and restoration within four hours. These are unverified targets. Back up at least daily and before migrations. Keep encrypted copies outside this Droplet in a separately controlled destination with an agreed retention period. Confirm geography and retention for every copy.
+2. Hold a maintenance lease that blocks physical file reclamation. Take a consistent [SQLite online backup](https://www.sqlite.org/backup.html), enumerate referenced immutable blobs from that snapshot, copy them and verify digests and counts. Include the schema version, application build, policy revision and backup timestamp. Exclude staged uploads and ephemeral login sessions. Release the lease on completion or a recorded failure. Do not copy a live database file in isolation.
+3. Preserve and verify deletion records independently of routine snapshots. Keep recovery keys outside the Droplet with documented custodians. A purge must account for in-progress backup jobs, retained generations and backup expiration. [DigitalOcean automated Droplet backups exclude attached volumes](https://docs.digitalocean.com/products/backups/details/limits/). Include them explicitly if storage moves off the boot disk.
+4. Restore onto a clean isolated host. Verify the backup manifest, SQLite integrity and referenced file hashes. Apply the latest deletion and revocation records, invalidate sessions and leases, and expire interrupted uploads before opening access. Refuse to serve if current revocation history cannot be verified. Reconcile any messages accepted after the restored watermark with surviving device journals.
+5. Fence the old instance before moving traffic. Test a synthetic sign-in, attachment transfer, claim, reply, archive and restore from a second machine. Then move DNS or the reserved IP. Record measured recovery time and data gap. Repeat the exercise before live cutover and after backup format changes.
+
+## Pilot acceptance
+
+Use synthetic messages. Require successful tests of a dropped connection after commit, disconnect during upload, full disk guard, proxy restart, expired login, simultaneous claims, lost Droplet restore and purge with an offline laptop. Verify the client continues serving unaffected local channels while the remote is unreachable. Do not migrate existing Comms data until the [cutover plan](delivery.md) passes.

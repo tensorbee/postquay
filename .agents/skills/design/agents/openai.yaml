@@ -1,0 +1,6 @@
+interface:
+  display_name: "Design"
+  short_description: "Write a testable implementation plan for a Postquay story"
+  default_prompt: "Use $design to follow the repository workflow."
+policy:
+  allow_implicit_invocation: false

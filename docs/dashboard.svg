@@ -1,0 +1,259 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1248 720" font-family="Menlo, Consolas, monospace" font-size="19" xml:space="preserve">
+<title>Postquay · Ratatui dashboard preview</title>
+<rect x="0" y="0" width="1248" height="24" fill="#1a2b43"/>
+<text x="0" y="18" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#64e7c1">  ◈  POSTQUAY    </text>
+<text x="204" y="18" textLength="132" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#91bcff">SANDBOX    </text>
+<text x="336" y="18" textLength="96" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#64e7c1">● Online</text>
+<text x="432" y="18" textLength="456" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">      DigitalOcean  /  London  ·  demo</text>
+<rect x="0" y="24" width="1248" height="24" fill="#1a2b43"/>
+<rect x="0" y="48" width="1248" height="24" fill="#0b121f"/>
+<text x="0" y="66" textLength="36" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#e5edfb">  4</text>
+<text x="36" y="66" textLength="156" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb"> channels    </text>
+<text x="192" y="66" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#64e7c1">3</text>
+<text x="204" y="66" textLength="144" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb"> running    </text>
+<text x="348" y="66" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#91bcff">4</text>
+<text x="360" y="66" textLength="144" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb"> threads    </text>
+<text x="504" y="66" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#ffcf85">1</text>
+<text x="516" y="66" textLength="732" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb"> queued                                                      </text>
+<rect x="0" y="72" width="1248" height="24" fill="#0b121f"/>
+<rect x="0" y="96" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="96" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="96" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="96" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="96" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="114" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">╭</text>
+<text x="24" y="114" textLength="180" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#9eb1cb"> CHANNELS  1/4 </text>
+<text x="204" y="114" textLength="180" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">──────────────╮</text>
+<text x="396" y="114" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">╭</text>
+<text x="408" y="114" textLength="264" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#64e7c1"> # cleanroom  ·  open </text>
+<text x="672" y="114" textLength="564" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">──────────────────────────────────────────────╮</text>
+<rect x="0" y="120" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="120" width="24" height="24" fill="#111d2f"/>
+<rect x="36" y="120" width="132" height="24" fill="#1c414c"/>
+<rect x="168" y="120" width="216" height="24" fill="#111d2f"/>
+<rect x="384" y="120" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="120" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="120" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="138" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="36" y="138" textLength="132" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#64e7c1">› cleanroom</text>
+<text x="372" y="138" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="138" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="420" y="138" textLength="72" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#91bcff">@infra</text>
+<text x="492" y="138" textLength="312" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">  ·  admin view   53ba072c</text>
+<text x="1224" y="138" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="144" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="144" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="144" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="144" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="144" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="162" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="36" y="162" textLength="120" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">  running </text>
+<text x="156" y="162" textLength="72" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">@infra</text>
+<text x="372" y="162" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="162" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="420" y="162" textLength="156" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">Coordinator  </text>
+<text x="576" y="162" textLength="120" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#64e7c1">unassigned</text>
+<text x="696" y="162" textLength="60" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">   v0</text>
+<text x="1224" y="162" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="168" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="168" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="168" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="168" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="168" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="186" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="186" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="186" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="420" y="186" textLength="324" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">Peers    @owner  @validator</text>
+<text x="1224" y="186" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="192" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="192" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="192" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="192" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="192" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="210" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="60" y="210" textLength="84" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#e5edfb">payroll</text>
+<text x="372" y="210" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="210" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="1224" y="210" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="216" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="216" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="216" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="216" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="216" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="234" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="36" y="234" textLength="120" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">  running </text>
+<text x="156" y="234" textLength="72" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">@owner</text>
+<text x="372" y="234" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="234" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="420" y="234" textLength="144" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#9eb1cb">INBOX    1/3</text>
+<text x="1224" y="234" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="240" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="240" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="240" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="240" width="24" height="24" fill="#111d2f"/>
+<rect x="420" y="240" width="300" height="24" fill="#1c414c"/>
+<rect x="720" y="240" width="516" height="24" fill="#111d2f"/>
+<rect x="1236" y="240" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="258" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="258" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="258" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="420" y="258" textLength="300" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#64e7c1">› Review the release plan</text>
+<text x="1224" y="258" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="264" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="264" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="264" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="264" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="264" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="282" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="60" y="282" textLength="60" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#e5edfb">atlas</text>
+<text x="372" y="282" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="282" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="420" y="282" textLength="288" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">  Render checks complete</text>
+<text x="1224" y="282" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="288" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="288" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="288" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="288" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="288" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="306" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="36" y="306" textLength="120" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#ffcf85">  stopped </text>
+<text x="156" y="306" textLength="108" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">@reviewer</text>
+<text x="372" y="306" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="306" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="420" y="306" textLength="276" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">  Scope for next sprint</text>
+<text x="1224" y="306" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="312" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="312" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="312" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="312" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="312" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="330" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="330" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="330" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="1224" y="330" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="336" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="336" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="336" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="336" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="336" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="354" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="60" y="354" textLength="72" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#e5edfb">studio</text>
+<text x="372" y="354" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="354" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="420" y="354" textLength="120" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#91bcff">@owner    </text>
+<text x="540" y="354" textLength="96" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#ffcf85">QUESTION</text>
+<text x="1224" y="354" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="360" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="360" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="360" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="360" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="360" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="378" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="36" y="378" textLength="120" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">  running </text>
+<text x="156" y="378" textLength="96" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">@builder</text>
+<text x="372" y="378" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="378" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="420" y="378" textLength="96" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">Work    </text>
+<text x="516" y="378" textLength="72" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#91bcff">@infra</text>
+<text x="1224" y="378" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="384" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="384" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="384" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="384" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="384" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="402" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="402" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="402" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="408" y="402" textLength="816" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb"> Can we stage the migration on Friday? Please check the rollback    </text>
+<text x="1224" y="402" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="408" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="408" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="408" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="408" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="408" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="426" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="426" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="426" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="408" y="426" textLength="816" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb"> window before replying.                                            </text>
+<text x="1224" y="426" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="432" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="432" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="432" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="432" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="432" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="450" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="450" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="450" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="1224" y="450" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="456" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="456" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="456" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="456" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="456" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="474" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="474" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="474" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="420" y="474" textLength="84" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">File   </text>
+<text x="504" y="474" textLength="264" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#91bcff">release-plan.md   8 KB</text>
+<text x="1224" y="474" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="480" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="480" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="480" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="480" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="480" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="498" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="498" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="498" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="1224" y="498" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="504" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="504" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="504" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="504" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="504" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="522" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="522" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="522" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="1224" y="522" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="528" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="528" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="528" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="528" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="528" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="546" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="546" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="546" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="1224" y="546" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="552" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="552" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="552" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="552" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="552" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="570" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="570" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="570" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="1224" y="570" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="576" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="576" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="576" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="576" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="576" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="594" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="372" y="594" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="396" y="594" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<text x="1224" y="594" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">│</text>
+<rect x="0" y="600" width="12" height="24" fill="#0b121f"/>
+<rect x="12" y="600" width="372" height="24" fill="#111d2f"/>
+<rect x="384" y="600" width="12" height="24" fill="#0b121f"/>
+<rect x="396" y="600" width="840" height="24" fill="#111d2f"/>
+<rect x="1236" y="600" width="12" height="24" fill="#0b121f"/>
+<text x="12" y="618" textLength="372" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">╰─────────────────────────────╯</text>
+<text x="396" y="618" textLength="840" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#1a2b43">╰────────────────────────────────────────────────────────────────────╯</text>
+<rect x="0" y="624" width="1248" height="24" fill="#0b121f"/>
+<text x="0" y="642" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#ffcf85">  Sample data only. All changes reset on exit.                                                          </text>
+<rect x="0" y="648" width="1248" height="24" fill="#1a2b43"/>
+<text x="0" y="666" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">  ↑↓ Channel  ←→ Thread  S Start/stop  N New  J Join  V Leave                                           </text>
+<rect x="0" y="672" width="1248" height="24" fill="#1a2b43"/>
+<text x="0" y="690" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">  C Coordinator  H Handover  T Transfer  B Binding  A Agent                                             </text>
+<rect x="0" y="696" width="1248" height="24" fill="#1a2b43"/>
+<text x="0" y="714" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb"> L Detach D Remove  R Restore  G +7d  P Pause  O Offline Q Quit                                         </text>
+</svg>

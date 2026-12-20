@@ -1,0 +1,6 @@
+interface:
+  display_name: "Voice Rules"
+  short_description: "Write concise contributor notes and evidence for Postquay"
+  default_prompt: "Use $voice-rules to follow the repository workflow."
+policy:
+  allow_implicit_invocation: true

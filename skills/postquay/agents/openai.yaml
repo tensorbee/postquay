@@ -1,0 +1,4 @@
+interface:
+  display_name: "Postquay"
+  short_description: "Coordinate a project through Postquay"
+  default_prompt: "Use $postquay to check this workspace’s inbox and summarise open questions."

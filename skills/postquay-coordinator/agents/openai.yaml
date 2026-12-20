@@ -1,0 +1,4 @@
+interface:
+  display_name: "Postquay Coordinator"
+  short_description: "Manage a channel coordinator handover"
+  default_prompt: "Use $postquay-coordinator to check who coordinates this channel and report any outstanding handover."

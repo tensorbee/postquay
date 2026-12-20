@@ -1,0 +1,13 @@
+.venv/
+.cache/
+__pycache__/
+*.pyc
+.DS_Store
+/target/
+.claude/scratch/
+.claude/settings.local.json
+.env
+.env.*
+!.env.example
+*.sqlite3
+*.sqlite3-*

@@ -1,0 +1,10 @@
+[package]
+name = "postquay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Postquay multi-channel terminal prototype"
+
+[dependencies]
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
