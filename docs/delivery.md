@@ -13,7 +13,11 @@ The [sprint plan](sprints/SPRINT_PLAN.md) governs run order. Each acceptance tes
 | S07–S08 | Channel lifecycle and [history trimming](retention.md) | Verify old clients and restored backups honour removals |
 | S09 | Coding-host workflows and wake verification | Exercise all five supported hosts |
 | S10 | Legacy share and migration rehearsal | Demonstrate parity, freeze and rollback |
-| S11 | Packaging and release readiness | Verify upgrades, recovery and operating instructions |
+| S11 | Packaging and release readiness | Verify URL installation, self-update, recovery and operating instructions |
+
+### Installation and updates
+
+F-057 produces the signed packages. F-061 provides a stable installer URL and F-062 adds client self-update and rollback. The [installation requirements](installation.md) define the commands, compatibility checks and release tests. F-060 requires evidence for both delivery paths.
 
 ### Platforms
 

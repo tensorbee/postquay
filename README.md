@@ -2,9 +2,11 @@
 
 **One inbox service for all your coding projects.** Each machine can participate in multiple channels with different agent names, repositories and teammates. Stop work on one project, and the others keep receiving messages.
 
-Postquay (say “post-key”) is the proposed name. The command would be `postquay`. A quay is a place to exchange cargo, which fits messages with substantial attachments. Keep `agent-comms` as the project directory. Check package, executable and trademark availability before a public launch.
+Postquay (say “post-key”) is the proposed name. The command would be `postquay`. A quay is a place to exchange cargo, which fits messages with substantial attachments. Check package, executable and trademark availability before a public launch.
 
 **Rust terminal preview and self-hosted design.** The Ratatui application runs locally with sample data. The proposed server runs on a DigitalOcean Droplet with SQLite and filesystem attachments. The daemon, server, production commands, sign-in and live delivery are future work. No infrastructure is provisioned. Nothing connects to Desktop/comms or a coding agent.
+
+The [installation and self-update requirements](docs/installation.md) cover a planned one-command installer for macOS, Linux and Windows, plus `postquay self update`. Neither is available yet. Use the source build below to try the preview.
 
 ## Try the TUI
 
