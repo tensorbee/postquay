@@ -65,6 +65,8 @@ The original Python Textual mock-up remains available for comparison through `uv
 
 Use one self-hosted Rust server for remote teamwork. Devices authenticate to Postquay over HTTPS. A WebSocket signals changes, and the ordered event log supports offline catch-up. No cloud-provider credentials are needed on workstations. Keep the shared-folder protocol as a migration adapter. Support the same local interface for all projects, regardless of transport.
 
+The source now includes the versioned SQLite journal baseline in `src/journal.rs` and `src/schema.sql`. Schema 1 installs atomically with WAL and foreign keys, refuses unknown future versions and defines channels, agents, memberships, bindings, events, messages and outbox receipts. It only initialises blank databases and refuses nonempty unversioned files, negative versions and incomplete version 1 journals before changing their settings. Channel UUIDs are immutable, generations do not decrease, message parents and threads stay in one channel, and outbox operation IDs are unique per channel and sender. No daemon or CLI command opens the journal yet.
+
 Start with one service per signed-in OS user. Administrators on a shared host should use separate OS accounts. One user can run several tools against the same service. The terminal is optional. Receiving a message never implies that a coding agent is awake.
 
 ## Develop Postquay

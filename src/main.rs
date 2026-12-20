@@ -4,6 +4,8 @@
 mod cli;
 mod coordinator;
 mod domain;
+#[allow(dead_code)] // Wired to the daemon in F-010.
+mod journal;
 mod model;
 mod ui;
 mod work;

@@ -1,0 +1,776 @@
+//! SQLite journal baseline for the durable local inbox.
+//!
+//! No service opens the journal yet. Schema 1 is installed atomically on an
+//! empty database with WAL and foreign keys enabled. Unknown future schema
+//! versions are refused before any migration runs.
+
+use rusqlite::Connection;
+use std::fmt;
+use std::path::Path;
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_SQL: &str = include_str!("schema.sql");
+
+#[derive(Debug)]
+pub enum JournalError {
+    Sqlite(rusqlite::Error),
+    UnsupportedSchema { found: i64, supported: i64 },
+    InvalidSchema { found: i64 },
+    UnversionedNonEmpty,
+    IncompleteSchema { missing: Vec<&'static str> },
+}
+
+impl fmt::Display for JournalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(error) => write!(formatter, "journal database error: {error}"),
+            Self::UnsupportedSchema { found, supported } => write!(
+                formatter,
+                "unsupported journal schema {found}; this build supports schema {supported}"
+            ),
+            Self::InvalidSchema { found } => {
+                write!(formatter, "invalid journal schema version {found}")
+            }
+            Self::UnversionedNonEmpty => write!(
+                formatter,
+                "refusing to initialise a nonempty database without a Postquay schema"
+            ),
+            Self::IncompleteSchema { missing } => write!(
+                formatter,
+                "incomplete journal schema; missing: {}",
+                missing.join(", ")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for JournalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sqlite(error) => Some(error),
+            Self::UnsupportedSchema { .. }
+            | Self::InvalidSchema { .. }
+            | Self::UnversionedNonEmpty
+            | Self::IncompleteSchema { .. } => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for JournalError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+pub struct Journal {
+    connection: Connection,
+}
+
+impl Journal {
+    /// Open a journal, install schema 1 on a blank database and refuse any
+    /// schema version newer than this build understands.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
+        let mut connection = Connection::open(path)?;
+        let version = read_schema_version(&connection)?;
+        validate(&connection, version)?;
+        configure(&connection)?;
+        if version == 0 {
+            migrate(&mut connection)?;
+        }
+        Ok(Self { connection })
+    }
+
+    /// Open a disposable in-memory journal for tests and diagnostics.
+    pub fn open_in_memory() -> Result<Self, JournalError> {
+        let mut connection = Connection::open_in_memory()?;
+        configure(&connection)?;
+        migrate(&mut connection)?;
+        Ok(Self { connection })
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+
+    pub fn schema_version(&self) -> rusqlite::Result<i64> {
+        read_schema_version(&self.connection)
+    }
+}
+
+const REQUIRED_TABLES: &[&str] = &[
+    "channels",
+    "agents",
+    "memberships",
+    "bindings",
+    "events",
+    "messages",
+    "outbox",
+];
+
+const REQUIRED_TRIGGERS: &[&str] = &["channels_immutable_id", "channels_generation_monotonic"];
+
+fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
+    if version < 0 {
+        return Err(JournalError::InvalidSchema { found: version });
+    }
+    if version > SCHEMA_VERSION {
+        return Err(JournalError::UnsupportedSchema {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if version == 0 {
+        if is_nonempty(connection)? {
+            return Err(JournalError::UnversionedNonEmpty);
+        }
+    } else {
+        let missing = missing_schema_objects(connection)?;
+        if !missing.is_empty() {
+            return Err(JournalError::IncompleteSchema { missing });
+        }
+    }
+    Ok(())
+}
+
+fn is_nonempty(connection: &Connection) -> rusqlite::Result<bool> {
+    let objects: i64 =
+        connection.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))?;
+    if objects > 0 {
+        return Ok(true);
+    }
+    let application_id: i64 =
+        connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    Ok(application_id != 0)
+}
+
+fn missing_schema_objects(connection: &Connection) -> rusqlite::Result<Vec<&'static str>> {
+    let mut missing = Vec::new();
+    for table in REQUIRED_TABLES {
+        if !object_exists(connection, "table", table)? {
+            missing.push(*table);
+        }
+    }
+    for trigger in REQUIRED_TRIGGERS {
+        if !object_exists(connection, "trigger", trigger)? {
+            missing.push(*trigger);
+        }
+    }
+    Ok(missing)
+}
+
+fn object_exists(connection: &Connection, kind: &str, name: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2
+         )",
+        rusqlite::params![kind, name],
+        |row| row.get(0),
+    )
+}
+
+fn configure(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )
+}
+
+fn read_schema_version(connection: &Connection) -> rusqlite::Result<i64> {
+    connection.query_row("PRAGMA user_version", [], |row| row.get(0))
+}
+
+fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
+    let transaction = connection.transaction()?;
+    transaction.execute_batch(SCHEMA_SQL)?;
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    transaction.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    const TIMESTAMP: &str = "2026-12-20T00:00:00Z";
+
+    fn uuid() -> String {
+        Uuid::new_v4().to_string()
+    }
+
+    fn temp_path() -> PathBuf {
+        std::env::temp_dir().join(format!("postquay-journal-{}.sqlite", uuid()))
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        for suffix in ["-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(name));
+        }
+    }
+
+    fn count(connection: &Connection, table: &str) -> i64 {
+        connection
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .expect("count rows")
+    }
+
+    fn table_count(connection: &Connection) -> i64 {
+        connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count tables")
+    }
+
+    fn journal_mode(connection: &Connection) -> String {
+        connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode")
+    }
+
+    fn insert_channel(
+        connection: &Connection,
+        channel_id: &str,
+        name: &str,
+    ) -> rusqlite::Result<()> {
+        connection.execute(
+            "INSERT INTO channels
+             (channel_id, generation, name, desired_state, observed_state,
+              policy_revision, created_at, updated_at)
+             VALUES (?1, 1, ?2, 'running', 'running', 0, ?3, ?3)",
+            params![channel_id, name, TIMESTAMP],
+        )?;
+        Ok(())
+    }
+
+    fn insert_agent(connection: &Connection, agent_id: &str, name: &str) -> rusqlite::Result<()> {
+        connection.execute(
+            "INSERT INTO agents (agent_id, display_name, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![agent_id, name, TIMESTAMP],
+        )?;
+        Ok(())
+    }
+
+    fn insert_membership(
+        connection: &Connection,
+        channel_id: &str,
+        agent_id: &str,
+        name: &str,
+    ) -> rusqlite::Result<()> {
+        connection.execute(
+            "INSERT INTO memberships (channel_id, agent_id, display_name, joined_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![channel_id, agent_id, name, TIMESTAMP],
+        )?;
+        Ok(())
+    }
+
+    fn insert_binding(
+        connection: &Connection,
+        binding_id: &str,
+        channel_id: &str,
+        agent_id: &str,
+        root: &str,
+    ) -> rusqlite::Result<()> {
+        connection.execute(
+            "INSERT INTO bindings
+             (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            params![binding_id, channel_id, agent_id, root, TIMESTAMP],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_message(
+        connection: &Connection,
+        channel_id: &str,
+        message_id: &str,
+        thread_id: &str,
+        parent_id: Option<&str>,
+        sender: &str,
+        recipient: Option<&str>,
+        kind: &str,
+    ) -> rusqlite::Result<()> {
+        connection.execute(
+            "INSERT INTO messages
+             (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+              recipient_agent_id, kind, requires_response, subject, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 'Subject', 'Body', ?8)",
+            params![
+                channel_id, message_id, thread_id, parent_id, sender, recipient, kind, TIMESTAMP
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn insert_outbox(
+        connection: &Connection,
+        channel_id: &str,
+        sender: &str,
+        operation_id: &str,
+        message_id: &str,
+    ) -> rusqlite::Result<()> {
+        connection.execute(
+            "INSERT INTO outbox
+             (channel_id, sender_agent_id, operation_id, message_id, generation,
+              digest, staged_files, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, 'sha256', '[]', 'queued', ?5, ?5)",
+            params![channel_id, sender, operation_id, message_id, TIMESTAMP],
+        )?;
+        Ok(())
+    }
+
+    fn seed_channel(connection: &Connection, channel_id: &str, sender: &str, recipient: &str) {
+        insert_channel(connection, channel_id, "cleanroom").unwrap();
+        insert_agent(connection, sender, "infra").unwrap();
+        insert_agent(connection, recipient, "owner").unwrap();
+        insert_membership(connection, channel_id, sender, "infra").unwrap();
+        insert_membership(connection, channel_id, recipient, "owner").unwrap();
+    }
+
+    #[test]
+    fn migrates_blank_database_and_reopens_twice() {
+        let path = temp_path();
+        {
+            let journal = Journal::open(&path).expect("migrate blank database");
+            assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
+            assert_eq!(
+                journal
+                    .connection()
+                    .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                    .unwrap(),
+                "wal"
+            );
+            assert_eq!(
+                journal
+                    .connection()
+                    .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(table_count(journal.connection()), 7);
+        }
+        for _ in 0..2 {
+            let journal = Journal::open(&path).expect("reopen migrated database");
+            assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
+            assert_eq!(table_count(journal.connection()), 7);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_unknown_future_schema() {
+        let path = temp_path();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("future schema must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::UnsupportedSchema { found, supported } => {
+                assert_eq!(found, SCHEMA_VERSION + 1);
+                assert_eq!(supported, SCHEMA_VERSION);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(
+                read_schema_version(&connection).unwrap(),
+                SCHEMA_VERSION + 1
+            );
+            assert_eq!(table_count(&connection), 0);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_unversioned_nonempty_database_without_touching_it() {
+        let path = temp_path();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("PRAGMA journal_mode = DELETE;")
+                .unwrap();
+            connection
+                .pragma_update(None, "application_id", 4242)
+                .unwrap();
+            connection
+                .execute("CREATE TABLE unrelated (value TEXT NOT NULL)", [])
+                .unwrap();
+            connection
+                .execute("INSERT INTO unrelated (value) VALUES ('keep')", [])
+                .unwrap();
+        }
+
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("nonempty unversioned database must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::UnversionedNonEmpty => {}
+            other => panic!("unexpected error: {other}"),
+        }
+
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 0);
+            assert_eq!(
+                connection
+                    .query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                4242
+            );
+            assert_eq!(journal_mode(&connection), "delete");
+            assert_eq!(
+                connection
+                    .query_row("SELECT value FROM unrelated", [], |row| row
+                        .get::<_, String>(0))
+                    .unwrap(),
+                "keep"
+            );
+            assert_eq!(
+                connection
+                    .query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE name = 'channels'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap(),
+                0
+            );
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_unversioned_database_with_sqlite_prefixed_table() {
+        let path = temp_path();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("PRAGMA journal_mode = DELETE;")
+                .unwrap();
+            connection
+                .execute("CREATE TABLE sqliteData (value TEXT NOT NULL)", [])
+                .unwrap();
+            connection
+                .execute("INSERT INTO sqliteData (value) VALUES ('keep')", [])
+                .unwrap();
+            assert_eq!(
+                connection
+                    .query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("sqlite-prefixed table must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::UnversionedNonEmpty => {}
+            other => panic!("unexpected error: {other}"),
+        }
+
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 0);
+            assert_eq!(
+                connection
+                    .query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(journal_mode(&connection), "delete");
+            assert_eq!(
+                connection
+                    .query_row("SELECT value FROM sqliteData", [], |row| row
+                        .get::<_, String>(0))
+                    .unwrap(),
+                "keep"
+            );
+            assert_eq!(
+                connection
+                    .query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE name = 'channels'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap(),
+                0
+            );
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_negative_schema_version_without_changing_the_database() {
+        let path = temp_path();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("PRAGMA journal_mode = DELETE;")
+                .unwrap();
+            connection.pragma_update(None, "user_version", -1).unwrap();
+        }
+
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("negative schema version must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::InvalidSchema { found } => assert_eq!(found, -1),
+            other => panic!("unexpected error: {other}"),
+        }
+
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), -1);
+            assert_eq!(journal_mode(&connection), "delete");
+            assert_eq!(table_count(&connection), 0);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_incomplete_version_one_schema_without_changing_the_database() {
+        let path = temp_path();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("PRAGMA journal_mode = DELETE;")
+                .unwrap();
+            connection
+                .execute("CREATE TABLE channels (channel_id TEXT PRIMARY KEY)", [])
+                .unwrap();
+            connection
+                .pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
+        }
+
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("incomplete schema 1 must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::IncompleteSchema { missing } => {
+                assert!(missing.contains(&"agents"));
+                assert!(missing.contains(&"outbox"));
+                assert!(!missing.contains(&"channels"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), SCHEMA_VERSION);
+            assert_eq!(journal_mode(&connection), "delete");
+            assert_eq!(table_count(&connection), 1);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn failed_transaction_leaves_no_partial_message() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel = uuid();
+        let sender = uuid();
+        let recipient = uuid();
+        seed_channel(journal.connection(), &channel, &sender, &recipient);
+
+        let message = uuid();
+        {
+            let connection = journal.connection_mut();
+            let transaction = connection.transaction().unwrap();
+            insert_message(
+                &transaction,
+                &channel,
+                &message,
+                &message,
+                None,
+                &sender,
+                Some(&recipient),
+                "question",
+            )
+            .unwrap();
+            assert_eq!(count(&transaction, "messages"), 1);
+
+            let failure = transaction.execute(
+                "INSERT INTO events
+                 (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                  created_at, payload)
+                 VALUES (?1, 0, ?2, 'message', ?3, 1, ?4, '{}')",
+                params![channel, uuid(), sender, TIMESTAMP],
+            );
+            assert!(failure.is_err());
+        }
+
+        assert_eq!(count(journal.connection(), "messages"), 0);
+        assert_eq!(count(journal.connection(), "events"), 0);
+    }
+
+    #[test]
+    fn scopes_operations_and_threads_by_channel_and_sender() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection_mut();
+        let alpha = uuid();
+        let beta = uuid();
+        let sender = uuid();
+        let other = uuid();
+        insert_channel(connection, &alpha, "alpha").unwrap();
+        insert_channel(connection, &beta, "beta").unwrap();
+        insert_agent(connection, &sender, "infra").unwrap();
+        insert_agent(connection, &other, "owner").unwrap();
+        insert_membership(connection, &alpha, &sender, "infra").unwrap();
+        insert_membership(connection, &alpha, &other, "owner").unwrap();
+        insert_membership(connection, &beta, &sender, "infra").unwrap();
+
+        let operation = uuid();
+        insert_outbox(connection, &alpha, &sender, &operation, &uuid()).unwrap();
+        insert_outbox(connection, &alpha, &other, &operation, &uuid()).unwrap();
+        insert_outbox(connection, &beta, &sender, &operation, &uuid()).unwrap();
+        assert!(insert_outbox(connection, &alpha, &sender, &operation, &uuid()).is_err());
+
+        let root = uuid();
+        let second_root = uuid();
+        insert_message(
+            connection,
+            &alpha,
+            &root,
+            &root,
+            None,
+            &sender,
+            Some(&other),
+            "question",
+        )
+        .unwrap();
+        insert_message(
+            connection,
+            &alpha,
+            &second_root,
+            &second_root,
+            None,
+            &sender,
+            Some(&other),
+            "question",
+        )
+        .unwrap();
+
+        let reply = uuid();
+        insert_message(
+            connection,
+            &alpha,
+            &reply,
+            &root,
+            Some(&root),
+            &other,
+            Some(&sender),
+            "answer",
+        )
+        .unwrap();
+
+        let crossed = uuid();
+        assert!(
+            insert_message(
+                connection,
+                &alpha,
+                &crossed,
+                &second_root,
+                Some(&root),
+                &other,
+                None,
+                "answer",
+            )
+            .is_err()
+        );
+
+        let foreign = uuid();
+        assert!(
+            insert_message(
+                connection,
+                &beta,
+                &foreign,
+                &root,
+                Some(&root),
+                &sender,
+                None,
+                "answer",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn allows_multiple_agents_and_shared_roots() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection_mut();
+        let channel = uuid();
+        let first = uuid();
+        let second = uuid();
+        insert_channel(connection, &channel, "cleanroom").unwrap();
+        insert_agent(connection, &first, "infra").unwrap();
+        insert_agent(connection, &second, "owner").unwrap();
+        insert_membership(connection, &channel, &first, "infra").unwrap();
+        insert_membership(connection, &channel, &second, "owner").unwrap();
+        insert_binding(connection, &uuid(), &channel, &first, "/work/project").unwrap();
+        insert_binding(connection, &uuid(), &channel, &second, "/work/project").unwrap();
+
+        assert_eq!(count(connection, "memberships"), 2);
+        assert_eq!(count(connection, "bindings"), 2);
+    }
+
+    #[test]
+    fn channel_uuid_is_immutable_and_generation_is_monotonic() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection_mut();
+        let channel = uuid();
+        insert_channel(connection, &channel, "cleanroom").unwrap();
+
+        assert!(
+            connection
+                .execute(
+                    "UPDATE channels SET channel_id = ?1 WHERE channel_id = ?2",
+                    params![uuid(), channel],
+                )
+                .is_err()
+        );
+        connection
+            .execute(
+                "UPDATE channels SET generation = 2 WHERE channel_id = ?1",
+                params![channel],
+            )
+            .unwrap();
+        assert!(
+            connection
+                .execute(
+                    "UPDATE channels SET generation = 1 WHERE channel_id = ?1",
+                    params![channel],
+                )
+                .is_err()
+        );
+    }
+}

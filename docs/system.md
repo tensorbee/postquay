@@ -56,6 +56,8 @@ The workstation needs a Postquay login. Keep provider administration separate fr
 
 Each workstation and the server have separate databases. Keep each SQLite database on a local disk with transactions, WAL, foreign keys and a single writer. Protect the directory and store payloads and attachments encrypted with per-channel data keys wrapped by the OS credential store. Cover temporary files, WAL, caches and backups in the threat model. Never copy the database to a synchronised folder.
 
+The baseline journal schema in [src/schema.sql](../src/schema.sql) is version 1 and installs inside one transaction. Channel UUIDs are immutable and generations only increase. Multiple agents can belong to one channel, bindings may share a canonical root so ties are rejected explicitly, message parents and threads stay inside one channel, and outbox operation IDs are unique per channel and sender. Opening refuses nonempty unversioned databases, negative versions and incomplete version 1 journals before changing journal settings. No daemon opens the journal yet.
+
 | Record | Key and important fields |
 |---|---|
 | Profile, device, channel | scoped IDs, origin, tenant, adapter, generation, policy revision, desired state, observed state, last error |
