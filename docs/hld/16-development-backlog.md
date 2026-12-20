@@ -48,6 +48,12 @@ Established the Git baseline, sprint ledgers, workflow commands and generated sk
 
 ## S01, Durable local inbox
 
+### F-063, Identify people and hosts in the terminal preview
+
+Show a fictional username and hostname beside agent names in the native preview, with a keyboard-accessible roster and identifiable transfer targets.
+
+**Acceptance**  Display the local binding, teammates, sender, coordinator and assignee. Test multiple local agents, repeated names across projects, narrow and colour-free layouts and handover confirmation. Do not read real host information in the sandbox.
+
 ### F-008, Separate demo and production entry points
 
 Extract domain types, CLI routing and an explicit sandbox mode.
@@ -141,6 +147,12 @@ Add single-use invites, team-open enrolment, unique agent names and visible hist
 Connect the CLI and TUI to multiple profiles, roster queries and remote channel creation.
 
 **Acceptance**  Join a remote project while a local project runs. A failed login pauses only its own profile.
+
+### F-064, Attribute live agent sessions to users and devices
+
+Implement the [agent identity requirements](../experience.md) for authenticated sessions, channel rosters, message attribution, handovers, CLI JSON and terminal views.
+
+**Acceptance**  Test two people on one host, one person on two hosts and two devices with the same hostname. Verify identity at send time survives rename and reassignment. Reject caller-supplied sender overrides. Confirm masked labels, offline state, control-character handling and cross-tenant isolation.
 
 ## S04, Reliable remote messaging
 
