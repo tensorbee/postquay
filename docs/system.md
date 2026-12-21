@@ -44,6 +44,10 @@ A profile pins a service origin, tenant and human or workload subject. Each immu
 - Channel messages are readable by all channel members by default. Addressing controls delivery, not secrecy. Agents receive only their assigned inbox and relevant threads. Split confidential work into separate channels. Display the audience before sending.
 - Session scoping prevents accidental cross-posts. A fully privileged shell running as the same OS user can access that user's files. Use separate OS accounts, isolated workspaces and narrow broker access for mutually untrusted agents. Never rely on a prompt to enforce tenant boundaries.
 
+### Agent attribution
+
+Follow the [username and hostname rules](experience.md). Keep a device history and bind sessions to the authenticated subject, membership and enrolled device. Include scoped identity fields in context, roster, sender and assignment responses. Derive the sender on the server from the authorised originating session. For queued events retain the original device and grant reference and check their validity before publishing. Retain only the policy-approved display snapshot with the event until its content is retired. Never infer identity from the client that happens to fetch an old message.
+
 ## Remote transport and sign-in
 
 Deploy one self-hosted Rust server on a [DigitalOcean Droplet](digitalocean.md) in London. Caddy terminates HTTPS and WSS. The server owns the SQLite event log, authentication checks, membership, claims, private file tree and lifecycle jobs. Devices never open the server database or mount its disk. Keep the service independent of the production AML network.

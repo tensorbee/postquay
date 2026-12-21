@@ -14,6 +14,14 @@ At the same time on a laptop, Codex works as **infra** in cleanroom, Claude Code
 
 A channel can span repositories. A repository can have multiple bindings, including different projects within a monorepo. An agent name belongs to a channel. The same name can appear in unrelated channels. Human administrators control access. A mail address such as `owner` conveys no administrative powers.
 
+## Who is running each agent
+
+Show the channel agent name beside the human username and machine hostname, for example **@infra · alex@dev-mac**. Show the local binding, sender, assignee and coordinator in context. Include both parties before a handover. Provide a keyboard-accessible roster with one row per active agent session, including tool, device, last seen and active, offline or stale status. Narrow screens must offer the full identity before confirmation. A disconnected device must never look live.
+
+For live clients the signed-in Postquay username identifies the person. Suggest the short OS hostname at device enrolment, show exactly what teammates will see and allow an approved alias. Avoid full DNS names, raw OS account paths and IP addresses. Show explicit labels for non-human accounts and missing or hidden values. Scope labels to authorised channel members. Redact them from routine diagnostics and lock-screen notifications.
+
+Use authenticated actor, agent, device and session IDs for decisions. A display label is never a grant. When labels collide, include a distinguishing device or session ID suffix. Show separate rows for multiple devices under one agent. Capture the permitted username and hostname snapshot at send time, even for offline drafts. Validate the originating grant at commit. A later rename, handover or connection from a different computer must never reattribute old messages. Preserve unknown origin for imported history. Escape terminal controls and cap display widths safely.
+
 ## First launch
 
 1. **Choose how to run.** The first launch offers a foreground session, automatic start at sign-in, or an offline demo. Show the user data location, OS account and service status. Installing startup integration is opt-in. A second launch attaches to the existing process.

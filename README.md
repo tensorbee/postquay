@@ -126,6 +126,7 @@ Local messages are synthetic, plaintext and local only. `send` publishes a quest
 
 | Try this | Result |
 |---|---|
+| I | Show channel agents with their username and hostname, for example `@infra · alex@dev-mac`. Use ← → to page. All identities are fictional. |
 | ↑ ↓ and ← → | Switch channel and thread independently. Try resizing. |
 | S on cleanroom, then ↓ | Stop cleanroom locally. Payroll continues. S again on cleanroom resumes it. |
 | N, type a project name and local agent name | Create a channel. Enter accepts each field. A adds a sample peer. Append ` +open` to the channel name for team self-service. |

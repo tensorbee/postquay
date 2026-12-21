@@ -13,6 +13,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-005 | Coordinator and takeover simulation | S00 | M | done | - | F-004 |
 | F-006 | Portable agent instructions | S00 | S | done | - | F-002, F-005 |
 | F-007 | Repository and sprint workflow | S00 | M | done | - | F-003, F-004, F-005, F-006 |
+| F-063 | Identify people and hosts in the terminal preview | S01 | S | done | - | F-004, F-005 |
 | F-008 | Separate demo and production entry points | S01 | S | done | - | F-004, F-007 |
 | F-009 | SQLite journal and schema baseline | S01 | M | done | - | F-008 |
 | F-010 | Run one foreground daemon per user | S01 | M | done | - | F-009 |
@@ -28,7 +29,8 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-020 | Organisation and administrator grants | S03 | M | pending | - | F-019 |
 | F-021 | Private invitations and team-open membership | S03 | M | pending | - | F-020 |
 | F-022 | Profile and channel registry | S03 | S | pending | - | F-017, F-021 |
-| F-023 | Atomic publish and durable receipts | S04 | M | pending | - | F-012, F-020 |
+| F-064 | Attribute live agent sessions to users and devices | S03 | M | pending | - | F-015, F-021, F-022, F-063 |
+| F-023 | Atomic publish and durable receipts | S04 | M | pending | - | F-012, F-020, F-064 |
 | F-024 | Ordered catch-up and cursor repair | S04 | M | pending | - | F-023 |
 | F-025 | WebSocket hints and polling fallback | S04 | S | pending | - | F-022, F-024 |
 | F-026 | Offline journal and uncertain sends | S04 | M | pending | - | F-023, F-024 |
