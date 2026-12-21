@@ -104,11 +104,495 @@ pub fn draw(f: &mut Frame, app: &App, color: bool) {
         }
     }
     if !color {
-        for cell in &mut f.buffer_mut().content {
-            cell.fg = Color::Reset;
-            cell.bg = Color::Reset;
+        reset_cells(f);
+    }
+}
+
+fn reset_cells(f: &mut Frame) {
+    for cell in &mut f.buffer_mut().content {
+        cell.fg = Color::Reset;
+        cell.bg = Color::Reset;
+    }
+}
+
+/// Draw the daemon-backed live operator view.
+pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
+    let area = f.area();
+    f.render_widget(Block::new().bg(BG).fg(TEXT), area);
+    if area.width < crate::tui::MIN_WIDTH || area.height < crate::tui::MIN_HEIGHT {
+        let lines = vec![
+            Line::from(tag("POSTQUAY", MINT)),
+            compact_status(state),
+            Line::from(
+                format!(
+                    "  Resize to {}×{}+",
+                    crate::tui::MIN_WIDTH,
+                    crate::tui::MIN_HEIGHT
+                )
+                .fg(MUTED),
+            ),
+            Line::from("  Q Detach".fg(MUTED)),
+        ];
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+        if !color {
+            reset_cells(f);
+        }
+        return;
+    }
+
+    let [header, status, body, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(10),
+        Constraint::Length(3),
+    ])
+    .areas(area);
+    let head = vec![
+        tag("  ◈  POSTQUAY LIVE    ", MINT),
+        tag("LOCAL DAEMON", SKY),
+        "    live operator view".fg(MUTED),
+    ];
+    f.render_widget(Paragraph::new(Line::from(head)).bg(BAR), header);
+    f.render_widget(Paragraph::new(status_line(state)), status);
+
+    let body = body.inner(Margin::new(1, 0));
+    if state.snapshot.is_none() {
+        f.render_widget(
+            Paragraph::new(offline_lines(state))
+                .block(card("WAITING".into(), GOLD))
+                .wrap(Wrap { trim: false }),
+            body,
+        );
+    } else {
+        let sidebar = body.width.clamp(20, 34);
+        let [left, right] = Layout::horizontal([Constraint::Length(sidebar), Constraint::Fill(1)])
+            .spacing(1)
+            .areas(body);
+        live_sidebar(f, state, left);
+        live_detail(f, state, right);
+    }
+
+    let (navigation, actions) = if area.width >= 100 {
+        (
+            "  ↑↓ Channel   ←→ Thread   PgUp/PgDn Messages   Home/End   R Refresh   Q Detach",
+            "  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume",
+        )
+    } else {
+        (
+            "  ↑↓ Ch   ←→ Th   PgUp/PgDn Msgs   Home/End   R Refresh   Q Detach",
+            "  N New   B Bind   S Start   X Stop   P Pause   U Resume",
+        )
+    };
+    let mut controls = vec![
+        Line::from(navigation.fg(MUTED)),
+        Line::from(actions.fg(MUTED)),
+    ];
+    let notice = if let Some(action) = &state.action_notice {
+        let color = if state.action_uncertain {
+            GOLD
+        } else if state.action_error {
+            ROSE
+        } else {
+            MINT
+        };
+        Line::from(format!("  {action}").fg(color))
+    } else if let Some(reason) = &state.stale_reason {
+        Line::from(format!("  {reason}").fg(GOLD))
+    } else {
+        Line::from(format!("  {}", state.notice)).fg(MUTED)
+    };
+    controls.push(notice);
+    f.render_widget(Paragraph::new(controls).bg(BAR), keys);
+    if let Some(form) = &state.form {
+        draw_form(f, form, area);
+    }
+    if !color {
+        reset_cells(f);
+    }
+}
+
+fn draw_form(f: &mut Frame, form: &crate::tui::FormState, area: Rect) {
+    let bind = form.kind == crate::tui::FormKind::Bind;
+    let width = area.width.clamp(1, 76);
+    let desired_height = (if bind { 9 } else { 8 }) + usize::from(!form.error.is_empty());
+    let height = (desired_height as u16).min(area.height).max(1);
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, popup);
+    let title = if bind {
+        "BIND WORKSPACE"
+    } else {
+        "NEW CHANNEL"
+    };
+    let mut lines = Vec::new();
+    if bind {
+        lines.push(Line::from(vec![
+            "Channel  ".fg(MUTED),
+            form.channel.clone().unwrap_or_default().fg(TEXT),
+        ]));
+    }
+    let first_label = if bind { "Path" } else { "Name" };
+    lines.push(form_field(
+        first_label,
+        &form.first,
+        form.field == crate::tui::FormField::First,
+    ));
+    lines.push(form_field(
+        "Agent",
+        &form.second,
+        form.field == crate::tui::FormField::Second,
+    ));
+    if !form.error.is_empty() {
+        lines.push(Line::from(form.error.clone().fg(ROSE)));
+    }
+    lines.push(Line::from("Tab next · Enter submit · Esc cancel".fg(MUTED)));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card(title.into(), MINT))
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+fn form_field(label: &str, value: &str, active: bool) -> Line<'static> {
+    let mut spans = vec![
+        format!("{label}: ").fg(if active { MINT } else { MUTED }),
+        crate::tui::sanitize(value, 200).fg(TEXT),
+    ];
+    if active {
+        spans.push("█".fg(MINT));
+    }
+    Line::from(spans)
+}
+
+fn compact_status(state: &crate::tui::LiveState) -> Line<'static> {
+    if state.connected && state.overflow_reason.is_some() {
+        Line::from(tag("● Partial", GOLD))
+    } else if state.connected && state.paused {
+        Line::from(tag("● Paused", GOLD))
+    } else if state.connected {
+        Line::from(tag("● Live", MINT))
+    } else if state.stale_reason.is_some() {
+        Line::from(tag("● STALE", GOLD))
+    } else {
+        Line::from(tag("● Offline", ROSE))
+    }
+}
+
+fn status_line(state: &crate::tui::LiveState) -> Line<'static> {
+    if state.connected {
+        if let Some(reason) = &state.overflow_reason {
+            return Line::from(vec![
+                tag("● Partial", GOLD),
+                format!("   {reason}").fg(GOLD),
+            ]);
+        }
+        let channels = state
+            .snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.channels.len());
+        let updated = state
+            .last_update
+            .map(|at| at.elapsed().as_secs())
+            .unwrap_or(0);
+        if state.paused {
+            return Line::from(vec![
+                tag("● PAUSED", GOLD),
+                format!(
+                    "   {channels} channels   local scheduling paused   updated {updated}s ago"
+                )
+                .fg(MUTED),
+            ]);
+        }
+        Line::from(vec![
+            tag("● Live", MINT),
+            format!("   {channels} channels   updated {updated}s ago").fg(MUTED),
+        ])
+    } else if let Some(reason) = &state.stale_reason {
+        Line::from(vec![tag("● STALE", GOLD), format!("   {reason}").fg(GOLD)])
+    } else {
+        Line::from(vec![
+            tag("● Offline", ROSE),
+            "   waiting for the local service".fg(MUTED),
+        ])
+    }
+}
+
+fn offline_lines(state: &crate::tui::LiveState) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from("Waiting for the local service…".fg(TEXT)),
+        Line::from("Press R to retry, Q to detach.".fg(MUTED)),
+    ];
+    if let Some(reason) = &state.stale_reason {
+        lines.push(Line::from(reason.clone().fg(GOLD)));
+    }
+    if let Some(reason) = &state.overflow_reason {
+        lines.push(Line::from(reason.clone().fg(GOLD)));
+    }
+    lines
+}
+
+fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let Some(snapshot) = &state.snapshot else {
+        return;
+    };
+    let mut rows = Vec::new();
+    let visible = (area.height.saturating_sub(2) / 2).max(1) as usize;
+    let selected = state
+        .selected_channel
+        .as_ref()
+        .and_then(|id| {
+            snapshot
+                .channels
+                .iter()
+                .position(|channel| &channel.id == id)
+        })
+        .unwrap_or(0);
+    let first = selected.saturating_sub(visible.saturating_sub(1));
+    for channel in snapshot.channels.iter().skip(first).take(visible) {
+        let active = Some(&channel.id) == state.selected_channel.as_ref();
+        let mut line = Line::from(vec![
+            tag(if active { "› " } else { "  " }, MINT),
+            tag(fit(&channel.name, 20), if active { MINT } else { TEXT }),
+        ]);
+        if active {
+            line = line.bg(ACTIVE);
+        }
+        rows.push(line);
+        rows.push(Line::from(
+            format!(
+                "  {} · g{} · {}/{} binds",
+                fit(&channel.desired, 8),
+                channel.generation,
+                channel.bindings.len(),
+                channel.binding_count
+            )
+            .fg(MUTED),
+        ));
+    }
+    let title = if snapshot.channels.is_empty() {
+        "CHANNELS  0/0".to_owned()
+    } else if snapshot.channel_count > snapshot.channels.len() {
+        format!(
+            "CHANNELS  {}/{} of {}",
+            selected + 1,
+            snapshot.channels.len(),
+            snapshot.channel_count
+        )
+    } else {
+        format!("CHANNELS  {}/{}", selected + 1, snapshot.channels.len())
+    };
+    f.render_widget(Paragraph::new(rows).block(card(title, MUTED)), area);
+}
+
+fn live_detail(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let Some(channel) = state.selected_channel() else {
+        f.render_widget(
+            Paragraph::new("No channels yet. Create one with channel create.")
+                .block(card("CHANNEL  0/0".into(), MINT)),
+            area,
+        );
+        return;
+    };
+    let [summary, threads_area, messages_area] = Layout::vertical([
+        Constraint::Length(6),
+        Constraint::Min(3),
+        Constraint::Min(3),
+    ])
+    .areas(area);
+    live_summary(f, channel, summary);
+    live_threads(f, state, channel, threads_area);
+    live_messages(f, state, messages_area);
+}
+
+fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
+    let mut lines = vec![
+        Line::from(vec![
+            tag(format!("# {}", fit(&channel.name, 32)), MINT),
+            format!(
+                "   {} · generation {}",
+                fit(&channel.desired, 10),
+                channel.generation
+            )
+            .fg(MUTED),
+        ]),
+        Line::from(vec![
+            "Bindings  ".fg(MUTED),
+            format!("{}/{}", channel.bindings.len(), channel.binding_count).fg(TEXT),
+            "   Observed  ".fg(MUTED),
+            fit(&channel.observed, 10).fg(TEXT),
+        ]),
+    ];
+    if channel.bindings.is_empty() {
+        lines.push(Line::from("No workspace bindings.".fg(MUTED)));
+    } else {
+        for binding in channel.bindings.iter().take(1) {
+            let disabled = if binding.enabled { "" } else { "  disabled" };
+            let root = if binding.root_truncated {
+                format!("{}…", fit(&binding.root, 44))
+            } else {
+                fit(&binding.root, 48)
+            };
+            lines.push(Line::from(vec![
+                tag(format!("@{}", fit(&binding.agent, 18)), SKY),
+                format!("  {root}").fg(MUTED),
+                disabled.fg(ROSE),
+            ]));
+        }
+        let extra = channel
+            .binding_count
+            .saturating_sub(channel.bindings.len().min(1));
+        if extra > 0 {
+            lines.push(Line::from(format!("  +{extra} more bindings").fg(MUTED)));
         }
     }
+    let truncation = match (channel.truncated, channel.bindings_truncated) {
+        (true, true) => Some("Bindings and history truncated"),
+        (true, false) => Some("History truncated · recent messages only"),
+        (false, true) => Some("Bindings truncated · more bindings on disk"),
+        (false, false) => None,
+    };
+    if let Some(text) = truncation {
+        lines.push(Line::from(text.fg(GOLD)));
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card(format!("CHANNEL  {}", fit(&channel.name, 30)), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn live_threads(
+    f: &mut Frame,
+    state: &crate::tui::LiveState,
+    channel: &crate::tui::ChannelView,
+    area: Rect,
+) {
+    let visible = area.height.saturating_sub(2).max(1) as usize;
+    let selected = state
+        .selected_thread
+        .as_ref()
+        .and_then(|id| channel.threads.iter().position(|thread| &thread.id == id))
+        .unwrap_or(0);
+    let first = selected.saturating_sub(visible.saturating_sub(1));
+    let mut rows = Vec::new();
+    if channel.threads.is_empty() {
+        rows.push(Line::from("No threads yet.".fg(MUTED)));
+    } else {
+        for thread in channel.threads.iter().skip(first).take(visible) {
+            let active = Some(&thread.id) == state.selected_thread.as_ref();
+            let mut line = Line::from(vec![
+                tag(if active { "› " } else { "  " }, MINT),
+                tag(fit(&thread.subject, 36), if active { MINT } else { TEXT }),
+                format!(
+                    "   {}/{} msgs  @{}",
+                    thread.messages.len(),
+                    thread.message_count,
+                    thread.participants.join(" @")
+                )
+                .fg(MUTED),
+            ]);
+            if active {
+                line = line.bg(ACTIVE);
+            }
+            rows.push(line);
+        }
+    }
+    let title = if channel.threads.is_empty() {
+        if channel.thread_count > 0 {
+            format!("THREADS  0/{}", channel.thread_count)
+        } else {
+            "THREADS  0/0".to_owned()
+        }
+    } else if channel.thread_count > channel.threads.len() {
+        format!(
+            "THREADS  {}/{}",
+            channel.threads.len(),
+            channel.thread_count
+        )
+    } else {
+        format!(
+            "THREADS  {}/{}",
+            channel.threads.len(),
+            channel.threads.len()
+        )
+    };
+    f.render_widget(Paragraph::new(rows).block(card(title, MUTED)), area);
+}
+
+fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines = Vec::new();
+    let title = if let Some(thread) = state.selected_thread() {
+        if thread.message_count > thread.messages.len() {
+            lines.push(Line::from(
+                format!(
+                    "Showing recent {} of {} messages.",
+                    thread.messages.len(),
+                    thread.message_count
+                )
+                .fg(GOLD),
+            ));
+        }
+        for message in &thread.messages {
+            let recipient = message.recipient.as_deref().unwrap_or("channel");
+            let mut header = vec![
+                tag(format!("@{}", fit(&message.sender, 16)), SKY),
+                " → ".fg(MUTED),
+                tag(format!("@{}", fit(recipient, 16)), SKY),
+                format!("   {}", fit(&message.kind, 12)).fg(GOLD),
+                format!("   {}", fit(&message.created_at, 24)).fg(MUTED),
+            ];
+            if message.requires_response {
+                header.push("   response needed".fg(GOLD));
+            }
+            lines.push(Line::from(header));
+            if !message.subject.is_empty() {
+                lines.push(Line::from(
+                    format!("  {}", fit(&message.subject, 72)).fg(TEXT),
+                ));
+            }
+            if !message.body.is_empty() {
+                lines.push(Line::from(format!("  {}", message.body).fg(TEXT)));
+            }
+            if message.body_truncated {
+                lines.push(Line::from("  [body truncated]".fg(GOLD)));
+            }
+            lines.push(Line::default());
+        }
+        format!(
+            "MESSAGES  {}/{}  {}",
+            thread.messages.len(),
+            thread.message_count,
+            fit(&thread.subject, 30)
+        )
+    } else {
+        lines.push(Line::from("Select a thread with ← →.".fg(MUTED)));
+        "MESSAGES  0/0".to_owned()
+    };
+    let block = card(title, MUTED);
+    let inner_width = block.inner(area).width.max(1);
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
+    let rows = paragraph.line_count(inner_width);
+    let max_scroll = rows.saturating_sub(area.height as usize);
+    state.message_rows.set(max_scroll);
+    let scroll = state.message_scroll.min(max_scroll).min(u16::MAX as usize) as u16;
+    f.render_widget(paragraph.scroll((scroll, 0)), area);
+}
+
+fn fit(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn sidebar_view(f: &mut Frame, app: &App, area: Rect) {

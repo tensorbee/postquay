@@ -1,0 +1,1350 @@
+#![cfg(unix)]
+
+//! Live terminal integration tests. They use a real pseudo-terminal and the
+//! foreground daemon with disposable synthetic state.
+
+use serde_json::{Value, json};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+fn home() -> PathBuf {
+    let id = Uuid::new_v4().to_string();
+    std::env::temp_dir().join(format!("pq-tui-{}-{}", std::process::id(), &id[..8]))
+}
+
+fn command(home: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
+    command.args(args).env("POSTQUAY_HOME", home);
+    command
+}
+
+fn run(home: &Path, args: &[&str]) -> Output {
+    command(home, args).output().expect("run postquay")
+}
+
+fn run_in(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    command(home, args)
+        .current_dir(cwd)
+        .output()
+        .expect("run postquay")
+}
+
+fn run_stdin(home: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
+    let mut child = command(home, args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn postquay");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input)
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for postquay")
+}
+
+fn envelope(output: &Output) -> Value {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("invalid envelope {stdout:?}: {error}"))
+}
+
+fn bind(home: &Path, path: &Path, channel: &str, agent: &str) -> String {
+    let output = run(
+        home,
+        &[
+            "bind",
+            path.to_str().unwrap(),
+            "--channel",
+            channel,
+            "--agent",
+            agent,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "bind failed: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    envelope(&output)["data"]["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn session_args<'a>(binding: &'a str, args: &'a [&'a str]) -> Vec<&'a str> {
+    let mut all = vec![
+        "session",
+        "launch",
+        "--binding",
+        binding,
+        "--",
+        env!("CARGO_BIN_EXE_postquay"),
+    ];
+    all.extend_from_slice(args);
+    all
+}
+
+fn session_run_stdin(
+    home: &Path,
+    cwd: &Path,
+    binding: &str,
+    args: &[&str],
+    input: &[u8],
+) -> Output {
+    run_stdin(home, cwd, &session_args(binding, args), input)
+}
+
+struct ServiceGuard {
+    child: Child,
+}
+
+impl ServiceGuard {
+    fn new(child: Child) -> Self {
+        Self { child }
+    }
+}
+
+impl std::ops::Deref for ServiceGuard {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for ServiceGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        let running = match self.child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => true,
+        };
+        if running {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn start(home: &Path) -> ServiceGuard {
+    ServiceGuard::new(
+        command(home, &["service", "start"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn service"),
+    )
+}
+
+fn wait_ready(home: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = run(home, &["service", "status"]);
+        let value = envelope(&output);
+        if value["data"]["state"].as_str() == Some("running") {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("service did not become ready: {value}");
+        }
+        sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_exit(child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("service did not exit");
+        }
+        sleep(Duration::from_millis(25));
+    }
+}
+
+fn cleanup(home: &Path) {
+    let _ = fs::remove_dir_all(home);
+}
+
+fn raw_request(home: &Path, value: Value) -> Value {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(home.join("service.sock")).unwrap();
+    stream.write_all(value.to_string().as_bytes()).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut buffer = Vec::new();
+    stream.read_to_end(&mut buffer).unwrap();
+    serde_json::from_slice(&buffer).expect("response envelope")
+}
+
+fn snapshot(home: &Path) -> Value {
+    raw_request(
+        home,
+        json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "snapshot",
+        }),
+    )
+}
+
+fn wait_channel_state(home: &Path, name: &str, desired: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let value = snapshot(home);
+        let channel = value["data"]["channels"].as_array().and_then(|channels| {
+            channels
+                .iter()
+                .find(|channel| channel["name"].as_str() == Some(name))
+        });
+        if channel.and_then(|channel| channel["desired"].as_str()) == Some(desired) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_paused(home: &Path, paused: bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let value = envelope(&run(home, &["service", "state"]));
+        if value["data"]["paused"].as_bool() == Some(paused) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
+/// Create a channel with two bindings and one question/answer thread.
+fn prepare(home: &Path) -> (String, String) {
+    let root = home.join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    assert!(
+        run(
+            home,
+            &["channel", "create", "cleanroom", "--agent", "infra"]
+        )
+        .status
+        .success()
+    );
+    let infra = bind(home, &root, "cleanroom", "infra");
+    let owner = bind(home, &root, "cleanroom", "owner");
+    assert!(
+        run(home, &["channel", "start", "cleanroom"])
+            .status
+            .success()
+    );
+
+    let question = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "to": "owner",
+        "kind": "question",
+        "subject": "Confirm the staging window",
+        "body": "The dry run passed.",
+        "requires_response": true,
+    });
+    let sent = session_run_stdin(
+        home,
+        &root,
+        &infra,
+        &["agent", "send", "--stdin", "--json"],
+        question.to_string().as_bytes(),
+    );
+    assert!(
+        sent.status.success(),
+        "send failed: {}",
+        String::from_utf8_lossy(&sent.stdout)
+    );
+    let message_id = envelope(&sent)["data"]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let answer = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "parent_id": message_id,
+        "kind": "answer",
+        "body": "Friday is approved.",
+        "requires_response": false,
+    });
+    let replied = session_run_stdin(
+        home,
+        &root,
+        &owner,
+        &["agent", "reply", "--stdin", "--json"],
+        answer.to_string().as_bytes(),
+    );
+    assert!(
+        replied.status.success(),
+        "reply failed: {}",
+        String::from_utf8_lossy(&replied.stdout)
+    );
+    (infra, owner)
+}
+
+struct Pty {
+    master: File,
+    output: Arc<Mutex<Vec<u8>>>,
+    child: Child,
+    cols: u16,
+    rows: u16,
+}
+
+/// Minimal terminal emulator for the escape sequences ratatui emits. Tests
+/// assert against the visible screen because ratatui only writes changed
+/// cells, so words in the raw byte stream can be split across cursor moves.
+fn render_screen(bytes: &[u8], cols: u16, rows: u16) -> String {
+    let cols = cols.max(1) as usize;
+    let rows = rows.max(1) as usize;
+    let mut grid = vec![vec![' '; cols]; rows];
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let text = String::from_utf8_lossy(bytes);
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    let mut params = String::new();
+                    let mut final_char = None;
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            final_char = Some(next);
+                            break;
+                        }
+                        params.push(next);
+                    }
+                    apply_csi(&params, final_char, &mut row, &mut col, &mut grid);
+                }
+                Some('(') | Some(')') | Some('#') => {
+                    chars.next();
+                    chars.next();
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\r' => col = 0,
+            '\n' => row = (row + 1).min(rows - 1),
+            '\u{8}' => col = col.saturating_sub(1),
+            character if !character.is_control() => {
+                if row < rows && col < cols {
+                    grid[row][col] = character;
+                }
+                col += 1;
+            }
+            _ => {}
+        }
+    }
+    grid.iter()
+        .map(|line| line.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn apply_csi(
+    params: &str,
+    final_char: Option<char>,
+    row: &mut usize,
+    col: &mut usize,
+    grid: &mut [Vec<char>],
+) {
+    let rows = grid.len();
+    let cols = grid.first().map_or(0, Vec::len);
+    let numbers: Vec<usize> = params
+        .trim_start_matches('?')
+        .split(';')
+        .map(|value| value.parse::<usize>().unwrap_or(0))
+        .collect();
+    let first = numbers.first().copied().unwrap_or(0).max(1);
+    match final_char {
+        Some('H') | Some('f') => {
+            *row = numbers
+                .first()
+                .copied()
+                .unwrap_or(1)
+                .saturating_sub(1)
+                .min(rows - 1);
+            *col = numbers
+                .get(1)
+                .copied()
+                .unwrap_or(1)
+                .saturating_sub(1)
+                .min(cols.saturating_sub(1));
+        }
+        Some('J') => {
+            if numbers.first().copied().unwrap_or(0) >= 2 {
+                for line in grid.iter_mut() {
+                    line.fill(' ');
+                }
+                *row = 0;
+                *col = 0;
+            } else {
+                for cell in grid[*row].iter_mut().skip(*col) {
+                    *cell = ' ';
+                }
+                for line in grid.iter_mut().skip(*row + 1) {
+                    line.fill(' ');
+                }
+            }
+        }
+        Some('K') => match numbers.first().copied().unwrap_or(0) {
+            2 => grid[*row].fill(' '),
+            1 => {
+                for cell in grid[*row].iter_mut().take(*col + 1) {
+                    *cell = ' ';
+                }
+            }
+            _ => {
+                for cell in grid[*row].iter_mut().skip(*col) {
+                    *cell = ' ';
+                }
+            }
+        },
+        Some('A') => *row = row.saturating_sub(first),
+        Some('B') => *row = (*row + first).min(rows - 1),
+        Some('C') => *col = (*col + first).min(cols.saturating_sub(1)),
+        Some('D') => *col = col.saturating_sub(first),
+        Some('G') => *col = first.saturating_sub(1).min(cols.saturating_sub(1)),
+        Some('d') => *row = first.saturating_sub(1).min(rows - 1),
+        _ => {}
+    }
+}
+
+impl Pty {
+    fn spawn(home: &Path, cols: u16, rows: u16, no_color: bool) -> Self {
+        let mut master_fd: libc::c_int = 0;
+        let mut slave_fd: libc::c_int = 0;
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let termp = std::ptr::null_mut::<libc::termios>();
+        let winp = &ws as *const libc::winsize as *mut libc::winsize;
+        let result = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                termp,
+                winp,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "openpty failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let master = unsafe { File::from_raw_fd(master_fd) };
+        let slave = unsafe { File::from_raw_fd(slave_fd) };
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
+        command.arg("tui").env("POSTQUAY_HOME", home);
+        if no_color {
+            command.env("NO_COLOR", "1");
+        } else {
+            command.env_remove("NO_COLOR");
+        }
+        command
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()));
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("spawn tui");
+        drop(slave);
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let reader = Arc::clone(&output);
+        let mut reader_fd = master.try_clone().unwrap();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match reader_fd.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => reader
+                        .lock()
+                        .expect("pty output")
+                        .extend_from_slice(&buffer[..count]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            master,
+            output,
+            child,
+            cols,
+            rows,
+        }
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let result = unsafe {
+            libc::ioctl(
+                self.master.as_raw_fd(),
+                libc::TIOCSWINSZ as libc::c_ulong,
+                &ws,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "resize failed: {}",
+            std::io::Error::last_os_error()
+        );
+        self.cols = cols;
+        self.rows = rows;
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.master.write_all(bytes).expect("write to pty");
+        self.master.flush().expect("flush pty");
+    }
+
+    fn text(&self) -> String {
+        let bytes = self.output.lock().expect("pty output").clone();
+        render_screen(&bytes, self.cols, self.rows)
+    }
+
+    fn raw(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().expect("pty output")).into_owned()
+    }
+
+    fn clear_text(&self) {
+        // The visible screen is emulated from the whole stream, so clearing the
+        // raw buffer would drop unchanged cells. Tests assert the current
+        // screen instead, which is what `text()` returns.
+    }
+
+    fn wait_text(&self, needle: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.text().contains(needle) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("tui did not exit");
+            }
+            sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn two_live_views_and_detaching_one_keeps_the_service() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    let (_infra, _owner) = prepare(&home);
+
+    let mut first = Pty::spawn(&home, 100, 30, false);
+    let mut second = Pty::spawn(&home, 100, 30, false);
+
+    assert!(
+        first.wait_text("cleanroom", Duration::from_secs(5)),
+        "first view did not show the channel: {:?}",
+        first.text()
+    );
+    assert!(
+        second.wait_text("cleanroom", Duration::from_secs(5)),
+        "second view did not show the channel: {:?}",
+        second.text()
+    );
+    assert!(first.wait_text("Confirm the staging window", Duration::from_secs(5)));
+    assert!(second.wait_text("Confirm the staging window", Duration::from_secs(5)));
+
+    assert!(!first.text().contains("zulu-update"));
+    assert!(!second.text().contains("zulu-update"));
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "zulu-update", "--agent", "zulu-agent"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        first.wait_text("zulu-update", Duration::from_secs(6)),
+        "first view did not receive the new channel: {:?}",
+        first.text()
+    );
+    assert!(
+        second.wait_text("zulu-update", Duration::from_secs(6)),
+        "second view did not receive the new channel: {:?}",
+        second.text()
+    );
+
+    first.send(b"q");
+    let status = first.wait_exit(Duration::from_secs(5));
+    assert!(status.success(), "first view exited with {status:?}");
+    assert!(
+        first.raw().contains("\u{1b}[?1049l"),
+        "the terminal was not restored: {:?}",
+        first.raw()
+    );
+
+    let running = run(&home, &["service", "status"]);
+    assert!(
+        running.status.success(),
+        "service died after detach: {}",
+        String::from_utf8_lossy(&running.stdout)
+    );
+    assert_eq!(
+        envelope(&running)["data"]["state"].as_str(),
+        Some("running")
+    );
+
+    second.send(b"q");
+    assert!(second.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "status"]).status.success());
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn stale_reconnect_narrow_resize_and_no_color() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+
+    let mut view = Pty::spawn(&home, 100, 30, true);
+    assert!(
+        view.wait_text("cleanroom", Duration::from_secs(5)),
+        "live view did not start: {:?}",
+        view.text()
+    );
+    assert!(
+        !view.raw().contains("\u{1b}[38;2") && !view.raw().contains("\u{1b}[48;2"),
+        "NO_COLOR emitted truecolor: {:?}",
+        view.raw()
+    );
+
+    view.resize(40, 12);
+    assert!(
+        view.wait_text("Resize", Duration::from_secs(3)),
+        "narrow layout did not render the resize hint: {:?}",
+        view.text()
+    );
+    view.send(b"nblind\tinfra\r");
+    sleep(Duration::from_millis(250));
+    assert_eq!(
+        snapshot(&home)["data"]["channel_count"].as_u64(),
+        Some(1),
+        "a blind mutation ran while the layout was too small"
+    );
+    assert!(!view.text().contains("NEW CHANNEL"), "{}", view.text());
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    assert!(
+        view.wait_text("STALE", Duration::from_secs(6)),
+        "stale state was not shown: {:?}",
+        view.text()
+    );
+
+    view.resize(100, 30);
+    let mut service = start(&home);
+    wait_ready(&home);
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "after-restart", "--agent", "after"]
+        )
+        .status
+        .success()
+    );
+    view.send(b"r");
+    assert!(
+        view.wait_text("after-restart", Duration::from_secs(6)),
+        "view did not receive fresh post-restart data: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("Live", Duration::from_secs(6)),
+        "live status was not restored: {:?}",
+        view.text()
+    );
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "status"]).status.success());
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn snapshot_is_read_only_bounded_and_rejects_sessions() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+
+    let request = || {
+        json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "snapshot",
+        })
+    };
+    let first = raw_request(&home, request());
+    assert_eq!(first["ok"].as_bool(), Some(true));
+    let channels = first["data"]["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0]["name"].as_str(), Some("cleanroom"));
+    assert_eq!(channels[0]["bindings"].as_array().unwrap().len(), 2);
+    assert_eq!(channels[0]["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        channels[0]["threads"][0]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let second = raw_request(&home, request());
+    assert_eq!(first["data"], second["data"], "snapshot mutated state");
+
+    let with_session = raw_request(
+        &home,
+        json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "snapshot",
+            "session": "not-a-capability",
+        }),
+    );
+    assert_eq!(
+        with_session["error"]["code"].as_str(),
+        Some("operator_forbidden")
+    );
+    assert_eq!(with_session["error"]["retryable"].as_bool(), Some(false));
+
+    let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+    for index in 0..101 {
+        database
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, created_at, updated_at)
+                 VALUES (?1, 1, ?2, 'stopped', 'stopped', 0,
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![Uuid::new_v4().to_string(), format!("synthetic-{index:03}")],
+            )
+            .unwrap();
+    }
+    drop(database);
+    let capped = raw_request(&home, request());
+    assert_eq!(capped["ok"].as_bool(), Some(true), "{capped}");
+    assert_eq!(capped["data"]["channel_count"].as_u64(), Some(102));
+    assert_eq!(capped["data"]["channels_truncated"].as_bool(), Some(true));
+    assert_eq!(capped["data"]["channels"].as_array().unwrap().len(), 100);
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn snapshot_bounds_large_history_and_keeps_a_quiet_channel() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "loud", "--agent", "loud-agent"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "quiet", "--agent", "quiet-agent"]
+        )
+        .status
+        .success()
+    );
+
+    let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+    let loud_channel: String = database
+        .query_row(
+            "SELECT channel_id FROM channels WHERE name = 'loud'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let loud_agent: String = database
+        .query_row(
+            "SELECT agent_id FROM memberships WHERE channel_id = ?1",
+            [&loud_channel],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let quiet_channel: String = database
+        .query_row(
+            "SELECT channel_id FROM channels WHERE name = 'quiet'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let quiet_agent: String = database
+        .query_row(
+            "SELECT agent_id FROM memberships WHERE channel_id = ?1",
+            [&quiet_channel],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    let transaction = database.unchecked_transaction().unwrap();
+    for index in 0..608 {
+        let message_id = Uuid::new_v4().to_string();
+        let body = if index >= 600 {
+            "x".repeat(65_536)
+        } else {
+            format!("small-body-{index:03}")
+        };
+        transaction
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'question', 0, ?4, ?5,
+                         '2026-01-01T00:00:00Z')",
+                rusqlite::params![
+                    &loud_channel,
+                    &message_id,
+                    &loud_agent,
+                    format!("loud-subject-{index:03}"),
+                    body
+                ],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO events
+                 (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                  created_at, payload)
+                 VALUES (?1, ?2, ?3, 'message_published', ?4, 1,
+                         '2026-01-01T00:00:00Z', ?5)",
+                rusqlite::params![
+                    &loud_channel,
+                    (index + 1) as i64,
+                    Uuid::new_v4().to_string(),
+                    &loud_agent,
+                    json!({"message_id": message_id}).to_string()
+                ],
+            )
+            .unwrap();
+    }
+    let quiet_message = Uuid::new_v4().to_string();
+    transaction
+        .execute(
+            "INSERT INTO messages
+             (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+              recipient_agent_id, kind, requires_response, subject, body, created_at)
+             VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'question', 0, 'quiet-subject',
+                     'quiet-body', '2026-01-01T00:00:00Z')",
+            rusqlite::params![&quiet_channel, &quiet_message, &quiet_agent],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO events
+             (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+              created_at, payload)
+             VALUES (?1, 1, ?2, 'message_published', ?3, 1,
+                     '2026-01-01T00:00:00Z', ?4)",
+            rusqlite::params![
+                &quiet_channel,
+                Uuid::new_v4().to_string(),
+                &quiet_agent,
+                json!({"message_id": quiet_message}).to_string()
+            ],
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+    drop(database);
+
+    let value = raw_request(
+        &home,
+        json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "snapshot",
+        }),
+    );
+    assert_eq!(value["ok"].as_bool(), Some(true), "{value}");
+    assert_eq!(value["data"]["channel_count"].as_u64(), Some(2));
+    assert_eq!(value["data"]["channels_truncated"].as_bool(), Some(false));
+    let channels = value["data"]["channels"].as_array().unwrap();
+    let loud = channels
+        .iter()
+        .find(|channel| channel["name"].as_str() == Some("loud"))
+        .expect("loud channel");
+    let quiet = channels
+        .iter()
+        .find(|channel| channel["name"].as_str() == Some("quiet"))
+        .expect("quiet channel");
+
+    assert_eq!(loud["message_count"].as_u64(), Some(608));
+    assert_eq!(loud["truncated"].as_bool(), Some(true));
+    let included: usize = loud["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|thread| thread["messages"].as_array().unwrap().len())
+        .sum();
+    assert!(included > 0 && included < 608, "included {included}");
+    assert!(
+        loud["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|thread| thread["messages"].as_array().unwrap())
+            .any(|message| message["body_truncated"].as_bool() == Some(true))
+    );
+
+    assert_eq!(quiet["thread_count"].as_u64(), Some(1));
+    assert_eq!(quiet["truncated"].as_bool(), Some(false));
+    assert_eq!(
+        quiet["threads"][0]["messages"][0]["body"].as_str(),
+        Some("quiet-body")
+    );
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn operator_session_cannot_open_the_live_view() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    let (infra, _owner) = prepare(&home);
+
+    let output = run_in(
+        &home,
+        &home.join("workspace"),
+        &[
+            "session",
+            "launch",
+            "--binding",
+            &infra,
+            "--",
+            env!("CARGO_BIN_EXE_postquay"),
+            "tui",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("operator_forbidden")
+    );
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn keyboard_onboarding_controls_pause_and_restart_recovery() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let mut view = Pty::spawn(&home, 110, 34, false);
+    assert!(
+        view.wait_text("Live", Duration::from_secs(5)),
+        "live view did not start: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("0 channels", Duration::from_secs(5)),
+        "empty channel list was not shown: {:?}",
+        view.text()
+    );
+
+    view.clear_text();
+    view.send(b"ojlhvdcagt");
+    sleep(Duration::from_millis(150));
+    assert!(!view.text().contains("NEW CHANNEL"), "{}", view.text());
+    assert!(!view.text().contains("BIND WORKSPACE"), "{}", view.text());
+    assert_eq!(snapshot(&home)["data"]["channel_count"].as_u64(), Some(0));
+
+    view.clear_text();
+    view.send(b"n");
+    assert!(
+        view.wait_text("NEW CHANNEL", Duration::from_secs(3)),
+        "create form did not open: {:?}",
+        view.text()
+    );
+    view.send(b"alpha");
+    view.send(b"\t");
+    view.send(b"infra");
+    view.send(b"\r");
+    assert!(
+        view.wait_text("Created channel alpha", Duration::from_secs(5)),
+        "create result was not shown: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("# alpha", Duration::from_secs(5)),
+        "created channel was not refreshed: {:?}",
+        view.text()
+    );
+
+    view.clear_text();
+    view.send(b"b");
+    assert!(
+        view.wait_text("BIND WORKSPACE", Duration::from_secs(3)),
+        "bind form did not open: {:?}",
+        view.text()
+    );
+    view.send(workspace.to_str().unwrap().as_bytes());
+    view.send(b"\t");
+    view.send(b"infra");
+    view.send(b"\r");
+    assert!(
+        view.wait_text("Bound @infra", Duration::from_secs(5)),
+        "bind result was not shown: {:?}",
+        view.text()
+    );
+    let value = snapshot(&home);
+    assert_eq!(
+        value["data"]["channels"][0]["bindings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    view.clear_text();
+    view.send(b"s");
+    assert!(
+        view.wait_text("alpha is running", Duration::from_secs(5)),
+        "start result was not shown: {:?}",
+        view.text()
+    );
+
+    view.clear_text();
+    view.send(b"n");
+    assert!(
+        view.wait_text("NEW CHANNEL", Duration::from_secs(3)),
+        "second create form did not open: {:?}",
+        view.text()
+    );
+    view.send(b"beta");
+    view.send(b"\t");
+    view.send(b"beta-agent");
+    view.send(b"\r");
+    assert!(
+        view.wait_text("Created channel beta", Duration::from_secs(5)),
+        "second create result was not shown: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("# beta", Duration::from_secs(5)),
+        "second channel was not refreshed: {:?}",
+        view.text()
+    );
+    let value = snapshot(&home);
+    assert_eq!(value["data"]["channel_count"].as_u64(), Some(2));
+
+    view.clear_text();
+    view.send(b"s");
+    assert!(
+        view.wait_text("beta is running", Duration::from_secs(5)),
+        "beta start result was not shown: {:?}",
+        view.text()
+    );
+    assert!(wait_channel_state(
+        &home,
+        "beta",
+        "running",
+        Duration::from_secs(5)
+    ));
+
+    view.clear_text();
+    view.send(b"\x1b[A");
+    view.send(b"x");
+    assert!(
+        view.wait_text("alpha is stopped", Duration::from_secs(5)),
+        "stop result was not shown: {:?}",
+        view.text()
+    );
+    assert!(wait_channel_state(
+        &home,
+        "alpha",
+        "stopped",
+        Duration::from_secs(5)
+    ));
+    assert!(wait_channel_state(
+        &home,
+        "beta",
+        "running",
+        Duration::from_secs(5)
+    ));
+
+    view.clear_text();
+    view.send(b"p");
+    assert!(
+        view.wait_text("Service paused", Duration::from_secs(5)),
+        "pause result was not shown: {:?}",
+        view.text()
+    );
+    assert!(view.wait_text("PAUSED", Duration::from_secs(3)));
+    assert!(wait_paused(&home, true, Duration::from_secs(5)));
+
+    view.clear_text();
+    view.send(b"u");
+    assert!(
+        view.wait_text("Service resumed", Duration::from_secs(5)),
+        "resume result was not shown: {:?}",
+        view.text()
+    );
+    assert!(wait_paused(&home, false, Duration::from_secs(5)));
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    let mut service = start(&home);
+    wait_ready(&home);
+
+    let value = snapshot(&home);
+    assert_eq!(value["data"]["manual_stop"].as_bool(), Some(false));
+    let channels = value["data"]["channels"].as_array().unwrap();
+    let alpha = channels
+        .iter()
+        .find(|channel| channel["name"].as_str() == Some("alpha"))
+        .expect("alpha channel");
+    let beta = channels
+        .iter()
+        .find(|channel| channel["name"].as_str() == Some("beta"))
+        .expect("beta channel");
+    assert_eq!(alpha["desired"].as_str(), Some("stopped"));
+    assert_eq!(beta["desired"].as_str(), Some("running"));
+
+    let mut view = Pty::spawn(&home, 110, 34, false);
+    assert!(
+        view.wait_text("alpha", Duration::from_secs(5)),
+        "restarted view did not show alpha: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("beta", Duration::from_secs(5)),
+        "restarted view did not show beta: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("Live", Duration::from_secs(5)),
+        "restarted view did not reconnect: {:?}",
+        view.text()
+    );
+    view.clear_text();
+    view.send(b"\x1b[B");
+    view.send(b"x");
+    assert!(
+        view.wait_text("beta is stopped", Duration::from_secs(5)),
+        "down did not select beta: {:?}",
+        view.text()
+    );
+    assert_eq!(
+        snapshot(&home)["data"]["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|channel| channel["name"].as_str() == Some("alpha"))
+            .unwrap()["desired"]
+            .as_str(),
+        Some("stopped")
+    );
+    assert!(wait_channel_state(
+        &home,
+        "beta",
+        "stopped",
+        Duration::from_secs(5)
+    ));
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn operator_form_cancellation_and_failures_show_service_results() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    let mut view = Pty::spawn(&home, 110, 34, false);
+    assert!(
+        view.wait_text("Live", Duration::from_secs(5)),
+        "live view did not start: {:?}",
+        view.text()
+    );
+
+    view.clear_text();
+    view.send(b"n");
+    assert!(
+        view.wait_text("NEW CHANNEL", Duration::from_secs(3)),
+        "create form did not open: {:?}",
+        view.text()
+    );
+    view.send(b"Bad Name");
+    view.send(b"\t");
+    view.send(b"infra");
+    view.send(b"\r");
+    assert!(
+        view.wait_text("invalid_name", Duration::from_secs(5)),
+        "service failure was not shown: {:?}",
+        view.text()
+    );
+    assert_eq!(snapshot(&home)["data"]["channel_count"].as_u64(), Some(0));
+
+    view.clear_text();
+    view.send(b"n");
+    assert!(
+        view.wait_text("NEW CHANNEL", Duration::from_secs(3)),
+        "create form did not reopen: {:?}",
+        view.text()
+    );
+    view.send(b"cancel-me");
+    view.send(b"\x1b");
+    assert!(
+        view.wait_text("Cancelled", Duration::from_secs(3)),
+        "cancellation was not shown: {:?}",
+        view.text()
+    );
+    assert_eq!(snapshot(&home)["data"]["channel_count"].as_u64(), Some(0));
+
+    assert!(
+        run(&home, &["channel", "create", "alpha", "--agent", "infra"])
+            .status
+            .success()
+    );
+    view.clear_text();
+    view.send(b"r");
+    assert!(
+        view.wait_text("alpha", Duration::from_secs(5)),
+        "refreshed channel was not shown: {:?}",
+        view.text()
+    );
+
+    view.clear_text();
+    view.send(b"b");
+    assert!(
+        view.wait_text("BIND WORKSPACE", Duration::from_secs(3)),
+        "bind form did not open: {:?}",
+        view.text()
+    );
+    view.send(b"/does/not/exist");
+    view.send(b"\t");
+    view.send(b"infra");
+    view.send(b"\r");
+    assert!(
+        view.wait_text("invalid_path", Duration::from_secs(5)),
+        "bind failure was not shown: {:?}",
+        view.text()
+    );
+    let value = snapshot(&home);
+    assert_eq!(
+        value["data"]["channels"][0]["bindings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}

@@ -54,12 +54,16 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert_eq!(output.status.code(), Some(0));
     let help = String::from_utf8(output.stdout).expect("stdout is UTF-8");
     assert!(help.contains("postquay demo"));
+    assert!(help.contains("postquay tui"));
     assert!(help.contains("postquay agent <command> --json"));
     assert!(help.contains("postquay agent send --stdin --json"));
     assert!(help.contains("postquay agent reply --stdin --json"));
     assert!(help.contains("postquay agent inbox --json"));
     assert!(help.contains("postquay agent thread ID --json"));
     assert!(help.contains("postquay agent receipt OPERATION_ID --json"));
+    assert!(help.contains("postquay session launch --binding BINDING_UUID"));
+    assert!(help.contains("postquay session revoke SESSION_ID"));
+    assert!(help.contains("session_required"));
     assert!(help.contains("wait"));
     assert!(!help.contains("postquay [tui]"));
     assert!(output.stderr.is_empty());
@@ -94,7 +98,7 @@ fn unknown_operations_fail_closed_without_sample_data() {
 }
 
 #[test]
-fn agent_operations_require_json_and_a_running_service() {
+fn agent_operations_require_an_approved_session() {
     let missing_json = postquay(&["agent", "context"]);
 
     assert_eq!(missing_json.status.code(), Some(2));
@@ -104,18 +108,18 @@ fn agent_operations_require_json_and_a_running_service() {
     assert_uuid(&value);
 
     let context = postquay(&["agent", "context", "--json"]);
-    assert_local_service_absent(&context, "context");
+    assert_session_required(&context, "context");
 
     let inbox = postquay(&["agent", "inbox", "--json"]);
-    assert_local_service_absent(&inbox, "inbox");
+    assert_session_required(&inbox, "inbox");
 
     let thread_id = Uuid::new_v4().to_string();
     let thread = postquay(&["agent", "thread", &thread_id, "--json"]);
-    assert_local_service_absent(&thread, "thread");
+    assert_session_required(&thread, "thread");
 
     let operation_id = Uuid::new_v4().to_string();
     let receipt = postquay(&["agent", "receipt", &operation_id, "--json"]);
-    assert_local_service_absent(&receipt, "receipt");
+    assert_session_required(&receipt, "receipt");
 
     for operation in ["send", "reply"] {
         let output = postquay(&["agent", operation, "--json"]);
@@ -136,7 +140,7 @@ fn agent_operations_require_json_and_a_running_service() {
             &["agent", operation, "--stdin", "--json"],
             payload.as_bytes(),
         );
-        assert_local_service_absent(&output, operation);
+        assert_session_required(&output, operation);
     }
 
     let wait = postquay(&["agent", "wait", "--json"]);
@@ -147,39 +151,22 @@ fn agent_operations_require_json_and_a_running_service() {
     assert_uuid(&value);
 }
 
-fn assert_local_service_absent(output: &Output, operation: &str) {
+fn assert_session_required(output: &Output, operation: &str) {
     let value = envelope(output);
     assert_eq!(value["version"].as_u64(), Some(1), "{operation}");
     assert_eq!(value["ok"].as_bool(), Some(false), "{operation}");
+    assert_eq!(output.status.code(), Some(5), "{operation}");
+    assert_eq!(
+        value["error"]["code"].as_str(),
+        Some("session_required"),
+        "{operation}"
+    );
     assert_eq!(
         value["error"]["retryable"].as_bool(),
-        Some(true),
+        Some(false),
         "{operation}"
     );
     assert_uuid(&value);
-    #[cfg(unix)]
-    {
-        assert_eq!(output.status.code(), Some(4), "{operation}");
-        assert_eq!(
-            value["error"]["code"].as_str(),
-            Some("service_unavailable"),
-            "{operation}"
-        );
-    }
-    #[cfg(not(unix))]
-    {
-        assert_eq!(output.status.code(), Some(2), "{operation}");
-        assert_eq!(
-            value["error"]["code"].as_str(),
-            Some("unsupported_platform"),
-            "{operation}"
-        );
-        assert_eq!(
-            value["error"]["retryable"].as_bool(),
-            Some(false),
-            "{operation}"
-        );
-    }
 }
 
 #[test]
@@ -222,13 +209,16 @@ fn error_descriptions_do_not_echo_raw_command_or_operation() {
 }
 
 #[test]
-fn production_tui_is_not_implicitly_available() {
+fn live_tui_requires_an_interactive_terminal_and_opens_no_sample_data() {
     let output = postquay(&["tui"]);
 
     assert_eq!(output.status.code(), Some(2));
     let value = envelope(&output);
-    assert_eq!(value["error"]["code"].as_str(), Some("unsupported_command"));
+    assert_eq!(value["error"]["code"].as_str(), Some("tui_required"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+    assert_uuid(&value);
     assert!(!String::from_utf8_lossy(&output.stdout).contains("SANDBOX"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("cleanroom"));
 }
 
 #[test]
@@ -243,7 +233,18 @@ fn demo_requires_an_interactive_terminal_and_opens_no_sample_data() {
 
 #[test]
 fn reserved_stdin_fields_are_rejected_before_dispatch() {
-    for field in ["version", "request_id", "command", "cwd"] {
+    for field in [
+        "version",
+        "request_id",
+        "command",
+        "cwd",
+        "session",
+        "agent",
+        "channel",
+        "binding",
+        "sender",
+        "from",
+    ] {
         let payload = format!(
             r#"{{"operation_id":"{}","to":"owner","kind":"question","body":"hello","{}":"x"}}"#,
             Uuid::new_v4(),

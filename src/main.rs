@@ -6,12 +6,18 @@ mod bindings;
 mod cli;
 mod coordinator;
 mod domain;
+mod ipc;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod journal;
+mod lifecycle;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod messages;
 mod model;
 mod service;
+mod session;
+mod snapshot;
+mod supervisor;
+mod tui;
 mod ui;
 mod work;
 

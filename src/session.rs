@@ -1,0 +1,448 @@
+//! Operator-approved local CLI sessions.
+//!
+//! A session pins one binding, channel generation, agent, instance, allowed
+//! actions and expiry. The service stores only a SHA-256 digest of the
+//! capability. Linux launchers pass the capability to a child through a sealed
+//! memfd on file descriptor 3, never through argv, environment or logs.
+//! Sessions live in service memory and fail closed on restart or revoke.
+
+use crate::bindings::Context;
+use crate::domain::ErrorBody;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fmt;
+use std::io;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+pub const DEFAULT_TTL_SECONDS: u64 = 8 * 60 * 60;
+pub const MIN_TTL_SECONDS: u64 = 1;
+pub const MAX_TTL_SECONDS: u64 = 24 * 60 * 60;
+pub const MAX_SESSIONS: usize = 256;
+pub const ACTIONS: &[&str] = &["context", "inbox", "thread", "receipt", "send", "reply"];
+
+const REVOKED_GRACE_SECONDS: u64 = 60;
+#[cfg(target_os = "linux")]
+const HANDLE_PREFIX: &str = "postquay-session-v1:";
+#[cfg(target_os = "linux")]
+const HANDLE_FD: i32 = 3;
+
+#[derive(Clone, Debug)]
+pub struct Grant {
+    pub session_id: String,
+    pub instance_id: String,
+    pub binding_id: String,
+    pub channel_id: String,
+    pub channel: String,
+    pub generation: i64,
+    pub agent_id: String,
+    pub agent: String,
+    pub root: String,
+    pub actions: Vec<String>,
+    pub expires_at: Instant,
+    pub expires_at_epoch: u64,
+    pub revoked_at: Option<Instant>,
+}
+
+impl Grant {
+    pub fn expires_in_seconds(&self) -> u64 {
+        self.expires_at
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+    }
+
+    pub fn revoked(&self) -> bool {
+        self.revoked_at.is_some()
+    }
+
+    pub fn allows(&self, action: &str) -> bool {
+        self.actions.iter().any(|allowed| allowed == action)
+    }
+}
+
+#[derive(Default)]
+pub struct Sessions {
+    grants: HashMap<String, Grant>,
+    by_id: HashMap<String, String>,
+}
+
+impl Sessions {
+    pub fn create(
+        &mut self,
+        context: &Context,
+        ttl_seconds: u64,
+    ) -> Result<(Grant, String), ErrorBody> {
+        if !(MIN_TTL_SECONDS..=MAX_TTL_SECONDS).contains(&ttl_seconds) {
+            return Err(invalid_ttl());
+        }
+        self.prune();
+        if self.grants.len() >= MAX_SESSIONS {
+            return Err(session_limit());
+        }
+
+        let session_id = Uuid::new_v4().to_string();
+        let instance_id = Uuid::new_v4().to_string();
+        let capability = new_capability();
+        let hash = capability_hash(&capability);
+        let grant = Grant {
+            session_id: session_id.clone(),
+            instance_id,
+            binding_id: context.binding.clone(),
+            channel_id: context.channel_id.clone(),
+            channel: context.channel.clone(),
+            generation: context.generation,
+            agent_id: context.agent_id.clone(),
+            agent: context.agent.clone(),
+            root: context.root.clone(),
+            actions: ACTIONS.iter().map(|action| (*action).to_owned()).collect(),
+            expires_at: Instant::now() + Duration::from_secs(ttl_seconds),
+            expires_at_epoch: epoch_now() + ttl_seconds,
+            revoked_at: None,
+        };
+        self.by_id.insert(session_id, hash.clone());
+        self.grants.insert(hash, grant.clone());
+        Ok((grant, capability))
+    }
+
+    pub fn authorize(&mut self, capability: &str) -> Result<Grant, ErrorBody> {
+        if !valid_capability(capability) {
+            return Err(session_invalid());
+        }
+        let hash = capability_hash(capability);
+        if let Some(grant) = self.grants.get(&hash) {
+            if grant.revoked() {
+                return Err(session_revoked());
+            }
+            if Instant::now() >= grant.expires_at {
+                let session_id = grant.session_id.clone();
+                self.remove(&session_id);
+                self.prune();
+                return Err(session_expired());
+            }
+        } else {
+            self.prune();
+            return Err(session_invalid());
+        }
+        self.prune();
+        self.grants.get(&hash).cloned().ok_or_else(session_invalid)
+    }
+
+    pub fn revoke(&mut self, session_id: &str) -> Result<bool, ErrorBody> {
+        self.prune();
+        let Some(hash) = self.by_id.get(session_id).cloned() else {
+            return Err(unknown_session());
+        };
+        let Some(grant) = self.grants.get_mut(&hash) else {
+            return Err(unknown_session());
+        };
+        if grant.revoked() {
+            return Ok(false);
+        }
+        grant.revoked_at = Some(Instant::now());
+        Ok(true)
+    }
+
+    fn remove(&mut self, session_id: &str) {
+        if let Some(hash) = self.by_id.remove(session_id) {
+            self.grants.remove(&hash);
+        }
+    }
+
+    fn prune(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<(String, String)> = self
+            .grants
+            .iter()
+            .filter(|(_, grant)| {
+                let expired = now >= grant.expires_at;
+                let revoked_long_enough = grant
+                    .revoked_at
+                    .is_some_and(|at| now.duration_since(at).as_secs() >= REVOKED_GRACE_SECONDS);
+                expired || revoked_long_enough
+            })
+            .map(|(hash, grant)| (hash.clone(), grant.session_id.clone()))
+            .collect();
+        for (hash, session_id) in expired {
+            self.grants.remove(&hash);
+            self.by_id.remove(&session_id);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.grants.len()
+    }
+}
+
+#[derive(Debug)]
+pub enum HandleError {
+    #[allow(dead_code)] // Constructed on unsupported platforms.
+    Unsupported,
+    Io(io::Error),
+}
+
+impl fmt::Display for HandleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => write!(formatter, "session handles are not supported yet"),
+            Self::Io(error) => write!(formatter, "session handle error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for HandleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Unsupported => None,
+        }
+    }
+}
+
+impl From<io::Error> for HandleError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Read the capability inherited from an operator-approved launch.
+#[cfg(target_os = "linux")]
+pub fn read_handle() -> Option<String> {
+    let expected = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    let seals = unsafe { libc::fcntl(HANDLE_FD, libc::F_GET_SEALS) };
+    if seals < 0 || seals & expected != expected {
+        return None;
+    }
+
+    let mut buffer = [0u8; 128];
+    let length = unsafe { libc::pread(HANDLE_FD, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+    if length <= 0 {
+        return None;
+    }
+    let text = std::str::from_utf8(&buffer[..length as usize]).ok()?;
+    let capability = text.trim().strip_prefix(HANDLE_PREFIX)?;
+    valid_capability(capability).then(|| capability.to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_handle() -> Option<String> {
+    None
+}
+
+/// Spawn a program with the capability on an inherited sealed memfd.
+#[cfg(target_os = "linux")]
+pub fn spawn(
+    program: &str,
+    args: &[String],
+    capability: &str,
+    root: &str,
+) -> Result<std::process::Child, HandleError> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+
+    let content = format!("{HANDLE_PREFIX}{capability}\n");
+    let fd = unsafe {
+        libc::memfd_create(
+            c"postquay-session".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return Err(HandleError::Io(io::Error::last_os_error()));
+    }
+    let mut handle = unsafe { std::fs::File::from_raw_fd(fd) };
+    handle.write_all(content.as_bytes())?;
+    handle.seek(SeekFrom::Start(0))?;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(HandleError::Io(io::Error::last_os_error()));
+    }
+    let raw = handle.as_raw_fd();
+
+    let mut command = std::process::Command::new(program);
+    command.args(args).current_dir(root);
+    unsafe {
+        command.pre_exec(move || {
+            if raw == HANDLE_FD {
+                if libc::fcntl(HANDLE_FD, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else if libc::dup2(raw, HANDLE_FD) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().map_err(HandleError::Io)?;
+    drop(handle);
+    Ok(child)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn spawn(
+    _program: &str,
+    _args: &[String],
+    _capability: &str,
+    _root: &str,
+) -> Result<std::process::Child, HandleError> {
+    Err(HandleError::Unsupported)
+}
+
+fn new_capability() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn capability_hash(capability: &str) -> String {
+    format!("{:x}", Sha256::digest(capability.as_bytes()))
+}
+
+fn valid_capability(capability: &str) -> bool {
+    capability.len() == 64 && capability.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn epoch_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn invalid_ttl() -> ErrorBody {
+    ErrorBody::invalid_ttl()
+}
+
+fn session_limit() -> ErrorBody {
+    ErrorBody::session_limit()
+}
+
+fn session_invalid() -> ErrorBody {
+    ErrorBody::session_invalid()
+}
+
+fn session_expired() -> ErrorBody {
+    ErrorBody::session_expired()
+}
+
+fn session_revoked() -> ErrorBody {
+    ErrorBody::session_revoked()
+}
+
+fn unknown_session() -> ErrorBody {
+    ErrorBody::unknown_session()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context() -> Context {
+        Context {
+            channel_id: Uuid::new_v4().to_string(),
+            channel: "cleanroom".into(),
+            generation: 3,
+            agent_id: Uuid::new_v4().to_string(),
+            agent: "infra".into(),
+            binding: Uuid::new_v4().to_string(),
+            desired: "running".into(),
+            root: "/tmp/workspace".into(),
+        }
+    }
+
+    #[test]
+    fn capabilities_are_hashed_and_never_stored() {
+        let mut sessions = Sessions::default();
+        let (grant, capability) = sessions.create(&context(), 60).unwrap();
+
+        assert_eq!(sessions.len(), 1);
+        assert!(!sessions.grants.contains_key(&capability));
+        assert!(sessions.grants.contains_key(&capability_hash(&capability)));
+        assert_eq!(grant.generation, 3);
+        assert_eq!(grant.actions, ACTIONS);
+        assert!((59..=60).contains(&grant.expires_in_seconds()));
+    }
+
+    #[test]
+    fn authorize_requires_the_exact_capability() {
+        let mut sessions = Sessions::default();
+        let (_, capability) = sessions.create(&context(), 60).unwrap();
+
+        assert!(sessions.authorize(&capability).is_ok());
+        assert_eq!(
+            sessions.authorize(&new_capability()).unwrap_err().code,
+            "session_invalid"
+        );
+        assert_eq!(
+            sessions.authorize("not-a-capability").unwrap_err().code,
+            "session_invalid"
+        );
+    }
+
+    #[test]
+    fn revoke_fails_closed_and_is_idempotent() {
+        let mut sessions = Sessions::default();
+        let (grant, capability) = sessions.create(&context(), 60).unwrap();
+
+        assert!(sessions.revoke(&grant.session_id).unwrap());
+        assert!(!sessions.revoke(&grant.session_id).unwrap());
+        assert_eq!(
+            sessions.authorize(&capability).unwrap_err().code,
+            "session_revoked"
+        );
+        assert_eq!(
+            sessions
+                .revoke(&Uuid::new_v4().to_string())
+                .unwrap_err()
+                .code,
+            "unknown_session"
+        );
+    }
+
+    #[test]
+    fn expiry_and_revoked_cleanup_bound_the_store() {
+        let mut sessions = Sessions::default();
+        let (_, capability) = sessions.create(&context(), 60).unwrap();
+        let hash = capability_hash(&capability);
+        sessions.grants.get_mut(&hash).unwrap().expires_at =
+            Instant::now() - Duration::from_secs(1);
+
+        assert_eq!(
+            sessions.authorize(&capability).unwrap_err().code,
+            "session_expired"
+        );
+        assert_eq!(sessions.len(), 0);
+
+        let (grant, capability) = sessions.create(&context(), 60).unwrap();
+        sessions.revoke(&grant.session_id).unwrap();
+        let hash = capability_hash(&capability);
+        sessions.grants.get_mut(&hash).unwrap().revoked_at =
+            Some(Instant::now() - Duration::from_secs(REVOKED_GRACE_SECONDS + 1));
+        sessions.prune();
+        assert_eq!(sessions.len(), 0);
+    }
+
+    #[test]
+    fn ttl_is_bounded() {
+        let mut sessions = Sessions::default();
+        assert_eq!(
+            sessions.create(&context(), 0).unwrap_err().code,
+            "invalid_ttl"
+        );
+        assert_eq!(
+            sessions
+                .create(&context(), MAX_TTL_SECONDS + 1)
+                .unwrap_err()
+                .code,
+            "invalid_ttl"
+        );
+        assert!(sessions.create(&context(), MAX_TTL_SECONDS).is_ok());
+    }
+
+    #[test]
+    fn handle_errors_are_explicit() {
+        assert_eq!(
+            HandleError::Unsupported.to_string(),
+            "session handles are not supported yet"
+        );
+    }
+}

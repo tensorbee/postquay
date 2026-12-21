@@ -1,0 +1,130 @@
+#!/bin/sh
+# Disposable guest init. It refuses to run anywhere except as PID 1 inside the
+# QEMU guest; the host never executes this script.
+set -u
+
+if [ "$$" -ne 1 ]; then
+    echo "PQ-GUARD linux_reboot init must run as PID 1 inside the disposable guest" >&2
+    exit 1
+fi
+
+export PATH=/bin:/sbin
+mkdir -p /proc /sys /dev /state /tmp
+mount -t proc proc /proc || exit 1
+mount -t sysfs sys /sys || exit 1
+mount -t devtmpfs dev /dev || exit 1
+
+if [ ! -b /dev/vda ]; then
+    attempts=0
+    while [ ! -b /dev/vda ] && [ "$attempts" -lt 30 ]; do
+        attempts=$((attempts + 1))
+        sleep 1
+    done
+fi
+
+if [ ! -b /dev/vda ]; then
+    echo "PQ-GUARD missing virtio block device /dev/vda"
+    echo "PQ-DEBUG-DEV $(ls /dev)"
+    echo "PQ-DEBUG-BLOCK $(ls /sys/block 2>/dev/null)"
+    exit 1
+fi
+
+mount -t ext4 /dev/vda /state || {
+    echo "PQ-FAIL cannot mount /dev/vda"
+    poweroff -f
+    exit 1
+}
+
+export POSTQUAY_HOME=/state/home
+mkdir -p "$POSTQUAY_HOME"
+chmod 700 "$POSTQUAY_HOME"
+
+echo "PQ-BOOT-ID $(cat /proc/sys/kernel/random/boot_id)"
+
+fail() {
+    echo "PQ-FAIL $*"
+    sync
+    poweroff -f
+    exit 1
+}
+
+wait_service() {
+    attempts=0
+    while [ "$attempts" -lt 120 ]; do
+        if /bin/postquay service status >/tmp/status.json 2>/dev/null; then
+            if grep -q '"state":"running"' /tmp/status.json; then
+                return 0
+            fi
+        fi
+        attempts=$((attempts + 1))
+        sleep 1
+    done
+    return 1
+}
+
+if [ ! -e /state/boot-count ]; then
+    echo 1 >/state/boot-count
+
+    /bin/postquay service start >/state/start1.log 2>&1 &
+    service_pid=$!
+    if ! wait_service; then
+        echo "PQ-START1-LOG $(cat /state/start1.log 2>/dev/null)"
+        echo "PQ-START1-STATUS $(cat /tmp/status.json 2>/dev/null)"
+        fail "service did not start on first boot"
+    fi
+
+    /bin/postquay channel create alpha --agent infra >/dev/null 2>&1 ||
+        fail "create alpha"
+    /bin/postquay channel create beta --agent infra >/dev/null 2>&1 ||
+        fail "create beta"
+    /bin/postquay channel start alpha >/dev/null 2>&1 || fail "start alpha"
+    /bin/postquay channel start beta >/dev/null 2>&1 || fail "start beta"
+    /bin/postquay channel stop alpha >/dev/null 2>&1 || fail "stop alpha"
+
+    /bin/snapshot >/state/boot1-snapshot.json || fail "snapshot before manual stop"
+    echo "PQ-BOOT1-SNAPSHOT $(cat /state/boot1-snapshot.json)"
+
+    /bin/postquay service stop >/state/stop1.json 2>&1 || fail "manual stop"
+    wait "$service_pid" || true
+    echo "PQ-BOOT1-STOP $(cat /state/stop1.json)"
+
+    /bin/postquay service state >/state/state1.json 2>&1 || fail "state after stop"
+    echo "PQ-BOOT1-STATE $(cat /state/state1.json)"
+
+    echo "PQ-DONE-BOOT1"
+    sync
+    poweroff -f
+else
+    echo 2 >/state/boot-count
+
+    # The login entry point must honour the durable manual stop by exiting
+    # successfully without starting the daemon.
+    /bin/postquay service run >/state/run2.json 2>&1
+    run_rc=$?
+    echo "PQ-BOOT2-RUN-RC $run_rc"
+    echo "PQ-BOOT2-RUN $(cat /state/run2.json)"
+
+    /bin/postquay service status >/tmp/status2.json 2>&1
+    status_rc=$?
+    echo "PQ-BOOT2-STATUS-RC $status_rc"
+    echo "PQ-BOOT2-STATUS $(cat /tmp/status2.json)"
+
+    /bin/postquay service state >/state/state2.json 2>&1 || fail "pre-start state"
+    echo "PQ-BOOT2-PRE-START $(cat /state/state2.json)"
+
+    # Explicit start clears the manual stop and restores the persisted channel
+    # states: alpha stopped, beta running.
+    /bin/postquay service start >/state/start2.log 2>&1 &
+    service_pid=$!
+    wait_service || fail "service did not start after explicit start"
+
+    /bin/snapshot >/state/boot2-snapshot.json || fail "snapshot after restart"
+    echo "PQ-BOOT2-SNAPSHOT $(cat /state/boot2-snapshot.json)"
+
+    /bin/postquay service stop >/dev/null 2>&1 || true
+    wait "$service_pid" || true
+
+    echo "PQ-DONE-BOOT2"
+    sync
+    poweroff -f
+fi

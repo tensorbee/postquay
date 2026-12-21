@@ -1,0 +1,479 @@
+//! Unix transport, peer UID checks and private state helpers.
+
+use super::{Error, IO_TIMEOUT, LOCK_FILE, Result, SOCKET_FILE};
+use sha2::{Digest, Sha256};
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener as StdListener, UnixStream};
+use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "macos")]
+const MAX_SOCKET_PATH: usize = 103;
+#[cfg(not(target_os = "macos"))]
+const MAX_SOCKET_PATH: usize = 107;
+
+pub struct Connection {
+    stream: UnixStream,
+}
+
+impl Connection {
+    pub fn send(&mut self, data: &[u8]) -> Result<()> {
+        self.stream.write_all(data)?;
+        Ok(())
+    }
+
+    pub fn recv(&mut self, limit: usize) -> Result<Vec<u8>> {
+        let mut buffer = Vec::new();
+        Read::by_ref(&mut self.stream)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut buffer)?;
+        if buffer.len() > limit {
+            return Err(Error::InvalidState("message exceeds size limit".into()));
+        }
+        Ok(buffer)
+    }
+
+    pub fn finish_send(&mut self) -> Result<()> {
+        self.stream.shutdown(Shutdown::Write)?;
+        Ok(())
+    }
+
+    /// Unix stream shutdown already marks the request complete; the response
+    /// is delivered by closing the stream after the write.
+    pub fn acknowledge(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub struct Listener {
+    listener: StdListener,
+    endpoint: PathBuf,
+    fallback_dir: Option<PathBuf>,
+    owner: u32,
+}
+
+impl Listener {
+    pub fn accept(&mut self) -> Result<Connection> {
+        let (stream, _) = self.listener.accept()?;
+        verify_peer(&stream, self.owner)?;
+        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        Ok(Connection { stream })
+    }
+
+    pub fn close(self) {
+        let _ = remove_endpoint(&self.endpoint);
+        if let Some(dir) = self.fallback_dir {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+}
+
+pub fn bind(state: &Path) -> Result<Listener> {
+    let owner = state_owner(state)?;
+    let (endpoint, fallback_dir) = endpoint_path(state, true)?;
+    remove_endpoint(&endpoint)?;
+    let listener = StdListener::bind(&endpoint)?;
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))?;
+    Ok(Listener {
+        listener,
+        endpoint,
+        fallback_dir,
+        owner,
+    })
+}
+
+pub fn connect(state: &Path) -> Result<Connection> {
+    let (endpoint, _) = endpoint_path(state, false)?;
+    let stream = match UnixStream::connect(&endpoint) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Err(Error::Unavailable);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    verify_peer(&stream, process_owner())?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    Ok(Connection { stream })
+}
+
+pub fn ensure_state_dir(path: &Path, create: bool) -> Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(Error::InvalidState("state directory is a symlink".into()));
+            }
+            if !metadata.is_dir() {
+                return Err(Error::InvalidState("state path is not a directory".into()));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    verify_private_dir(path)?;
+    Ok(Some(path.to_path_buf()))
+}
+
+pub fn acquire_lock(state: &Path) -> Result<File> {
+    let path = state.join(LOCK_FILE);
+    refuse_reparse(&path, "lock file")?;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+    let file = options.open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::AlreadyRunning),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+pub fn refuse_reparse(path: &Path, label: &str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(Error::InvalidState(format!("{label} is a symlink")))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn endpoint_path(state: &Path, create: bool) -> Result<(PathBuf, Option<PathBuf>)> {
+    let candidate = state.join(SOCKET_FILE);
+    if candidate.as_os_str().len() <= MAX_SOCKET_PATH {
+        return Ok((candidate, None));
+    }
+    let dir = fallback_dir(state);
+    if create {
+        ensure_fallback_dir(&dir)?;
+    } else {
+        verify_fallback_dir_for_client(&dir)?;
+    }
+    Ok((dir.join("s"), Some(dir)))
+}
+
+fn fallback_dir(state: &Path) -> PathBuf {
+    let uid = process_owner();
+    let hash = format!("{:x}", Sha256::digest(state.as_os_str().as_bytes()));
+    PathBuf::from("/tmp").join(format!("pq-{uid}-{}", &hash[..16]))
+}
+
+fn ensure_fallback_dir(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(Error::InvalidState(
+                    "fallback endpoint directory is not a real directory".into(),
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new().mode(0o700).create(dir)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    verify_private_dir(dir)
+}
+
+/// A client must never create the short fallback directory. If it is missing,
+/// the service is offline; if it is present it must still be owner-only and
+/// must not be a symlink.
+fn verify_fallback_dir_for_client(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => verify_private_dir(dir),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(Error::Unavailable),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn remove_endpoint(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_socket() {
+                return Err(Error::InvalidState("endpoint path is not a socket".into()));
+            }
+            std::fs::remove_file(path)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn verify_private_dir(path: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(Error::InvalidState(
+            "state directory must be a real directory".into(),
+        ));
+    }
+    if metadata.uid() != process_owner() {
+        return Err(Error::InvalidState(
+            "state directory must be owned by the current user".into(),
+        ));
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o077 != 0 || mode & 0o700 != 0o700 {
+        return Err(Error::InvalidState(
+            "state directory must be owner-only".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn state_owner(state: &Path) -> Result<u32> {
+    let metadata = std::fs::symlink_metadata(state)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(Error::InvalidState(
+            "state directory must be a real directory".into(),
+        ));
+    }
+    Ok(metadata.uid())
+}
+
+fn process_owner() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+/// Verify the kernel-reported peer owner before any request or response is
+/// exchanged.
+///
+/// The service passes the owner of its private state directory; a client
+/// passes its own process owner. There is no bypass or configuration override.
+pub(crate) fn verify_peer(stream: &UnixStream, expected_owner: u32) -> Result<()> {
+    if peer_uid(stream)? != expected_owner {
+        return Err(Error::PeerRejected);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut credentials as *mut _ as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(credentials.uid)
+}
+
+#[cfg(target_os = "macos")]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    let result = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn peer_uid(_stream: &UnixStream) -> io::Result<u32> {
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "peer credentials are unavailable on this platform",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_kernel_reported_peer_owner_on_a_real_connection() {
+        let dir = PrivateDir::new("peer");
+        let endpoint = dir.path().join("socket");
+        let listener = StdListener::bind(&endpoint).unwrap();
+        let client = UnixStream::connect(&endpoint).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert_eq!(peer_uid(&server).unwrap(), process_owner());
+        assert_eq!(peer_uid(&client).unwrap(), process_owner());
+    }
+
+    #[test]
+    fn rejects_a_real_peer_with_a_different_expected_owner_and_serves_a_matching_peer() {
+        let dir = PrivateDir::new("denied");
+        let endpoint = dir.path().join("socket");
+        let listener = StdListener::bind(&endpoint).unwrap();
+
+        let mut rejected = UnixStream::connect(&endpoint).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let actual = peer_uid(&server).unwrap();
+        assert_eq!(actual, process_owner());
+        let different = actual.wrapping_add(1);
+        assert_ne!(different, actual);
+        assert!(matches!(
+            verify_peer(&server, different),
+            Err(Error::PeerRejected)
+        ));
+
+        // The request is queued but never read or answered by the rejected
+        // server, so the client observes an empty response.
+        let request = b"{\"version\":1,\"command\":\"status\"}";
+        rejected.write_all(request).unwrap();
+        rejected.shutdown(Shutdown::Write).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut pending = [0u8; 64];
+        let peeked = unsafe {
+            libc::recv(
+                server.as_raw_fd(),
+                pending.as_mut_ptr() as *mut libc::c_void,
+                pending.len(),
+                libc::MSG_PEEK,
+            )
+        };
+        assert_eq!(peeked, request.len() as isize);
+        drop(server);
+        let mut response = Vec::new();
+        match rejected.read_to_end(&mut response) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(error) => panic!("unexpected rejected connection result: {error}"),
+        }
+        assert!(response.is_empty());
+
+        // A permitted connection with the actual owner is served.
+        let mut permitted = UnixStream::connect(&endpoint).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        verify_peer(&server, actual).unwrap();
+        permitted.write_all(request).unwrap();
+        permitted.shutdown(Shutdown::Write).unwrap();
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).unwrap();
+        assert_eq!(received, request);
+        server.write_all(b"{\"ok\":true}").unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        permitted.read_to_end(&mut response).unwrap();
+        assert_eq!(response, b"{\"ok\":true}");
+    }
+
+    #[test]
+    fn binds_and_connects_with_the_actual_directory_and_process_owner() {
+        let dir = PrivateDir::new("bind");
+        let mut listener = bind(dir.path()).unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut connection = listener.accept().unwrap();
+            let request = connection.recv(crate::ipc::REQUEST_LIMIT).unwrap();
+            connection.send(b"response").unwrap();
+            connection.flush().unwrap();
+            listener.close();
+            request
+        });
+
+        let mut client = connect(dir.path()).unwrap();
+        client.send(b"request").unwrap();
+        client.finish_send().unwrap();
+        let response = client.recv(crate::ipc::RESPONSE_LIMIT).unwrap();
+        assert_eq!(response, b"response");
+        assert_eq!(handle.join().unwrap(), b"request");
+    }
+
+    #[test]
+    fn refuses_a_missing_client_fallback_directory() {
+        let dir = unique_fallback_dir("missing");
+        assert!(!dir.exists());
+        assert!(matches!(
+            verify_fallback_dir_for_client(&dir),
+            Err(Error::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn refuses_a_nonprivate_client_fallback_directory() {
+        let dir = unique_fallback_dir("private");
+        assert!(!dir.exists());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify_fallback_dir_for_client(&dir).is_ok());
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            verify_fallback_dir_for_client(&dir),
+            Err(Error::InvalidState(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_a_symlink_client_fallback_directory() {
+        let dir = unique_fallback_dir("link");
+        let target = unique_fallback_dir("target");
+        assert!(!dir.exists());
+        assert!(!target.exists());
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        assert!(matches!(
+            verify_fallback_dir_for_client(&dir),
+            Err(Error::InvalidState(_))
+        ));
+        let _ = std::fs::remove_file(&dir);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    fn unique_fallback_dir(label: &str) -> PathBuf {
+        let state = std::env::temp_dir().join(format!("pq-{label}-{}", uuid::Uuid::new_v4()));
+        fallback_dir(&state)
+    }
+
+    struct PrivateDir {
+        path: PathBuf,
+    }
+
+    impl PrivateDir {
+        fn new(label: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("pq-peer-{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}

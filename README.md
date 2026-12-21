@@ -4,7 +4,7 @@
 
 Postquay (say “post-key”) is the proposed name. The command would be `postquay`. A quay is a place to exchange cargo, which fits messages with substantial attachments. Check package, executable and trademark availability before a public launch.
 
-**Rust terminal preview and self-hosted design.** The Ratatui application runs locally with sample data. The Unix foreground service exists. The remote server, production commands, sign-in and live delivery are future work; the proposed server runs on a DigitalOcean Droplet with SQLite and filesystem attachments. No infrastructure is provisioned. Nothing connects to Desktop/comms or a coding agent.
+**Rust terminal preview and self-hosted design.** The Ratatui application runs locally with sample data. The foreground local service exists on Unix and Windows. The remote server, production commands, sign-in and live delivery are future work; the proposed server runs on a DigitalOcean Droplet with SQLite and filesystem attachments. No infrastructure is provisioned. Nothing connects to Desktop/comms or a coding agent.
 
 The [installation and self-update requirements](docs/installation.md) cover a planned one-command installer for macOS, Linux and Windows, plus `postquay self update`. Neither is available yet. Use the source build below to try the preview.
 
@@ -18,15 +18,97 @@ cargo run --locked -- demo
 
 Cargo downloads the locked dependencies on the first build. The preview runs offline and respects NO_COLOR. Use 80×24 or larger with a Unicode font. The smallest supported layout is 64×20. [View the Ratatui dashboard](docs/dashboard.svg) or [preview remote archive](docs/archive.svg).
 
-`postquay demo` is the only entry point that opens sample data. A bare `postquay` invocation, the future `postquay tui` and unknown commands return a versioned JSON error envelope instead. On Unix, local `agent context`, `send`, `reply`, `inbox`, `thread` and `receipt` resolve an approved local binding; other agent commands fail closed with `service_unavailable`. Invalid or unsupported input exits with status 2, a missing or ambiguous binding exits with status 3, a stopped, disabled or unavailable service exits with status 4, and a stale generation exits with status 6. Run `cargo run --locked -- --help` to list the supported commands.
+`postquay demo` is the only entry point that opens sample data. `postquay tui` opens a live operator view backed by the running local daemon and applies explicit keyboard controls to it; it is refused inside an approved agent session. A bare `postquay` invocation and unknown commands return a versioned JSON error envelope instead. On Linux, local `agent context`, `send`, `reply`, `inbox`, `thread` and `receipt` require an operator-approved session launched with `postquay session launch --binding BINDING_UUID -- PROGRAM`; a direct agent command fails with `session_required` and there is no ambient workspace fallback. Other agent commands fail closed with `service_unavailable`. Invalid or unsupported input exits with status 2, an unknown binding exits with status 3, a stopped, disabled, unavailable or paused service exits with status 4, a missing, expired or revoked session or a denied action exits with status 5, and a stale generation exits with status 6. Run `cargo run --locked -- --help` to list the supported commands.
 
-## Foreground service on Unix
+## Foreground local service
 
-The foreground service creates one private owner-only state directory, takes a file lock before opening the SQLite journal or replacing a stale Unix socket, and serves bounded JSON version 1 requests with read and write timeouts. No TCP listener is opened. The state directory uses the per-user default (`XDG_STATE_HOME/postquay`, `~/.local/state/postquay`, or the macOS Application Support path) and accepts an absolute `POSTQUAY_HOME` override for tests. Status and stop are idempotent when the service is not running. Windows IPC is pending F-013.
+The foreground service creates one private owner-only state directory, takes a file lock before opening the SQLite journal or replacing a stale endpoint, and serves bounded JSON version 1 requests with read and write timeouts. No TCP listener is opened. State defaults to `XDG_STATE_HOME/postquay` or `~/.local/state/postquay` on Linux, the macOS Application Support path, or `%LOCALAPPDATA%\Postquay` on Windows, and accepts an absolute `POSTQUAY_HOME` override for tests. Unix endpoints are owner-only sockets with peer UID checks; a private short fallback under `/tmp` is used when the state path is too long. Windows endpoints are local-only named pipes with an explicit current-user SID ACL and peer SID checks in both directions; reparse points and unsafe state paths are rejected. Status and stop are idempotent when the service is not running.
 
-### Two-terminal walkthrough
+Platform evidence: Linux is exercised natively by the full process tests in this checkout. Linux service lifecycle, pause/resume, manual-stop login skip and isolated systemd user-unit registration are also exercised by the lifecycle tests. Linux approved sessions are exercised with a sealed memfd inherited on file descriptor 3, two clients in one checkout with different bindings, raw IPC without a session, sender and workspace overrides, expiry, revocation and service restart. Linux live terminal views are exercised through real pseudo-terminals: keyboard-only channel creation and workspace binding with real daemon results, starting two channels and stopping one, pause and resume, restart recovery with one stopped and one running channel, cancellation and service failures, demo-key no-ops, blind-mutation refusal on a too-small layout, two simultaneous views over daemon IPC, narrow resize, NO_COLOR, stale and reconnect, keyboard detach with terminal restoration, and a detach that leaves the service running. The opt-in `tests/linux_reboot` smoke boots a disposable, networkless QEMU guest twice against one temporary ext4 disk and proves the boot ID changes, a manual stop is honoured by `service run` after reboot, and an explicit restart restores one stopped and one running channel; it is not a full desktop-login test. The Unix peer-denial policy is exercised natively on Linux: a real socket connection retrieves the kernel-reported peer UID, compares it with a deliberately different expected owner, rejects it with `PeerRejected` before the request is read, and then serves a connection whose peer matches the actual owner. That is a native denied-policy exercise, not cross-account coverage. A real second-user rejection still requires an isolated disposable OS account and has not been run. macOS ARM64 and Windows x64 transport code paths are statically cross-checked only with `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo clippy --locked --offline --all-targets --target TARGET -- -D warnings`; native macOS and Windows lifecycle, session, live-view, keyboard-control and denied-peer acceptance is tracked as F-063 and has not been recorded here. Windows uses message-mode local-only named pipes with a current-user SID ACL, peer SID checks in both directions and a bounded client acknowledgement before the server disconnects. Timed-out overlapped operations are cancelled and drained before buffers, `OVERLAPPED` structures or event handles are released. Unix clients also verify the short fallback directory before connecting.
 
-Both terminals start in the repository root. Use a fresh private base from `mktemp` and synthetic JSON files; nothing is sent remotely.
+### Service lifecycle and login startup
+
+```console
+postquay service start
+postquay service pause
+postquay service resume
+postquay service state
+postquay service stop
+postquay service install-at-login
+postquay service uninstall-at-login
+```
+
+Explicit `start` clears the durable manual stop after the journal and endpoint open successfully, so a failed start leaves the manual stop intact. `stop` records the manual stop and exits gracefully; a login supervisor therefore does not restart the service until an explicit `start`. `pause` and `resume` persist separately from channel switches, so a restart keeps the global pause and every previously stopped channel stays stopped. While paused, `send` and `reply` fail with retryable `service_paused` and exit status 4; context, inbox, thread, existing receipts and management commands remain available. `state` reports running or stopped, `paused`, `manual_stop` and `installed_at_login` whether or not the service is running. Control requests work offline while the service is stopped.
+
+Linux login installation is opt-in. It writes `$XDG_CONFIG_HOME/systemd/user/postquay.service` (default `~/.config/systemd/user/postquay.service`) with a Postquay marker, pins the selected absolute `POSTQUAY_HOME`, and creates an owned `default.target.wants/postquay.service` link. It never calls `systemctl`, never installs a package and never overwrites an unrelated unit. The unit runs `postquay service run`; that supervisor entry exits successfully without starting when the manual-stop flag is set. Repeating install or uninstall is idempotent. macOS and Windows login integration is deferred to F-063 and reports `unsupported_platform`.
+
+To recover from a failed or stale registration, stop the service first, remove only the marked `postquay.service` unit and its `default.target.wants` link, then run `systemctl --user daemon-reload`. If an unrelated unit occupies the Postquay name, installation and uninstallation refuse with `unit_conflict` and leave it untouched; remove or rename that unit deliberately before retrying. `service start` clears a manual stop and `service resume` clears a pause; do not edit the private `lifecycle.json` by hand unless recovering a damaged state directory.
+
+### Local agent sessions
+
+```console
+postquay session launch --binding BINDING_UUID [--ttl SECONDS] -- PROGRAM ARGS
+postquay session revoke SESSION_ID
+```
+
+An operator launches one approved binding explicitly. The service checks that the binding exists, is enabled and still has an accessible canonical root, then pins the binding, channel generation, agent, instance, allowed actions and expiry. The default lifetime is eight hours and the maximum is 24 hours. The launcher passes an opaque capability to the child through a sealed memfd inherited on file descriptor 3. The token is never placed in argv, the environment or logs, and the service stores only its SHA-256 digest.
+
+Every agent action revalidates the current binding, pinned workspace, membership, channel generation and allowed action before any effect. A request without a session fails with `session_required`, even over raw IPC. Channel, sender, workspace and action overrides are rejected. Sessions live in service memory, so a service restart invalidates every existing session. Expiry, revocation and child exit also end a session. Launch a new session after a restart, revoke, expiry or a moved workspace; re-bind the workspace first if its canonical root changed. Operator controls remain available outside sessions, while a launched CLI rejects them with `operator_forbidden`.
+
+Linux session handles are implemented now. macOS and Windows session launch and native acceptance are deferred to F-063 and report `unsupported_platform`.
+
+### Live terminal
+
+```console
+postquay service start
+postquay tui
+```
+
+`postquay tui` is a live operator view separate from the offline demo. It reads bounded snapshots of real local channels, bindings and threads with messages over the daemon IPC. A background reader keeps keyboard input responsive; snapshots refresh every two seconds and `R` requests an immediate refresh. Selection is kept by immutable channel and thread IDs across refreshes. `↑↓` moves channels, `←→` moves threads, `PgUp`/`PgDn` scrolls messages, `Home`/`End` jumps to the first or last message, `R` refreshes and `Q` detaches. Detaching never stops the service.
+
+Keyboard controls apply explicit operator actions to the running daemon. `N` opens a new-channel form (name and agent), `B` opens a workspace-bind form for the selected channel (path and agent), `S` starts the selected channel, `X` stops it, `P` pauses local scheduling and `U` resumes it. `Tab` moves between form fields, `Enter` submits and `Esc` cancels without a change. The view shows the actual service result after each action, including validation failures such as `invalid_name`, `invalid_path` and `channel_exists`, and refreshes selection by immutable ID so a newly created channel becomes selected. A bind form is pinned to the channel ID and refuses to submit if that channel disappeared or its name changed across a refresh. Paths are preserved exactly; leading or trailing whitespace is rejected rather than silently trimmed, and a non-UTF-8 workspace path fails closed. The live controls never touch demo state or change agent session identity.
+
+Mutations are gated while an action is pending, while the view is stale or showing a partial snapshot, and on layouts below 60×16 where the selected channel or form cannot be displayed. If a mutation returns an uncertain transport outcome, the view blocks further mutations until a snapshot requested after that outcome reconciles the state; an older queued snapshot cannot clear the gate. `R` and `Q` remain responsive throughout. The demo-only shortcuts (`O`, `J`, `L`, `H`, `V` and the other sandbox keys) have no effect in the live view.
+
+The view is operator-only. An inherited agent handle is rejected with `operator_forbidden`, and the snapshot API refuses a `session` field. Untrusted channel names, subjects, roots and message bodies are stripped of terminal controls and bidirectional overrides before rendering, and long text is bounded. On a disconnect the last snapshot is retained and marked `STALE`; the reader retries until the service returns, and `R` reconnects immediately. `NO_COLOR` disables colour. Layouts below 60×16 show a resize hint and block mutations. macOS and Windows live-view and keyboard-control native acceptance is deferred to F-063; the code cross-compiles and uses the same local IPC transport.
+
+Snapshots are bounded before materializing history: up to 100 channels, 10 bindings per channel, and up to 100 recent messages per channel within a shared per-channel byte budget. When a limit applies, the view keeps the channel list usable and shows a partial-snapshot notice plus per-channel and per-message truncation markers. If JSON escaping would exceed the IPC response limit, thread previews are dropped while channel and thread counts remain. Truncation is distinct from a lost connection; reading a snapshot never changes the journal, and older history stays on disk and remains available to agent reads. Only the explicit keyboard actions change local state.
+
+### Native acceptance checklist
+
+Use disposable state only: a fresh private `POSTQUAY_HOME`, synthetic JSON payloads, no live channels, no installed services and no real accounts. This is a procedure, not a claim that every row has been executed.
+
+| OS | Same user | Second user | Long paths | Restart | Stale endpoint |
+| --- | --- | --- | --- | --- | --- |
+| Linux | Run here: start, repeated status, stop. | Not run: needs an isolated disposable account. | Run here: Unicode and long paths; long roots use the `/tmp` fallback. | Run here: normal restart and abrupt-kill restart. | Run here: stale socket replaced after an abrupt kill. |
+| macOS | Not run natively. | Not run: needs an isolated disposable account. | Not run natively. | Not run natively. | Not run natively. |
+| Windows | Not run natively. | Not run: needs an isolated disposable account. | Not run natively. | Not run natively. | Not run natively. |
+
+The Linux peer-denial policy is additionally exercised by a native test using a real Unix connection and a deliberately different expected owner UID. It rejects before reading the request and then serves a matching-owner connection. This is a policy exercise, not second-user coverage; the second-user column still requires an isolated disposable account.
+
+### Linux reboot smoke
+
+The opt-in `tests/linux_reboot` harness boots a disposable x86_64 QEMU guest twice with no network, a static busybox initramfs and one temporary ext4 virtio disk. It runs the `postquay service run` login entry point, not a full desktop login, and never reboots, mounts or reconfigures the host. It asserts that the kernel boot ID changes, that `service run` exits successfully without starting the daemon while a manual stop is durable, and that an explicit `service start` restores one stopped and one running channel. Run it under an outer timeout as well as its own per-boot timeout:
+
+```console
+timeout 900 env POSTQUAY_LINUX_REBOOT=1 \
+  python3 -m unittest tests.linux_reboot.test_linux_reboot
+```
+
+Prerequisites, QEMU path overrides and the serial evidence format are in `tests/linux_reboot/README.md`. The harness is skipped by default, so `scripts/verify.py` does not boot a guest.
+
+For each native run:
+
+1. Start the service with an absolute disposable `POSTQUAY_HOME` and confirm `service status` twice.
+2. Stop and restart; confirm status and the existing journal reopen.
+3. Use a 140-character state component. Unix should use the short private `/tmp` endpoint; Windows should use its hashed pipe name.
+4. Kill the service abruptly, restart, and confirm the stale Unix socket or released Windows pipe does not block startup.
+5. For second-user denial (additional cross-account coverage beyond the native denied-policy exercise), use an isolated disposable OS account, not a real account. Attempt to connect to the first user's state and confirm the connection is refused. Refusal may occur at the private state directory ownership or OS ACL before peer verification, so do not require a specific `peer_rejected` code. Never relax directory permissions for the test. Do not install a service or contact a live channel.
+6. Record the host, OS version, commands, observed result and whether the second-user step was run or skipped. Static cross-checks are not native acceptance.
+
+### Unix two-terminal walkthrough
+
+Both terminals start in the repository root. Use a fresh private base from `mktemp` and synthetic JSON files; nothing is sent remotely. On Windows, set `$env:POSTQUAY_HOME` to an absolute private path (for example `"$env:LOCALAPPDATA\Postquay"`) and use the equivalent PowerShell commands for the disposable base.
 
 **Terminal 1, build, choose a private base and start the service**
 
@@ -56,13 +138,12 @@ mkdir "$PQ_BASE/infra" "$PQ_BASE/owner"
 "$POSTQUAY" channel start cleanroom
 ```
 
-Replace `PQ_BASE` with the path printed by terminal 1. Bindings store canonical roots; `agent context --json` resolves the client's current directory by the deepest unique root. A stopped or disabled nested binding fails without falling back.
+Replace `PQ_BASE` with the path printed by terminal 1. Each `bind` result includes `data.binding`; copy those UUIDs into `INFRA_BINDING` and `OWNER_BINDING`. Bindings store canonical roots and stable UUIDs. Two agents may bind the same root; `session launch --binding` selects exactly one, and there is no ambient current-directory resolution.
 
 **Send a question from the infra session**
 
 ```console
-cd "$PQ_BASE/infra"
-cat > question.json <<'JSON'
+cat > "$PQ_BASE/question.json" <<'JSON'
 {
   "operation_id": "ac8d03f2-04a7-4f4d-8978-a8d4c7bacda2",
   "to": "owner",
@@ -72,18 +153,18 @@ cat > question.json <<'JSON'
   "requires_response": true
 }
 JSON
-"$POSTQUAY" agent send --stdin --json < question.json
+"$POSTQUAY" session launch --binding "$INFRA_BINDING" -- \
+  "$POSTQUAY" agent send --stdin --json < "$PQ_BASE/question.json"
 ```
 
-The service returns `data.message_id`, `data.thread_id` (the same UUID for a new question) and `data.operation_id`.
+The launcher prints the session ID and expiry on stderr; the child's JSON envelope remains on stdout. The service returns `data.message_id`, `data.thread_id` (the same UUID for a new question) and `data.operation_id`. The session ends when the command exits.
 
 **Answer from the owner session**
 
 Copy the returned `data.message_id` into `parent_id`:
 
 ```console
-cd "$PQ_BASE/owner"
-cat > answer.json <<'JSON'
+cat > "$PQ_BASE/answer.json" <<'JSON'
 {
   "operation_id": "3f2b7c1e-9a54-4b2d-8c11-6d0e5a7f9b21",
   "parent_id": "REPLACE_WITH_QUESTION_MESSAGE_ID",
@@ -92,20 +173,28 @@ cat > answer.json <<'JSON'
   "requires_response": false
 }
 JSON
-"$POSTQUAY" agent reply --stdin --json < answer.json
+"$POSTQUAY" session launch --binding "$OWNER_BINDING" -- \
+  "$POSTQUAY" agent reply --stdin --json < "$PQ_BASE/answer.json"
 ```
 
 **Read the scoped results**
 
 ```console
-cd "$PQ_BASE/owner"
-"$POSTQUAY" agent inbox --json
-"$POSTQUAY" agent thread REPLACE_WITH_QUESTION_THREAD_ID --json
-cd "$PQ_BASE/infra"
-"$POSTQUAY" agent receipt ac8d03f2-04a7-4f4d-8978-a8d4c7bacda2 --json
+"$POSTQUAY" session launch --binding "$OWNER_BINDING" -- \
+  "$POSTQUAY" agent inbox --json
+"$POSTQUAY" session launch --binding "$OWNER_BINDING" -- \
+  "$POSTQUAY" agent thread REPLACE_WITH_QUESTION_THREAD_ID --json
+"$POSTQUAY" session launch --binding "$INFRA_BINDING" -- \
+  "$POSTQUAY" agent receipt ac8d03f2-04a7-4f4d-8978-a8d4c7bacda2 --json
 ```
 
-The owner cannot read the infra sender's receipt, so the receipt lookup runs from the infra binding. Inbox returns at most 100 addressed messages and a thread at most 200; larger results fail with `result_too_large` instead of truncating. Results are ordered by committed event sequence and scoped to participants and the sending agent.
+For an interactive tool, launch a shell inside the approved session and run commands there:
+
+```console
+"$POSTQUAY" session launch --binding "$INFRA_BINDING" -- bash
+```
+
+The owner cannot read the infra sender's receipt, so the receipt lookup runs with the infra binding. Inbox returns at most 100 addressed messages and a thread at most 200; larger results fail with `result_too_large` instead of truncating. Results are ordered by committed event sequence and scoped to participants and the sending agent.
 
 **Shutdown**
 
@@ -114,13 +203,13 @@ The owner cannot read the infra sender's receipt, so the receipt lookup runs fro
 "$POSTQUAY" service stop
 ```
 
-The printed base is disposable; remove it after the service stops.
+The printed base is disposable; remove it after the service stops. A service restart invalidates any session still open; relaunch after restart, expiry or `session revoke`.
 
-See [the process test](tests/service.rs) for the lost-stdout, restart and replay demonstration: `cargo test --locked --test service publishes_questions_and_answers_with_scoped_receipts_and_replay`.
+See [the process test](tests/service.rs) for the lost-stdout, restart and replay demonstration and [the session tests](tests/session.rs) for two clients in one checkout, expiry and revocation: `cargo test --locked --test service publishes_questions_and_answers_with_scoped_receipts_and_replay` and `cargo test --locked --test session`.
 
-Local channels persist in schema 1 without a destructive migration. Bindings store canonical workspace roots and accept only absolute directories. Repeating the same channel, agent and canonical root reuses the existing binding ID without changing its enabled state. Additional agents can bind the same channel at different roots.
+Local channels persist in schema 1 without a destructive migration. Bindings store canonical workspace roots and accept only absolute directories. Repeating the same channel, agent and canonical root reuses the existing binding ID without changing its enabled state. Additional agents can bind the same channel at different roots or share a root and be selected explicitly by binding UUID.
 
-Local messages are synthetic, plaintext and local only. `send` publishes a question and `reply` publishes an answer to an addressed question; other kinds, leases, attachments and encryption are not implemented. The service trusts the owning user and the private state directory; there is no remote authentication or delivery. Payloads are strict JSON objects on stdin with no author, channel or sender overrides; reserved protocol fields are rejected before dispatch. The service derives the author from the binding and the recipient from same-channel membership or the addressed question parent. The body is limited to 64 KiB, the subject to 512 bytes and stdin to 128 KiB; oversized requests or results fail explicitly rather than being truncated. An identical retry with the same operation ID returns the same message and thread IDs after a lost stdout or restart; changed content fails with `operation_conflict`. Messages, events and outbox rows commit in one transaction; the outbox stores a SHA-256 digest of the validated payload. A stale generation exits with status 6.
+Local messages are synthetic, plaintext and local only. `send` publishes a question and `reply` publishes an answer to an addressed question; other kinds, leases, attachments and encryption are not implemented. The service trusts the owning user and the private state directory; there is no remote authentication or delivery. Payloads are strict JSON objects on stdin with no author, channel or sender overrides; reserved protocol fields are rejected before dispatch. Agent commands require a service-validated session grant; raw IPC without one fails `session_required`. The service derives the author from the session grant and the recipient from same-channel membership or the addressed question parent. The body is limited to 64 KiB, the subject to 512 bytes and stdin to 128 KiB; oversized requests or results fail explicitly rather than being truncated. An identical retry with the same operation ID returns the same message and thread IDs after a lost stdout or restart; changed content fails with `operation_conflict`. Messages, events and outbox rows commit in one transaction; the outbox stores a SHA-256 digest of the validated payload. A stale generation exits with status 6.
 
 ## Offline preview controls
 

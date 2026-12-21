@@ -4,19 +4,39 @@
 use crate::domain::{self, Envelope, ErrorBody};
 use crate::model::App;
 use crate::service;
+use crate::session::{self, HandleError};
+use crate::supervisor;
 use crate::ui;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use uuid::Uuid;
 
 const MAX_STDIN: usize = 128 * 1024;
-const RESERVED_FIELDS: &[&str] = &["version", "request_id", "command", "cwd"];
+const RESERVED_FIELDS: &[&str] = &[
+    "version",
+    "request_id",
+    "command",
+    "cwd",
+    "session",
+    "agent",
+    "channel",
+    "binding",
+    "sender",
+    "from",
+];
 
 enum ServiceCommand {
     Start,
+    Run,
     Status,
+    State,
     Stop,
+    Pause,
+    Resume,
+    InstallAtLogin,
+    UninstallAtLogin,
 }
 
 enum ChannelCommand {
@@ -27,6 +47,7 @@ enum ChannelCommand {
 
 enum Route {
     Demo,
+    Tui,
     Help,
     AgentContext,
     AgentSend,
@@ -42,22 +63,31 @@ enum Route {
         channel: String,
         agent: String,
     },
+    SessionLaunch {
+        binding: String,
+        ttl_seconds: u64,
+        program: String,
+        args: Vec<String>,
+    },
+    SessionRevoke(String),
     Failure(ErrorBody),
 }
 
 pub fn run(args: Vec<String>) -> ExitCode {
-    match route(&args) {
+    let session = session::read_handle();
+    match route(&args, session.is_some()) {
         Route::Demo => demo(),
+        Route::Tui => tui(),
         Route::Help => {
             print!("{}", help());
             ExitCode::SUCCESS
         }
-        Route::AgentContext => agent_context(),
-        Route::AgentSend => agent_message("send"),
-        Route::AgentReply => agent_message("reply"),
-        Route::AgentInbox => agent_inbox(),
-        Route::AgentThread(thread_id) => agent_thread(&thread_id),
-        Route::AgentReceipt(operation_id) => agent_receipt(&operation_id),
+        Route::AgentContext => agent_context(session.as_deref()),
+        Route::AgentSend => agent_message(session.as_deref(), "send"),
+        Route::AgentReply => agent_message(session.as_deref(), "reply"),
+        Route::AgentInbox => agent_inbox(session.as_deref()),
+        Route::AgentThread(thread_id) => agent_thread(session.as_deref(), &thread_id),
+        Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
         Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
         Route::Channel(command) => channel_command(command),
@@ -66,19 +96,37 @@ pub fn run(args: Vec<String>) -> ExitCode {
             channel,
             agent,
         } => bind_command(path, channel, agent),
+        Route::SessionLaunch {
+            binding,
+            ttl_seconds,
+            program,
+            args,
+        } => session_launch(binding, ttl_seconds, program, args),
+        Route::SessionRevoke(session_id) => session_revoke(&session_id),
         Route::Failure(error) => failure(error),
     }
 }
 
-fn route(args: &[String]) -> Route {
+fn route(args: &[String], has_session: bool) -> Route {
     match args {
         [] => Route::Failure(ErrorBody::missing_command()),
         [arg] if arg == "--help" || arg == "-h" => Route::Help,
+        [first, ..]
+            if has_session
+                && matches!(
+                    first.as_str(),
+                    "demo" | "tui" | "service" | "channel" | "bind" | "session"
+                ) =>
+        {
+            Route::Failure(ErrorBody::operator_forbidden())
+        }
         [arg] if arg == "demo" => Route::Demo,
+        [arg] if arg == "tui" => Route::Tui,
         [first, rest @ ..] if first == "agent" => route_agent(rest),
         [first, rest @ ..] if first == "service" => route_service(rest),
         [first, rest @ ..] if first == "channel" => route_channel(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
+        [first, rest @ ..] if first == "session" => route_session(rest),
         [_, ..] => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -86,8 +134,14 @@ fn route(args: &[String]) -> Route {
 fn route_service(args: &[String]) -> Route {
     match args {
         [arg] if arg == "start" => Route::Service(ServiceCommand::Start),
+        [arg] if arg == "run" => Route::Service(ServiceCommand::Run),
         [arg] if arg == "status" => Route::Service(ServiceCommand::Status),
+        [arg] if arg == "state" => Route::Service(ServiceCommand::State),
         [arg] if arg == "stop" => Route::Service(ServiceCommand::Stop),
+        [arg] if arg == "pause" => Route::Service(ServiceCommand::Pause),
+        [arg] if arg == "resume" => Route::Service(ServiceCommand::Resume),
+        [arg] if arg == "install-at-login" => Route::Service(ServiceCommand::InstallAtLogin),
+        [arg] if arg == "uninstall-at-login" => Route::Service(ServiceCommand::UninstallAtLogin),
         [] => Route::Failure(ErrorBody::missing_command()),
         _ => Route::Failure(ErrorBody::unsupported()),
     }
@@ -123,6 +177,68 @@ fn route_bind(args: &[String]) -> Route {
         }
         [] => Route::Failure(ErrorBody::missing_command()),
         _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn route_session(args: &[String]) -> Route {
+    match args {
+        [command, rest @ ..] if command == "launch" => parse_launch(rest),
+        [command, session_id] if command == "revoke" => Route::SessionRevoke(session_id.clone()),
+        [] => Route::Failure(ErrorBody::missing_command()),
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn parse_launch(args: &[String]) -> Route {
+    let Some(separator) = args.iter().position(|arg| arg == "--") else {
+        return Route::Failure(ErrorBody::invalid_session_launch());
+    };
+    let options = &args[..separator];
+    let program_args = &args[separator + 1..];
+    if program_args.is_empty() {
+        return Route::Failure(ErrorBody::invalid_session_launch());
+    }
+
+    let mut binding = None;
+    let mut ttl_seconds = session::DEFAULT_TTL_SECONDS;
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--binding" => {
+                let Some(value) = options.get(index + 1) else {
+                    return Route::Failure(ErrorBody::invalid_session_launch());
+                };
+                binding = Some(value.clone());
+                index += 2;
+            }
+            "--ttl" => {
+                let Some(value) = options.get(index + 1) else {
+                    return Route::Failure(ErrorBody::invalid_session_launch());
+                };
+                let Ok(seconds) = value.parse::<u64>() else {
+                    return Route::Failure(ErrorBody::invalid_ttl());
+                };
+                if !(session::MIN_TTL_SECONDS..=session::MAX_TTL_SECONDS).contains(&seconds) {
+                    return Route::Failure(ErrorBody::invalid_ttl());
+                }
+                ttl_seconds = seconds;
+                index += 2;
+            }
+            _ => return Route::Failure(ErrorBody::invalid_session_launch()),
+        }
+    }
+
+    let Some(binding) = binding else {
+        return Route::Failure(ErrorBody::invalid_session_launch());
+    };
+    if Uuid::parse_str(&binding).is_err() {
+        return Route::Failure(ErrorBody::invalid_binding());
+    }
+    Route::SessionLaunch {
+        binding,
+        ttl_seconds,
+        program: program_args[0].clone(),
+        args: program_args[1..].to_vec(),
     }
 }
 
@@ -171,8 +287,17 @@ fn service_command(command: ServiceCommand) -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => service_failure(error),
         },
+        ServiceCommand::Run => match service::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => service_failure(error),
+        },
         ServiceCommand::Status => service_result(service::status()),
+        ServiceCommand::State => service_result(service::state()),
         ServiceCommand::Stop => service_result(service::stop()),
+        ServiceCommand::Pause => service_result(service::pause()),
+        ServiceCommand::Resume => service_result(service::resume()),
+        ServiceCommand::InstallAtLogin => service_result(service::install_at_login()),
+        ServiceCommand::UninstallAtLogin => service_result(service::uninstall_at_login()),
     }
 }
 
@@ -193,24 +318,23 @@ fn bind_command(path: String, channel: String, agent: String) -> ExitCode {
     }
 }
 
-fn agent_context() -> ExitCode {
-    match current_dir_string() {
-        Ok(cwd) => service_result(service::context(&cwd)),
-        Err(error) => failure(error),
-    }
+fn agent_context(session: Option<&str>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::context(session))
 }
 
-fn agent_message(command: &str) -> ExitCode {
+fn agent_message(session: Option<&str>, command: &str) -> ExitCode {
     let payload = match stdin_payload() {
         Ok(payload) => payload,
         Err(error) => return failure(error),
     };
-    let cwd = match current_dir_string() {
-        Ok(cwd) => cwd,
-        Err(error) => return failure(error),
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
     };
     let mut fields = payload.as_object().cloned().unwrap_or_default();
-    fields.insert("cwd".into(), serde_json::json!(cwd));
+    fields.insert("session".into(), serde_json::json!(session));
     let fields = serde_json::Value::Object(fields);
     let result = match command {
         "send" => service::send(fields),
@@ -219,25 +343,88 @@ fn agent_message(command: &str) -> ExitCode {
     service_result(result)
 }
 
-fn agent_inbox() -> ExitCode {
-    match current_dir_string() {
-        Ok(cwd) => service_result(service::inbox(&cwd)),
-        Err(error) => failure(error),
+fn agent_inbox(session: Option<&str>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::inbox(session))
+}
+
+fn agent_thread(session: Option<&str>, thread_id: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::thread(session, thread_id))
+}
+
+fn agent_receipt(session: Option<&str>, operation_id: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::receipt(session, operation_id))
+}
+
+fn session_launch(
+    binding: String,
+    ttl_seconds: u64,
+    program: String,
+    args: Vec<String>,
+) -> ExitCode {
+    if !cfg!(target_os = "linux") {
+        return failure(ErrorBody::unsupported_platform());
+    }
+    let value = match service::session_launch(&binding, ttl_seconds) {
+        Ok(value) => value,
+        Err(error) => return service_failure(error),
+    };
+    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return print_service_value(&value);
+    }
+    let Some(data) = value.get("data").and_then(serde_json::Value::as_object) else {
+        return failure(ErrorBody::session_launch_failed());
+    };
+    let Some(capability) = data.get("capability").and_then(serde_json::Value::as_str) else {
+        return failure(ErrorBody::session_launch_failed());
+    };
+    let Some(session_id) = data.get("session_id").and_then(serde_json::Value::as_str) else {
+        return failure(ErrorBody::session_launch_failed());
+    };
+    let Some(root) = data.get("root").and_then(serde_json::Value::as_str) else {
+        return failure(ErrorBody::session_launch_failed());
+    };
+    let info = serde_json::json!({
+        "session_id": session_id,
+        "instance_id": data.get("instance_id").cloned().unwrap_or(serde_json::Value::Null),
+        "binding_id": data.get("binding_id").cloned().unwrap_or(serde_json::Value::Null),
+        "channel": data.get("channel").cloned().unwrap_or(serde_json::Value::Null),
+        "agent": data.get("agent").cloned().unwrap_or(serde_json::Value::Null),
+        "expires_in_seconds": data.get("expires_in_seconds").cloned().unwrap_or(serde_json::Value::Null),
+    });
+    eprintln!("{info}");
+
+    let mut child = match session::spawn(&program, &args, capability, root) {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = service::session_revoke(session_id);
+            return match error {
+                HandleError::Unsupported => failure(ErrorBody::unsupported_platform()),
+                HandleError::Io(_) => failure(ErrorBody::session_launch_failed()),
+            };
+        }
+    };
+    let status = child.wait();
+    let _ = service::session_revoke(session_id);
+    match status {
+        Ok(status) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
+        Err(_) => failure(ErrorBody::session_launch_failed()),
     }
 }
 
-fn agent_thread(thread_id: &str) -> ExitCode {
-    match current_dir_string() {
-        Ok(cwd) => service_result(service::thread(&cwd, thread_id)),
-        Err(error) => failure(error),
+fn session_revoke(session_id: &str) -> ExitCode {
+    if !cfg!(target_os = "linux") {
+        return failure(ErrorBody::unsupported_platform());
     }
-}
-
-fn agent_receipt(operation_id: &str) -> ExitCode {
-    match current_dir_string() {
-        Ok(cwd) => service_result(service::receipt(&cwd, operation_id)),
-        Err(error) => failure(error),
-    }
+    service_result(service::session_revoke(session_id))
 }
 
 fn stdin_payload() -> Result<serde_json::Value, ErrorBody> {
@@ -286,8 +473,14 @@ fn print_service_value(value: &serde_json::Value) -> ExitCode {
 
 fn service_exit_code(code: &str) -> u8 {
     match code {
-        "missing_context" | "ambiguous_binding" => 3,
-        "channel_stopped" | "binding_disabled" | "service_unavailable" => 4,
+        "missing_context" | "ambiguous_binding" | "unknown_binding" => 3,
+        "channel_stopped"
+        | "binding_disabled"
+        | "service_unavailable"
+        | "service_paused"
+        | "session_limit" => 4,
+        "session_required" | "session_invalid" | "session_expired" | "session_revoked"
+        | "membership_revoked" | "action_not_allowed" | "operator_forbidden" => 5,
         "stale_generation" => 6,
         _ => 2,
     }
@@ -303,14 +496,6 @@ fn absolute_path(path: &str) -> Result<String, ErrorBody> {
             .join(path)
     };
     absolute
-        .to_str()
-        .map(str::to_owned)
-        .ok_or_else(invalid_path)
-}
-
-fn current_dir_string() -> Result<String, ErrorBody> {
-    std::env::current_dir()
-        .map_err(|_| invalid_path())?
         .to_str()
         .map(str::to_owned)
         .ok_or_else(invalid_path)
@@ -344,16 +529,45 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
         service::ServiceError::Journal(_) => {
             ErrorBody::new("journal_error", false, "The journal could not be opened.")
         }
+        service::ServiceError::Lifecycle(_) => ErrorBody::new(
+            "lifecycle_error",
+            false,
+            "The service lifecycle state could not be read or saved.",
+        ),
+        service::ServiceError::Supervisor(supervisor::SupervisorError::Unsupported) => {
+            ErrorBody::new(
+                "unsupported_platform",
+                false,
+                "Login installation is not supported on this platform yet.",
+            )
+        }
+        service::ServiceError::Supervisor(supervisor::SupervisorError::Conflict(_)) => {
+            ErrorBody::new(
+                "unit_conflict",
+                false,
+                "A Postquay startup registration conflicts with an unrelated unit. Remove it manually and retry.",
+            )
+        }
+        service::ServiceError::Supervisor(
+            supervisor::SupervisorError::Invalid(_) | supervisor::SupervisorError::Io(_),
+        ) => ErrorBody::new(
+            "install_failed",
+            false,
+            "The Postquay startup registration could not be installed or removed.",
+        ),
         service::ServiceError::Io(_) => {
             ErrorBody::new("io_error", false, "Local service I/O failed.")
         }
-        #[cfg(unix)]
         service::ServiceError::Unavailable => ErrorBody::new(
             "service_unavailable",
             true,
             "The local service is not running.",
         ),
-        #[cfg(unix)]
+        service::ServiceError::PeerRejected => ErrorBody::new(
+            "peer_rejected",
+            false,
+            "The local service peer is not the current user.",
+        ),
         service::ServiceError::Protocol(_) => ErrorBody::new(
             "protocol_error",
             false,
@@ -396,22 +610,53 @@ fn demo() -> ExitCode {
     }
 }
 
+fn tui() -> ExitCode {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return failure(ErrorBody::new(
+            "tui_required",
+            false,
+            "The live terminal requires an interactive terminal.",
+        ));
+    }
+    let color = std::env::var_os("NO_COLOR").is_none();
+    match crate::tui::run(color) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn help() -> &'static str {
     "\
 Postquay 0.1.0
 
 Usage:
   postquay demo                 Open the offline sandbox preview.
+  postquay tui                  Open the live local operator view and controls.
   postquay service start        Run the foreground local service.
+  postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
-  postquay service stop         Stop the foreground service.
+  postquay service state        Show running, pause and manual-stop state.
+  postquay service stop         Stop and record an explicit manual stop.
+  postquay service pause        Pause local scheduling.
+  postquay service resume       Resume local scheduling.
+  postquay service install-at-login
+                                Install the opt-in Linux systemd user unit.
+  postquay service uninstall-at-login
+                                Remove the owned Linux systemd user unit.
   postquay channel create NAME --agent AGENT
                                 Create a local channel and its first agent.
   postquay channel start NAME   Mark a local channel running.
   postquay channel stop NAME    Mark a local channel stopped.
   postquay bind PATH --channel NAME --agent AGENT
                                 Bind a workspace root to a channel and agent.
-  postquay agent context --json Read the binding for the current directory.
+  postquay session launch --binding BINDING_UUID [--ttl SECONDS] -- PROGRAM ARGS
+                                Launch a program with an approved local session.
+  postquay session revoke SESSION_ID
+                                Revoke an approved local session.
+  postquay agent context --json Read the session binding.
   postquay agent send --stdin --json
                                 Publish a local question from JSON on stdin.
   postquay agent reply --stdin --json
@@ -429,10 +674,26 @@ Agent commands:
   context, inbox, thread, attachment, claim, renew, release,
   send, reply, resolve, receipt, wait
 
-The foreground service is available on Unix only; Windows IPC is pending.
-Local context, send, reply, inbox, thread and receipt are implemented; other
-agent commands fail closed until the agent API exists. Messages are synthetic,
-plaintext and local only. Only `postquay demo` opens sample data.
+Agent commands require an operator-approved session. Launch a tool with
+`postquay session launch --binding BINDING_UUID -- PROGRAM`; the session
+capability is passed through a protected inherited handle, never argv,
+environment or logs. A session pins one binding, channel generation, agent,
+instance, allowed actions and expiry. Restart or revoke invalidates it; launch
+a new session to continue. Direct agent commands fail with session_required.
+Linux session handles are implemented; macOS and Windows session launch is
+deferred to F-063. The foreground service is available on Unix and Windows.
+Login installation is implemented for Linux systemd user units; macOS and
+Windows login integration is deferred to F-063. Local context, send, reply,
+inbox, thread and receipt are implemented; other agent commands fail closed
+until the agent API exists. Messages are synthetic, plaintext and local only.
+Only `postquay demo` opens sample data. `postquay tui` reads bounded
+operator snapshots from the running local daemon and applies explicit keyboard
+actions: create a channel, bind a workspace, start or stop a channel, and pause
+or resume local scheduling. It never changes agent session identity. A stale,
+overflowing or uncertain view blocks mutations until a refresh reconciles it;
+detach and refresh stay responsive. The live terminal is rejected inside an
+approved agent session. Linux controls are implemented; macOS and Windows
+terminal integration is deferred to F-063.
 "
 }
 
@@ -444,10 +705,43 @@ mod tests {
     fn maps_documented_service_exit_codes() {
         assert_eq!(service_exit_code("missing_context"), 3);
         assert_eq!(service_exit_code("ambiguous_binding"), 3);
+        assert_eq!(service_exit_code("unknown_binding"), 3);
         assert_eq!(service_exit_code("channel_stopped"), 4);
         assert_eq!(service_exit_code("binding_disabled"), 4);
         assert_eq!(service_exit_code("service_unavailable"), 4);
+        assert_eq!(service_exit_code("service_paused"), 4);
+        assert_eq!(service_exit_code("session_limit"), 4);
+        assert_eq!(service_exit_code("session_required"), 5);
+        assert_eq!(service_exit_code("session_invalid"), 5);
+        assert_eq!(service_exit_code("session_expired"), 5);
+        assert_eq!(service_exit_code("session_revoked"), 5);
+        assert_eq!(service_exit_code("membership_revoked"), 5);
+        assert_eq!(service_exit_code("action_not_allowed"), 5);
+        assert_eq!(service_exit_code("operator_forbidden"), 5);
         assert_eq!(service_exit_code("stale_generation"), 6);
         assert_eq!(service_exit_code("invalid_payload"), 2);
+    }
+
+    #[test]
+    fn maps_lifecycle_and_install_errors_to_stable_codes() {
+        let lifecycle = service_error_body(service::ServiceError::Lifecycle(
+            crate::lifecycle::LifecycleError::Invalid("test".into()),
+        ));
+        assert_eq!(lifecycle.code, "lifecycle_error");
+
+        let conflict = service_error_body(service::ServiceError::Supervisor(
+            supervisor::SupervisorError::Conflict("test".into()),
+        ));
+        assert_eq!(conflict.code, "unit_conflict");
+
+        let unsupported = service_error_body(service::ServiceError::Supervisor(
+            supervisor::SupervisorError::Unsupported,
+        ));
+        assert_eq!(unsupported.code, "unsupported_platform");
+
+        let failed = service_error_body(service::ServiceError::Supervisor(
+            supervisor::SupervisorError::Invalid("test".into()),
+        ));
+        assert_eq!(failed.code, "install_failed");
     }
 }

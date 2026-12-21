@@ -1,56 +1,24 @@
-//! Foreground local service and bounded JSON version 1 Unix IPC.
+//! Foreground local service and bounded JSON version 1 native IPC.
 //!
 //! One process owns a private state directory. It takes a file lock before
-//! opening the journal or replacing a stale socket. Clients verify the same
-//! private directory before connecting. Windows IPC is deferred to F-013.
+//! opening the journal or replacing a stale endpoint. Unix clients verify the
+//! peer UID and Windows clients verify the peer user SID before exchanging
+//! content. The same dispatch serves every platform.
 
-use crate::domain::Envelope;
-use serde_json::Value;
-use std::fmt;
-use std::io;
-use std::path::PathBuf;
-
-#[cfg(unix)]
 use crate::bindings;
-#[cfg(unix)]
-use crate::domain::{self, ErrorBody};
-#[cfg(unix)]
+use crate::domain::{self, Envelope, ErrorBody};
+use crate::ipc::{self, Connection, JOURNAL_FILE, PROTOCOL_VERSION, REQUEST_LIMIT, RESPONSE_LIMIT};
 use crate::journal::Journal;
-#[cfg(unix)]
+use crate::lifecycle::{Lifecycle, LifecycleError, Preferences};
 use crate::messages;
-#[cfg(unix)]
-use serde_json::{Map, json};
-#[cfg(unix)]
-use std::fs::{DirBuilder, File, OpenOptions};
-#[cfg(unix)]
-use std::io::{Read, Write};
-#[cfg(unix)]
-use std::net::Shutdown;
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
-use std::path::Path;
-#[cfg(unix)]
-use std::time::Duration;
-#[cfg(unix)]
+use crate::session::{self, Sessions};
+use crate::snapshot;
+use crate::supervisor::{self, SupervisorError};
+use serde_json::{Map, Value, json};
+use std::fmt;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
-
-#[cfg(unix)]
-const PROTOCOL_VERSION: u64 = 1;
-#[cfg(unix)]
-const REQUEST_LIMIT: usize = 256 * 1024;
-#[cfg(unix)]
-const RESPONSE_LIMIT: usize = 1024 * 1024;
-#[cfg(unix)]
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(unix)]
-const LOCK_FILE: &str = "service.lock";
-#[cfg(unix)]
-const SOCKET_FILE: &str = "service.sock";
-#[cfg(unix)]
-const JOURNAL_FILE: &str = "journal.sqlite";
 
 #[derive(Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -61,9 +29,10 @@ pub enum ServiceError {
     #[allow(dead_code)] // Constructed on unsupported platforms.
     UnsupportedPlatform,
     InvalidStateDir(String),
-    #[cfg(unix)]
+    Lifecycle(LifecycleError),
+    Supervisor(SupervisorError),
     Unavailable,
-    #[cfg(unix)]
+    PeerRejected,
     Protocol(String),
 }
 
@@ -84,9 +53,10 @@ impl fmt::Display for ServiceError {
             Self::InvalidStateDir(message) => {
                 write!(formatter, "invalid service state directory: {message}")
             }
-            #[cfg(unix)]
+            Self::Lifecycle(error) => write!(formatter, "local service lifecycle error: {error}"),
+            Self::Supervisor(error) => write!(formatter, "local service install error: {error}"),
             Self::Unavailable => write!(formatter, "the local service is not running"),
-            #[cfg(unix)]
+            Self::PeerRejected => write!(formatter, "the local peer is not the current user"),
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
         }
     }
@@ -97,6 +67,8 @@ impl std::error::Error for ServiceError {
         match self {
             Self::Io(error) => Some(error),
             Self::Journal(error) => Some(error),
+            Self::Lifecycle(error) => Some(error),
+            Self::Supervisor(error) => Some(error),
             _ => None,
         }
     }
@@ -105,6 +77,22 @@ impl std::error::Error for ServiceError {
 impl From<io::Error> for ServiceError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+impl From<ipc::Error> for ServiceError {
+    fn from(error: ipc::Error) -> Self {
+        match error {
+            ipc::Error::Io(error) => Self::Io(error),
+            ipc::Error::InvalidState(message) => Self::InvalidStateDir(message),
+            ipc::Error::AlreadyRunning => Self::AlreadyRunning,
+            ipc::Error::Unavailable => Self::Unavailable,
+            ipc::Error::PeerRejected => Self::PeerRejected,
+            ipc::Error::Disconnected => Self::Io(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the local client disconnected",
+            )),
+        }
     }
 }
 
@@ -120,8 +108,19 @@ impl From<rusqlite::Error> for ServiceError {
     }
 }
 
+impl From<LifecycleError> for ServiceError {
+    fn from(error: LifecycleError) -> Self {
+        Self::Lifecycle(error)
+    }
+}
+
+impl From<SupervisorError> for ServiceError {
+    fn from(error: SupervisorError) -> Self {
+        Self::Supervisor(error)
+    }
+}
+
 /// Resolve the per-user state directory or an absolute POSTQUAY_HOME override.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub fn state_dir() -> Result<PathBuf, ServiceError> {
     if let Some(home) = std::env::var_os("POSTQUAY_HOME") {
         let path = PathBuf::from(home);
@@ -187,70 +186,122 @@ fn home_dir() -> Result<PathBuf, ServiceError> {
     Ok(home)
 }
 
-#[cfg(unix)]
+/// Explicit start. Clears a durable manual stop before taking the service
+/// lock and running in the foreground.
 pub fn start() -> Result<(), ServiceError> {
-    let state = match ensure_private_state_dir(true)? {
+    run_foreground(true)
+}
+
+/// Login supervisor entry point. A durable manual stop is honoured by exiting
+/// successfully without opening the journal or endpoint.
+pub fn run() -> Result<(), ServiceError> {
+    run_foreground(false)
+}
+
+fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
+    let path = state_dir()?;
+    let state = match ipc::ensure_state_dir(&path, true)? {
         Some(path) => path,
         None => unreachable!("start always creates the state directory"),
     };
-    let _lock = acquire_lock(&state)?;
-    let socket = state.join(SOCKET_FILE);
-    remove_stale_socket(&socket)?;
+    let _lock = ipc::acquire_lock(&state)?;
+    let mut lifecycle = Lifecycle::load(&state)?;
+
+    if !explicit_start && lifecycle.preferences().manual_stop {
+        print_skipped(&state, lifecycle.preferences())?;
+        return Ok(());
+    }
 
     let journal_path = state.join(JOURNAL_FILE);
-    refuse_symlink(&journal_path, "journal file")?;
+    ipc::refuse_reparse(&journal_path, "journal file")?;
     let mut journal = Journal::open(&journal_path)?;
     let schema_version = journal.schema_version()?;
-    let listener = UnixListener::bind(&socket)?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    print_ready(schema_version, &state)?;
+    let mut listener = ipc::bind(&state)?;
+    if explicit_start && let Err(error) = lifecycle.set_manual_stop(false) {
+        listener.close();
+        return Err(error.into());
+    }
+    print_ready(schema_version, &state, lifecycle.preferences())?;
+    let mut sessions = Sessions::default();
 
     loop {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                stream.set_read_timeout(Some(IO_TIMEOUT))?;
-                stream.set_write_timeout(Some(IO_TIMEOUT))?;
-                let (response, stop) = handle_connection(&mut stream, &mut journal);
-                let _ = stream.write_all(response.to_string().as_bytes());
-                let _ = stream.flush();
-                if stop {
-                    break;
-                }
-            }
+        let mut connection = match listener.accept() {
+            Ok(connection) => connection,
+            Err(ipc::Error::PeerRejected | ipc::Error::Disconnected) => continue,
             Err(error) => return Err(error.into()),
+        };
+        let (response, stop) =
+            handle_connection(&mut connection, &mut journal, &mut lifecycle, &mut sessions);
+        let _ = connection.send(response.to_string().as_bytes());
+        let _ = connection.flush();
+        if stop {
+            break;
         }
     }
 
-    let _ = std::fs::remove_file(&socket);
+    listener.close();
     Ok(())
 }
 
-#[cfg(not(unix))]
-pub fn start() -> Result<(), ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn status() -> Result<Value, ServiceError> {
     request_with("status", json!({}), true)
 }
 
-#[cfg(not(unix))]
-pub fn status() -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
+pub fn state() -> Result<Value, ServiceError> {
+    match request_with("state", json!({}), false) {
+        Ok(value) => Ok(value),
+        Err(ServiceError::Unavailable) => stopped_state_value(),
+        Err(error) => Err(error),
+    }
 }
 
-#[cfg(unix)]
 pub fn stop() -> Result<Value, ServiceError> {
-    request_with("stop", json!({}), true)
+    match request_with("stop", json!({}), false) {
+        Ok(value) => Ok(value),
+        Err(ServiceError::Unavailable) => offline_manual_stop(),
+        Err(error) => Err(error),
+    }
 }
 
-#[cfg(not(unix))]
-pub fn stop() -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
+pub fn pause() -> Result<Value, ServiceError> {
+    set_paused(true)
 }
 
-#[cfg(unix)]
+pub fn resume() -> Result<Value, ServiceError> {
+    set_paused(false)
+}
+
+pub fn install_at_login() -> Result<Value, ServiceError> {
+    let state = state_dir()?;
+    let installation = supervisor::install(&state)?;
+    Ok(Envelope::success(
+        domain::request_id(),
+        json!({"service": "local"}),
+        json!({
+            "installed_at_login": true,
+            "changed": installation.changed,
+            "unit_path": installation.unit_path.display().to_string(),
+            "wants_path": installation.wants_path.display().to_string(),
+        }),
+    )
+    .to_json())
+}
+
+pub fn uninstall_at_login() -> Result<Value, ServiceError> {
+    let removal = supervisor::uninstall()?;
+    Ok(Envelope::success(
+        domain::request_id(),
+        json!({"service": "local"}),
+        json!({
+            "installed_at_login": false,
+            "changed": removal.changed,
+            "unit_path": removal.unit_path.display().to_string(),
+            "wants_path": removal.wants_path.display().to_string(),
+        }),
+    )
+    .to_json())
+}
+
 pub fn channel_create(name: &str, agent: &str) -> Result<Value, ServiceError> {
     request_with(
         "channel_create",
@@ -259,32 +310,14 @@ pub fn channel_create(name: &str, agent: &str) -> Result<Value, ServiceError> {
     )
 }
 
-#[cfg(not(unix))]
-pub fn channel_create(_name: &str, _agent: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn channel_start(name: &str) -> Result<Value, ServiceError> {
     request_with("channel_start", json!({"channel": name}), false)
 }
 
-#[cfg(not(unix))]
-pub fn channel_start(_name: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn channel_stop(name: &str) -> Result<Value, ServiceError> {
     request_with("channel_stop", json!({"channel": name}), false)
 }
 
-#[cfg(not(unix))]
-pub fn channel_stop(_name: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn bind(path: &str, channel: &str, agent: &str) -> Result<Value, ServiceError> {
     request_with(
         "bind",
@@ -293,179 +326,156 @@ pub fn bind(path: &str, channel: &str, agent: &str) -> Result<Value, ServiceErro
     )
 }
 
-#[cfg(not(unix))]
-pub fn bind(_path: &str, _channel: &str, _agent: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
-pub fn context(cwd: &str) -> Result<Value, ServiceError> {
-    request_with("context", json!({"cwd": cwd}), false)
-}
-
-#[cfg(not(unix))]
-pub fn context(_cwd: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
-pub fn send(fields: Value) -> Result<Value, ServiceError> {
-    request_with("send", fields, false)
-}
-
-#[cfg(not(unix))]
-pub fn send(_fields: Value) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
-pub fn reply(fields: Value) -> Result<Value, ServiceError> {
-    request_with("reply", fields, false)
-}
-
-#[cfg(not(unix))]
-pub fn reply(_fields: Value) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
-pub fn inbox(cwd: &str) -> Result<Value, ServiceError> {
-    request_with("inbox", json!({"cwd": cwd}), false)
-}
-
-#[cfg(not(unix))]
-pub fn inbox(_cwd: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
-pub fn thread(cwd: &str, thread_id: &str) -> Result<Value, ServiceError> {
-    request_with("thread", json!({"cwd": cwd, "thread_id": thread_id}), false)
-}
-
-#[cfg(not(unix))]
-pub fn thread(_cwd: &str, _thread_id: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
-pub fn receipt(cwd: &str, operation_id: &str) -> Result<Value, ServiceError> {
+pub fn session_launch(binding_id: &str, ttl_seconds: u64) -> Result<Value, ServiceError> {
     request_with(
-        "receipt",
-        json!({"cwd": cwd, "operation_id": operation_id}),
+        "session_launch",
+        json!({"binding_id": binding_id, "ttl_seconds": ttl_seconds}),
         false,
     )
 }
 
-#[cfg(not(unix))]
-pub fn receipt(_cwd: &str, _operation_id: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
+pub fn session_revoke(session_id: &str) -> Result<Value, ServiceError> {
+    request_with("session_revoke", json!({"session_id": session_id}), false)
 }
 
-#[cfg(unix)]
-fn ensure_private_state_dir(create: bool) -> Result<Option<PathBuf>, ServiceError> {
+pub fn context(session: &str) -> Result<Value, ServiceError> {
+    request_with("context", json!({"session": session}), false)
+}
+
+pub fn send(fields: Value) -> Result<Value, ServiceError> {
+    request_with("send", fields, false)
+}
+
+pub fn reply(fields: Value) -> Result<Value, ServiceError> {
+    request_with("reply", fields, false)
+}
+
+pub fn inbox(session: &str) -> Result<Value, ServiceError> {
+    request_with("inbox", json!({"session": session}), false)
+}
+
+pub fn thread(session: &str, thread_id: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "thread",
+        json!({"session": session, "thread_id": thread_id}),
+        false,
+    )
+}
+
+pub fn receipt(session: &str, operation_id: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "receipt",
+        json!({"session": session, "operation_id": operation_id}),
+        false,
+    )
+}
+
+/// Read-only bounded operator snapshot used by the live terminal.
+pub fn snapshot() -> Result<Value, ServiceError> {
+    request_with("snapshot", json!({}), false)
+}
+
+fn installed_at_login() -> bool {
+    supervisor::is_installed().unwrap_or(false)
+}
+
+fn lifecycle_value(
+    request_id: String,
+    state: &str,
+    preferences: Preferences,
+    installed: bool,
+) -> Value {
+    Envelope::success(
+        request_id,
+        json!({"service": "local"}),
+        lifecycle_value_data(state, preferences, installed),
+    )
+    .to_json()
+}
+
+fn lifecycle_value_data(state: &str, preferences: Preferences, installed: bool) -> Value {
+    json!({
+        "state": state,
+        "paused": preferences.paused,
+        "manual_stop": preferences.manual_stop,
+        "installed_at_login": installed,
+    })
+}
+
+fn stopped_state_value() -> Result<Value, ServiceError> {
+    let request_id = domain::request_id();
     let path = state_dir()?;
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(ServiceError::InvalidStateDir(
-                    "state directory is a symlink".into(),
-                ));
-            }
-            if !metadata.is_dir() {
-                return Err(ServiceError::InvalidStateDir(
-                    "state path is not a directory".into(),
-                ));
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if !create {
-                return Ok(None);
-            }
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&path)?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    verify_private_dir(&path)?;
-    Ok(Some(path))
+    let state = ipc::ensure_state_dir(&path, false)?;
+    let preferences = match state {
+        Some(state) => Lifecycle::load(&state)?.preferences(),
+        None => Preferences::default(),
+    };
+    Ok(lifecycle_value(
+        request_id,
+        "stopped",
+        preferences,
+        installed_at_login(),
+    ))
 }
 
-#[cfg(unix)]
-fn verify_private_dir(path: &Path) -> Result<(), ServiceError> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(ServiceError::InvalidStateDir(
-            "state directory must be a real directory".into(),
-        ));
-    }
-    if metadata.uid() != unsafe { libc::geteuid() } {
-        return Err(ServiceError::InvalidStateDir(
-            "state directory must be owned by the current user".into(),
-        ));
-    }
-    let mode = metadata.permissions().mode();
-    if mode & 0o077 != 0 || mode & 0o700 != 0o700 {
-        return Err(ServiceError::InvalidStateDir(
-            "state directory must be owner-only".into(),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn refuse_symlink(path: &Path, label: &str) -> Result<(), ServiceError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(ServiceError::InvalidStateDir(
-            format!("{label} is a symlink"),
-        )),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+fn offline_manual_stop() -> Result<Value, ServiceError> {
+    let request_id = domain::request_id();
+    let path = state_dir()?;
+    let state = match ipc::ensure_state_dir(&path, true)? {
+        Some(state) => state,
+        None => unreachable!("stop creates the state directory"),
+    };
+    match ipc::acquire_lock(&state) {
+        Ok(_lock) => {
+            let mut lifecycle = Lifecycle::load(&state)?;
+            lifecycle.set_manual_stop(true)?;
+            Ok(lifecycle_value(
+                request_id,
+                "stopped",
+                lifecycle.preferences(),
+                installed_at_login(),
+            ))
+        }
+        Err(ipc::Error::AlreadyRunning) => request_with("stop", json!({}), false),
         Err(error) => Err(error.into()),
     }
 }
 
-#[cfg(unix)]
-fn acquire_lock(state: &Path) -> Result<File, ServiceError> {
-    let path = state.join(LOCK_FILE);
-    refuse_symlink(&path, "lock file")?;
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW);
-    let file = options.open(&path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(ServiceError::AlreadyRunning),
-        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
-    }
-}
-
-#[cfg(unix)]
-fn remove_stale_socket(path: &Path) -> Result<(), ServiceError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if !metadata.file_type().is_socket() {
-                return Err(ServiceError::InvalidStateDir(
-                    "endpoint path is not a socket".into(),
-                ));
+fn set_paused(paused: bool) -> Result<Value, ServiceError> {
+    let command = if paused { "pause" } else { "resume" };
+    match request_with(command, json!({}), false) {
+        Ok(value) => Ok(value),
+        Err(ServiceError::Unavailable) => {
+            let request_id = domain::request_id();
+            let path = state_dir()?;
+            let state = match ipc::ensure_state_dir(&path, true)? {
+                Some(state) => state,
+                None => unreachable!("pause and resume create the state directory"),
+            };
+            match ipc::acquire_lock(&state) {
+                Ok(_lock) => {
+                    let mut lifecycle = Lifecycle::load(&state)?;
+                    lifecycle.set_paused(paused)?;
+                    Ok(lifecycle_value(
+                        request_id,
+                        "stopped",
+                        lifecycle.preferences(),
+                        installed_at_login(),
+                    ))
+                }
+                Err(ipc::Error::AlreadyRunning) => request_with(command, json!({}), false),
+                Err(error) => Err(error.into()),
             }
-            std::fs::remove_file(path)?;
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        Err(error) => Err(error),
     }
-    Ok(())
 }
 
-#[cfg(unix)]
-fn print_ready(schema_version: i64, state: &Path) -> Result<(), ServiceError> {
+fn print_ready(
+    schema_version: i64,
+    state: &Path,
+    preferences: Preferences,
+) -> Result<(), ServiceError> {
     let envelope = Envelope::success(
         domain::request_id(),
         json!({"service": "local"}),
@@ -474,6 +484,8 @@ fn print_ready(schema_version: i64, state: &Path) -> Result<(), ServiceError> {
             "pid": std::process::id(),
             "schema_version": schema_version,
             "state_dir": state.display().to_string(),
+            "paused": preferences.paused,
+            "manual_stop": preferences.manual_stop,
         }),
     );
     println!("{envelope}");
@@ -481,33 +493,47 @@ fn print_ready(schema_version: i64, state: &Path) -> Result<(), ServiceError> {
     Ok(())
 }
 
-#[cfg(unix)]
+fn print_skipped(state: &Path, preferences: Preferences) -> Result<(), ServiceError> {
+    let envelope = Envelope::success(
+        domain::request_id(),
+        json!({"service": "local"}),
+        json!({
+            "state": "skipped",
+            "reason": "manual_stop",
+            "state_dir": state.display().to_string(),
+            "paused": preferences.paused,
+            "manual_stop": preferences.manual_stop,
+        }),
+    );
+    println!("{envelope}");
+    io::stdout().flush()?;
+    Ok(())
+}
+
 fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Value, ServiceError> {
     let request_id = domain::request_id();
-    let state = match ensure_private_state_dir(false)? {
+    let path = state_dir()?;
+    let state = match ipc::ensure_state_dir(&path, false)? {
         Some(path) => path,
         None => {
             return if allow_stopped {
-                Ok(stopped_value(request_id))
+                stopped_state_value()
             } else {
                 Err(ServiceError::Unavailable)
             };
         }
     };
-    let socket = state.join(SOCKET_FILE);
-    let mut stream = match UnixStream::connect(&socket) {
-        Ok(stream) => stream,
-        Err(error) if is_not_running(&error) => {
+    let mut connection = match ipc::connect(&state) {
+        Ok(connection) => connection,
+        Err(ipc::Error::Unavailable) => {
             return if allow_stopped {
-                Ok(stopped_value(request_id))
+                stopped_state_value()
             } else {
                 Err(ServiceError::Unavailable)
             };
         }
         Err(error) => return Err(error.into()),
     };
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
     let mut object = fields
         .as_object()
@@ -521,23 +547,19 @@ fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Val
     if text.len() > REQUEST_LIMIT {
         return Err(ServiceError::Protocol("request exceeds size limit".into()));
     }
-    stream.write_all(text.as_bytes())?;
-    stream.shutdown(Shutdown::Write)?;
+    connection.send(text.as_bytes())?;
+    connection.finish_send()?;
 
-    let mut buffer = Vec::new();
-    stream
-        .take(RESPONSE_LIMIT as u64 + 1)
-        .read_to_end(&mut buffer)?;
-    if buffer.len() > RESPONSE_LIMIT {
-        return Err(ServiceError::Protocol("response exceeds size limit".into()));
-    }
+    let buffer = connection.recv(RESPONSE_LIMIT)?;
+    // The response has been read; confirm it so the Windows server can
+    // disconnect without discarding buffered pipe data.
+    let _ = connection.acknowledge();
     let value: Value = serde_json::from_slice(&buffer)
         .map_err(|_| ServiceError::Protocol("response is not valid JSON".into()))?;
     validate_response(&value, &request_id)?;
     Ok(value)
 }
 
-#[cfg(unix)]
 fn validate_response(value: &Value, expected_id: &str) -> Result<(), ServiceError> {
     let object = value
         .as_object()
@@ -588,34 +610,19 @@ fn validate_response(value: &Value, expected_id: &str) -> Result<(), ServiceErro
     Ok(())
 }
 
-#[cfg(unix)]
-fn is_not_running(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-    )
-}
-
-#[cfg(unix)]
-fn stopped_value(request_id: String) -> Value {
-    Envelope::success(
-        request_id,
-        json!({"service": "local"}),
-        json!({"state": "stopped"}),
-    )
-    .to_json()
-}
-
-#[cfg(unix)]
-fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelope, bool) {
-    let mut buffer = Vec::new();
-    let mut reader = stream.take(REQUEST_LIMIT as u64 + 1);
-    if reader.read_to_end(&mut buffer).is_err() {
-        return (failure(domain::request_id(), invalid_request()), false);
-    }
-    if buffer.len() > REQUEST_LIMIT {
-        return (failure(domain::request_id(), request_too_large()), false);
-    }
+fn handle_connection(
+    connection: &mut Connection,
+    journal: &mut Journal,
+    lifecycle: &mut Lifecycle,
+    sessions: &mut Sessions,
+) -> (Envelope, bool) {
+    let buffer = match connection.recv(REQUEST_LIMIT) {
+        Ok(buffer) => buffer,
+        Err(ipc::Error::InvalidState(_)) => {
+            return (failure(domain::request_id(), request_too_large()), false);
+        }
+        Err(_) => return (failure(domain::request_id(), invalid_request()), false),
+    };
     let value: Value = match serde_json::from_slice(&buffer) {
         Ok(value) => value,
         Err(_) => return (failure(domain::request_id(), invalid_request()), false),
@@ -648,22 +655,163 @@ fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelop
         None => return (failure(request_id, invalid_request()), false),
     };
 
+    let agent_command = matches!(
+        command,
+        "context" | "send" | "reply" | "inbox" | "thread" | "receipt"
+    );
+    if !agent_command && value.get("session").is_some() {
+        return (failure(request_id, ErrorBody::operator_forbidden()), false);
+    }
+    let session_token = value
+        .get("session")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if agent_command && session_token.is_none() {
+        return (failure(request_id, ErrorBody::session_required()), false);
+    }
+    let session_token = session_token.unwrap_or_default();
+
     let handled = match command {
         "status" => match journal.schema_version() {
-            Ok(schema_version) => (
+            Ok(schema_version) => {
+                let preferences = lifecycle.preferences();
+                (
+                    success(
+                        request_id,
+                        json!({
+                            "state": "running",
+                            "pid": std::process::id(),
+                            "schema_version": schema_version,
+                            "paused": preferences.paused,
+                            "manual_stop": preferences.manual_stop,
+                        }),
+                    ),
+                    false,
+                )
+            }
+            Err(_) => (failure(request_id, bindings::journal_error()), false),
+        },
+        "state" => match journal.schema_version() {
+            Ok(schema_version) => {
+                let preferences = lifecycle.preferences();
+                (
+                    success(
+                        request_id,
+                        json!({
+                            "state": "running",
+                            "pid": std::process::id(),
+                            "schema_version": schema_version,
+                            "paused": preferences.paused,
+                            "manual_stop": preferences.manual_stop,
+                            "installed_at_login": installed_at_login(),
+                        }),
+                    ),
+                    false,
+                )
+            }
+            Err(_) => (failure(request_id, bindings::journal_error()), false),
+        },
+        "pause" => match lifecycle.set_paused(true) {
+            Ok(()) => (
                 success(
                     request_id,
-                    json!({
-                        "state": "running",
-                        "pid": std::process::id(),
-                        "schema_version": schema_version,
-                    }),
+                    lifecycle_value_data("running", lifecycle.preferences(), installed_at_login()),
                 ),
                 false,
             ),
-            Err(_) => (failure(request_id, bindings::journal_error()), false),
+            Err(_) => (failure(request_id, lifecycle_error()), false),
         },
-        "stop" => (success(request_id, json!({"state": "stopped"})), true),
+        "resume" => match lifecycle.set_paused(false) {
+            Ok(()) => (
+                success(
+                    request_id,
+                    lifecycle_value_data("running", lifecycle.preferences(), installed_at_login()),
+                ),
+                false,
+            ),
+            Err(_) => (failure(request_id, lifecycle_error()), false),
+        },
+        "stop" => match lifecycle.set_manual_stop(true) {
+            Ok(()) => (
+                success(
+                    request_id,
+                    lifecycle_value_data("stopped", lifecycle.preferences(), installed_at_login()),
+                ),
+                true,
+            ),
+            Err(_) => (failure(request_id, lifecycle_error()), false),
+        },
+        "session_launch" => {
+            let result = (|| {
+                if !cfg!(target_os = "linux") {
+                    return Err(ErrorBody::unsupported_platform());
+                }
+                reject_fields(
+                    &value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "binding_id",
+                        "ttl_seconds",
+                    ],
+                )?;
+                let binding_id = field(&value, "binding_id")?;
+                let ttl_seconds = match value.get("ttl_seconds") {
+                    Some(ttl) => ttl.as_u64().ok_or_else(ErrorBody::invalid_ttl)?,
+                    None => session::DEFAULT_TTL_SECONDS,
+                };
+                let context = bindings::binding_context(journal.connection(), binding_id)?;
+                let (grant, capability) = sessions.create(&context, ttl_seconds)?;
+                let expires_in_seconds = grant.expires_in_seconds();
+                let expires_at = grant.expires_at_epoch;
+                Ok(json!({
+                    "session_id": grant.session_id,
+                    "instance_id": grant.instance_id,
+                    "binding_id": grant.binding_id,
+                    "channel_id": grant.channel_id,
+                    "channel": grant.channel,
+                    "generation": grant.generation,
+                    "agent_id": grant.agent_id,
+                    "agent": grant.agent,
+                    "root": grant.root,
+                    "actions": grant.actions,
+                    "expires_in_seconds": expires_in_seconds,
+                    "expires_at": expires_at,
+                    "capability": capability,
+                }))
+            })();
+            (command_result(request_id, result), false)
+        }
+        "session_revoke" => {
+            let result = (|| {
+                if !cfg!(target_os = "linux") {
+                    return Err(ErrorBody::unsupported_platform());
+                }
+                reject_fields(&value, &["version", "request_id", "command", "session_id"])?;
+                let session_id = field(&value, "session_id")?;
+                let changed = sessions.revoke(session_id)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "revoked": true,
+                    "changed": changed,
+                }))
+            })();
+            (command_result(request_id, result), false)
+        }
+        "snapshot" => {
+            let result = (|| {
+                reject_fields(&value, &["version", "request_id", "command"])?;
+                let mut snapshot = snapshot::snapshot(journal.connection())?;
+                let preferences = lifecycle.preferences();
+                if let Some(object) = snapshot.as_object_mut() {
+                    object.insert("paused".into(), json!(preferences.paused));
+                    object.insert("manual_stop".into(), json!(preferences.manual_stop));
+                }
+                Ok(snapshot)
+            })();
+            (command_result(request_id, result), false)
+        }
         "channel_create" => {
             let result = (|| {
                 let channel = field(&value, "channel")?;
@@ -695,12 +843,10 @@ fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelop
         }
         "context" => {
             let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                if !payload(&value).is_empty() {
-                    return Err(invalid_request());
-                }
-                bindings::resolve_context(journal.connection(), cwd)
-                    .map(|context| context.to_json())
+                reject_fields(&value, &["version", "request_id", "command", "session"])?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "context")?;
+                Ok(context_with_session(&context, &grant))
             })();
             match result {
                 Ok(context) => (Envelope::success(request_id, context, json!({})), false),
@@ -709,62 +855,98 @@ fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelop
         }
         "send" => {
             let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                let context = bindings::resolve_context(journal.connection(), cwd)?;
-                let context_json = context.to_json();
+                reject_fields(
+                    &value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "session",
+                        "operation_id",
+                        "to",
+                        "kind",
+                        "subject",
+                        "body",
+                        "requires_response",
+                    ],
+                )?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "send")?;
+                if lifecycle.preferences().paused {
+                    return Err(service_paused());
+                }
                 let data = messages::send(journal.connection_mut(), &context, &payload(&value))?;
-                Ok((context_json, data))
+                Ok((context_with_session(&context, &grant), data))
             })();
             context_command(request_id, result)
         }
         "reply" => {
             let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                let context = bindings::resolve_context(journal.connection(), cwd)?;
-                let context_json = context.to_json();
+                reject_fields(
+                    &value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "session",
+                        "operation_id",
+                        "parent_id",
+                        "kind",
+                        "body",
+                        "requires_response",
+                    ],
+                )?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "reply")?;
+                if lifecycle.preferences().paused {
+                    return Err(service_paused());
+                }
                 let data = messages::reply(journal.connection_mut(), &context, &payload(&value))?;
-                Ok((context_json, data))
+                Ok((context_with_session(&context, &grant), data))
             })();
             context_command(request_id, result)
         }
         "inbox" => {
             let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                let context = bindings::resolve_context(journal.connection(), cwd)?;
-                reject_fields(&value, &["version", "request_id", "command", "cwd"])?;
-                let context_json = context.to_json();
+                reject_fields(&value, &["version", "request_id", "command", "session"])?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "inbox")?;
                 let data = messages::inbox(journal.connection(), &context)?;
-                Ok((context_json, data))
+                Ok((context_with_session(&context, &grant), data))
             })();
             context_command(request_id, result)
         }
         "thread" => {
             let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                let thread_id = field(&value, "thread_id")?;
-                let context = bindings::resolve_context(journal.connection(), cwd)?;
                 reject_fields(
                     &value,
-                    &["version", "request_id", "command", "cwd", "thread_id"],
+                    &["version", "request_id", "command", "session", "thread_id"],
                 )?;
-                let context_json = context.to_json();
+                let thread_id = field(&value, "thread_id")?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "thread")?;
                 let data = messages::thread(journal.connection(), &context, thread_id)?;
-                Ok((context_json, data))
+                Ok((context_with_session(&context, &grant), data))
             })();
             context_command(request_id, result)
         }
         "receipt" => {
             let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                let operation_id = field(&value, "operation_id")?;
-                let context = bindings::resolve_context(journal.connection(), cwd)?;
                 reject_fields(
                     &value,
-                    &["version", "request_id", "command", "cwd", "operation_id"],
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "session",
+                        "operation_id",
+                    ],
                 )?;
-                let context_json = context.to_json();
+                let operation_id = field(&value, "operation_id")?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "receipt")?;
                 let data = messages::receipt(journal.connection(), &context, operation_id)?;
-                Ok((context_json, data))
+                Ok((context_with_session(&context, &grant), data))
             })();
             context_command(request_id, result)
         }
@@ -783,7 +965,32 @@ fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelop
     (limit_response(handled.0), handled.1)
 }
 
-#[cfg(unix)]
+fn authorize_session(
+    sessions: &mut Sessions,
+    capability: &str,
+    journal: &Journal,
+    action: &str,
+) -> Result<(bindings::Context, session::Grant), ErrorBody> {
+    let grant = sessions.authorize(capability)?;
+    let context = bindings::validate_session_context(journal.connection(), &grant, action)?;
+    Ok((context, grant))
+}
+
+fn context_with_session(context: &bindings::Context, grant: &session::Grant) -> Value {
+    let mut value = context.to_json();
+    if let Some(object) = value.as_object_mut() {
+        object.insert("session_id".into(), json!(grant.session_id.clone()));
+        object.insert("instance_id".into(), json!(grant.instance_id.clone()));
+        object.insert(
+            "session_expires_in_seconds".into(),
+            json!(grant.expires_in_seconds()),
+        );
+        object.insert("session_expires_at".into(), json!(grant.expires_at_epoch));
+        object.insert("actions".into(), json!(grant.actions.clone()));
+    }
+    value
+}
+
 fn limit_response(response: Envelope) -> Envelope {
     if response.to_string().len() > RESPONSE_LIMIT {
         failure(response.request_id.clone(), response_too_large())
@@ -792,7 +999,6 @@ fn limit_response(response: Envelope) -> Envelope {
     }
 }
 
-#[cfg(unix)]
 fn reject_fields(value: &Value, allowed: &[&str]) -> Result<(), ErrorBody> {
     let object = value.as_object().ok_or_else(invalid_request)?;
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
@@ -801,21 +1007,18 @@ fn reject_fields(value: &Value, allowed: &[&str]) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn payload(value: &Value) -> Map<String, Value> {
     let mut object = value.as_object().cloned().unwrap_or_default();
-    for key in ["version", "request_id", "command", "cwd"] {
+    for key in ["version", "request_id", "command", "session"] {
         object.remove(key);
     }
     object
 }
 
-#[cfg(unix)]
 fn success(request_id: String, data: Value) -> Envelope {
     Envelope::success(request_id, json!({"service": "local"}), data)
 }
 
-#[cfg(unix)]
 fn command_result(request_id: String, result: Result<Value, ErrorBody>) -> Envelope {
     match result {
         Ok(data) => success(request_id, data),
@@ -823,7 +1026,6 @@ fn command_result(request_id: String, result: Result<Value, ErrorBody>) -> Envel
     }
 }
 
-#[cfg(unix)]
 fn context_command(
     request_id: String,
     result: Result<(Value, Value), ErrorBody>,
@@ -834,12 +1036,10 @@ fn context_command(
     }
 }
 
-#[cfg(unix)]
 fn failure(request_id: String, error: ErrorBody) -> Envelope {
     Envelope::failure(request_id, error)
 }
 
-#[cfg(unix)]
 fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, ErrorBody> {
     value
         .get(name)
@@ -847,12 +1047,26 @@ fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, ErrorBody> {
         .ok_or_else(invalid_request)
 }
 
-#[cfg(unix)]
 fn invalid_request() -> ErrorBody {
     ErrorBody::new("invalid_request", false, "The request is invalid.")
 }
 
-#[cfg(unix)]
+fn lifecycle_error() -> ErrorBody {
+    ErrorBody::new(
+        "lifecycle_error",
+        false,
+        "The service lifecycle state could not be saved.",
+    )
+}
+
+fn service_paused() -> ErrorBody {
+    ErrorBody::new(
+        "service_paused",
+        true,
+        "The local service is paused. Resume before sending.",
+    )
+}
+
 fn request_too_large() -> ErrorBody {
     ErrorBody::new(
         "request_too_large",
@@ -861,7 +1075,6 @@ fn request_too_large() -> ErrorBody {
     )
 }
 
-#[cfg(unix)]
 fn response_too_large() -> ErrorBody {
     ErrorBody::new(
         "response_too_large",
@@ -870,7 +1083,7 @@ fn response_too_large() -> ErrorBody {
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

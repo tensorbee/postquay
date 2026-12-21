@@ -7,7 +7,7 @@ The [backlog](BACKLOG.md) owns state, assignments and dependencies. Read the [ac
 | Milestone | Sprints | Evidence at exit |
 |---|---|---|
 | Foundations | S00 | Offline UI and reproducible workflow |
-| Local client | S01–S02 | Durable local exchange through three native clients |
+| Local client | S01–S02 | Durable local exchange on Linux, with remaining native checks in F-063 |
 | Remote pilot | S03–S05 | Authenticated two-device exchange on a recoverable host |
 | Coordination | S06 | Audited, revocable work and coordinator handovers |
 | Operations | S07–S08 | Channel removal and selective retention with recovery tests |
@@ -56,9 +56,9 @@ Design: [docs/system.md](../system.md)
 
 Milestone: Local client
 
-Goal: Replace sample data in the primary terminal with daemon snapshots across all three operating systems.
+Goal: Replace sample data in the primary terminal with daemon snapshots on Linux. Carry macOS and Windows acceptance to F-063.
 
-Exit: Closing the terminal keeps the daemon running. Reboot, reconnect and resize tests pass on Windows, macOS and Linux.
+Exit: Closing the terminal keeps the daemon running. Reboot, reconnect and resize tests pass on Linux.
 
 Design: [docs/experience.md](../experience.md)
 
@@ -205,6 +205,7 @@ Exit: Demonstrate one-command URL installation, verified self-update, rollback a
 
 Design: [docs/delivery.md](../delivery.md) and [installation requirements](../installation.md)
 
+- F-063 · Native macOS and Windows acceptance (L)
 - F-057 · Cross-platform packaging and upgrades (M)
 - F-058 · Terminal accessibility and fault handling (S)
 - F-059 · Operational drills and diagnostic redaction (M)

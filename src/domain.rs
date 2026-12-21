@@ -104,11 +104,129 @@ impl ErrorBody {
         )
     }
 
+    pub fn session_required() -> Self {
+        Self::new(
+            "session_required",
+            false,
+            "An operator-approved local session is required. Launch the tool with postquay session launch.",
+        )
+    }
+
+    pub fn session_invalid() -> Self {
+        Self::new(
+            "session_invalid",
+            false,
+            "The local session is invalid. Launch a new approved session.",
+        )
+    }
+
+    pub fn session_expired() -> Self {
+        Self::new(
+            "session_expired",
+            false,
+            "The local session expired. Launch a new approved session.",
+        )
+    }
+
+    pub fn session_revoked() -> Self {
+        Self::new(
+            "session_revoked",
+            false,
+            "The local session was revoked. Launch a new approved session.",
+        )
+    }
+
+    pub fn unknown_session() -> Self {
+        Self::new(
+            "unknown_session",
+            false,
+            "The local session does not exist or has expired.",
+        )
+    }
+
+    pub fn unknown_binding() -> Self {
+        Self::new("unknown_binding", false, "The binding does not exist.")
+    }
+
+    pub fn membership_revoked() -> Self {
+        Self::new(
+            "membership_revoked",
+            false,
+            "The agent membership is no longer active.",
+        )
+    }
+
+    pub fn action_not_allowed() -> Self {
+        Self::new(
+            "action_not_allowed",
+            false,
+            "The session does not allow this action.",
+        )
+    }
+
+    pub fn operator_forbidden() -> Self {
+        Self::new(
+            "operator_forbidden",
+            false,
+            "Operator commands are not available inside an approved session.",
+        )
+    }
+
+    pub fn invalid_binding() -> Self {
+        Self::new("invalid_binding", false, "The binding must be a UUID.")
+    }
+
+    pub fn invalid_ttl() -> Self {
+        Self::new(
+            "invalid_ttl",
+            false,
+            "The session lifetime must be between 1 and 86400 seconds.",
+        )
+    }
+
+    pub fn invalid_session_launch() -> Self {
+        Self::new(
+            "invalid_session_launch",
+            false,
+            "session launch requires --binding BINDING_UUID -- PROGRAM ARGS.",
+        )
+    }
+
+    pub fn session_launch_failed() -> Self {
+        Self::new(
+            "session_launch_failed",
+            false,
+            "The approved session could not be launched.",
+        )
+    }
+
+    pub fn session_limit() -> Self {
+        Self::new(
+            "session_limit",
+            true,
+            "Too many local sessions are active. Retry after existing sessions expire.",
+        )
+    }
+
+    pub fn unsupported_platform() -> Self {
+        Self::new(
+            "unsupported_platform",
+            false,
+            "This platform is not supported yet.",
+        )
+    }
+
     /// Suggested process status from the documented exit codes.
     pub fn exit_code(&self) -> u8 {
         match self.code {
-            "service_unavailable" | "channel_stopped" | "binding_disabled" => 4,
-            "missing_context" | "ambiguous_binding" => 3,
+            "service_unavailable"
+            | "channel_stopped"
+            | "binding_disabled"
+            | "service_paused"
+            | "session_limit" => 4,
+            "missing_context" | "ambiguous_binding" | "unknown_binding" => 3,
+            "session_required" | "session_invalid" | "session_expired" | "session_revoked"
+            | "membership_revoked" | "action_not_allowed" | "operator_forbidden" => 5,
             "stale_generation" => 6,
             _ => 2,
         }
