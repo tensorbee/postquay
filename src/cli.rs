@@ -634,7 +634,7 @@ Postquay 0.1.0
 
 Usage:
   postquay demo                 Open the offline sandbox preview.
-  postquay tui                  Open the read-only live daemon view.
+  postquay tui                  Open the live local operator view and controls.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
@@ -687,8 +687,13 @@ Windows login integration is deferred to F-063. Local context, send, reply,
 inbox, thread and receipt are implemented; other agent commands fail closed
 until the agent API exists. Messages are synthetic, plaintext and local only.
 Only `postquay demo` opens sample data. `postquay tui` reads bounded
-operator snapshots from the running local daemon and never mutates state;
-it is rejected inside an approved agent session.
+operator snapshots from the running local daemon and applies explicit keyboard
+actions: create a channel, bind a workspace, start or stop a channel, and pause
+or resume local scheduling. It never changes agent session identity. A stale,
+overflowing or uncertain view blocks mutations until a refresh reconciles it;
+detach and refresh stay responsive. The live terminal is rejected inside an
+approved agent session. Linux controls are implemented; macOS and Windows
+terminal integration is deferred to F-063.
 "
 }
 

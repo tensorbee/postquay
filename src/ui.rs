@@ -115,15 +115,22 @@ fn reset_cells(f: &mut Frame) {
     }
 }
 
-/// Draw the daemon-backed read-only live view.
+/// Draw the daemon-backed live operator view.
 pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
     let area = f.area();
     f.render_widget(Block::new().bg(BG).fg(TEXT), area);
-    if area.width < 60 || area.height < 16 {
+    if area.width < crate::tui::MIN_WIDTH || area.height < crate::tui::MIN_HEIGHT {
         let lines = vec![
             Line::from(tag("POSTQUAY", MINT)),
             compact_status(state),
-            Line::from("  Resize to 60×16+".fg(MUTED)),
+            Line::from(
+                format!(
+                    "  Resize to {}×{}+",
+                    crate::tui::MIN_WIDTH,
+                    crate::tui::MIN_HEIGHT
+                )
+                .fg(MUTED),
+            ),
             Line::from("  Q Detach".fg(MUTED)),
         ];
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
@@ -137,13 +144,13 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(10),
-        Constraint::Length(2),
+        Constraint::Length(3),
     ])
     .areas(area);
     let head = vec![
         tag("  ◈  POSTQUAY LIVE    ", MINT),
         tag("LOCAL DAEMON", SKY),
-        "    read-only operator view".fg(MUTED),
+        "    live operator view".fg(MUTED),
     ];
     f.render_widget(Paragraph::new(Line::from(head)).bg(BAR), header);
     f.render_widget(Paragraph::new(status_line(state)), status);
@@ -165,23 +172,108 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
         live_detail(f, state, right);
     }
 
-    let mut controls = vec![Line::from(
-        "  ↑↓ Channel   ←→ Thread   PgUp/PgDn Messages   R Refresh   Q Detach".fg(MUTED),
-    )];
-    if let Some(reason) = &state.stale_reason {
-        controls.push(Line::from(format!("  {reason}").fg(GOLD)));
+    let (navigation, actions) = if area.width >= 100 {
+        (
+            "  ↑↓ Channel   ←→ Thread   PgUp/PgDn Messages   Home/End   R Refresh   Q Detach",
+            "  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume",
+        )
     } else {
-        controls.push(Line::from(format!("  {}", state.notice)).fg(MUTED));
-    }
+        (
+            "  ↑↓ Ch   ←→ Th   PgUp/PgDn Msgs   Home/End   R Refresh   Q Detach",
+            "  N New   B Bind   S Start   X Stop   P Pause   U Resume",
+        )
+    };
+    let mut controls = vec![
+        Line::from(navigation.fg(MUTED)),
+        Line::from(actions.fg(MUTED)),
+    ];
+    let notice = if let Some(action) = &state.action_notice {
+        let color = if state.action_uncertain {
+            GOLD
+        } else if state.action_error {
+            ROSE
+        } else {
+            MINT
+        };
+        Line::from(format!("  {action}").fg(color))
+    } else if let Some(reason) = &state.stale_reason {
+        Line::from(format!("  {reason}").fg(GOLD))
+    } else {
+        Line::from(format!("  {}", state.notice)).fg(MUTED)
+    };
+    controls.push(notice);
     f.render_widget(Paragraph::new(controls).bg(BAR), keys);
+    if let Some(form) = &state.form {
+        draw_form(f, form, area);
+    }
     if !color {
         reset_cells(f);
     }
 }
 
+fn draw_form(f: &mut Frame, form: &crate::tui::FormState, area: Rect) {
+    let bind = form.kind == crate::tui::FormKind::Bind;
+    let width = area.width.clamp(1, 76);
+    let desired_height = (if bind { 9 } else { 8 }) + usize::from(!form.error.is_empty());
+    let height = (desired_height as u16).min(area.height).max(1);
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, popup);
+    let title = if bind {
+        "BIND WORKSPACE"
+    } else {
+        "NEW CHANNEL"
+    };
+    let mut lines = Vec::new();
+    if bind {
+        lines.push(Line::from(vec![
+            "Channel  ".fg(MUTED),
+            form.channel.clone().unwrap_or_default().fg(TEXT),
+        ]));
+    }
+    let first_label = if bind { "Path" } else { "Name" };
+    lines.push(form_field(
+        first_label,
+        &form.first,
+        form.field == crate::tui::FormField::First,
+    ));
+    lines.push(form_field(
+        "Agent",
+        &form.second,
+        form.field == crate::tui::FormField::Second,
+    ));
+    if !form.error.is_empty() {
+        lines.push(Line::from(form.error.clone().fg(ROSE)));
+    }
+    lines.push(Line::from("Tab next · Enter submit · Esc cancel".fg(MUTED)));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card(title.into(), MINT))
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
+fn form_field(label: &str, value: &str, active: bool) -> Line<'static> {
+    let mut spans = vec![
+        format!("{label}: ").fg(if active { MINT } else { MUTED }),
+        crate::tui::sanitize(value, 200).fg(TEXT),
+    ];
+    if active {
+        spans.push("█".fg(MINT));
+    }
+    Line::from(spans)
+}
+
 fn compact_status(state: &crate::tui::LiveState) -> Line<'static> {
     if state.connected && state.overflow_reason.is_some() {
         Line::from(tag("● Partial", GOLD))
+    } else if state.connected && state.paused {
+        Line::from(tag("● Paused", GOLD))
     } else if state.connected {
         Line::from(tag("● Live", MINT))
     } else if state.stale_reason.is_some() {
@@ -207,6 +299,15 @@ fn status_line(state: &crate::tui::LiveState) -> Line<'static> {
             .last_update
             .map(|at| at.elapsed().as_secs())
             .unwrap_or(0);
+        if state.paused {
+            return Line::from(vec![
+                tag("● PAUSED", GOLD),
+                format!(
+                    "   {channels} channels   local scheduling paused   updated {updated}s ago"
+                )
+                .fg(MUTED),
+            ]);
+        }
         Line::from(vec![
             tag("● Live", MINT),
             format!("   {channels} channels   updated {updated}s ago").fg(MUTED),

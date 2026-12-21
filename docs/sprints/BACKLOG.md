@@ -22,7 +22,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-014 | Service install and lifecycle | S02 | M | done | - | F-013 |
 | F-015 | Bind CLI sessions to approved projects | S02 | M | done | - | F-011, F-013 |
 | F-016 | Live channel list and thread browser | S02 | M | done | - | F-012, F-015 |
-| F-017 | Real onboarding and service controls | S02 | S | pending | - | F-014, F-016 |
+| F-017 | Real onboarding and service controls | S02 | S | done | - | F-014, F-016 |
 | F-018 | Rust server and SQLite event log | S03 | M | pending | - | F-009 |
 | F-019 | Sign-in and device credentials | S03 | M | pending | - | F-013, F-018 |
 | F-020 | Organisation and administrator grants | S03 | M | pending | - | F-019 |

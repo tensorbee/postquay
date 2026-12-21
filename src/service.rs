@@ -802,7 +802,13 @@ fn handle_connection(
         "snapshot" => {
             let result = (|| {
                 reject_fields(&value, &["version", "request_id", "command"])?;
-                snapshot::snapshot(journal.connection())
+                let mut snapshot = snapshot::snapshot(journal.connection())?;
+                let preferences = lifecycle.preferences();
+                if let Some(object) = snapshot.as_object_mut() {
+                    object.insert("paused".into(), json!(preferences.paused));
+                    object.insert("manual_stop".into(), json!(preferences.manual_stop));
+                }
+                Ok(snapshot)
             })();
             (command_result(request_id, result), false)
         }

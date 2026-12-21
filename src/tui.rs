@@ -1,31 +1,39 @@
-//! Read-only daemon-backed live terminal.
+//! Live daemon-backed operator terminal.
 //!
 //! The live view is separate from the offline demo. It reads bounded operator
 //! snapshots over the local IPC connection in a worker thread so keyboard input
-//! stays responsive. Selection is kept by immutable channel and thread IDs.
-//! Untrusted text is sanitised before rendering. A stale snapshot is retained
-//! on disconnect and the worker retries until the service returns.
+//! stays responsive, and applies explicit keyboard actions to the running
+//! service. Selection is kept by immutable channel and thread IDs. Untrusted
+//! text is sanitised before rendering. A stale snapshot is retained on
+//! disconnect, mutations are gated while state is uncertain, and the worker
+//! retries until the service returns.
 
 use crate::service;
 use crate::ui;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use serde_json::Value;
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+pub const MIN_WIDTH: u16 = 60;
+pub const MIN_HEIGHT: u16 = 16;
 const MAX_FIELD: usize = 240;
 const MAX_BODY: usize = 2000;
+const MAX_FORM_FIELD: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub channel_count: usize,
     pub channels_truncated: bool,
     pub channels: Vec<ChannelView>,
+    pub paused: bool,
+    pub manual_stop: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +82,118 @@ pub struct MessageView {
     pub body_truncated: bool,
     pub requires_response: bool,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormField {
+    First,
+    Second,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormKind {
+    CreateChannel,
+    Bind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormState {
+    pub kind: FormKind,
+    pub first: String,
+    pub second: String,
+    pub field: FormField,
+    pub channel_id: Option<String>,
+    pub channel: Option<String>,
+    pub error: String,
+}
+
+impl FormState {
+    fn create() -> Self {
+        Self {
+            kind: FormKind::CreateChannel,
+            first: String::new(),
+            second: String::new(),
+            field: FormField::First,
+            channel_id: None,
+            channel: None,
+            error: String::new(),
+        }
+    }
+
+    fn bind(channel_id: String, channel: String) -> Self {
+        Self {
+            kind: FormKind::Bind,
+            first: String::new(),
+            second: String::new(),
+            field: FormField::First,
+            channel_id: Some(channel_id),
+            channel: Some(channel),
+            error: String::new(),
+        }
+    }
+
+    fn active_mut(&mut self) -> &mut String {
+        match self.field {
+            FormField::First => &mut self.first,
+            FormField::Second => &mut self.second,
+        }
+    }
+
+    fn toggle(&mut self) {
+        self.field = match self.field {
+            FormField::First => FormField::Second,
+            FormField::Second => FormField::First,
+        };
+    }
+
+    fn action(&self) -> Result<OperatorAction, String> {
+        let first = self.first.trim();
+        let second = self.second.trim();
+        if first.is_empty() || second.is_empty() {
+            return Err("Both fields are required.".into());
+        }
+        match self.kind {
+            FormKind::CreateChannel => Ok(OperatorAction::CreateChannel {
+                name: first.to_owned(),
+                agent: second.to_owned(),
+            }),
+            FormKind::Bind => {
+                if self.first != self.first.trim() {
+                    return Err("Path has leading or trailing whitespace.".into());
+                }
+                Ok(OperatorAction::Bind {
+                    path: absolute_path(&self.first)?,
+                    channel: self.channel.clone().unwrap_or_default(),
+                    agent: second.to_owned(),
+                })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperatorAction {
+    CreateChannel {
+        name: String,
+        agent: String,
+    },
+    Bind {
+        path: String,
+        channel: String,
+        agent: String,
+    },
+    StartChannel(String),
+    StopChannel(String),
+    Pause,
+    Resume,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub channel_id: Option<String>,
+    pub uncertain: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +245,11 @@ impl Snapshot {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             channels: parsed,
+            paused: data.get("paused").and_then(Value::as_bool).unwrap_or(false),
+            manual_stop: data
+                .get("manual_stop")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 
@@ -327,6 +452,21 @@ fn is_bidi_control(character: char) -> bool {
     )
 }
 
+fn absolute_path(path: &str) -> Result<String, String> {
+    let path = PathBuf::from(path);
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map_err(|_| "The current directory is unavailable.".to_owned())?
+            .join(path)
+    };
+    absolute
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "The workspace path is not valid UTF-8.".to_owned())
+}
+
 #[derive(Default)]
 pub struct LiveState {
     pub snapshot: Option<Snapshot>,
@@ -339,6 +479,15 @@ pub struct LiveState {
     pub last_update: Option<Instant>,
     pub message_scroll: usize,
     pub message_rows: Cell<usize>,
+    pub form: Option<FormState>,
+    pub action_notice: Option<String>,
+    pub action_error: bool,
+    pub action_uncertain: bool,
+    pub action_pending: bool,
+    pub reconcile_required: bool,
+    pub reconcile_after: u64,
+    pub too_small: bool,
+    pub paused: bool,
 }
 
 impl LiveState {
@@ -348,10 +497,11 @@ impl LiveState {
         self.stale_reason = None;
         self.overflow_reason = None;
         self.last_update = Some(Instant::now());
+        self.paused = snapshot.paused;
         self.notice = if snapshot.truncated() {
             "Partial snapshot · older history hidden".to_owned()
         } else {
-            format!("{} channels · read-only", snapshot.channels.len())
+            format!("{} channels · live daemon", snapshot.channels.len())
         };
         self.snapshot = Some(snapshot);
         self.resolve_selection();
@@ -359,6 +509,35 @@ impl LiveState {
             self.message_scroll = 0;
             self.message_rows.set(0);
         }
+    }
+
+    /// Apply a snapshot only after an uncertain action has been reconciled.
+    /// A snapshot requested before the outcome cannot clear the gate.
+    pub fn apply_reconciled(&mut self, sequence: u64, snapshot: Snapshot) {
+        self.apply(snapshot);
+        if self.reconcile_required && sequence >= self.reconcile_after {
+            self.reconcile_required = false;
+            self.reconcile_after = 0;
+        }
+    }
+
+    pub fn mutation_block(&self) -> Option<&'static str> {
+        if !self.connected {
+            return Some("Reconnect with R before changing local state.");
+        }
+        if self.overflow_reason.is_some() {
+            return Some("Snapshot overflow · refresh before changing local state.");
+        }
+        if self.too_small {
+            return Some("Resize to 60×16+ before changing local state.");
+        }
+        if self.action_pending {
+            return Some("Another action is still running · wait for its result.");
+        }
+        if self.reconcile_required {
+            return Some("Action outcome uncertain · refresh and verify before retrying.");
+        }
+        None
     }
 
     pub fn stale(&mut self, reason: String) {
@@ -472,7 +651,171 @@ impl LiveState {
         self.message_scroll = self.message_rows.get();
     }
 
+    fn channel_action(&mut self, stop: bool) -> KeyAction {
+        let Some(channel) = self.selected_channel() else {
+            self.set_action_notice("Select a channel first.", true, false);
+            return KeyAction::Continue;
+        };
+        let name = channel.name.clone();
+        if stop {
+            KeyAction::Submit(OperatorAction::StopChannel(name))
+        } else {
+            KeyAction::Submit(OperatorAction::StartChannel(name))
+        }
+    }
+
+    fn open_create_form(&mut self) {
+        if let Some(reason) = self.mutation_block() {
+            self.set_action_notice(reason, true, self.reconcile_required);
+            return;
+        }
+        self.form = Some(FormState::create());
+        self.action_notice = None;
+        self.action_error = false;
+        self.action_uncertain = false;
+    }
+
+    fn open_bind_form(&mut self) {
+        if let Some(reason) = self.mutation_block() {
+            self.set_action_notice(reason, true, self.reconcile_required);
+            return;
+        }
+        let Some(channel) = self.selected_channel() else {
+            self.set_action_notice("Select a channel before binding a workspace.", true, false);
+            return;
+        };
+        let channel_id = channel.id.clone();
+        let channel_name = channel.name.clone();
+        self.form = Some(FormState::bind(channel_id, channel_name));
+        self.action_notice = None;
+        self.action_error = false;
+        self.action_uncertain = false;
+    }
+
+    /// The bind form pins the channel by immutable ID. Refuse to submit if that
+    /// channel disappeared or now has a different name across a refresh.
+    fn bind_channel_mismatch(&self, form: &FormState) -> Option<&'static str> {
+        let channel_id = form.channel_id.as_deref()?;
+        let snapshot = self.snapshot.as_ref()?;
+        let channel = snapshot
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)?;
+        if form.channel.as_deref() != Some(channel.name.as_str()) {
+            return Some("Channel identity changed · reopen bind.");
+        }
+        None
+    }
+
+    fn handle_form_key(&mut self, mut form: FormState, code: KeyCode) -> KeyAction {
+        match code {
+            KeyCode::Esc => {
+                self.set_action_notice("Cancelled · no changes", false, false);
+                KeyAction::Continue
+            }
+            KeyCode::Enter => {
+                if form.first.trim().is_empty() || form.second.trim().is_empty() {
+                    form.error = "Both fields are required.".into();
+                    self.form = Some(form);
+                    return KeyAction::Continue;
+                }
+                if form.kind == FormKind::Bind {
+                    if form.channel_id.is_none() || form.channel.is_none() {
+                        self.form = None;
+                        self.set_action_notice("Channel unavailable · reopen bind.", true, false);
+                        return KeyAction::Continue;
+                    }
+                    let snapshot_has_channel = self.snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot
+                            .channels
+                            .iter()
+                            .any(|channel| Some(&channel.id) == form.channel_id.as_ref())
+                    });
+                    if !snapshot_has_channel || self.bind_channel_mismatch(&form).is_some() {
+                        self.form = None;
+                        self.set_action_notice(
+                            "Channel identity changed · reopen bind.",
+                            true,
+                            false,
+                        );
+                        return KeyAction::Continue;
+                    }
+                }
+                if let Some(reason) = self.mutation_block() {
+                    form.error = reason.into();
+                    self.form = Some(form);
+                    return KeyAction::Continue;
+                }
+                let action = match form.action() {
+                    Ok(action) => action,
+                    Err(error) => {
+                        form.error = error;
+                        self.form = Some(form);
+                        return KeyAction::Continue;
+                    }
+                };
+                self.form = None;
+                KeyAction::Submit(action)
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                form.toggle();
+                form.error.clear();
+                self.form = Some(form);
+                KeyAction::Continue
+            }
+            KeyCode::Backspace => {
+                form.active_mut().pop();
+                form.error.clear();
+                self.form = Some(form);
+                KeyAction::Continue
+            }
+            KeyCode::Char(character) if !character.is_control() => {
+                if form.active_mut().chars().count() < MAX_FORM_FIELD {
+                    form.active_mut().push(character);
+                }
+                form.error.clear();
+                self.form = Some(form);
+                KeyAction::Continue
+            }
+            _ => {
+                self.form = Some(form);
+                KeyAction::Continue
+            }
+        }
+    }
+
+    pub fn apply_action(&mut self, outcome: ActionOutcome) {
+        self.action_error = !outcome.ok;
+        self.action_uncertain = outcome.uncertain;
+        self.action_notice = Some(outcome.message);
+        if let Some(channel_id) = outcome.channel_id {
+            if self.selected_channel.as_deref() != Some(channel_id.as_str()) {
+                self.selected_thread = None;
+                self.message_scroll = 0;
+                self.message_rows.set(0);
+            }
+            self.selected_channel = Some(channel_id);
+        }
+    }
+
+    pub fn set_action_notice(&mut self, message: impl Into<String>, error: bool, uncertain: bool) {
+        self.action_notice = Some(message.into());
+        self.action_error = error;
+        self.action_uncertain = uncertain;
+    }
+
+    pub fn action_busy(&mut self) {
+        self.set_action_notice(
+            "Another action is still running · wait for its result.",
+            true,
+            false,
+        );
+    }
+
     pub fn handle_key(&mut self, code: KeyCode) -> KeyAction {
+        if let Some(form) = self.form.take() {
+            return self.handle_form_key(form, code);
+        }
         match code {
             KeyCode::Up => {
                 self.move_channel(-1);
@@ -506,6 +849,18 @@ impl LiveState {
                 self.scroll_messages_to_end();
                 KeyAction::Continue
             }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.open_create_form();
+                KeyAction::Continue
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                self.open_bind_form();
+                KeyAction::Continue
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => self.channel_action(false),
+            KeyCode::Char('x') | KeyCode::Char('X') => self.channel_action(true),
+            KeyCode::Char('p') | KeyCode::Char('P') => KeyAction::Submit(OperatorAction::Pause),
+            KeyCode::Char('u') | KeyCode::Char('U') => KeyAction::Submit(OperatorAction::Resume),
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => KeyAction::Quit,
             KeyCode::Char('r') | KeyCode::Char('R') => KeyAction::Refresh,
             _ => KeyAction::Continue,
@@ -513,24 +868,28 @@ impl LiveState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyAction {
     Continue,
     Refresh,
     Quit,
+    Submit(OperatorAction),
 }
 
 enum Request {
-    Refresh,
+    Refresh(u64),
     Stop,
 }
 
 /// Background snapshot reader. Blocking IPC runs off the input thread.
 /// Pending refreshes are coalesced and results are bounded so a suspended
-/// terminal cannot grow unbounded queues.
+/// terminal cannot grow unbounded queues. Each snapshot carries the sequence
+/// number of the request that produced it, so an old result cannot reconcile a
+/// newer uncertain action.
 pub struct Worker {
     requests: SyncSender<Request>,
-    results: Receiver<Result<Snapshot, SnapshotError>>,
+    results: Receiver<(u64, Result<Snapshot, SnapshotError>)>,
+    next_sequence: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 }
 
@@ -539,16 +898,21 @@ impl Worker {
         let (requests, request_rx) = mpsc::sync_channel(1);
         let (result_tx, results) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
+        let next_sequence = Arc::new(AtomicU64::new(0));
         let worker_stop = Arc::clone(&stop);
+        let worker_sequence = Arc::clone(&next_sequence);
         std::thread::spawn(move || {
             loop {
                 if worker_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                match request_rx.recv_timeout(REFRESH_INTERVAL) {
+                let sequence = match request_rx.recv_timeout(REFRESH_INTERVAL) {
+                    Ok(Request::Refresh(sequence)) => sequence,
                     Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                    Ok(Request::Refresh) | Err(RecvTimeoutError::Timeout) => {}
-                }
+                    Err(RecvTimeoutError::Timeout) => {
+                        worker_sequence.fetch_add(1, Ordering::Relaxed) + 1
+                    }
+                };
                 if worker_stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -556,7 +920,7 @@ impl Worker {
                     Ok(value) => Snapshot::from_value(&value),
                     Err(error) => Err(describe(error)),
                 };
-                if result_tx.send(result).is_err() {
+                if result_tx.send((sequence, result)).is_err() {
                     break;
                 }
             }
@@ -564,15 +928,25 @@ impl Worker {
         Self {
             requests,
             results,
+            next_sequence,
             stop,
         }
     }
 
-    pub fn request(&self) {
-        let _ = self.requests.try_send(Request::Refresh);
+    /// Schedule a refresh and return its sequence number. The sequence is
+    /// issued even if the coalescing queue is full; the periodic refresh will
+    /// then produce a newer snapshot.
+    pub fn request(&self) -> u64 {
+        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.requests.try_send(Request::Refresh(sequence));
+        sequence
     }
 
-    pub fn try_result(&self) -> Option<Result<Snapshot, SnapshotError>> {
+    pub fn current_sequence(&self) -> u64 {
+        self.next_sequence.load(Ordering::Relaxed)
+    }
+
+    pub fn try_result(&self) -> Option<(u64, Result<Snapshot, SnapshotError>)> {
         self.results.try_recv().ok()
     }
 
@@ -591,19 +965,209 @@ fn describe(error: service::ServiceError) -> SnapshotError {
     }
 }
 
+/// Background operator action runner. Mutations run off the input thread so the
+/// terminal stays responsive; only one action is queued at a time.
+pub struct ActionWorker {
+    requests: SyncSender<OperatorAction>,
+    results: Receiver<ActionOutcome>,
+}
+
+impl ActionWorker {
+    pub fn start() -> Self {
+        let (requests, request_rx) = mpsc::sync_channel(1);
+        let (result_tx, results) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while let Ok(action) = request_rx.recv() {
+                let outcome = execute(&action);
+                if result_tx.send(outcome).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { requests, results }
+    }
+
+    pub fn submit(&self, action: OperatorAction) -> Result<(), OperatorAction> {
+        self.requests.try_send(action).map_err(|error| match error {
+            mpsc::TrySendError::Full(action) | mpsc::TrySendError::Disconnected(action) => action,
+        })
+    }
+
+    pub fn try_result(&self) -> Option<ActionOutcome> {
+        self.results.try_recv().ok()
+    }
+}
+
+fn execute(action: &OperatorAction) -> ActionOutcome {
+    let result = match action {
+        OperatorAction::CreateChannel { name, agent } => service::channel_create(name, agent),
+        OperatorAction::Bind {
+            path,
+            channel,
+            agent,
+        } => service::bind(path, channel, agent),
+        OperatorAction::StartChannel(name) => service::channel_start(name),
+        OperatorAction::StopChannel(name) => service::channel_stop(name),
+        OperatorAction::Pause => service::pause(),
+        OperatorAction::Resume => service::resume(),
+    };
+    match result {
+        Ok(value) => outcome_from_envelope(action, &value),
+        Err(error) => outcome_from_error(error),
+    }
+}
+
+fn outcome_from_envelope(action: &OperatorAction, value: &Value) -> ActionOutcome {
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        let data = value.get("data");
+        let channel_id = data
+            .and_then(|data| data.get("channel_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        ActionOutcome {
+            ok: true,
+            message: success_message(action, data),
+            channel_id,
+            uncertain: false,
+        }
+    } else {
+        let code = value
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("error");
+        let description = value
+            .get("error")
+            .and_then(|error| error.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or("The service rejected the action.");
+        ActionOutcome {
+            ok: false,
+            message: format!("{code} · {}", sanitize(description, 200)),
+            channel_id: None,
+            uncertain: false,
+        }
+    }
+}
+
+fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
+    match action {
+        OperatorAction::CreateChannel { name, agent } => {
+            let id = data_str(data, "channel_id");
+            if id.is_empty() {
+                format!("Created channel {name} with agent {agent}.")
+            } else {
+                format!("Created channel {name} ({id}) with agent {agent}.")
+            }
+        }
+        OperatorAction::Bind {
+            path,
+            channel,
+            agent,
+        } => {
+            let binding = data_str(data, "binding_id");
+            let root = data_str(data, "root");
+            let root = if root.is_empty() { path.as_str() } else { root };
+            if binding.is_empty() {
+                format!("Bound @{agent} to {root} in {channel}.")
+            } else {
+                format!("Bound @{agent} to {root} in {channel} (binding {binding}).")
+            }
+        }
+        OperatorAction::StartChannel(name) | OperatorAction::StopChannel(name) => {
+            let desired = data_str(data, "desired");
+            let desired = if desired.is_empty() {
+                if matches!(action, OperatorAction::StartChannel(_)) {
+                    "running"
+                } else {
+                    "stopped"
+                }
+            } else {
+                desired
+            };
+            let id = data_str(data, "channel_id");
+            if id.is_empty() {
+                format!("Channel {name} is {desired}.")
+            } else {
+                format!("Channel {name} is {desired} ({id}).")
+            }
+        }
+        OperatorAction::Pause => {
+            let state = data_str(data, "state");
+            if state.is_empty() {
+                "Service paused.".to_owned()
+            } else {
+                format!("Service paused (state {state}).")
+            }
+        }
+        OperatorAction::Resume => {
+            let state = data_str(data, "state");
+            if state.is_empty() {
+                "Service resumed.".to_owned()
+            } else {
+                format!("Service resumed (state {state}).")
+            }
+        }
+    }
+}
+
+fn data_str<'a>(data: Option<&'a Value>, key: &str) -> &'a str {
+    data.and_then(|data| data.get(key))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn outcome_from_error(error: service::ServiceError) -> ActionOutcome {
+    let (message, uncertain) = match error {
+        service::ServiceError::Unavailable => (
+            "Action not sent · local service unavailable.".to_owned(),
+            false,
+        ),
+        service::ServiceError::PeerRejected => {
+            ("Action not sent · local peer rejected.".to_owned(), false)
+        }
+        service::ServiceError::Io(_) | service::ServiceError::Protocol(_) => (
+            "Action outcome uncertain · refresh and verify before retrying.".to_owned(),
+            true,
+        ),
+        other => (
+            format!("Action failed: {}", sanitize(&other.to_string(), 200)),
+            false,
+        ),
+    };
+    ActionOutcome {
+        ok: false,
+        message,
+        channel_id: None,
+        uncertain,
+    }
+}
+
 /// Run the live terminal until the operator detaches with Q.
 pub fn run(color: bool) -> std::io::Result<()> {
     let mut state = LiveState::default();
     let worker = Worker::start();
+    let actions = ActionWorker::start();
     worker.request();
     let result = ratatui::run(|terminal| -> std::io::Result<()> {
         loop {
-            while let Some(result) = worker.try_result() {
+            let size = terminal.size()?;
+            state.too_small = size.width < MIN_WIDTH || size.height < MIN_HEIGHT;
+            while let Some((sequence, result)) = worker.try_result() {
                 match result {
-                    Ok(snapshot) => state.apply(snapshot),
+                    Ok(snapshot) => state.apply_reconciled(sequence, snapshot),
                     Err(SnapshotError::Overflow(reason)) => state.overflow(reason),
                     Err(error) => state.stale(error.message().to_owned()),
                 }
+            }
+            if let Some(outcome) = actions.try_result() {
+                state.action_pending = false;
+                state.apply_action(outcome);
+                if state.action_uncertain {
+                    state.reconcile_required = true;
+                    state.reconcile_after = worker.current_sequence() + 1;
+                }
+                worker.request();
             }
             terminal.draw(|frame| ui::draw_live(frame, &state, color))?;
             if event::poll(POLL_INTERVAL)? {
@@ -620,7 +1184,18 @@ pub fn run(color: bool) -> std::io::Result<()> {
                     }
                     match state.handle_key(key.code) {
                         KeyAction::Quit => return Ok(()),
-                        KeyAction::Refresh => worker.request(),
+                        KeyAction::Refresh => {
+                            worker.request();
+                        }
+                        KeyAction::Submit(action) => {
+                            if let Some(reason) = state.mutation_block() {
+                                state.set_action_notice(reason, true, state.reconcile_required);
+                            } else if actions.submit(action).is_err() {
+                                state.action_busy();
+                            } else {
+                                state.action_pending = true;
+                            }
+                        }
                         KeyAction::Continue => {}
                     }
                 }
@@ -646,6 +1221,8 @@ mod tests {
             channel_count,
             channels_truncated: false,
             channels,
+            paused: false,
+            manual_stop: false,
         }
     }
 
@@ -824,6 +1401,8 @@ mod tests {
             channel_count: 0,
             channels_truncated: false,
             channels: vec![],
+            paused: false,
+            manual_stop: false,
         });
         let screen = text(&render(&state, 100, 30, true));
         assert!(screen.contains("CHANNELS  0/0"));
@@ -939,6 +1518,8 @@ mod tests {
             channel_count: 1,
             channels_truncated: false,
             channels: vec![channel],
+            paused: false,
+            manual_stop: false,
         });
         let screen = text(&render(&state, 100, 30, true));
         assert!(screen.contains("Partial"), "{screen}");
@@ -959,5 +1540,254 @@ mod tests {
         let screen = text(&render(&state, 100, 30, true));
         assert!(screen.contains("STALE"), "{screen}");
         assert!(!screen.contains("Partial"), "{screen}");
+    }
+
+    #[test]
+    fn create_and_bind_forms_return_the_pinned_action() {
+        let mut create = FormState::create();
+        create.first = "new-channel".into();
+        create.second = "infra".into();
+        assert_eq!(
+            create.action().unwrap(),
+            OperatorAction::CreateChannel {
+                name: "new-channel".into(),
+                agent: "infra".into(),
+            }
+        );
+
+        let mut bind = FormState::bind("c1".into(), "alpha".into());
+        bind.first = "/tmp/workspace".into();
+        bind.second = "owner".into();
+        assert_eq!(
+            bind.action().unwrap(),
+            OperatorAction::Bind {
+                path: "/tmp/workspace".into(),
+                channel: "alpha".into(),
+                agent: "owner".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn bind_paths_preserve_exact_text_and_reject_ambiguous_whitespace() {
+        let mut bind = FormState::bind("c1".into(), "alpha".into());
+        bind.first = " /tmp/workspace".into();
+        bind.second = "owner".into();
+        assert_eq!(
+            bind.action().unwrap_err(),
+            "Path has leading or trailing whitespace."
+        );
+
+        bind.first = "/tmp/workspace ".into();
+        assert_eq!(
+            bind.action().unwrap_err(),
+            "Path has leading or trailing whitespace."
+        );
+
+        bind.first = "/tmp/workspace".into();
+        assert_eq!(bind.action().unwrap().clone(), {
+            OperatorAction::Bind {
+                path: "/tmp/workspace".into(),
+                channel: "alpha".into(),
+                agent: "owner".into(),
+            }
+        });
+    }
+
+    #[test]
+    fn bind_form_refuses_a_channel_that_disappeared_or_changed_name() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "alpha", vec![])]));
+        assert_eq!(state.handle_key(KeyCode::Char('b')), KeyAction::Continue);
+        let form = state.form.take().expect("bind form");
+        assert_eq!(form.channel_id.as_deref(), Some("c1"));
+        assert_eq!(form.channel.as_deref(), Some("alpha"));
+        state.form = Some(form);
+        state.handle_key(KeyCode::Char('x'));
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(state.form.as_ref().unwrap().error.contains("Both fields"));
+
+        state.form = Some(FormState::bind("c1".into(), "alpha".into()));
+        state.form.as_mut().unwrap().first = "/tmp/workspace".into();
+        state.form.as_mut().unwrap().second = "owner".into();
+        state.apply(snapshot(vec![channel("c2", "alpha", vec![])]));
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(state.form.is_none());
+        assert!(
+            state
+                .action_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("identity changed")
+        );
+    }
+
+    #[test]
+    fn mutations_are_gated_while_pending_stale_overflowing_or_too_small() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "alpha", vec![])]));
+        assert!(state.mutation_block().is_none());
+
+        state.action_pending = true;
+        assert!(state.mutation_block().unwrap().contains("still running"));
+        state.action_pending = false;
+
+        state.too_small = true;
+        assert!(state.mutation_block().unwrap().contains("Resize"));
+        state.too_small = false;
+
+        state.stale("Local service unavailable".into());
+        assert!(state.mutation_block().unwrap().contains("Reconnect"));
+        state.apply(snapshot(vec![channel("c1", "alpha", vec![])]));
+
+        state.overflow("Snapshot exceeds the response limit".into());
+        assert!(state.mutation_block().unwrap().contains("overflow"));
+        state.apply(snapshot(vec![channel("c1", "alpha", vec![])]));
+        assert!(state.mutation_block().is_none());
+    }
+
+    #[test]
+    fn an_old_snapshot_cannot_reconcile_an_uncertain_outcome() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "alpha", vec![])]));
+        state.apply_action(ActionOutcome {
+            ok: false,
+            message: "Action outcome uncertain · refresh and verify before retrying.".into(),
+            channel_id: None,
+            uncertain: true,
+        });
+        state.reconcile_required = true;
+        state.reconcile_after = 8;
+
+        state.apply_reconciled(7, snapshot(vec![channel("c1", "alpha", vec![])]));
+        assert!(state.reconcile_required);
+        assert!(state.mutation_block().unwrap().contains("uncertain"));
+
+        state.apply_reconciled(8, snapshot(vec![channel("c1", "alpha", vec![])]));
+        assert!(!state.reconcile_required);
+        assert!(state.mutation_block().is_none());
+    }
+
+    #[test]
+    fn narrow_live_legend_keeps_pause_and_resume_visible() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "alpha", vec![])]));
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("P Pause"), "{screen}");
+        assert!(screen.contains("U Resume"), "{screen}");
+        assert!(screen.contains("Q Detach"), "{screen}");
+    }
+
+    #[test]
+    fn form_cancellation_returns_no_action() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "cleanroom", vec![])]));
+        assert_eq!(state.handle_key(KeyCode::Char('n')), KeyAction::Continue);
+        assert!(state.form.is_some());
+        state.handle_key(KeyCode::Char('x'));
+        assert_eq!(state.handle_key(KeyCode::Esc), KeyAction::Continue);
+        assert!(state.form.is_none());
+        assert!(
+            state
+                .action_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("Cancelled")
+        );
+    }
+
+    #[test]
+    fn create_form_submits_by_keyboard_only() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "cleanroom", vec![])]));
+        state.handle_key(KeyCode::Char('n'));
+        for character in "new-channel".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        state.handle_key(KeyCode::Tab);
+        for character in "infra".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        assert_eq!(
+            state.handle_key(KeyCode::Enter),
+            KeyAction::Submit(OperatorAction::CreateChannel {
+                name: "new-channel".into(),
+                agent: "infra".into(),
+            })
+        );
+        assert!(state.form.is_none());
+    }
+
+    #[test]
+    fn demo_only_keys_do_not_change_live_state() {
+        let mut state = LiveState::default();
+        let initial = snapshot(vec![channel("c1", "cleanroom", vec![])]);
+        state.apply(initial.clone());
+        for key in [
+            KeyCode::Char('o'),
+            KeyCode::Char('j'),
+            KeyCode::Char('l'),
+            KeyCode::Char('h'),
+            KeyCode::Char('v'),
+        ] {
+            assert_eq!(state.handle_key(key), KeyAction::Continue);
+            assert!(state.form.is_none());
+        }
+        assert_eq!(state.snapshot, Some(initial));
+    }
+
+    #[test]
+    fn action_results_pin_selection_and_keep_the_reading_position() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![
+            channel("c1", "alpha", vec![thread("t1", "one")]),
+            channel("c2", "beta", vec![thread("t2", "two")]),
+        ]));
+        state.selected_channel = Some("c2".into());
+        state.selected_thread = Some("t2".into());
+        state.apply_action(ActionOutcome {
+            ok: true,
+            message: "Channel beta is running (c2).".into(),
+            channel_id: Some("c2".into()),
+            uncertain: false,
+        });
+        assert_eq!(state.selected_channel.as_deref(), Some("c2"));
+        assert_eq!(state.selected_thread.as_deref(), Some("t2"));
+        assert!(
+            state
+                .action_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("beta")
+        );
+
+        state.apply_action(ActionOutcome {
+            ok: true,
+            message: "Created channel gamma (c3).".into(),
+            channel_id: Some("c3".into()),
+            uncertain: false,
+        });
+        assert_eq!(state.selected_channel.as_deref(), Some("c3"));
+        assert_eq!(state.selected_thread, None);
+    }
+
+    #[test]
+    fn paused_and_uncertain_states_are_visible() {
+        let mut paused = snapshot(vec![channel("c1", "cleanroom", vec![])]);
+        paused.paused = true;
+        let mut state = LiveState::default();
+        state.apply(paused);
+        let screen = text(&render(&state, 100, 30, true));
+        assert!(screen.contains("PAUSED"), "{screen}");
+
+        state.set_action_notice(
+            "Action outcome uncertain · refresh and verify before retrying.",
+            true,
+            true,
+        );
+        let screen = text(&render(&state, 100, 30, true));
+        assert!(screen.contains("uncertain"), "{screen}");
+        assert!(state.action_uncertain);
+        assert!(state.action_error);
     }
 }

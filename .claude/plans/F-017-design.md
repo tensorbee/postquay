@@ -21,3 +21,7 @@ Require explicit operator action. Never change agent session identity. Reconnect
 ## Documentation
 
 Update the README and closest design with commands, platform limits and recovery. Record evidence for docs/hld/16-development-backlog.md § F-017 in the S02 as-built entry.
+
+## Linux reboot demonstration
+
+Approved by Codex on 2026-12-21 for the S02 exit check. Include an opt-in Linux test under tests/linux_reboot using a disposable, networkless QEMU guest, a synthetic initramfs and a temporary ext4 disk. Exercise the installed service entry point, manual stop and a stopped channel across a guest reboot. Verify the boot ID changes, the manual stop is honored and an explicit restart restores the expected channel states. Fail on timeout or absent evidence. Never reboot the host or touch its service configuration. Document prerequisites and distinguish testing the service entry point from a full desktop login.

@@ -199,6 +199,50 @@ fn raw_request(home: &Path, value: Value) -> Value {
     serde_json::from_slice(&buffer).expect("response envelope")
 }
 
+fn snapshot(home: &Path) -> Value {
+    raw_request(
+        home,
+        json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "snapshot",
+        }),
+    )
+}
+
+fn wait_channel_state(home: &Path, name: &str, desired: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let value = snapshot(home);
+        let channel = value["data"]["channels"].as_array().and_then(|channels| {
+            channels
+                .iter()
+                .find(|channel| channel["name"].as_str() == Some(name))
+        });
+        if channel.and_then(|channel| channel["desired"].as_str()) == Some(desired) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_paused(home: &Path, paused: bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let value = envelope(&run(home, &["service", "state"]));
+        if value["data"]["paused"].as_bool() == Some(paused) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
 /// Create a channel with two bindings and one question/answer thread.
 fn prepare(home: &Path) -> (String, String) {
     let root = home.join("workspace");
@@ -270,6 +314,131 @@ struct Pty {
     master: File,
     output: Arc<Mutex<Vec<u8>>>,
     child: Child,
+    cols: u16,
+    rows: u16,
+}
+
+/// Minimal terminal emulator for the escape sequences ratatui emits. Tests
+/// assert against the visible screen because ratatui only writes changed
+/// cells, so words in the raw byte stream can be split across cursor moves.
+fn render_screen(bytes: &[u8], cols: u16, rows: u16) -> String {
+    let cols = cols.max(1) as usize;
+    let rows = rows.max(1) as usize;
+    let mut grid = vec![vec![' '; cols]; rows];
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let text = String::from_utf8_lossy(bytes);
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    let mut params = String::new();
+                    let mut final_char = None;
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            final_char = Some(next);
+                            break;
+                        }
+                        params.push(next);
+                    }
+                    apply_csi(&params, final_char, &mut row, &mut col, &mut grid);
+                }
+                Some('(') | Some(')') | Some('#') => {
+                    chars.next();
+                    chars.next();
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\r' => col = 0,
+            '\n' => row = (row + 1).min(rows - 1),
+            '\u{8}' => col = col.saturating_sub(1),
+            character if !character.is_control() => {
+                if row < rows && col < cols {
+                    grid[row][col] = character;
+                }
+                col += 1;
+            }
+            _ => {}
+        }
+    }
+    grid.iter()
+        .map(|line| line.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn apply_csi(
+    params: &str,
+    final_char: Option<char>,
+    row: &mut usize,
+    col: &mut usize,
+    grid: &mut [Vec<char>],
+) {
+    let rows = grid.len();
+    let cols = grid.first().map_or(0, Vec::len);
+    let numbers: Vec<usize> = params
+        .trim_start_matches('?')
+        .split(';')
+        .map(|value| value.parse::<usize>().unwrap_or(0))
+        .collect();
+    let first = numbers.first().copied().unwrap_or(0).max(1);
+    match final_char {
+        Some('H') | Some('f') => {
+            *row = numbers
+                .first()
+                .copied()
+                .unwrap_or(1)
+                .saturating_sub(1)
+                .min(rows - 1);
+            *col = numbers
+                .get(1)
+                .copied()
+                .unwrap_or(1)
+                .saturating_sub(1)
+                .min(cols.saturating_sub(1));
+        }
+        Some('J') => {
+            if numbers.first().copied().unwrap_or(0) >= 2 {
+                for line in grid.iter_mut() {
+                    line.fill(' ');
+                }
+                *row = 0;
+                *col = 0;
+            } else {
+                for cell in grid[*row].iter_mut().skip(*col) {
+                    *cell = ' ';
+                }
+                for line in grid.iter_mut().skip(*row + 1) {
+                    line.fill(' ');
+                }
+            }
+        }
+        Some('K') => match numbers.first().copied().unwrap_or(0) {
+            2 => grid[*row].fill(' '),
+            1 => {
+                for cell in grid[*row].iter_mut().take(*col + 1) {
+                    *cell = ' ';
+                }
+            }
+            _ => {
+                for cell in grid[*row].iter_mut().skip(*col) {
+                    *cell = ' ';
+                }
+            }
+        },
+        Some('A') => *row = row.saturating_sub(first),
+        Some('B') => *row = (*row + first).min(rows - 1),
+        Some('C') => *col = (*col + first).min(cols.saturating_sub(1)),
+        Some('D') => *col = col.saturating_sub(first),
+        Some('G') => *col = first.saturating_sub(1).min(cols.saturating_sub(1)),
+        Some('d') => *row = first.saturating_sub(1).min(rows - 1),
+        _ => {}
+    }
 }
 
 impl Pty {
@@ -349,6 +518,8 @@ impl Pty {
             master,
             output,
             child,
+            cols,
+            rows,
         }
     }
 
@@ -372,6 +543,8 @@ impl Pty {
             "resize failed: {}",
             std::io::Error::last_os_error()
         );
+        self.cols = cols;
+        self.rows = rows;
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -380,7 +553,18 @@ impl Pty {
     }
 
     fn text(&self) -> String {
+        let bytes = self.output.lock().expect("pty output").clone();
+        render_screen(&bytes, self.cols, self.rows)
+    }
+
+    fn raw(&self) -> String {
         String::from_utf8_lossy(&self.output.lock().expect("pty output")).into_owned()
+    }
+
+    fn clear_text(&self) {
+        // The visible screen is emulated from the whole stream, so clearing the
+        // raw buffer would drop unchanged cells. Tests assert the current
+        // screen instead, which is what `text()` returns.
     }
 
     fn wait_text(&self, needle: &str, timeout: Duration) -> bool {
@@ -469,9 +653,9 @@ fn two_live_views_and_detaching_one_keeps_the_service() {
     let status = first.wait_exit(Duration::from_secs(5));
     assert!(status.success(), "first view exited with {status:?}");
     assert!(
-        first.text().contains("\u{1b}[?1049l"),
+        first.raw().contains("\u{1b}[?1049l"),
         "the terminal was not restored: {:?}",
-        first.text()
+        first.raw()
     );
 
     let running = run(&home, &["service", "status"]);
@@ -508,9 +692,9 @@ fn stale_reconnect_narrow_resize_and_no_color() {
         view.text()
     );
     assert!(
-        !view.text().contains("\u{1b}[38;2") && !view.text().contains("\u{1b}[48;2"),
+        !view.raw().contains("\u{1b}[38;2") && !view.raw().contains("\u{1b}[48;2"),
         "NO_COLOR emitted truecolor: {:?}",
-        view.text()
+        view.raw()
     );
 
     view.resize(40, 12);
@@ -519,6 +703,14 @@ fn stale_reconnect_narrow_resize_and_no_color() {
         "narrow layout did not render the resize hint: {:?}",
         view.text()
     );
+    view.send(b"nblind\tinfra\r");
+    sleep(Duration::from_millis(250));
+    assert_eq!(
+        snapshot(&home)["data"]["channel_count"].as_u64(),
+        Some(1),
+        "a blind mutation ran while the layout was too small"
+    );
+    assert!(!view.text().contains("NEW CHANNEL"), "{}", view.text());
 
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
@@ -831,6 +1023,327 @@ fn operator_session_cannot_open_the_live_view() {
         Some("operator_forbidden")
     );
 
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn keyboard_onboarding_controls_pause_and_restart_recovery() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let mut view = Pty::spawn(&home, 110, 34, false);
+    assert!(
+        view.wait_text("Live", Duration::from_secs(5)),
+        "live view did not start: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("0 channels", Duration::from_secs(5)),
+        "empty channel list was not shown: {:?}",
+        view.text()
+    );
+
+    view.clear_text();
+    view.send(b"ojlhvdcagt");
+    sleep(Duration::from_millis(150));
+    assert!(!view.text().contains("NEW CHANNEL"), "{}", view.text());
+    assert!(!view.text().contains("BIND WORKSPACE"), "{}", view.text());
+    assert_eq!(snapshot(&home)["data"]["channel_count"].as_u64(), Some(0));
+
+    view.clear_text();
+    view.send(b"n");
+    assert!(
+        view.wait_text("NEW CHANNEL", Duration::from_secs(3)),
+        "create form did not open: {:?}",
+        view.text()
+    );
+    view.send(b"alpha");
+    view.send(b"\t");
+    view.send(b"infra");
+    view.send(b"\r");
+    assert!(
+        view.wait_text("Created channel alpha", Duration::from_secs(5)),
+        "create result was not shown: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("# alpha", Duration::from_secs(5)),
+        "created channel was not refreshed: {:?}",
+        view.text()
+    );
+
+    view.clear_text();
+    view.send(b"b");
+    assert!(
+        view.wait_text("BIND WORKSPACE", Duration::from_secs(3)),
+        "bind form did not open: {:?}",
+        view.text()
+    );
+    view.send(workspace.to_str().unwrap().as_bytes());
+    view.send(b"\t");
+    view.send(b"infra");
+    view.send(b"\r");
+    assert!(
+        view.wait_text("Bound @infra", Duration::from_secs(5)),
+        "bind result was not shown: {:?}",
+        view.text()
+    );
+    let value = snapshot(&home);
+    assert_eq!(
+        value["data"]["channels"][0]["bindings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    view.clear_text();
+    view.send(b"s");
+    assert!(
+        view.wait_text("alpha is running", Duration::from_secs(5)),
+        "start result was not shown: {:?}",
+        view.text()
+    );
+
+    view.clear_text();
+    view.send(b"n");
+    assert!(
+        view.wait_text("NEW CHANNEL", Duration::from_secs(3)),
+        "second create form did not open: {:?}",
+        view.text()
+    );
+    view.send(b"beta");
+    view.send(b"\t");
+    view.send(b"beta-agent");
+    view.send(b"\r");
+    assert!(
+        view.wait_text("Created channel beta", Duration::from_secs(5)),
+        "second create result was not shown: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("# beta", Duration::from_secs(5)),
+        "second channel was not refreshed: {:?}",
+        view.text()
+    );
+    let value = snapshot(&home);
+    assert_eq!(value["data"]["channel_count"].as_u64(), Some(2));
+
+    view.clear_text();
+    view.send(b"s");
+    assert!(
+        view.wait_text("beta is running", Duration::from_secs(5)),
+        "beta start result was not shown: {:?}",
+        view.text()
+    );
+    assert!(wait_channel_state(
+        &home,
+        "beta",
+        "running",
+        Duration::from_secs(5)
+    ));
+
+    view.clear_text();
+    view.send(b"\x1b[A");
+    view.send(b"x");
+    assert!(
+        view.wait_text("alpha is stopped", Duration::from_secs(5)),
+        "stop result was not shown: {:?}",
+        view.text()
+    );
+    assert!(wait_channel_state(
+        &home,
+        "alpha",
+        "stopped",
+        Duration::from_secs(5)
+    ));
+    assert!(wait_channel_state(
+        &home,
+        "beta",
+        "running",
+        Duration::from_secs(5)
+    ));
+
+    view.clear_text();
+    view.send(b"p");
+    assert!(
+        view.wait_text("Service paused", Duration::from_secs(5)),
+        "pause result was not shown: {:?}",
+        view.text()
+    );
+    assert!(view.wait_text("PAUSED", Duration::from_secs(3)));
+    assert!(wait_paused(&home, true, Duration::from_secs(5)));
+
+    view.clear_text();
+    view.send(b"u");
+    assert!(
+        view.wait_text("Service resumed", Duration::from_secs(5)),
+        "resume result was not shown: {:?}",
+        view.text()
+    );
+    assert!(wait_paused(&home, false, Duration::from_secs(5)));
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    let mut service = start(&home);
+    wait_ready(&home);
+
+    let value = snapshot(&home);
+    assert_eq!(value["data"]["manual_stop"].as_bool(), Some(false));
+    let channels = value["data"]["channels"].as_array().unwrap();
+    let alpha = channels
+        .iter()
+        .find(|channel| channel["name"].as_str() == Some("alpha"))
+        .expect("alpha channel");
+    let beta = channels
+        .iter()
+        .find(|channel| channel["name"].as_str() == Some("beta"))
+        .expect("beta channel");
+    assert_eq!(alpha["desired"].as_str(), Some("stopped"));
+    assert_eq!(beta["desired"].as_str(), Some("running"));
+
+    let mut view = Pty::spawn(&home, 110, 34, false);
+    assert!(
+        view.wait_text("alpha", Duration::from_secs(5)),
+        "restarted view did not show alpha: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("beta", Duration::from_secs(5)),
+        "restarted view did not show beta: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("Live", Duration::from_secs(5)),
+        "restarted view did not reconnect: {:?}",
+        view.text()
+    );
+    view.clear_text();
+    view.send(b"\x1b[B");
+    view.send(b"x");
+    assert!(
+        view.wait_text("beta is stopped", Duration::from_secs(5)),
+        "down did not select beta: {:?}",
+        view.text()
+    );
+    assert_eq!(
+        snapshot(&home)["data"]["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|channel| channel["name"].as_str() == Some("alpha"))
+            .unwrap()["desired"]
+            .as_str(),
+        Some("stopped")
+    );
+    assert!(wait_channel_state(
+        &home,
+        "beta",
+        "stopped",
+        Duration::from_secs(5)
+    ));
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn operator_form_cancellation_and_failures_show_service_results() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    let mut view = Pty::spawn(&home, 110, 34, false);
+    assert!(
+        view.wait_text("Live", Duration::from_secs(5)),
+        "live view did not start: {:?}",
+        view.text()
+    );
+
+    view.clear_text();
+    view.send(b"n");
+    assert!(
+        view.wait_text("NEW CHANNEL", Duration::from_secs(3)),
+        "create form did not open: {:?}",
+        view.text()
+    );
+    view.send(b"Bad Name");
+    view.send(b"\t");
+    view.send(b"infra");
+    view.send(b"\r");
+    assert!(
+        view.wait_text("invalid_name", Duration::from_secs(5)),
+        "service failure was not shown: {:?}",
+        view.text()
+    );
+    assert_eq!(snapshot(&home)["data"]["channel_count"].as_u64(), Some(0));
+
+    view.clear_text();
+    view.send(b"n");
+    assert!(
+        view.wait_text("NEW CHANNEL", Duration::from_secs(3)),
+        "create form did not reopen: {:?}",
+        view.text()
+    );
+    view.send(b"cancel-me");
+    view.send(b"\x1b");
+    assert!(
+        view.wait_text("Cancelled", Duration::from_secs(3)),
+        "cancellation was not shown: {:?}",
+        view.text()
+    );
+    assert_eq!(snapshot(&home)["data"]["channel_count"].as_u64(), Some(0));
+
+    assert!(
+        run(&home, &["channel", "create", "alpha", "--agent", "infra"])
+            .status
+            .success()
+    );
+    view.clear_text();
+    view.send(b"r");
+    assert!(
+        view.wait_text("alpha", Duration::from_secs(5)),
+        "refreshed channel was not shown: {:?}",
+        view.text()
+    );
+
+    view.clear_text();
+    view.send(b"b");
+    assert!(
+        view.wait_text("BIND WORKSPACE", Duration::from_secs(3)),
+        "bind form did not open: {:?}",
+        view.text()
+    );
+    view.send(b"/does/not/exist");
+    view.send(b"\t");
+    view.send(b"infra");
+    view.send(b"\r");
+    assert!(
+        view.wait_text("invalid_path", Duration::from_secs(5)),
+        "bind failure was not shown: {:?}",
+        view.text()
+    );
+    let value = snapshot(&home);
+    assert_eq!(
+        value["data"]["channels"][0]["bindings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
