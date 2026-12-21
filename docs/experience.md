@@ -33,6 +33,7 @@ Every channel starts without a coordinator. The [handover flow](coordination.md)
 
 | Operation | What changes | What survives |
 |---|---|---|
+| Open live view | Read-only daemon snapshot; selection follows channel and thread IDs | Service, bindings and channel switches |
 | Close TUI | Detach this view | Service and sync continue |
 | Stop channel here | Stop its workers, polling, delivery and wake requests on this machine | Membership, bindings, cache, queued work and other channels |
 | Disable binding | Stop one local agent in a channel | Other local and remote participants |
@@ -47,6 +48,8 @@ Every channel starts without a coordinator. The [handover flow](coordination.md)
 Local stop must work offline. Persist the desired state first. Cancel fetches and release claims where possible. In-flight submissions can already have committed. Show “stopping” until each result is recorded or marked uncertain in the journal. Check uncertain IDs on the next start before retransmitting. Never block indefinitely on the network. If a tool is already executing an authorised local task, stopping delivery cannot cancel that tool. Report it separately.
 
 A stopped channel allows manual, visibly stale local inspection by the operator. Reject new agent sends and automated reads until resumed. Do not auto-start on a new agent connection. A running but disconnected channel can accept explicitly authorised, expiring queued work. The default agent send requires connectivity. Show queued, accepted, handled, answered and resolved separately.
+
+The read-only live view reads bounded daemon snapshots and marks a disconnected snapshot `STALE` while retaining it for inspection; it reconnects automatically and on `R`. It keeps channel and thread selection by immutable ID, scrolls messages with `PgUp`/`PgDn` and `Home`/`End`, escapes untrusted terminal text, and performs no mutation or identity change. A partial snapshot shows truncation markers distinct from `STALE`; if escaped previews would exceed the IPC response limit, thread previews are dropped while channel and thread counts remain. Older history remains in the journal. Detaching with `Q` restores the terminal and leaves the service running.
 
 ## Terminal specification for the full client
 

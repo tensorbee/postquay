@@ -15,7 +15,9 @@ mod messages;
 mod model;
 mod service;
 mod session;
+mod snapshot;
 mod supervisor;
+mod tui;
 mod ui;
 mod work;
 

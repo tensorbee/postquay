@@ -6,7 +6,7 @@ publish = false
 description = "Postquay multi-channel terminal prototype"
 
 [dependencies]
-ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 crossterm = "0.29"
 serde_json = "1"
 sha2 = "0.10"

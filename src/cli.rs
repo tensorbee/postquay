@@ -47,6 +47,7 @@ enum ChannelCommand {
 
 enum Route {
     Demo,
+    Tui,
     Help,
     AgentContext,
     AgentSend,
@@ -76,6 +77,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     let session = session::read_handle();
     match route(&args, session.is_some()) {
         Route::Demo => demo(),
+        Route::Tui => tui(),
         Route::Help => {
             print!("{}", help());
             ExitCode::SUCCESS
@@ -113,12 +115,13 @@ fn route(args: &[String], has_session: bool) -> Route {
             if has_session
                 && matches!(
                     first.as_str(),
-                    "demo" | "service" | "channel" | "bind" | "session"
+                    "demo" | "tui" | "service" | "channel" | "bind" | "session"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
         }
         [arg] if arg == "demo" => Route::Demo,
+        [arg] if arg == "tui" => Route::Tui,
         [first, rest @ ..] if first == "agent" => route_agent(rest),
         [first, rest @ ..] if first == "service" => route_service(rest),
         [first, rest @ ..] if first == "channel" => route_channel(rest),
@@ -607,12 +610,31 @@ fn demo() -> ExitCode {
     }
 }
 
+fn tui() -> ExitCode {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return failure(ErrorBody::new(
+            "tui_required",
+            false,
+            "The live terminal requires an interactive terminal.",
+        ));
+    }
+    let color = std::env::var_os("NO_COLOR").is_none();
+    match crate::tui::run(color) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn help() -> &'static str {
     "\
 Postquay 0.1.0
 
 Usage:
   postquay demo                 Open the offline sandbox preview.
+  postquay tui                  Open the read-only live daemon view.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
@@ -664,7 +686,9 @@ Login installation is implemented for Linux systemd user units; macOS and
 Windows login integration is deferred to F-063. Local context, send, reply,
 inbox, thread and receipt are implemented; other agent commands fail closed
 until the agent API exists. Messages are synthetic, plaintext and local only.
-Only `postquay demo` opens sample data.
+Only `postquay demo` opens sample data. `postquay tui` reads bounded
+operator snapshots from the running local daemon and never mutates state;
+it is rejected inside an approved agent session.
 "
 }
 

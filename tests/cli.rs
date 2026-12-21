@@ -54,6 +54,7 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert_eq!(output.status.code(), Some(0));
     let help = String::from_utf8(output.stdout).expect("stdout is UTF-8");
     assert!(help.contains("postquay demo"));
+    assert!(help.contains("postquay tui"));
     assert!(help.contains("postquay agent <command> --json"));
     assert!(help.contains("postquay agent send --stdin --json"));
     assert!(help.contains("postquay agent reply --stdin --json"));
@@ -208,13 +209,16 @@ fn error_descriptions_do_not_echo_raw_command_or_operation() {
 }
 
 #[test]
-fn production_tui_is_not_implicitly_available() {
+fn live_tui_requires_an_interactive_terminal_and_opens_no_sample_data() {
     let output = postquay(&["tui"]);
 
     assert_eq!(output.status.code(), Some(2));
     let value = envelope(&output);
-    assert_eq!(value["error"]["code"].as_str(), Some("unsupported_command"));
+    assert_eq!(value["error"]["code"].as_str(), Some("tui_required"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+    assert_uuid(&value);
     assert!(!String::from_utf8_lossy(&output.stdout).contains("SANDBOX"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("cleanroom"));
 }
 
 #[test]

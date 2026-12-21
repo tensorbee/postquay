@@ -12,6 +12,7 @@ use crate::journal::Journal;
 use crate::lifecycle::{Lifecycle, LifecycleError, Preferences};
 use crate::messages;
 use crate::session::{self, Sessions};
+use crate::snapshot;
 use crate::supervisor::{self, SupervisorError};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -367,6 +368,11 @@ pub fn receipt(session: &str, operation_id: &str) -> Result<Value, ServiceError>
         json!({"session": session, "operation_id": operation_id}),
         false,
     )
+}
+
+/// Read-only bounded operator snapshot used by the live terminal.
+pub fn snapshot() -> Result<Value, ServiceError> {
+    request_with("snapshot", json!({}), false)
 }
 
 fn installed_at_login() -> bool {
@@ -790,6 +796,13 @@ fn handle_connection(
                     "revoked": true,
                     "changed": changed,
                 }))
+            })();
+            (command_result(request_id, result), false)
+        }
+        "snapshot" => {
+            let result = (|| {
+                reject_fields(&value, &["version", "request_id", "command"])?;
+                snapshot::snapshot(journal.connection())
             })();
             (command_result(request_id, result), false)
         }

@@ -19,9 +19,9 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 | F-013 | [plan](../../.claude/plans/F-013-design.md) | OS-specific IPC and storage | M | done | - | F-010 |
 | F-014 | [plan](../../.claude/plans/F-014-design.md) | Service install and lifecycle | M | done | - | F-013 |
 | F-015 | [plan](../../.claude/plans/F-015-design.md) | Bind CLI sessions to approved projects | M | done | - | F-011, F-013 |
-| F-016 | [plan](../../.claude/plans/F-016-design.md) | Live channel list and thread browser | M | pending | - | F-012, F-015 |
+| F-016 | [plan](../../.claude/plans/F-016-design.md) | Live channel list and thread browser | M | done | - | F-012, F-015 |
 | F-017 | [plan](../../.claude/plans/F-017-design.md) | Real onboarding and service controls | S | pending | - | F-014, F-016 |
 
-Ready to start: F-016
+Ready to start: F-017
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.
