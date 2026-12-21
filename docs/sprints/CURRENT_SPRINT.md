@@ -21,6 +21,7 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 | F-020 | - | Organisation and administrator grants | M | pending | - | F-019 |
 | F-021 | - | Private invitations and team-open membership | M | pending | - | F-020 |
 | F-022 | - | Profile and channel registry | S | pending | - | F-017, F-021 |
+| F-064 | - | Attribute live agent sessions to users and devices | M | pending | - | F-015, F-021, F-022, F-063 |
 
 Ready to start: F-018
 

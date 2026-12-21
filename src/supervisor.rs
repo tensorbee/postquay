@@ -1,7 +1,7 @@
 //! Opt-in login registration for the local service.
 //!
 //! Linux uses a systemd user unit and an owned `default.target.wants` link.
-//! macOS and Windows return `Unsupported` until F-063. Registration never
+//! macOS and Windows return `Unsupported` until F-065. Registration never
 //! overwrites an unrelated unit and never calls the user manager.
 
 use std::fmt;

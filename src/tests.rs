@@ -227,3 +227,43 @@ fn membership_policy_and_offline_guards() {
     type_keys(&mut a, "vLEAVE\n");
     assert!(!a.channels.iter().any(|c| c.name == "field-notes"));
 }
+
+#[test]
+fn usernames_and_hosts_follow_channel_and_message_origin() {
+    let mut app = App::default();
+    for (w, h) in [(64, 20), (80, 24), (104, 30)] {
+        let view = text(&render(&app, w, h, false));
+        assert!(view.contains("@infra · alex@dev-mac"), "{view}");
+        assert!(view.contains("@owner · maya@studio"), "{view}");
+    }
+    app.channels[0]
+        .endpoints
+        .insert("owner".into(), "maya@laptop".into());
+    let view = text(&render(&app, 104, 30, true));
+    assert!(view.contains("@owner · maya@studio") && view.contains("@owner · maya@laptop"));
+    app.handle(Down);
+    let view = text(&render(&app, 80, 24, true));
+    assert!(view.contains("@owner · alex@dev-mac"));
+    assert!(!view.contains("maya@studio"));
+}
+
+#[test]
+fn roster_pages_and_confirmation_identify_participants() {
+    let mut app = App::default();
+    type_keys(&mut app, "jcleanroom/pilot\nbaguest\ni");
+    let view = text(&render(&app, 64, 20, false));
+    assert!(
+        view.contains("@pilot · alex@dev-mac") && view.contains("@validator · sam@build-01"),
+        "{view}"
+    );
+    app.handle(Right);
+    assert!(text(&render(&app, 64, 20, false)).contains("@guest · guest@demo-05"));
+    type_keys(&mut app, "itvalidator\n");
+    let view = text(&render(&app, 80, 24, false));
+    assert!(
+        view.contains("@infra · alex@dev-mac") && view.contains("@validator · sam@build-01"),
+        "{view}"
+    );
+    type_keys(&mut app, "\x1bcowner\n");
+    assert!(text(&render(&app, 80, 24, true)).contains("@owner · maya@studio"));
+}
