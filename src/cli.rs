@@ -57,6 +57,7 @@ enum Route {
     AgentReceipt(String),
     AgentOther,
     Service(ServiceCommand),
+    Serve(String),
     Channel(ChannelCommand),
     Bind {
         path: String,
@@ -90,6 +91,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
         Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
+        Route::Serve(config) => crate::server::serve(&config),
         Route::Channel(command) => channel_command(command),
         Route::Bind {
             path,
@@ -115,7 +117,7 @@ fn route(args: &[String], has_session: bool) -> Route {
             if has_session
                 && matches!(
                     first.as_str(),
-                    "demo" | "tui" | "service" | "channel" | "bind" | "session"
+                    "demo" | "tui" | "service" | "serve" | "channel" | "bind" | "session"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -124,6 +126,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [arg] if arg == "tui" => Route::Tui,
         [first, rest @ ..] if first == "agent" => route_agent(rest),
         [first, rest @ ..] if first == "service" => route_service(rest),
+        [first, rest @ ..] if first == "serve" => route_serve(rest),
         [first, rest @ ..] if first == "channel" => route_channel(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
         [first, rest @ ..] if first == "session" => route_session(rest),
@@ -143,6 +146,14 @@ fn route_service(args: &[String]) -> Route {
         [arg] if arg == "install-at-login" => Route::Service(ServiceCommand::InstallAtLogin),
         [arg] if arg == "uninstall-at-login" => Route::Service(ServiceCommand::UninstallAtLogin),
         [] => Route::Failure(ErrorBody::missing_command()),
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn route_serve(args: &[String]) -> Route {
+    match args {
+        [flag, path] if flag == "--config" => Route::Serve(path.clone()),
+        [] => Route::Failure(ErrorBody::missing_config()),
         _ => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -646,6 +657,8 @@ Usage:
                                 Install the opt-in Linux systemd user unit.
   postquay service uninstall-at-login
                                 Remove the owned Linux systemd user unit.
+  postquay serve --config PATH  Run the private self-hosted server.
+                                Requires an absolute data_dir in the TOML config.
   postquay channel create NAME --agent AGENT
                                 Create a local channel and its first agent.
   postquay channel start NAME   Mark a local channel running.
@@ -686,7 +699,15 @@ Login installation is implemented for Linux systemd user units; macOS and
 Windows login integration is deferred to F-065. Local context, send, reply,
 inbox, thread and receipt are implemented; other agent commands fail closed
 until the agent API exists. Messages are synthetic, plaintext and local only.
-Only `postquay demo` opens sample data. `postquay tui` reads bounded
+Only `postquay demo` opens sample data. `postquay serve --config PATH` runs
+the private self-hosted server. It binds loopback only unless
+allow_non_loopback is set, prints one JSON readiness line after migrations and
+the writer are up, and exposes only GET /livez and GET /readyz. The server
+database is separate from the local journal; newer, unversioned and foreign
+schemas are refused. TLS, authentication, tenant isolation and data routes are
+not implemented yet (F-019 onward). Native server acceptance is Linux-only for
+now; macOS and Windows compile and pass unit tests.
+`postquay tui` reads bounded
 operator snapshots from the running local daemon and applies explicit keyboard
 actions: create a channel, bind a workspace, start or stop a channel, and pause
 or resume local scheduling. It never changes agent session identity. A stale,
@@ -720,6 +741,44 @@ mod tests {
         assert_eq!(service_exit_code("operator_forbidden"), 5);
         assert_eq!(service_exit_code("stale_generation"), 6);
         assert_eq!(service_exit_code("invalid_payload"), 2);
+    }
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn routes_serve_with_a_config_path() {
+        match route(&args(&["serve", "--config", "/tmp/server.toml"]), false) {
+            Route::Serve(path) => assert_eq!(path, "/tmp/server.toml"),
+            _ => panic!("expected the serve route"),
+        }
+    }
+
+    #[test]
+    fn serve_without_a_config_or_with_extra_options_fails_closed() {
+        match route(&args(&["serve"]), false) {
+            Route::Failure(error) => assert_eq!(error.code, "missing_config"),
+            _ => panic!("expected missing_config"),
+        }
+        for values in [
+            &["serve", "--config"][..],
+            &["serve", "/tmp/server.toml"][..],
+            &["serve", "--config", "/tmp/server.toml", "extra"][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => assert_eq!(error.code, "unsupported_command"),
+                _ => panic!("expected unsupported_command for {values:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn serve_is_forbidden_inside_an_agent_session() {
+        match route(&args(&["serve", "--config", "/tmp/server.toml"]), true) {
+            Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
+            _ => panic!("expected operator_forbidden"),
+        }
     }
 
     #[test]

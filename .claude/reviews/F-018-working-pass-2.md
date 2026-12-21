@@ -1,0 +1,15 @@
+# F-018 working review, pass 2
+
+Coordinator review by Claude of the DeepSeek working changes over 438f0e3: Cargo.toml, Cargo.lock, README.md, docs/digitalocean.md, docs/system.md, src/cli.rs, src/domain.rs, src/main.rs, src/server/{mod,config,fs,migrate,db,events,http,shutdown}.rs, src/server/schema/001_init.sql, tests/cli.rs, tests/server.rs. Read with pass 1 and the approved plan.
+
+Checked schema 001 (organisations, channels with mandatory org, events with the seven nullable attribution columns, contiguity, head and immutability triggers), the single writer and bounded queue, append transaction and rollback, migration refusal paths, readiness ordering (line printed after migration and writer start), SIGTERM drain, request logging by matched route only, and the crash child placed in unit tests with its environment variable read only under `cfg(test)` (R1, R2, R3 hold).
+
+Retests on Linux: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` (224 passed) and `.venv/bin/python scripts/verify.py` exit 0. Manual run of `postquay serve` with a temporary config: readiness line, `/livez` and `/readyz` 200, an unknown route 404, a query-string value absent from stderr, data dir 0700, database, `-wal` and `-shm` 0600 while running, SIGTERM clean shutdown, and a `0.0.0.0` listener refused with `non_loopback_listener` exit 2.
+
+## Findings
+
+1. **High: no single-writer lock on the data directory.** Pass 1 records that two `serve` processes can open the same data directory. docs/digitalocean.md § One host, one owner of the data says a second active writer is unsafe, and the local service already takes a file lock before opening its journal (docs/system.md § One service on each machine). Reproducer: start two `serve` processes against one config on different ports; both report ready and both can append. Fix: take an exclusive, non-blocking OS file lock on a lock file in the data directory (owner-only) before opening or migrating the database, hold it for the process lifetime, and fail the second instance with a new `data_dir_locked` startup error (exit 1, no readiness line, database untouched). Never delete a lock file based on a stale PID. Add a real-binary test that a second `serve` on the same data directory fails with `data_dir_locked` while the first stays ready, and that the lock is released after SIGKILL so a restart succeeds.
+2. **Medium: an existing data directory with group or other permissions is accepted.** fs.rs creates new directories 0700 but accepts an existing owner-owned directory with wider modes. The plan requires an owner-only data directory and the local service refuses an unsafe state directory. Fix: on Unix refuse an existing data directory whose mode has any group or other bits with `insecure_data_dir` (do not chmod silently), and update the README sentence that says wider modes are accepted. Add a test for 0750 and 0755.
+3. **Note (no change in F-018):** events carry no channel generation. Generation fencing at publish is F-023 work; record that it needs an events generation column or equivalent check in its migration.
+
+Verdict: changes requested

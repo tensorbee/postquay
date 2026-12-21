@@ -13,6 +13,7 @@ mod lifecycle;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod messages;
 mod model;
+mod server;
 mod service;
 mod session;
 mod snapshot;

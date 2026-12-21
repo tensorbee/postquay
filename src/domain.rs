@@ -52,6 +52,14 @@ impl ErrorBody {
         )
     }
 
+    pub fn missing_config() -> Self {
+        Self::new(
+            "missing_config",
+            false,
+            "serve requires --config PATH pointing at a server configuration file.",
+        )
+    }
+
     pub fn unsupported() -> Self {
         Self::new(
             "unsupported_command",

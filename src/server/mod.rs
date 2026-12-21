@@ -1,0 +1,500 @@
+//! Private self-hosted server (`postquay serve --config PATH`).
+//!
+//! The server owns a separate SQLite database with ordered per-channel events.
+//! One dedicated thread owns the write connection; requests are queued on a
+//! bounded channel and readers open separate read-only connections. F-018
+//! exposes only the public health routes; authenticated tenant routes arrive
+//! in later stories. No TLS, authentication or tenant isolation is claimed
+//! here.
+
+pub mod config;
+pub mod db;
+pub mod events;
+pub mod fs;
+pub mod http;
+pub mod migrate;
+pub mod shutdown;
+
+use crate::domain::{self, Envelope, ErrorBody};
+use std::future::IntoFuture;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::SystemTime;
+use tokio::sync::Notify;
+
+/// Injected time source. Production uses `SystemClock`; tests use a fixed
+/// clock. There is no environment-gated test clock.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> SystemTime;
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Starting,
+    Ready,
+    ShuttingDown,
+}
+
+impl Readiness {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Ready,
+            2 => Self::ShuttingDown,
+            _ => Self::Starting,
+        }
+    }
+}
+
+/// Shared state for the HTTP handlers and the writer.
+#[derive(Clone)]
+pub struct AppState {
+    inner: Arc<StateInner>,
+}
+
+struct StateInner {
+    readiness: AtomicU8,
+    writer_up: Arc<AtomicBool>,
+    listen: SocketAddr,
+    schema_version: i64,
+    clock: Arc<dyn Clock>,
+}
+
+impl AppState {
+    pub fn new(listen: SocketAddr, schema_version: i64, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            inner: Arc::new(StateInner {
+                readiness: AtomicU8::new(Readiness::Starting as u8),
+                writer_up: Arc::new(AtomicBool::new(false)),
+                listen,
+                schema_version,
+                clock,
+            }),
+        }
+    }
+
+    pub fn set_ready(&self) {
+        self.inner
+            .readiness
+            .store(Readiness::Ready as u8, Ordering::SeqCst);
+    }
+
+    pub fn set_shutting_down(&self) {
+        self.inner
+            .readiness
+            .store(Readiness::ShuttingDown as u8, Ordering::SeqCst);
+    }
+
+    /// Ready only when the writer is up and the server has not begun shutting
+    /// down. A writer panic or exit makes readiness fail closed; a full write
+    /// queue is reported per request as a retryable `queue_full`.
+    pub fn readiness(&self) -> Readiness {
+        let state = Readiness::from_u8(self.inner.readiness.load(Ordering::SeqCst));
+        match state {
+            Readiness::ShuttingDown => Readiness::ShuttingDown,
+            Readiness::Ready if self.inner.writer_up.load(Ordering::SeqCst) => Readiness::Ready,
+            _ => Readiness::Starting,
+        }
+    }
+
+    pub fn writer_up(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.writer_up)
+    }
+
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.inner.clock)
+    }
+
+    pub fn listen(&self) -> SocketAddr {
+        self.inner.listen
+    }
+
+    pub fn schema_version(&self) -> i64 {
+        self.inner.schema_version
+    }
+}
+
+#[derive(Debug)]
+pub struct ServeError {
+    pub code: &'static str,
+    pub retryable: bool,
+    pub description: &'static str,
+    pub usage: bool,
+}
+
+impl ServeError {
+    fn usage(code: &'static str, description: &'static str) -> Self {
+        Self {
+            code,
+            retryable: false,
+            description,
+            usage: true,
+        }
+    }
+
+    fn runtime(code: &'static str, description: &'static str) -> Self {
+        Self {
+            code,
+            retryable: false,
+            description,
+            usage: false,
+        }
+    }
+}
+
+/// Entry point for `postquay serve --config PATH`. Prints exactly one JSON
+/// readiness line on success, or the structured error envelope on failure.
+pub fn serve(config_path: &str) -> ExitCode {
+    match serve_result(config_path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let envelope = Envelope::failure(
+                domain::request_id(),
+                ErrorBody::new(error.code, error.retryable, error.description),
+            );
+            println!("{envelope}");
+            ExitCode::from(if error.usage { 2 } else { 1 })
+        }
+    }
+}
+
+fn serve_result(config_path: &str) -> Result<(), ServeError> {
+    let config = config::load(Path::new(config_path))
+        .map_err(|error| ServeError::usage(error.code(), error.description()))?;
+    init_logging(config.log_level);
+
+    fs::prepare_data_dir(&config.data_dir)
+        .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
+    // Hold the single-writer lock for the whole process lifetime. A second
+    // instance fails here before it binds, opens or migrates the database.
+    let _data_lock = fs::DataDirLock::acquire(&config.data_dir)
+        .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
+    let database = config.data_dir.join(fs::DATABASE_FILE);
+    fs::verify_database_path(&database)
+        .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| {
+            ServeError::runtime(
+                "writer_start_failed",
+                "The server runtime could not be started.",
+            )
+        })?;
+    runtime.block_on(serve_async(config, database))
+}
+
+fn init_logging(level: tracing::Level) {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_max_level(level)
+        .with_target(false)
+        .try_init();
+}
+
+async fn serve_async(
+    config: config::ValidatedConfig,
+    database: std::path::PathBuf,
+) -> Result<(), ServeError> {
+    // Bind first so an ephemeral port is known before migrations run.
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .map_err(|_| {
+            ServeError::runtime("bind_failed", "The server listener could not be bound.")
+        })?;
+    let listen = listener.local_addr().map_err(|_| {
+        ServeError::runtime(
+            "bind_failed",
+            "The bound listener address could not be read.",
+        )
+    })?;
+
+    let mut connection = db::open_plain(&database).map_err(|_| {
+        ServeError::runtime(
+            "migration_failed",
+            "The server database could not be opened.",
+        )
+    })?;
+    let schema_version = migrate::run(&mut connection)
+        .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
+    fs::secure_database(&database)
+        .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
+    db::enable_wal(&connection).map_err(|_| {
+        ServeError::runtime(
+            "migration_failed",
+            "The server database journal mode could not be enabled.",
+        )
+    })?;
+
+    let state = AppState::new(listen, schema_version, Arc::new(SystemClock));
+    let writer = db::Writer::start(
+        connection,
+        db::WRITER_QUEUE_CAPACITY,
+        state.writer_up(),
+        state.clock(),
+    )
+    .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
+    state.set_ready();
+    if state.readiness() != Readiness::Ready {
+        return Err(ServeError::runtime(
+            "writer_start_failed",
+            "The server writer stopped before readiness.",
+        ));
+    }
+
+    tracing::info!(
+        listen = %state.listen(),
+        schema_version = state.schema_version(),
+        "server ready"
+    );
+    {
+        let mut stdout = std::io::stdout().lock();
+        writeln!(
+            stdout,
+            "{{\"ready\":true,\"listen\":\"{}\",\"schema_version\":{}}}",
+            state.listen(),
+            state.schema_version()
+        )
+        .map_err(|_| {
+            ServeError::runtime(
+                "writer_start_failed",
+                "The readiness line could not be written.",
+            )
+        })?;
+        stdout.flush().map_err(|_| {
+            ServeError::runtime(
+                "writer_start_failed",
+                "The readiness line could not be written.",
+            )
+        })?;
+    }
+
+    let app = http::router(state.clone());
+    let notify = Arc::new(Notify::new());
+    let shutdown_notify = Arc::clone(&notify);
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_notify.notified().await;
+        })
+        .into_future();
+    let mut server_task = tokio::spawn(server);
+
+    let mut completed = None;
+    let mut shutdown_started = None;
+    let signal = tokio::select! {
+        signal = shutdown::wait_for_signal() => Some(signal),
+        result = &mut server_task => {
+            completed = Some(result);
+            None
+        }
+    };
+
+    let drain_error = match signal {
+        Some(signal) => {
+            let started = std::time::Instant::now();
+            shutdown_started = Some(started);
+            tracing::info!(signal = signal.as_str(), "shutdown requested");
+            state.set_shutting_down();
+            notify.notify_one();
+            match tokio::time::timeout(config.shutdown_timeout, &mut server_task).await {
+                Ok(Ok(Ok(()))) => None,
+                Ok(Ok(Err(_))) => Some(ServeError::runtime(
+                    "internal_error",
+                    "The server listener failed.",
+                )),
+                Ok(Err(_)) => Some(ServeError::runtime(
+                    "internal_error",
+                    "The server task did not complete.",
+                )),
+                Err(_) => Some(ServeError::runtime(
+                    "shutdown_timeout",
+                    "The server did not drain within the shutdown timeout.",
+                )),
+            }
+        }
+        None => {
+            // The server stopped on its own, before a shutdown signal.
+            match completed {
+                Some(Ok(Ok(()))) => Some(ServeError::runtime(
+                    "internal_error",
+                    "The server stopped without a shutdown signal.",
+                )),
+                _ => Some(ServeError::runtime(
+                    "internal_error",
+                    "The server listener failed.",
+                )),
+            }
+        }
+    };
+
+    let remaining = match shutdown_started {
+        Some(started) => config.shutdown_timeout.saturating_sub(started.elapsed()),
+        None => config.shutdown_timeout,
+    };
+    let writer_result = tokio::task::spawn_blocking(move || writer.shutdown(remaining)).await;
+    let writer_error = match writer_result {
+        Ok(Ok(())) => None,
+        _ => Some(ServeError::runtime(
+            "shutdown_timeout",
+            "The writer did not stop within the shutdown timeout.",
+        )),
+    };
+
+    let outcome = drain_error.or(writer_error);
+    if let Some(error) = &outcome {
+        tracing::error!(
+            code = error.code,
+            description = error.description,
+            "server shutdown failed"
+        );
+    }
+    outcome.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::Clock;
+    use rusqlite::{Connection, params};
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use uuid::Uuid;
+
+    /// Fixed clock for deterministic timestamps in tests.
+    pub struct FixedClock(SystemTime);
+
+    impl FixedClock {
+        pub fn at(seconds: u64) -> Self {
+            Self(UNIX_EPOCH + Duration::from_secs(seconds))
+        }
+    }
+
+    impl Clock for FixedClock {
+        fn now(&self) -> SystemTime {
+            self.0
+        }
+    }
+
+    /// Migrated in-memory database with foreign keys enabled.
+    pub fn migrated_connection() -> Connection {
+        let mut connection = Connection::open_in_memory().expect("open in-memory database");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        super::migrate::run(&mut connection).expect("migrate");
+        connection
+    }
+
+    /// File-backed migrated database opened with the writer pragmas.
+    pub fn temp_database() -> (tempfile::TempDir, PathBuf, Connection) {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join(super::fs::DATABASE_FILE);
+        let mut connection = super::db::open_writer(&path).expect("open writer");
+        super::migrate::run(&mut connection).expect("migrate");
+        (directory, path, connection)
+    }
+
+    /// Insert one synthetic organisation and channel. Returns the channel ID.
+    pub fn fixture_channel(connection: &Connection) -> String {
+        let organisation = Uuid::new_v4().to_string();
+        let channel = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, 'Synthetic', ?2)",
+                params![organisation, "2026-01-01T00:00:00Z"],
+            )
+            .expect("organisation");
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, org_id, created_at) VALUES (?1, ?2, ?3)",
+                params![channel, organisation, "2026-01-01T00:00:00Z"],
+            )
+            .expect("channel");
+        channel
+    }
+
+    /// Insert an event directly, bypassing the append helper.
+    pub fn insert_event(
+        connection: &Connection,
+        channel: &str,
+        seq: i64,
+    ) -> rusqlite::Result<usize> {
+        connection.execute(
+            "INSERT INTO events (channel_id, seq, event_id, kind, payload, created_at)
+             VALUES (?1, ?2, ?3, 'direct', '{}', '2026-01-01T00:00:00Z')",
+            params![channel, seq, Uuid::new_v4().to_string()],
+        )
+    }
+
+    pub fn event_count(connection: &Connection, channel: &str) -> i64 {
+        connection
+            .query_row(
+                "SELECT count(*) FROM events WHERE channel_id = ?1",
+                [channel],
+                |row| row.get(0),
+            )
+            .expect("event count")
+    }
+
+    pub fn head(connection: &Connection, channel: &str) -> i64 {
+        connection
+            .query_row(
+                "SELECT head_seq FROM channels WHERE channel_id = ?1",
+                [channel],
+                |row| row.get(0),
+            )
+            .expect("channel head")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn state() -> AppState {
+        AppState::new(
+            "127.0.0.1:0".parse().expect("address"),
+            migrate::SCHEMA_VERSION,
+            Arc::new(test_support::FixedClock::at(0)),
+        )
+    }
+
+    #[test]
+    fn readiness_transitions_fail_closed() {
+        let state = state();
+        assert_eq!(state.readiness(), Readiness::Starting);
+
+        state.set_ready();
+        assert_eq!(state.readiness(), Readiness::Starting, "writer is not up");
+
+        state.writer_up().store(true, Ordering::SeqCst);
+        assert_eq!(state.readiness(), Readiness::Ready);
+
+        state.writer_up().store(false, Ordering::SeqCst);
+        assert_eq!(state.readiness(), Readiness::Starting, "writer went down");
+
+        state.writer_up().store(true, Ordering::SeqCst);
+        state.set_shutting_down();
+        assert_eq!(state.readiness(), Readiness::ShuttingDown);
+    }
+
+    #[test]
+    fn state_exposes_the_bound_address_and_schema_version() {
+        let state = state();
+        assert_eq!(state.listen().to_string(), "127.0.0.1:0");
+        assert_eq!(state.schema_version(), migrate::SCHEMA_VERSION);
+    }
+}

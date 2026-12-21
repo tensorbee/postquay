@@ -63,10 +63,29 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("postquay agent receipt OPERATION_ID --json"));
     assert!(help.contains("postquay session launch --binding BINDING_UUID"));
     assert!(help.contains("postquay session revoke SESSION_ID"));
+    assert!(help.contains("postquay serve --config PATH"));
     assert!(help.contains("session_required"));
     assert!(help.contains("wait"));
     assert!(!help.contains("postquay [tui]"));
     assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn serve_requires_a_config_and_opens_no_sample_data() {
+    let output = postquay(&["serve"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let value = envelope(&output);
+    assert_eq!(value["ok"].as_bool(), Some(false));
+    assert_eq!(value["error"]["code"].as_str(), Some("missing_config"));
+    assert!(output.stderr.is_empty());
+
+    let output = postquay(&["serve", "--config", "/tmp/server.toml", "extra"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("unsupported_command")
+    );
 }
 
 #[test]

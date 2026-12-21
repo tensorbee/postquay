@@ -20,3 +20,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S02 · [F-015 Bind CLI sessions to approved projects](as-built/S02/F-015.md) · 2026-12-21
 - S02 · [F-016 Live channel list and thread browser](as-built/S02/F-016.md) · 2026-12-21
 - S02 · [F-017 Real onboarding and service controls](as-built/S02/F-017.md) · 2026-12-21
+- S03 · [F-018 Rust server and SQLite event log](as-built/S03/F-018.md) · 2026-12-21

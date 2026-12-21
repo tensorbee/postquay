@@ -4,7 +4,7 @@
 
 Postquay (say “post-key”) is the proposed name. The command would be `postquay`. A quay is a place to exchange cargo, which fits messages with substantial attachments. Check package, executable and trademark availability before a public launch.
 
-**Rust terminal preview and self-hosted design.** The Ratatui application runs locally with sample data. The foreground local service exists on Unix and Windows. The remote server, production commands, sign-in and live delivery are future work; the proposed server runs on a DigitalOcean Droplet with SQLite and filesystem attachments. No infrastructure is provisioned. Nothing connects to Desktop/comms or a coding agent.
+**Rust terminal preview and self-hosted design.** The Ratatui application runs locally with sample data. The foreground local service exists on Unix and Windows. A private server binary (`postquay serve`) now runs locally with a separate SQLite event log; remote sign-in, tenant isolation, TLS and live delivery remain future work. The proposed server runs on a DigitalOcean Droplet with SQLite and filesystem attachments. No infrastructure is provisioned. Nothing connects to Desktop/comms or a coding agent.
 
 The [installation and self-update requirements](docs/installation.md) cover a planned one-command installer for macOS, Linux and Windows, plus `postquay self update`. Neither is available yet. Use the source build below to try the preview.
 
@@ -210,6 +210,32 @@ See [the process test](tests/service.rs) for the lost-stdout, restart and replay
 Local channels persist in schema 1 without a destructive migration. Bindings store canonical workspace roots and accept only absolute directories. Repeating the same channel, agent and canonical root reuses the existing binding ID without changing its enabled state. Additional agents can bind the same channel at different roots or share a root and be selected explicitly by binding UUID.
 
 Local messages are synthetic, plaintext and local only. `send` publishes a question and `reply` publishes an answer to an addressed question; other kinds, leases, attachments and encryption are not implemented. The service trusts the owning user and the private state directory; there is no remote authentication or delivery. Payloads are strict JSON objects on stdin with no author, channel or sender overrides; reserved protocol fields are rejected before dispatch. Agent commands require a service-validated session grant; raw IPC without one fails `session_required`. The service derives the author from the session grant and the recipient from same-channel membership or the addressed question parent. The body is limited to 64 KiB, the subject to 512 bytes and stdin to 128 KiB; oversized requests or results fail explicitly rather than being truncated. An identical retry with the same operation ID returns the same message and thread IDs after a lost stdout or restart; changed content fails with `operation_conflict`. Messages, events and outbox rows commit in one transaction; the outbox stores a SHA-256 digest of the validated payload. A stale generation exits with status 6.
+
+## Private server (F-018)
+
+`postquay serve --config PATH` runs the private self-hosted server from the same binary. It uses a separate SQLite database in an owner-only data directory and exposes only `GET /livez` and `GET /readyz`; there is no TLS, authentication, tenant isolation or data route yet.
+
+```toml
+[server]
+listen = "127.0.0.1:8787"       # default; loopback only unless allow_non_loopback = true
+data_dir = "/var/lib/postquay"  # required, absolute
+allow_non_loopback = false
+shutdown_timeout_seconds = 10
+log_level = "info"
+```
+
+The server binds the listener first (so `:0` works for tests), applies migrations, starts the single writer thread and then prints exactly one JSON readiness line on stdout: `{"ready":true,"listen":"127.0.0.1:PORT","schema_version":1}`. A startup failure prints the versioned error envelope instead, prints no readiness line and exits non-zero: invalid configuration or usage exits 2, a startup or runtime failure exits 1, a clean SIGTERM or Ctrl-C shutdown exits 0. `GET /livez` returns 200 while the process is alive. `GET /readyz` returns 200 only after migrations and the writer are up; otherwise it returns 503 `{"status":"starting"}` or `{"status":"shutting_down"}`. Request bodies are capped at 64 KiB, every route has a 10 second timeout, and request logs contain only the method, matched route template, status and latency.
+
+The data directory is created 0700 under a umask of 0077 on Unix (Windows inherits the per-user directory ACL); `server.sqlite3` is 0600 on Unix. Symlinked or reparse-point data directories, non-owner data directories and existing directories with any group or other permission bits are refused on Unix; an existing directory's mode is never changed silently. Symlinked database files are refused. The server takes an exclusive, non-blocking lock on `server.lock` (0600 on Unix) in the data directory before it binds, opens or migrates the database and holds it for the process lifetime. A second `serve` on the same directory exits 1 with `data_dir_locked` without printing a readiness line or touching the database; the kernel releases the lock on exit, including SIGKILL, and a stale lock file never blocks a later start. The database carries `application_id` 0x50515356 ("PQSV") and schema `user_version` 1: organisations, channels and an immutable ordered `events` log. Migrations are forward-only and each runs in one transaction; a newer schema, an unversioned nonempty database and a foreign database are refused without modification. Take a database backup before an upgrade and never copy a live database file in isolation.
+
+Platform limits: Linux is exercised natively (temporary server, readiness, health, body limit, SIGTERM clean exit, SIGKILL restart, bad and foreign configurations, log redaction, concurrent appends and crash recovery). macOS ARM64 and Windows x64 are statically cross-checked with Clippy only; native server acceptance is tracked as F-065. SIGTERM integration tests are Unix-only; Windows uses abrupt process termination for the restart check. No TLS, Caddy, backup, sign-in, tenant check or data endpoint is implemented here.
+
+```console
+cargo test --locked server
+cargo test --locked --test server
+```
+
+The `serve` command accepts no secret on the command line, and the TOML file rejects unknown keys, including inline secrets; secret material is referenced by file path in later stories.
 
 ## Offline preview controls
 
