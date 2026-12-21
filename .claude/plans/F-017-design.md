@@ -12,7 +12,7 @@ Approved by Codex as sprint coordinator on 2026-12-21.
 
 ## Tests
 
-Create and bind through keys. Exercise cancellation, narrow terminals, failure, pause and restart with one stopped channel. Confirm demo shortcuts have no live effects. Run scripts/verify.py and the native Linux checks. Per the operator decision on 2026-12-21, track macOS and Windows implementation gaps and native evidence in F-063 before packaging.
+Create and bind through keys. Exercise cancellation, narrow terminals, failure, pause and restart with one stopped channel. Confirm demo shortcuts have no live effects. Run scripts/verify.py and the native Linux checks. Per the operator decision on 2026-12-21, track macOS and Windows implementation gaps and native evidence in F-065 before packaging.
 
 ## Risks
 

@@ -7,7 +7,7 @@ The [backlog](BACKLOG.md) owns state, assignments and dependencies. Read the [ac
 | Milestone | Sprints | Evidence at exit |
 |---|---|---|
 | Foundations | S00 | Offline UI and reproducible workflow |
-| Local client | S01–S02 | Durable local exchange on Linux, with remaining native checks in F-063 |
+| Local client | S01–S02 | Durable local exchange on Linux, with remaining native checks in F-065 |
 | Remote pilot | S03–S05 | Authenticated two-device exchange on a recoverable host |
 | Coordination | S06 | Audited, revocable work and coordinator handovers |
 | Operations | S07–S08 | Channel removal and selective retention with recovery tests |
@@ -46,6 +46,7 @@ Exit: Two CLI sessions exchange a question and reply through the service. A rest
 
 Design: [docs/system.md](../system.md)
 
+- F-063 · Identify people and hosts in the terminal preview (S)
 - F-008 · Separate demo and production entry points (S)
 - F-009 · SQLite journal and schema baseline (M)
 - F-010 · Run one foreground daemon per user (M)
@@ -56,7 +57,7 @@ Design: [docs/system.md](../system.md)
 
 Milestone: Local client
 
-Goal: Replace sample data in the primary terminal with daemon snapshots on Linux. Carry macOS and Windows acceptance to F-063.
+Goal: Replace sample data in the primary terminal with daemon snapshots on Linux. Carry macOS and Windows acceptance to F-065.
 
 Exit: Closing the terminal keeps the daemon running. Reboot, reconnect and resize tests pass on Linux.
 
@@ -83,6 +84,7 @@ Design: [docs/digitalocean.md](../digitalocean.md)
 - F-020 · Organisation and administrator grants (M)
 - F-021 · Private invitations and team-open membership (M)
 - F-022 · Profile and channel registry (S)
+- F-064 · Attribute live agent sessions to users and devices (M)
 
 ## S04, Reliable remote messaging
 
@@ -205,7 +207,7 @@ Exit: Demonstrate one-command URL installation, verified self-update, rollback a
 
 Design: [docs/delivery.md](../delivery.md) and [installation requirements](../installation.md)
 
-- F-063 · Native macOS and Windows acceptance (L)
+- F-065 · Native macOS and Windows acceptance (L)
 - F-057 · Cross-platform packaging and upgrades (M)
 - F-058 · Terminal accessibility and fault handling (S)
 - F-059 · Operational drills and diagnostic redaction (M)

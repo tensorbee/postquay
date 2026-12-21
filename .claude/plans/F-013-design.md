@@ -12,7 +12,7 @@ Approved by Codex as sprint coordinator on 2026-12-21.
 
 ## Tests
 
-Start two instances in disposable state. Exercise allowed and denied peers, long and Unicode paths, stale endpoints, conflicting files, crash recovery and S01 exchange on each OS. Run scripts/verify.py and the native Linux checks. Per the operator decision on 2026-12-21, track macOS and Windows implementation gaps and native evidence in F-063 before packaging.
+Start two instances in disposable state. Exercise allowed and denied peers, long and Unicode paths, stale endpoints, conflicting files, crash recovery and S01 exchange on each OS. Run scripts/verify.py and the native Linux checks. Per the operator decision on 2026-12-21, track macOS and Windows implementation gaps and native evidence in F-065 before packaging.
 
 ## Risks
 

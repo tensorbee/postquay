@@ -1,5 +1,5 @@
 use crate::coordinator::label;
-use crate::model::{Action, App, Dialog, Phase};
+use crate::model::{Action, App, Dialog, Phase, ROSTER_PAGE};
 use ratatui::{
     prelude::*,
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
@@ -95,7 +95,7 @@ pub fn draw(f: &mut Frame, app: &App, color: bool) {
         f.render_widget(Paragraph::new(format!("  {}", app.notice)).fg(GOLD), note);
         let controls = vec![
             "  ↑↓ Channel  ←→ Thread  S Start/stop  N New  J Join  V Leave".into(),
-            "  C Coordinator  H Handover  T Transfer  B Binding  A Agent".into(),
+            " C Coordinator  H Handover  T Transfer  B Bind  A Add  I People".into(),
             " L Detach D Remove  R Restore  G +7d  P Pause  O Offline Q Quit".into(),
         ];
         f.render_widget(Paragraph::new(controls).fg(MUTED).bg(BAR), keys);
@@ -641,7 +641,7 @@ fn detail(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let mut lines = vec![Line::from(vec![
-        tag(format!("@{}", c.agent), SKY),
+        tag(c.identity(Some(&c.agent)), SKY),
         format!(
             "  ·  {}   {}",
             if c.admin { "admin view" } else { "member view" },
@@ -666,31 +666,26 @@ fn detail(f: &mut Frame, app: &App, area: Rect) {
     } else {
         lines.push(Line::from(vec![
             "Coordinator  ".fg(MUTED),
-            tag(label(c.role.current()), MINT),
+            tag(c.identity(c.role.current()), MINT),
             format!("   v{}", c.role.revision()).fg(MUTED),
         ]));
-        let peers = c
-            .peers
-            .iter()
-            .map(|name| format!("@{name}"))
-            .collect::<Vec<_>>()
-            .join("  ");
-        lines.push(Line::from(
-            format!(
-                "Peers    {}",
-                if peers.is_empty() {
-                    "No other agents"
-                } else {
-                    &peers
-                }
-            )
-            .fg(MUTED),
-        ));
+        if area.height >= 18 && area.width >= 60 && c.peers.len() <= 3 {
+            for name in &c.peers {
+                lines.push(Line::from(vec![
+                    "Peer   ".fg(MUTED),
+                    c.identity(Some(name)).fg(TEXT),
+                ]));
+            }
+        } else {
+            lines.push(Line::from(
+                format!("I  People · {} agents", 1 + c.peers.len()).fg(MUTED),
+            ));
+        }
         if c.pending {
             lines.push(Line::from(tag("1 message queued locally", GOLD)));
         }
         if let Some(m) = c.messages.get(c.thread) {
-            let roomy = area.height >= 18;
+            let roomy = area.height >= 21;
             if roomy {
                 lines.push(Line::default());
             }
@@ -709,12 +704,12 @@ fn detail(f: &mut Frame, app: &App, area: Rect) {
                 lines.push(Line::default());
             }
             lines.push(Line::from(vec![
-                tag(format!("@{}    ", m.from), SKY),
+                tag(format!("@{} · {}   ", m.from, m.origin), SKY),
                 tag(m.kind, GOLD),
             ]));
             let mut work = vec![
                 "Work    ".fg(MUTED),
-                tag(label(m.work.holder.as_deref()), SKY),
+                tag(c.identity(m.work.holder.as_deref()), SKY),
             ];
             if let Some(old) = &m.work.previous {
                 work.push(format!("   from @{old}").fg(GOLD));
@@ -799,8 +794,8 @@ fn popup(f: &mut Frame, app: &App, d: &Dialog) {
             (
                 "Leave as this agent",
                 format!(
-                    "@{} will leave #{}. Other agents stay.\n{count} work items · coordinator {}\nChoose a successor for both or leave them unassigned.",
-                    c.agent,
+                    "{} will leave #{}. Other agents stay.\n{count} work items · coordinator {}\nChoose a successor for both or leave them unassigned.",
+                    c.identity(Some(&c.agent)),
                     c.name,
                     if is_coord { "yes" } else { "no" }
                 ),
@@ -809,11 +804,11 @@ fn popup(f: &mut Frame, app: &App, d: &Dialog) {
         }
         Action::Coordinate(_) => {
             let c = picked();
-            let old = label(c.role.current());
+            let old = c.identity(c.role.current());
             if let Some(t) = &d.name {
-                let next = label((t != "-").then_some(t.as_str()));
-                let note = if c.role.current().is_some() {
-                    format!("Ask {old} to stand down.")
+                let next = c.identity((t != "-").then_some(t.as_str()));
+                let note: String = if c.role.current().is_some() {
+                    "Ask the former coordinator to stand down.".into()
                 } else {
                     "First assignment. No stand-down needed.".into()
                 };
@@ -845,8 +840,9 @@ fn popup(f: &mut Frame, app: &App, d: &Dialog) {
         Action::Transfer { thread, .. } => {
             let c = picked();
             let m = &c.messages[thread];
-            let old = label(m.work.holder.as_deref());
+            let old = c.identity(m.work.holder.as_deref());
             if let Some(t) = &d.name {
+                let target = c.identity(Some(t.trim_end_matches(" +role")));
                 let scope = if t.ends_with(" +role") {
                     "Work and coordinator role. Notify the whole channel."
                 } else {
@@ -855,7 +851,7 @@ fn popup(f: &mut Frame, app: &App, d: &Dialog) {
                 (
                     "Confirm handover",
                     format!(
-                        "{}\n{old} → {t}\n{scope}\nCheck running work before resuming.",
+                        "{}\n{old} → {target}\n{scope}\nCheck running work before resuming.",
                         m.subject
                     ),
                     "Press Enter to confirm".into(),
@@ -871,6 +867,24 @@ fn popup(f: &mut Frame, app: &App, d: &Dialog) {
                     "agent-name or agent-name +role".into(),
                 )
             }
+        }
+        Action::Roster(page) => {
+            let c = picked();
+            let roster = c.roster();
+            let pages = roster.len().div_ceil(ROSTER_PAGE);
+            let rows = roster.iter()
+                .skip(page * ROSTER_PAGE)
+                .take(ROSTER_PAGE)
+                .map(|name| {
+                    let marker = if name == &c.agent { "› " } else { "  " };
+                    format!("{marker}{}", c.identity(Some(name)))
+                })
+                .collect::<Vec<_>>().join("\n");
+            (
+                "People · sample identities",
+                format!("#{}   Page {} of {pages}\n\n{rows}", c.name, page + 1),
+                "← →  Page     Enter or Esc  Close".into(),
+            )
         }
         Action::Handover => {
             let c = picked();
@@ -892,9 +906,9 @@ fn popup(f: &mut Frame, app: &App, d: &Dialog) {
                     "#{}   Change {}   {} → {}\nChannel notice for {} members.\n{stand}\nWork items affected by this change    {}",
                     c.name,
                     c.role.revision(),
-                    label(e.from.as_deref()),
-                    label(e.to.as_deref()),
-                    e.audience.len(),e.work_count
+                    c.identity(e.from.as_deref()),
+                    c.identity(e.to.as_deref()),
+                    e.audience.len(), e.work_count
                 )
             } else {
                 "No coordinator changes yet.".into()
@@ -956,14 +970,15 @@ fn popup(f: &mut Frame, app: &App, d: &Dialog) {
     };
     let mut lines = vec![Line::default()];
     lines.extend(desc.lines().map(|line| Line::from(line.fg(TEXT))));
-    lines.extend([
-        Line::default(),
-        Line::from(tag(prompt, tone)),
-        Line::from(vec![format!("> {}", d.input).fg(TEXT), tag("▏", MINT)]).bg(BAR),
-        Line::from(d.error.as_str().fg(ROSE)),
-        Line::default(),
-        Line::from("Enter  Continue       Esc  Cancel".fg(MUTED)),
-    ]);
+    lines.extend([Line::default(), Line::from(tag(prompt, tone))]);
+    if !matches!(d.action, Action::Roster(_)) {
+        lines.extend([
+            Line::from(vec![format!("> {}", d.input).fg(TEXT), tag("▏", MINT)]).bg(BAR),
+            Line::from(d.error.as_str().fg(ROSE)),
+            Line::default(),
+            Line::from("Enter  Continue       Esc  Cancel".fg(MUTED)),
+        ]);
+    }
     for cell in &mut f.buffer_mut().content {
         cell.fg = Color::Rgb(80, 99, 124);
         cell.bg = BG;

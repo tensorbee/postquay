@@ -12,7 +12,7 @@ Approved by Codex as sprint coordinator on 2026-12-21.
 
 ## Tests
 
-Run two tools in the same checkout with different grants. Try overrides and TUI selection changes, then expire, revoke and restart. Re-run the local exchange under launched sessions. Run scripts/verify.py and the native Linux checks. Per the operator decision on 2026-12-21, track macOS and Windows implementation gaps and native evidence in F-063 before packaging.
+Run two tools in the same checkout with different grants. Try overrides and TUI selection changes, then expire, revoke and restart. Re-run the local exchange under launched sessions. Run scripts/verify.py and the native Linux checks. Per the operator decision on 2026-12-21, track macOS and Windows implementation gaps and native evidence in F-065 before packaging.
 
 ## Risks
 

@@ -24,12 +24,12 @@
 <text x="0" y="138" textLength="36" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │ </text>
 <text x="36" y="138" textLength="132" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#50637c">› cleanroom</text>
 <text x="168" y="138" textLength="252" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">                 │ │ </text>
-<text x="420" y="138" textLength="72" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#50637c">@infra</text>
-<text x="492" y="138" textLength="756" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">  ·  admin view   53ba072c                                   │ </text>
+<text x="420" y="138" textLength="252" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#50637c">@infra · alex@dev-mac</text>
+<text x="672" y="138" textLength="576" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">  ·  admin view   53ba072c                    │ </text>
 <rect x="0" y="144" width="1248" height="24" fill="#0b121f"/>
 <text x="0" y="162" textLength="576" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │   running @infra            │ │ Coordinator  </text>
-<text x="576" y="162" textLength="120" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#50637c">@validator</text>
-<text x="696" y="162" textLength="552" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">   v2                                       │ </text>
+<text x="576" y="162" textLength="300" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#50637c">@validator · sam@build-01</text>
+<text x="876" y="162" textLength="372" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">   v2                        │ </text>
 <rect x="0" y="168" width="204" height="24" fill="#0b121f"/>
 <rect x="204" y="168" width="840" height="24" fill="#111d2f"/>
 <rect x="1044" y="168" width="204" height="24" fill="#0b121f"/>
@@ -51,7 +51,7 @@
 <rect x="1044" y="216" width="204" height="24" fill="#0b121f"/>
 <text x="0" y="234" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │   running @own</text>
 <text x="204" y="234" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
-<text x="228" y="234" textLength="516" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb">#cleanroom   Change 2   @infra → @validator</text>
+<text x="228" y="234" textLength="720" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb">#cleanroom   Change 2   @infra · alex@dev-mac → @validator ·</text>
 <text x="1032" y="234" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
 <text x="1044" y="234" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
 <rect x="0" y="240" width="204" height="24" fill="#0b121f"/>
@@ -59,7 +59,7 @@
 <rect x="1044" y="240" width="204" height="24" fill="#0b121f"/>
 <text x="0" y="258" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │               </text>
 <text x="204" y="258" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
-<text x="228" y="258" textLength="348" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb">Channel notice for 3 members.</text>
+<text x="228" y="258" textLength="144" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb">sam@build-01</text>
 <text x="1032" y="258" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
 <text x="1044" y="258" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
 <rect x="0" y="264" width="204" height="24" fill="#0b121f"/>
@@ -68,7 +68,7 @@
 <text x="0" y="282" textLength="36" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │ </text>
 <text x="36" y="282" textLength="84" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#50637c">  atlas</text>
 <text x="204" y="282" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
-<text x="228" y="282" textLength="324" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb">@infra stand down · pending</text>
+<text x="228" y="282" textLength="348" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb">Channel notice for 3 members.</text>
 <text x="1032" y="282" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
 <text x="1044" y="282" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
 <rect x="0" y="288" width="204" height="24" fill="#0b121f"/>
@@ -76,7 +76,7 @@
 <rect x="1044" y="288" width="204" height="24" fill="#0b121f"/>
 <text x="0" y="306" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │   stopped @rev</text>
 <text x="204" y="306" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
-<text x="228" y="306" textLength="468" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb">Work items affected by this change    1</text>
+<text x="228" y="306" textLength="324" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb">@infra stand down · pending</text>
 <text x="1032" y="306" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
 <text x="1044" y="306" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
 <rect x="0" y="312" width="204" height="24" fill="#0b121f"/>
@@ -84,6 +84,7 @@
 <rect x="1044" y="312" width="204" height="24" fill="#0b121f"/>
 <text x="0" y="330" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │               </text>
 <text x="204" y="330" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
+<text x="228" y="330" textLength="468" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb">Work items affected by this change    1</text>
 <text x="1032" y="330" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
 <text x="1044" y="330" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
 <rect x="0" y="336" width="204" height="24" fill="#0b121f"/>
@@ -92,40 +93,39 @@
 <text x="0" y="354" textLength="36" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │ </text>
 <text x="36" y="354" textLength="96" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#50637c">  studio</text>
 <text x="204" y="354" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
-<text x="228" y="354" textLength="564" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#64e7c1">ACK simulates the outgoing reply. Enter closes.</text>
 <text x="1032" y="354" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
 <text x="1044" y="354" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
 <rect x="0" y="360" width="204" height="24" fill="#0b121f"/>
-<rect x="204" y="360" width="24" height="24" fill="#111d2f"/>
-<rect x="228" y="360" width="36" height="24" fill="#1a2b43"/>
-<rect x="264" y="360" width="780" height="24" fill="#111d2f"/>
+<rect x="204" y="360" width="840" height="24" fill="#111d2f"/>
 <rect x="1044" y="360" width="204" height="24" fill="#0b121f"/>
 <text x="0" y="378" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │   running @bui</text>
 <text x="204" y="378" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
-<text x="228" y="378" textLength="24" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb">&gt; </text>
-<text x="252" y="378" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#64e7c1">▏</text>
+<text x="228" y="378" textLength="564" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#64e7c1">ACK simulates the outgoing reply. Enter closes.</text>
 <text x="1032" y="378" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
 <text x="1044" y="378" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
 <rect x="0" y="384" width="204" height="24" fill="#0b121f"/>
-<rect x="204" y="384" width="840" height="24" fill="#111d2f"/>
+<rect x="204" y="384" width="24" height="24" fill="#111d2f"/>
+<rect x="228" y="384" width="36" height="24" fill="#1a2b43"/>
+<rect x="264" y="384" width="780" height="24" fill="#111d2f"/>
 <rect x="1044" y="384" width="204" height="24" fill="#0b121f"/>
 <text x="0" y="402" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │               </text>
 <text x="204" y="402" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
+<text x="228" y="402" textLength="24" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#e5edfb">&gt; </text>
+<text x="252" y="402" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#64e7c1">▏</text>
 <text x="1032" y="402" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
-<text x="1044" y="402" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">he rollback    │ </text>
+<text x="1044" y="402" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
 <rect x="0" y="408" width="204" height="24" fill="#0b121f"/>
 <rect x="204" y="408" width="840" height="24" fill="#111d2f"/>
 <rect x="1044" y="408" width="204" height="24" fill="#0b121f"/>
 <text x="0" y="426" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │               </text>
 <text x="204" y="426" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
 <text x="1032" y="426" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
-<text x="1044" y="426" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
+<text x="1044" y="426" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">he rollback    │ </text>
 <rect x="0" y="432" width="204" height="24" fill="#0b121f"/>
 <rect x="204" y="432" width="840" height="24" fill="#111d2f"/>
 <rect x="1044" y="432" width="204" height="24" fill="#0b121f"/>
 <text x="0" y="450" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │               </text>
 <text x="204" y="450" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
-<text x="228" y="450" textLength="396" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">Enter  Continue       Esc  Cancel</text>
 <text x="1032" y="450" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
 <text x="1044" y="450" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
 <rect x="0" y="456" width="204" height="24" fill="#0b121f"/>
@@ -133,6 +133,7 @@
 <rect x="1044" y="456" width="204" height="24" fill="#0b121f"/>
 <text x="0" y="474" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │               </text>
 <text x="204" y="474" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
+<text x="228" y="474" textLength="396" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">Enter  Continue       Esc  Cancel</text>
 <text x="1032" y="474" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#64e7c1">│</text>
 <text x="1044" y="474" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
 <rect x="0" y="480" width="204" height="24" fill="#0b121f"/>
@@ -166,7 +167,7 @@
 <rect x="0" y="648" width="1248" height="24" fill="#0b121f"/>
 <text x="0" y="666" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">  ↑↓ Channel  ←→ Thread  S Start/stop  N New  J Join  V Leave                                           </text>
 <rect x="0" y="672" width="1248" height="24" fill="#0b121f"/>
-<text x="0" y="690" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">  C Coordinator  H Handover  T Transfer  B Binding  A Agent                                             </text>
+<text x="0" y="690" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> C Coordinator  H Handover  T Transfer  B Bind  A Add  I People                                         </text>
 <rect x="0" y="696" width="1248" height="24" fill="#0b121f"/>
 <text x="0" y="714" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> L Detach D Remove  R Restore  G +7d  P Pause  O Offline Q Quit                                         </text>
 </svg>

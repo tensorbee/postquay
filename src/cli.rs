@@ -681,9 +681,9 @@ environment or logs. A session pins one binding, channel generation, agent,
 instance, allowed actions and expiry. Restart or revoke invalidates it; launch
 a new session to continue. Direct agent commands fail with session_required.
 Linux session handles are implemented; macOS and Windows session launch is
-deferred to F-063. The foreground service is available on Unix and Windows.
+deferred to F-065. The foreground service is available on Unix and Windows.
 Login installation is implemented for Linux systemd user units; macOS and
-Windows login integration is deferred to F-063. Local context, send, reply,
+Windows login integration is deferred to F-065. Local context, send, reply,
 inbox, thread and receipt are implemented; other agent commands fail closed
 until the agent API exists. Messages are synthetic, plaintext and local only.
 Only `postquay demo` opens sample data. `postquay tui` reads bounded
@@ -693,7 +693,7 @@ or resume local scheduling. It never changes agent session identity. A stale,
 overflowing or uncertain view blocks mutations until a refresh reconciles it;
 detach and refresh stay responsive. The live terminal is rejected inside an
 approved agent session. Linux controls are implemented; macOS and Windows
-terminal integration is deferred to F-063.
+terminal integration is deferred to F-065.
 "
 }
 

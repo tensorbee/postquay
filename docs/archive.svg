@@ -24,8 +24,8 @@
 <text x="0" y="138" textLength="36" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │ </text>
 <text x="36" y="138" textLength="132" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#50637c">› cleanroom</text>
 <text x="168" y="138" textLength="252" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">                 │ │ </text>
-<text x="420" y="138" textLength="72" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#50637c">@infra</text>
-<text x="492" y="138" textLength="756" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">  ·  admin view   53ba072c                                   │ </text>
+<text x="420" y="138" textLength="252" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#50637c">@infra · alex@dev-mac</text>
+<text x="672" y="138" textLength="576" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">  ·  admin view   53ba072c                    │ </text>
 <rect x="0" y="144" width="1248" height="24" fill="#0b121f"/>
 <text x="0" y="162" textLength="576" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │   running @infra            │ │ Coordinator  </text>
 <text x="576" y="162" textLength="120" lengthAdjust="spacingAndGlyphs" font-weight="700" fill="#50637c">unassigned</text>
@@ -110,7 +110,7 @@
 <text x="0" y="402" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> │               </text>
 <text x="204" y="402" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#ff929c">│</text>
 <text x="1032" y="402" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#ff929c">│</text>
-<text x="1044" y="402" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">he rollback    │ </text>
+<text x="1044" y="402" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
 <rect x="0" y="408" width="204" height="24" fill="#0b121f"/>
 <rect x="204" y="408" width="840" height="24" fill="#111d2f"/>
 <rect x="1044" y="408" width="204" height="24" fill="#0b121f"/>
@@ -118,7 +118,7 @@
 <text x="204" y="426" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#ff929c">│</text>
 <text x="228" y="426" textLength="396" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#9eb1cb">Enter  Continue       Esc  Cancel</text>
 <text x="1032" y="426" textLength="12" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#ff929c">│</text>
-<text x="1044" y="426" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">               │ </text>
+<text x="1044" y="426" textLength="204" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">he rollback    │ </text>
 <rect x="0" y="432" width="204" height="24" fill="#0b121f"/>
 <rect x="204" y="432" width="840" height="24" fill="#111d2f"/>
 <rect x="1044" y="432" width="204" height="24" fill="#0b121f"/>
@@ -164,7 +164,7 @@
 <rect x="0" y="648" width="1248" height="24" fill="#0b121f"/>
 <text x="0" y="666" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">  ↑↓ Channel  ←→ Thread  S Start/stop  N New  J Join  V Leave                                           </text>
 <rect x="0" y="672" width="1248" height="24" fill="#0b121f"/>
-<text x="0" y="690" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c">  C Coordinator  H Handover  T Transfer  B Binding  A Agent                                             </text>
+<text x="0" y="690" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> C Coordinator  H Handover  T Transfer  B Bind  A Add  I People                                         </text>
 <rect x="0" y="696" width="1248" height="24" fill="#0b121f"/>
 <text x="0" y="714" textLength="1248" lengthAdjust="spacingAndGlyphs" font-weight="400" fill="#50637c"> L Detach D Remove  R Restore  G +7d  P Pause  O Offline Q Quit                                         </text>
 </svg>
