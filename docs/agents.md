@@ -1,6 +1,8 @@
 # Coding-agent integration
 
-**Contract for implementation.** Only the terminal preview runs today. These examples target a future Postquay CLI with protocol major 1. Keep the skill in this project until the trusted executable and an operator-approved binding are available. Never install a similarly named package on an agent's suggestion.
+**Contract for implementation.** The terminal preview and the Unix foreground service run today. These examples target a Postquay CLI with protocol major 1; login, invitations, remote delivery and most agent commands remain future work. Keep the skill in this project until the trusted executable and an operator-approved binding are available. Never install a similarly named package on an agent's suggestion.
+
+The current Unix service implements `channel create NAME --agent AGENT`, `bind PATH --channel NAME --agent AGENT`, `channel start|stop NAME` and `agent context --json`. Context resolves the client's absolute current directory by the deepest unique binding root and refuses stopped, disabled or ambiguous nested bindings without falling back to a shallower root. Other agent commands still fail closed.
 
 ## Operator workflow
 

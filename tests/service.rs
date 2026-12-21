@@ -26,6 +26,60 @@ fn run(home: &Path, args: &[&str]) -> Output {
     command(home, args).output().expect("run postquay")
 }
 
+fn run_in(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    command(home, args)
+        .current_dir(cwd)
+        .output()
+        .expect("run postquay")
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn git_worktrees() -> (PathBuf, PathBuf, PathBuf) {
+    let id = Uuid::new_v4().to_string();
+    let base = std::env::temp_dir().join(format!("pq-ws-{}-{}", std::process::id(), &id[..8]));
+    let repo = base.join("repo");
+    let first = base.join("wt1");
+    let second = base.join("wt2");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(&repo, &["config", "user.name", "Postquay Test"]);
+    fs::write(repo.join("README.md"), "synthetic\n").unwrap();
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-q", "-m", "initial"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "one",
+            first.to_str().unwrap(),
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "two",
+            second.to_str().unwrap(),
+        ],
+    );
+    (base, first, second)
+}
+
 fn envelope(output: &Output) -> Value {
     let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
     serde_json::from_str(stdout.trim())
@@ -78,6 +132,13 @@ fn read_response(stream: &mut UnixStream) -> Value {
     let mut buffer = Vec::new();
     stream.read_to_end(&mut buffer).expect("read response");
     serde_json::from_slice(&buffer).expect("response envelope")
+}
+
+fn raw_request(home: &Path, value: Value) -> Value {
+    let mut stream = UnixStream::connect(home.join("service.sock")).unwrap();
+    stream.write_all(value.to_string().as_bytes()).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    read_response(&mut stream)
 }
 
 fn fake_service(
@@ -284,6 +345,442 @@ fn rejects_a_status_response_with_the_wrong_request_id() {
         Some("protocol_error")
     );
     cleanup(&home);
+}
+
+#[test]
+fn unknown_and_inaccessible_directories_do_not_resolve_context() {
+    let home = home();
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "cleanroom", "--agent", "infra"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(&home, &["channel", "start", "cleanroom"])
+            .status
+            .success()
+    );
+
+    let unknown = run_in(&home, &home, &["agent", "context", "--json"]);
+    assert!(!unknown.status.success());
+    assert_eq!(unknown.status.code(), Some(3));
+    assert_eq!(
+        envelope(&unknown)["error"]["code"].as_str(),
+        Some("missing_context")
+    );
+
+    let missing = home.join("does-not-exist");
+    let inaccessible = run(
+        &home,
+        &[
+            "bind",
+            missing.to_str().unwrap(),
+            "--channel",
+            "cleanroom",
+            "--agent",
+            "infra",
+        ],
+    );
+    assert!(!inaccessible.status.success());
+    assert_eq!(inaccessible.status.code(), Some(2));
+    assert_eq!(
+        envelope(&inaccessible)["error"]["code"].as_str(),
+        Some("invalid_path")
+    );
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+}
+
+#[test]
+fn rejects_relative_and_non_directory_paths() {
+    let home = home();
+    let (base, first, _) = git_worktrees();
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "cleanroom", "--agent", "infra"]
+        )
+        .status
+        .success()
+    );
+
+    let relative_bind = raw_request(
+        &home,
+        json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "bind",
+            "path": "relative",
+            "channel": "cleanroom",
+            "agent": "infra",
+        }),
+    );
+    assert_eq!(relative_bind["ok"].as_bool(), Some(false));
+    assert_eq!(
+        relative_bind["error"]["code"].as_str(),
+        Some("invalid_path")
+    );
+
+    let relative_context = raw_request(
+        &home,
+        json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "context",
+            "cwd": ".",
+        }),
+    );
+    assert_eq!(relative_context["ok"].as_bool(), Some(false));
+    assert_eq!(
+        relative_context["error"]["code"].as_str(),
+        Some("invalid_path")
+    );
+
+    let file_context = raw_request(
+        &home,
+        json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "context",
+            "cwd": first.join("README.md").to_str().unwrap(),
+        }),
+    );
+    assert_eq!(file_context["ok"].as_bool(), Some(false));
+    assert_eq!(file_context["error"]["code"].as_str(), Some("invalid_path"));
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn creates_channels_binds_agents_and_reports_context() {
+    let home = home();
+    let (base, first, second) = git_worktrees();
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    let create = run(
+        &home,
+        &["channel", "create", "cleanroom", "--agent", "infra"],
+    );
+    assert!(create.status.success());
+    let value = envelope(&create);
+    assert_eq!(value["data"]["channel"].as_str(), Some("cleanroom"));
+    assert_eq!(value["data"]["generation"].as_u64(), Some(1));
+    assert_eq!(value["data"]["desired"].as_str(), Some("stopped"));
+    let channel_id = value["data"]["channel_id"].as_str().unwrap().to_owned();
+    let infra_id = value["data"]["agent_id"].as_str().unwrap().to_owned();
+
+    let bind_first = run(
+        &home,
+        &[
+            "bind",
+            link.to_str().unwrap(),
+            "--channel",
+            "cleanroom",
+            "--agent",
+            "infra",
+        ],
+    );
+    assert!(bind_first.status.success());
+    let value = envelope(&bind_first);
+    let first_binding = value["data"]["binding"].as_str().unwrap().to_owned();
+    assert_eq!(
+        value["data"]["root"].as_str(),
+        Some(first.to_str().unwrap())
+    );
+    assert_eq!(value["data"]["agent_id"].as_str(), Some(infra_id.as_str()));
+
+    let repeat = run(
+        &home,
+        &[
+            "bind",
+            first.to_str().unwrap(),
+            "--channel",
+            "cleanroom",
+            "--agent",
+            "infra",
+        ],
+    );
+    assert!(repeat.status.success());
+    assert_eq!(
+        envelope(&repeat)["data"]["binding"].as_str(),
+        Some(first_binding.as_str())
+    );
+
+    let bind_second = run(
+        &home,
+        &[
+            "bind",
+            second.to_str().unwrap(),
+            "--channel",
+            "cleanroom",
+            "--agent",
+            "owner",
+        ],
+    );
+    assert!(bind_second.status.success());
+    let value = envelope(&bind_second);
+    let owner_id = value["data"]["agent_id"].as_str().unwrap().to_owned();
+    let second_binding = value["data"]["binding"].as_str().unwrap().to_owned();
+    assert_ne!(owner_id, infra_id);
+
+    let start = run(&home, &["channel", "start", "cleanroom"]);
+    assert!(start.status.success());
+    assert_eq!(
+        envelope(&start)["data"]["desired"].as_str(),
+        Some("running")
+    );
+
+    let context = run_in(&home, &first, &["agent", "context", "--json"]);
+    assert!(context.status.success());
+    let value = envelope(&context);
+    assert_eq!(
+        value["context"]["channel_id"].as_str(),
+        Some(channel_id.as_str())
+    );
+    assert_eq!(value["context"]["channel"].as_str(), Some("cleanroom"));
+    assert_eq!(value["context"]["generation"].as_u64(), Some(1));
+    assert_eq!(value["context"]["agent"].as_str(), Some("infra"));
+    assert_eq!(
+        value["context"]["agent_id"].as_str(),
+        Some(infra_id.as_str())
+    );
+    assert_eq!(
+        value["context"]["binding"].as_str(),
+        Some(first_binding.as_str())
+    );
+    assert_eq!(value["context"]["desired"].as_str(), Some("running"));
+
+    let context = run_in(&home, &second, &["agent", "context", "--json"]);
+    assert!(context.status.success());
+    let value = envelope(&context);
+    assert_eq!(value["context"]["agent"].as_str(), Some("owner"));
+    assert_eq!(
+        value["context"]["agent_id"].as_str(),
+        Some(owner_id.as_str())
+    );
+    assert_eq!(
+        value["context"]["binding"].as_str(),
+        Some(second_binding.as_str())
+    );
+
+    let override_request = json!({
+        "version": 1,
+        "request_id": Uuid::new_v4().to_string(),
+        "command": "context",
+        "cwd": first.to_str().unwrap(),
+        "agent": "owner",
+    });
+    let mut stream = UnixStream::connect(home.join("service.sock")).unwrap();
+    stream
+        .write_all(override_request.to_string().as_bytes())
+        .unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let response = read_response(&mut stream);
+    assert_eq!(response["ok"].as_bool(), Some(false));
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
+
+    let stop = run(&home, &["channel", "stop", "cleanroom"]);
+    assert!(stop.status.success());
+    let context = run_in(&home, &first, &["agent", "context", "--json"]);
+    assert!(!context.status.success());
+    assert_eq!(
+        envelope(&context)["error"]["code"].as_str(),
+        Some("channel_stopped")
+    );
+
+    let service_stop = run(&home, &["service", "stop"]);
+    assert!(service_stop.status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn nested_stopped_binding_does_not_fall_back_after_restart() {
+    let home = home();
+    let (base, first, _) = git_worktrees();
+    let nested = first.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    assert!(
+        run(&home, &["channel", "create", "outer", "--agent", "infra"])
+            .status
+            .success()
+    );
+    assert!(
+        run(
+            &home,
+            &[
+                "bind",
+                first.to_str().unwrap(),
+                "--channel",
+                "outer",
+                "--agent",
+                "infra",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(run(&home, &["channel", "start", "outer"]).status.success());
+
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "inner", "--agent", "reviewer"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            &home,
+            &[
+                "bind",
+                nested.to_str().unwrap(),
+                "--channel",
+                "inner",
+                "--agent",
+                "reviewer",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let context = run_in(&home, &nested, &["agent", "context", "--json"]);
+    assert!(!context.status.success());
+    assert_eq!(
+        envelope(&context)["error"]["code"].as_str(),
+        Some("channel_stopped")
+    );
+
+    let context = run_in(&home, &first, &["agent", "context", "--json"]);
+    assert!(context.status.success());
+    assert_eq!(
+        envelope(&context)["context"]["channel"].as_str(),
+        Some("outer")
+    );
+
+    assert!(run(&home, &["channel", "start", "inner"]).status.success());
+    let context = run_in(&home, &nested, &["agent", "context", "--json"]);
+    assert!(context.status.success());
+    assert_eq!(
+        envelope(&context)["context"]["channel"].as_str(),
+        Some("inner")
+    );
+
+    assert!(run(&home, &["channel", "stop", "inner"]).status.success());
+
+    let service_stop = run(&home, &["service", "stop"]);
+    assert!(service_stop.status.success());
+    wait_exit(&mut child);
+
+    let mut child = start(&home);
+    wait_ready(&home);
+    let context = run_in(&home, &nested, &["agent", "context", "--json"]);
+    assert!(!context.status.success());
+    assert_eq!(
+        envelope(&context)["error"]["code"].as_str(),
+        Some("channel_stopped")
+    );
+    let context = run_in(&home, &first, &["agent", "context", "--json"]);
+    assert!(context.status.success());
+    assert_eq!(
+        envelope(&context)["context"]["channel"].as_str(),
+        Some("outer")
+    );
+
+    let service_stop = run(&home, &["service", "stop"]);
+    assert!(service_stop.status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn rejects_ties_at_the_deepest_root() {
+    let home = home();
+    let (base, first, _) = git_worktrees();
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    assert!(
+        run(&home, &["channel", "create", "one", "--agent", "alpha"])
+            .status
+            .success()
+    );
+    assert!(
+        run(
+            &home,
+            &[
+                "bind",
+                first.to_str().unwrap(),
+                "--channel",
+                "one",
+                "--agent",
+                "alpha",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(run(&home, &["channel", "start", "one"]).status.success());
+
+    assert!(
+        run(&home, &["channel", "create", "two", "--agent", "beta"])
+            .status
+            .success()
+    );
+    assert!(
+        run(
+            &home,
+            &[
+                "bind",
+                first.to_str().unwrap(),
+                "--channel",
+                "two",
+                "--agent",
+                "beta",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(run(&home, &["channel", "start", "two"]).status.success());
+
+    let context = run_in(&home, &first, &["agent", "context", "--json"]);
+    assert!(!context.status.success());
+    assert_eq!(context.status.code(), Some(3));
+    assert_eq!(
+        envelope(&context)["error"]["code"].as_str(),
+        Some("ambiguous_binding")
+    );
+
+    let service_stop = run(&home, &["service", "stop"]);
+    assert!(service_stop.status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[test]

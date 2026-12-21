@@ -1,5 +1,6 @@
 -- Postquay journal schema 1. Installed inside one transaction with
--- PRAGMA user_version = 1 by src/journal.rs. No service opens this yet.
+-- PRAGMA user_version = 1 by src/journal.rs. The foreground service opens
+-- this journal. Schema 1 stays stable; later work adds migrations.
 --
 -- Channel IDs are immutable UUIDs. Generation increases monotonically.
 -- Message parents and threads stay inside one channel. Outbox operation IDs

@@ -3,8 +3,10 @@ use std::process::{Command, Output, Stdio};
 use uuid::Uuid;
 
 fn postquay(args: &[&str]) -> Output {
+    let home = std::env::temp_dir().join(format!("pq-cli-{}", Uuid::new_v4()));
     Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(args)
+        .env("POSTQUAY_HOME", home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -75,7 +77,28 @@ fn agent_operations_require_json_and_a_running_service() {
     assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
     assert_uuid(&value);
 
-    for operation in ["context", "inbox", "send", "wait"] {
+    let context = postquay(&["agent", "context", "--json"]);
+    #[cfg(unix)]
+    {
+        assert_eq!(context.status.code(), Some(4));
+        let value = envelope(&context);
+        assert_eq!(value["error"]["code"].as_str(), Some("service_unavailable"));
+        assert_eq!(value["error"]["retryable"].as_bool(), Some(true));
+        assert_uuid(&value);
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(context.status.code(), Some(2));
+        let value = envelope(&context);
+        assert_eq!(
+            value["error"]["code"].as_str(),
+            Some("unsupported_platform")
+        );
+        assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+        assert_uuid(&value);
+    }
+
+    for operation in ["inbox", "send", "wait"] {
         let output = postquay(&["agent", operation, "--json"]);
 
         assert_eq!(output.status.code(), Some(4), "{operation}");

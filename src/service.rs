@@ -11,6 +11,8 @@ use std::io;
 use std::path::PathBuf;
 
 #[cfg(unix)]
+use crate::bindings;
+#[cfg(unix)]
 use crate::domain::{self, ErrorBody};
 #[cfg(unix)]
 use crate::journal::Journal;
@@ -56,6 +58,8 @@ pub enum ServiceError {
     UnsupportedPlatform,
     InvalidStateDir(String),
     #[cfg(unix)]
+    Unavailable,
+    #[cfg(unix)]
     Protocol(String),
 }
 
@@ -76,6 +80,8 @@ impl fmt::Display for ServiceError {
             Self::InvalidStateDir(message) => {
                 write!(formatter, "invalid service state directory: {message}")
             }
+            #[cfg(unix)]
+            Self::Unavailable => write!(formatter, "the local service is not running"),
             #[cfg(unix)]
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
         }
@@ -189,7 +195,7 @@ pub fn start() -> Result<(), ServiceError> {
 
     let journal_path = state.join(JOURNAL_FILE);
     refuse_symlink(&journal_path, "journal file")?;
-    let journal = Journal::open(&journal_path)?;
+    let mut journal = Journal::open(&journal_path)?;
     let schema_version = journal.schema_version()?;
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
@@ -200,7 +206,7 @@ pub fn start() -> Result<(), ServiceError> {
             Ok((mut stream, _)) => {
                 stream.set_read_timeout(Some(IO_TIMEOUT))?;
                 stream.set_write_timeout(Some(IO_TIMEOUT))?;
-                let (response, stop) = handle_connection(&mut stream, schema_version);
+                let (response, stop) = handle_connection(&mut stream, &mut journal);
                 let _ = stream.write_all(response.to_string().as_bytes());
                 let _ = stream.flush();
                 if stop {
@@ -222,7 +228,7 @@ pub fn start() -> Result<(), ServiceError> {
 
 #[cfg(unix)]
 pub fn status() -> Result<Value, ServiceError> {
-    request("status")
+    request_with("status", json!({}), true)
 }
 
 #[cfg(not(unix))]
@@ -232,11 +238,69 @@ pub fn status() -> Result<Value, ServiceError> {
 
 #[cfg(unix)]
 pub fn stop() -> Result<Value, ServiceError> {
-    request("stop")
+    request_with("stop", json!({}), true)
 }
 
 #[cfg(not(unix))]
 pub fn stop() -> Result<Value, ServiceError> {
+    Err(ServiceError::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+pub fn channel_create(name: &str, agent: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "channel_create",
+        json!({"channel": name, "agent": agent}),
+        false,
+    )
+}
+
+#[cfg(not(unix))]
+pub fn channel_create(_name: &str, _agent: &str) -> Result<Value, ServiceError> {
+    Err(ServiceError::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+pub fn channel_start(name: &str) -> Result<Value, ServiceError> {
+    request_with("channel_start", json!({"channel": name}), false)
+}
+
+#[cfg(not(unix))]
+pub fn channel_start(_name: &str) -> Result<Value, ServiceError> {
+    Err(ServiceError::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+pub fn channel_stop(name: &str) -> Result<Value, ServiceError> {
+    request_with("channel_stop", json!({"channel": name}), false)
+}
+
+#[cfg(not(unix))]
+pub fn channel_stop(_name: &str) -> Result<Value, ServiceError> {
+    Err(ServiceError::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+pub fn bind(path: &str, channel: &str, agent: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "bind",
+        json!({"path": path, "channel": channel, "agent": agent}),
+        false,
+    )
+}
+
+#[cfg(not(unix))]
+pub fn bind(_path: &str, _channel: &str, _agent: &str) -> Result<Value, ServiceError> {
+    Err(ServiceError::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+pub fn context(cwd: &str) -> Result<Value, ServiceError> {
+    request_with("context", json!({"cwd": cwd}), false)
+}
+
+#[cfg(not(unix))]
+pub fn context(_cwd: &str) -> Result<Value, ServiceError> {
     Err(ServiceError::UnsupportedPlatform)
 }
 
@@ -360,26 +424,41 @@ fn print_ready(schema_version: i64, state: &Path) -> Result<(), ServiceError> {
 }
 
 #[cfg(unix)]
-fn request(command: &str) -> Result<Value, ServiceError> {
+fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Value, ServiceError> {
+    let request_id = domain::request_id();
     let state = match ensure_private_state_dir(false)? {
         Some(path) => path,
-        None => return Ok(stopped_value()),
+        None => {
+            return if allow_stopped {
+                Ok(stopped_value(request_id))
+            } else {
+                Err(ServiceError::Unavailable)
+            };
+        }
     };
     let socket = state.join(SOCKET_FILE);
-    let request_id = domain::request_id();
     let mut stream = match UnixStream::connect(&socket) {
         Ok(stream) => stream,
-        Err(error) if is_not_running(&error) => return Ok(stopped_value()),
+        Err(error) if is_not_running(&error) => {
+            return if allow_stopped {
+                Ok(stopped_value(request_id))
+            } else {
+                Err(ServiceError::Unavailable)
+            };
+        }
         Err(error) => return Err(error.into()),
     };
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
-    let request = json!({
-        "version": PROTOCOL_VERSION,
-        "request_id": request_id.clone(),
-        "command": command,
-    });
+    let mut object = fields
+        .as_object()
+        .cloned()
+        .ok_or_else(|| ServiceError::Protocol("request fields are not an object".into()))?;
+    object.insert("version".into(), json!(PROTOCOL_VERSION));
+    object.insert("request_id".into(), json!(request_id.clone()));
+    object.insert("command".into(), json!(command));
+    let request = Value::Object(object);
     stream.write_all(request.to_string().as_bytes())?;
     stream.shutdown(Shutdown::Write)?;
 
@@ -456,9 +535,9 @@ fn is_not_running(error: &io::Error) -> bool {
 }
 
 #[cfg(unix)]
-fn stopped_value() -> Value {
+fn stopped_value(request_id: String) -> Value {
     Envelope::success(
-        domain::request_id(),
+        request_id,
         json!({"service": "local"}),
         json!({"state": "stopped"}),
     )
@@ -466,114 +545,114 @@ fn stopped_value() -> Value {
 }
 
 #[cfg(unix)]
-fn handle_connection(stream: &mut UnixStream, schema_version: i64) -> (Envelope, bool) {
+fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelope, bool) {
     let mut buffer = Vec::new();
     let mut reader = stream.take(MAX_MESSAGE as u64 + 1);
     if reader.read_to_end(&mut buffer).is_err() {
-        return (
-            failure(
-                domain::request_id(),
-                "invalid_request",
-                "The request could not be read.",
-            ),
-            false,
-        );
+        return (failure(domain::request_id(), invalid_request()), false);
     }
     if buffer.len() > MAX_MESSAGE {
-        return (
-            failure(
-                domain::request_id(),
-                "request_too_large",
-                "The request exceeds the size limit.",
-            ),
-            false,
-        );
+        return (failure(domain::request_id(), request_too_large()), false);
     }
     let value: Value = match serde_json::from_slice(&buffer) {
         Ok(value) => value,
-        Err(_) => {
-            return (
-                failure(
-                    domain::request_id(),
-                    "invalid_request",
-                    "The request is not valid JSON.",
-                ),
-                false,
-            );
-        }
+        Err(_) => return (failure(domain::request_id(), invalid_request()), false),
     };
 
     let request_id = match value.get("request_id").and_then(Value::as_str) {
         Some(id) => match Uuid::parse_str(id) {
             Ok(uuid) => uuid.to_string(),
-            Err(_) => {
-                return (
-                    failure(
-                        domain::request_id(),
-                        "invalid_request",
-                        "The request ID must be a UUID.",
-                    ),
-                    false,
-                );
-            }
+            Err(_) => return (failure(domain::request_id(), invalid_request()), false),
         },
-        None => {
-            return (
-                failure(
-                    domain::request_id(),
-                    "invalid_request",
-                    "The request ID is missing.",
-                ),
-                false,
-            );
-        }
+        None => return (failure(domain::request_id(), invalid_request()), false),
     };
 
     if value.get("version").and_then(Value::as_u64) != Some(PROTOCOL_VERSION) {
         return (
             failure(
                 request_id,
-                "unsupported_protocol",
-                "Only protocol version 1 is supported.",
+                ErrorBody::new(
+                    "unsupported_protocol",
+                    false,
+                    "Only protocol version 1 is supported.",
+                ),
             ),
             false,
         );
     }
 
-    match value.get("command").and_then(Value::as_str) {
-        Some("status") => (
-            Envelope::success(
-                request_id,
-                json!({"service": "local"}),
-                json!({
-                    "state": "running",
-                    "pid": std::process::id(),
-                    "schema_version": schema_version,
-                }),
+    let command = match value.get("command").and_then(Value::as_str) {
+        Some(command) => command,
+        None => return (failure(request_id, invalid_request()), false),
+    };
+
+    match command {
+        "status" => match journal.schema_version() {
+            Ok(schema_version) => (
+                success(
+                    request_id,
+                    json!({
+                        "state": "running",
+                        "pid": std::process::id(),
+                        "schema_version": schema_version,
+                    }),
+                ),
+                false,
             ),
-            false,
-        ),
-        Some("stop") => (
-            Envelope::success(
-                request_id,
-                json!({"service": "local"}),
-                json!({"state": "stopped"}),
-            ),
-            true,
-        ),
-        Some(_) => (
+            Err(_) => (failure(request_id, bindings::journal_error()), false),
+        },
+        "stop" => (success(request_id, json!({"state": "stopped"})), true),
+        "channel_create" => {
+            let result = (|| {
+                let channel = field(&value, "channel")?;
+                let agent = field(&value, "agent")?;
+                bindings::create_channel(journal.connection_mut(), channel, agent)
+            })();
+            (command_result(request_id, result), false)
+        }
+        "channel_start" => {
+            let result = field(&value, "channel").and_then(|channel| {
+                bindings::set_channel_state(journal.connection(), channel, "running")
+            });
+            (command_result(request_id, result), false)
+        }
+        "channel_stop" => {
+            let result = field(&value, "channel").and_then(|channel| {
+                bindings::set_channel_state(journal.connection(), channel, "stopped")
+            });
+            (command_result(request_id, result), false)
+        }
+        "bind" => {
+            let result = (|| {
+                let path = field(&value, "path")?;
+                let channel = field(&value, "channel")?;
+                let agent = field(&value, "agent")?;
+                bindings::bind_path(journal.connection_mut(), path, channel, agent)
+            })();
+            (command_result(request_id, result), false)
+        }
+        "context" => {
+            if value.get("agent").is_some()
+                || value.get("channel").is_some()
+                || value.get("sender").is_some()
+            {
+                return (failure(request_id, invalid_request()), false);
+            }
+            let result = field(&value, "cwd")
+                .and_then(|cwd| bindings::resolve_context(journal.connection(), cwd));
+            match result {
+                Ok(context) => (Envelope::success(request_id, context, json!({})), false),
+                Err(error) => (failure(request_id, error), false),
+            }
+        }
+        _ => (
             failure(
                 request_id,
-                "unsupported_command",
-                "The service command is not supported.",
-            ),
-            false,
-        ),
-        None => (
-            failure(
-                request_id,
-                "invalid_request",
-                "The service command is missing.",
+                ErrorBody::new(
+                    "unsupported_command",
+                    false,
+                    "The service command is not supported.",
+                ),
             ),
             false,
         ),
@@ -581,8 +660,43 @@ fn handle_connection(stream: &mut UnixStream, schema_version: i64) -> (Envelope,
 }
 
 #[cfg(unix)]
-fn failure(request_id: String, code: &'static str, description: &'static str) -> Envelope {
-    Envelope::failure(request_id, ErrorBody::new(code, false, description))
+fn success(request_id: String, data: Value) -> Envelope {
+    Envelope::success(request_id, json!({"service": "local"}), data)
+}
+
+#[cfg(unix)]
+fn command_result(request_id: String, result: Result<Value, ErrorBody>) -> Envelope {
+    match result {
+        Ok(data) => success(request_id, data),
+        Err(error) => failure(request_id, error),
+    }
+}
+
+#[cfg(unix)]
+fn failure(request_id: String, error: ErrorBody) -> Envelope {
+    Envelope::failure(request_id, error)
+}
+
+#[cfg(unix)]
+fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, ErrorBody> {
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(invalid_request)
+}
+
+#[cfg(unix)]
+fn invalid_request() -> ErrorBody {
+    ErrorBody::new("invalid_request", false, "The request is invalid.")
+}
+
+#[cfg(unix)]
+fn request_too_large() -> ErrorBody {
+    ErrorBody::new(
+        "request_too_large",
+        false,
+        "The request exceeds the size limit.",
+    )
 }
 
 #[cfg(all(test, unix))]

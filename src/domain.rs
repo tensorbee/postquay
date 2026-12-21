@@ -74,7 +74,8 @@ impl ErrorBody {
     /// Suggested process status from the documented exit codes.
     pub fn exit_code(&self) -> u8 {
         match self.code {
-            "service_unavailable" => 4,
+            "service_unavailable" | "channel_stopped" | "binding_disabled" => 4,
+            "missing_context" | "ambiguous_binding" => 3,
             _ => 2,
         }
     }

@@ -1,6 +1,8 @@
 //! Offline prototype, foreground local service and CLI entry point. Only the
 //! explicit `demo` command opens sample data.
 
+#[cfg_attr(not(unix), allow(dead_code))]
+mod bindings;
 mod cli;
 mod coordinator;
 mod domain;

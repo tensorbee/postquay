@@ -18,7 +18,7 @@ cargo run --locked -- demo
 
 Cargo downloads the locked dependencies on the first build. The preview runs offline and respects NO_COLOR. Use 80×24 or larger with a Unicode font. The smallest supported layout is 64×20. [View the Ratatui dashboard](docs/dashboard.svg) or [preview remote archive](docs/archive.svg).
 
-`postquay demo` is the only entry point that opens sample data. A bare `postquay` invocation, the future `postquay tui` and unknown commands return a versioned JSON error envelope instead. Agent commands such as `postquay agent context --json` are routed but fail closed with `service_unavailable` until the agent API exists. Invalid or unsupported input exits with status 2; an unavailable service exits with status 4. Run `cargo run --locked -- --help` to list the supported commands.
+`postquay demo` is the only entry point that opens sample data. A bare `postquay` invocation, the future `postquay tui` and unknown commands return a versioned JSON error envelope instead. On Unix, `postquay agent context --json` resolves an approved local binding; other agent commands fail closed with `service_unavailable`. Invalid or unsupported input exits with status 2, a missing or ambiguous binding exits with status 3, and a stopped, disabled or unavailable service exits with status 4. Run `cargo run --locked -- --help` to list the supported commands.
 
 ## Foreground service on Unix
 
@@ -29,6 +29,16 @@ cargo run --locked -- service stop
 ```
 
 The foreground service creates one private owner-only state directory, takes a file lock before opening the SQLite journal or replacing a stale Unix socket, and serves bounded JSON version 1 requests with read and write timeouts. No TCP listener is opened. The state directory uses the per-user default (`XDG_STATE_HOME/postquay`, `~/.local/state/postquay`, or the macOS Application Support path) and accepts an absolute `POSTQUAY_HOME` override for tests. Status and stop are idempotent when the service is not running. Windows IPC is pending F-013.
+
+```console
+cargo run --locked -- channel create cleanroom --agent infra
+cargo run --locked -- bind . --channel cleanroom --agent infra
+cargo run --locked -- channel start cleanroom
+cargo run --locked -- agent context --json
+cargo run --locked -- channel stop cleanroom
+```
+
+Local channels persist in schema 1 without a destructive migration. Bindings store canonical workspace roots and accept only absolute directories. `agent context --json` resolves the client's absolute current directory by the deepest unique root, rejects ties and returns the channel ID, generation, agent ID/name, binding ID and desired state. A stopped or disabled nested binding fails without falling back to a shallower root. Repeating the same channel, agent and canonical root reuses the existing binding ID without changing its enabled state. Additional agents can bind the same channel at different roots.
 
 | Try this | Result |
 |---|---|
