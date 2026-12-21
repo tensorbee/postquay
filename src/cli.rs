@@ -4,6 +4,7 @@
 use crate::domain::{self, Envelope, ErrorBody};
 use crate::model::App;
 use crate::service;
+use crate::supervisor;
 use crate::ui;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::io::{self, IsTerminal, Read};
@@ -15,8 +16,14 @@ const RESERVED_FIELDS: &[&str] = &["version", "request_id", "command", "cwd"];
 
 enum ServiceCommand {
     Start,
+    Run,
     Status,
+    State,
     Stop,
+    Pause,
+    Resume,
+    InstallAtLogin,
+    UninstallAtLogin,
 }
 
 enum ChannelCommand {
@@ -86,8 +93,14 @@ fn route(args: &[String]) -> Route {
 fn route_service(args: &[String]) -> Route {
     match args {
         [arg] if arg == "start" => Route::Service(ServiceCommand::Start),
+        [arg] if arg == "run" => Route::Service(ServiceCommand::Run),
         [arg] if arg == "status" => Route::Service(ServiceCommand::Status),
+        [arg] if arg == "state" => Route::Service(ServiceCommand::State),
         [arg] if arg == "stop" => Route::Service(ServiceCommand::Stop),
+        [arg] if arg == "pause" => Route::Service(ServiceCommand::Pause),
+        [arg] if arg == "resume" => Route::Service(ServiceCommand::Resume),
+        [arg] if arg == "install-at-login" => Route::Service(ServiceCommand::InstallAtLogin),
+        [arg] if arg == "uninstall-at-login" => Route::Service(ServiceCommand::UninstallAtLogin),
         [] => Route::Failure(ErrorBody::missing_command()),
         _ => Route::Failure(ErrorBody::unsupported()),
     }
@@ -171,8 +184,17 @@ fn service_command(command: ServiceCommand) -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => service_failure(error),
         },
+        ServiceCommand::Run => match service::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => service_failure(error),
+        },
         ServiceCommand::Status => service_result(service::status()),
+        ServiceCommand::State => service_result(service::state()),
         ServiceCommand::Stop => service_result(service::stop()),
+        ServiceCommand::Pause => service_result(service::pause()),
+        ServiceCommand::Resume => service_result(service::resume()),
+        ServiceCommand::InstallAtLogin => service_result(service::install_at_login()),
+        ServiceCommand::UninstallAtLogin => service_result(service::uninstall_at_login()),
     }
 }
 
@@ -287,7 +309,7 @@ fn print_service_value(value: &serde_json::Value) -> ExitCode {
 fn service_exit_code(code: &str) -> u8 {
     match code {
         "missing_context" | "ambiguous_binding" => 3,
-        "channel_stopped" | "binding_disabled" | "service_unavailable" => 4,
+        "channel_stopped" | "binding_disabled" | "service_unavailable" | "service_paused" => 4,
         "stale_generation" => 6,
         _ => 2,
     }
@@ -344,6 +366,32 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
         service::ServiceError::Journal(_) => {
             ErrorBody::new("journal_error", false, "The journal could not be opened.")
         }
+        service::ServiceError::Lifecycle(_) => ErrorBody::new(
+            "lifecycle_error",
+            false,
+            "The service lifecycle state could not be read or saved.",
+        ),
+        service::ServiceError::Supervisor(supervisor::SupervisorError::Unsupported) => {
+            ErrorBody::new(
+                "unsupported_platform",
+                false,
+                "Login installation is not supported on this platform yet.",
+            )
+        }
+        service::ServiceError::Supervisor(supervisor::SupervisorError::Conflict(_)) => {
+            ErrorBody::new(
+                "unit_conflict",
+                false,
+                "A Postquay startup registration conflicts with an unrelated unit. Remove it manually and retry.",
+            )
+        }
+        service::ServiceError::Supervisor(
+            supervisor::SupervisorError::Invalid(_) | supervisor::SupervisorError::Io(_),
+        ) => ErrorBody::new(
+            "install_failed",
+            false,
+            "The Postquay startup registration could not be installed or removed.",
+        ),
         service::ServiceError::Io(_) => {
             ErrorBody::new("io_error", false, "Local service I/O failed.")
         }
@@ -406,8 +454,16 @@ Postquay 0.1.0
 Usage:
   postquay demo                 Open the offline sandbox preview.
   postquay service start        Run the foreground local service.
+  postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
-  postquay service stop         Stop the foreground service.
+  postquay service state        Show running, pause and manual-stop state.
+  postquay service stop         Stop and record an explicit manual stop.
+  postquay service pause        Pause local scheduling.
+  postquay service resume       Resume local scheduling.
+  postquay service install-at-login
+                                Install the opt-in Linux systemd user unit.
+  postquay service uninstall-at-login
+                                Remove the owned Linux systemd user unit.
   postquay channel create NAME --agent AGENT
                                 Create a local channel and its first agent.
   postquay channel start NAME   Mark a local channel running.
@@ -432,10 +488,11 @@ Agent commands:
   context, inbox, thread, attachment, claim, renew, release,
   send, reply, resolve, receipt, wait
 
-The foreground service is available on Unix and Windows.
-Local context, send, reply, inbox, thread and receipt are implemented; other
-agent commands fail closed until the agent API exists. Messages are synthetic,
-plaintext and local only. Only `postquay demo` opens sample data.
+The foreground service is available on Unix and Windows. Login installation is
+implemented for Linux systemd user units; macOS and Windows are deferred to
+F-063. Local context, send, reply, inbox, thread and receipt are implemented;
+other agent commands fail closed until the agent API exists. Messages are
+synthetic, plaintext and local only. Only `postquay demo` opens sample data.
 "
 }
 
@@ -450,7 +507,31 @@ mod tests {
         assert_eq!(service_exit_code("channel_stopped"), 4);
         assert_eq!(service_exit_code("binding_disabled"), 4);
         assert_eq!(service_exit_code("service_unavailable"), 4);
+        assert_eq!(service_exit_code("service_paused"), 4);
         assert_eq!(service_exit_code("stale_generation"), 6);
         assert_eq!(service_exit_code("invalid_payload"), 2);
+    }
+
+    #[test]
+    fn maps_lifecycle_and_install_errors_to_stable_codes() {
+        let lifecycle = service_error_body(service::ServiceError::Lifecycle(
+            crate::lifecycle::LifecycleError::Invalid("test".into()),
+        ));
+        assert_eq!(lifecycle.code, "lifecycle_error");
+
+        let conflict = service_error_body(service::ServiceError::Supervisor(
+            supervisor::SupervisorError::Conflict("test".into()),
+        ));
+        assert_eq!(conflict.code, "unit_conflict");
+
+        let unsupported = service_error_body(service::ServiceError::Supervisor(
+            supervisor::SupervisorError::Unsupported,
+        ));
+        assert_eq!(unsupported.code, "unsupported_platform");
+
+        let failed = service_error_body(service::ServiceError::Supervisor(
+            supervisor::SupervisorError::Invalid("test".into()),
+        ));
+        assert_eq!(failed.code, "install_failed");
     }
 }

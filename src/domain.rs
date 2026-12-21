@@ -107,7 +107,7 @@ impl ErrorBody {
     /// Suggested process status from the documented exit codes.
     pub fn exit_code(&self) -> u8 {
         match self.code {
-            "service_unavailable" | "channel_stopped" | "binding_disabled" => 4,
+            "service_unavailable" | "channel_stopped" | "binding_disabled" | "service_paused" => 4,
             "missing_context" | "ambiguous_binding" => 3,
             "stale_generation" => 6,
             _ => 2,

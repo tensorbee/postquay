@@ -19,7 +19,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-011 | Local channels and workspace bindings | S01 | M | done | - | F-010 |
 | F-012 | Deliver a question and reply locally | S01 | M | done | - | F-011 |
 | F-013 | OS-specific IPC and storage | S02 | M | done | - | F-010 |
-| F-014 | Service install and lifecycle | S02 | M | pending | - | F-013 |
+| F-014 | Service install and lifecycle | S02 | M | done | - | F-013 |
 | F-015 | Bind CLI sessions to approved projects | S02 | M | pending | - | F-011, F-013 |
 | F-016 | Live channel list and thread browser | S02 | M | pending | - | F-012, F-015 |
 | F-017 | Real onboarding and service controls | S02 | S | pending | - | F-014, F-016 |

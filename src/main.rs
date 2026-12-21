@@ -9,10 +9,12 @@ mod domain;
 mod ipc;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod journal;
+mod lifecycle;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod messages;
 mod model;
 mod service;
+mod supervisor;
 mod ui;
 mod work;
 

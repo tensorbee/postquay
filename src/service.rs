@@ -9,7 +9,9 @@ use crate::bindings;
 use crate::domain::{self, Envelope, ErrorBody};
 use crate::ipc::{self, Connection, JOURNAL_FILE, PROTOCOL_VERSION, REQUEST_LIMIT, RESPONSE_LIMIT};
 use crate::journal::Journal;
+use crate::lifecycle::{Lifecycle, LifecycleError, Preferences};
 use crate::messages;
+use crate::supervisor::{self, SupervisorError};
 use serde_json::{Map, Value, json};
 use std::fmt;
 use std::io::{self, Write};
@@ -25,6 +27,8 @@ pub enum ServiceError {
     #[allow(dead_code)] // Constructed on unsupported platforms.
     UnsupportedPlatform,
     InvalidStateDir(String),
+    Lifecycle(LifecycleError),
+    Supervisor(SupervisorError),
     Unavailable,
     PeerRejected,
     Protocol(String),
@@ -47,6 +51,8 @@ impl fmt::Display for ServiceError {
             Self::InvalidStateDir(message) => {
                 write!(formatter, "invalid service state directory: {message}")
             }
+            Self::Lifecycle(error) => write!(formatter, "local service lifecycle error: {error}"),
+            Self::Supervisor(error) => write!(formatter, "local service install error: {error}"),
             Self::Unavailable => write!(formatter, "the local service is not running"),
             Self::PeerRejected => write!(formatter, "the local peer is not the current user"),
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
@@ -59,6 +65,8 @@ impl std::error::Error for ServiceError {
         match self {
             Self::Io(error) => Some(error),
             Self::Journal(error) => Some(error),
+            Self::Lifecycle(error) => Some(error),
+            Self::Supervisor(error) => Some(error),
             _ => None,
         }
     }
@@ -95,6 +103,18 @@ impl From<crate::journal::JournalError> for ServiceError {
 impl From<rusqlite::Error> for ServiceError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Journal(crate::journal::JournalError::from(error))
+    }
+}
+
+impl From<LifecycleError> for ServiceError {
+    fn from(error: LifecycleError) -> Self {
+        Self::Lifecycle(error)
+    }
+}
+
+impl From<SupervisorError> for ServiceError {
+    fn from(error: SupervisorError) -> Self {
+        Self::Supervisor(error)
     }
 }
 
@@ -164,20 +184,42 @@ fn home_dir() -> Result<PathBuf, ServiceError> {
     Ok(home)
 }
 
+/// Explicit start. Clears a durable manual stop before taking the service
+/// lock and running in the foreground.
 pub fn start() -> Result<(), ServiceError> {
+    run_foreground(true)
+}
+
+/// Login supervisor entry point. A durable manual stop is honoured by exiting
+/// successfully without opening the journal or endpoint.
+pub fn run() -> Result<(), ServiceError> {
+    run_foreground(false)
+}
+
+fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
     let path = state_dir()?;
     let state = match ipc::ensure_state_dir(&path, true)? {
         Some(path) => path,
         None => unreachable!("start always creates the state directory"),
     };
     let _lock = ipc::acquire_lock(&state)?;
+    let mut lifecycle = Lifecycle::load(&state)?;
+
+    if !explicit_start && lifecycle.preferences().manual_stop {
+        print_skipped(&state, lifecycle.preferences())?;
+        return Ok(());
+    }
 
     let journal_path = state.join(JOURNAL_FILE);
     ipc::refuse_reparse(&journal_path, "journal file")?;
     let mut journal = Journal::open(&journal_path)?;
     let schema_version = journal.schema_version()?;
     let mut listener = ipc::bind(&state)?;
-    print_ready(schema_version, &state)?;
+    if explicit_start && let Err(error) = lifecycle.set_manual_stop(false) {
+        listener.close();
+        return Err(error.into());
+    }
+    print_ready(schema_version, &state, lifecycle.preferences())?;
 
     loop {
         let mut connection = match listener.accept() {
@@ -185,7 +227,7 @@ pub fn start() -> Result<(), ServiceError> {
             Err(ipc::Error::PeerRejected | ipc::Error::Disconnected) => continue,
             Err(error) => return Err(error.into()),
         };
-        let (response, stop) = handle_connection(&mut connection, &mut journal);
+        let (response, stop) = handle_connection(&mut connection, &mut journal, &mut lifecycle);
         let _ = connection.send(response.to_string().as_bytes());
         let _ = connection.flush();
         if stop {
@@ -201,8 +243,59 @@ pub fn status() -> Result<Value, ServiceError> {
     request_with("status", json!({}), true)
 }
 
+pub fn state() -> Result<Value, ServiceError> {
+    match request_with("state", json!({}), false) {
+        Ok(value) => Ok(value),
+        Err(ServiceError::Unavailable) => stopped_state_value(),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn stop() -> Result<Value, ServiceError> {
-    request_with("stop", json!({}), true)
+    match request_with("stop", json!({}), false) {
+        Ok(value) => Ok(value),
+        Err(ServiceError::Unavailable) => offline_manual_stop(),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn pause() -> Result<Value, ServiceError> {
+    set_paused(true)
+}
+
+pub fn resume() -> Result<Value, ServiceError> {
+    set_paused(false)
+}
+
+pub fn install_at_login() -> Result<Value, ServiceError> {
+    let state = state_dir()?;
+    let installation = supervisor::install(&state)?;
+    Ok(Envelope::success(
+        domain::request_id(),
+        json!({"service": "local"}),
+        json!({
+            "installed_at_login": true,
+            "changed": installation.changed,
+            "unit_path": installation.unit_path.display().to_string(),
+            "wants_path": installation.wants_path.display().to_string(),
+        }),
+    )
+    .to_json())
+}
+
+pub fn uninstall_at_login() -> Result<Value, ServiceError> {
+    let removal = supervisor::uninstall()?;
+    Ok(Envelope::success(
+        domain::request_id(),
+        json!({"service": "local"}),
+        json!({
+            "installed_at_login": false,
+            "changed": removal.changed,
+            "unit_path": removal.unit_path.display().to_string(),
+            "wants_path": removal.wants_path.display().to_string(),
+        }),
+    )
+    .to_json())
 }
 
 pub fn channel_create(name: &str, agent: &str) -> Result<Value, ServiceError> {
@@ -257,7 +350,107 @@ pub fn receipt(cwd: &str, operation_id: &str) -> Result<Value, ServiceError> {
     )
 }
 
-fn print_ready(schema_version: i64, state: &Path) -> Result<(), ServiceError> {
+fn installed_at_login() -> bool {
+    supervisor::is_installed().unwrap_or(false)
+}
+
+fn lifecycle_value(
+    request_id: String,
+    state: &str,
+    preferences: Preferences,
+    installed: bool,
+) -> Value {
+    Envelope::success(
+        request_id,
+        json!({"service": "local"}),
+        lifecycle_value_data(state, preferences, installed),
+    )
+    .to_json()
+}
+
+fn lifecycle_value_data(state: &str, preferences: Preferences, installed: bool) -> Value {
+    json!({
+        "state": state,
+        "paused": preferences.paused,
+        "manual_stop": preferences.manual_stop,
+        "installed_at_login": installed,
+    })
+}
+
+fn stopped_state_value() -> Result<Value, ServiceError> {
+    let request_id = domain::request_id();
+    let path = state_dir()?;
+    let state = ipc::ensure_state_dir(&path, false)?;
+    let preferences = match state {
+        Some(state) => Lifecycle::load(&state)?.preferences(),
+        None => Preferences::default(),
+    };
+    Ok(lifecycle_value(
+        request_id,
+        "stopped",
+        preferences,
+        installed_at_login(),
+    ))
+}
+
+fn offline_manual_stop() -> Result<Value, ServiceError> {
+    let request_id = domain::request_id();
+    let path = state_dir()?;
+    let state = match ipc::ensure_state_dir(&path, true)? {
+        Some(state) => state,
+        None => unreachable!("stop creates the state directory"),
+    };
+    match ipc::acquire_lock(&state) {
+        Ok(_lock) => {
+            let mut lifecycle = Lifecycle::load(&state)?;
+            lifecycle.set_manual_stop(true)?;
+            Ok(lifecycle_value(
+                request_id,
+                "stopped",
+                lifecycle.preferences(),
+                installed_at_login(),
+            ))
+        }
+        Err(ipc::Error::AlreadyRunning) => request_with("stop", json!({}), false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn set_paused(paused: bool) -> Result<Value, ServiceError> {
+    let command = if paused { "pause" } else { "resume" };
+    match request_with(command, json!({}), false) {
+        Ok(value) => Ok(value),
+        Err(ServiceError::Unavailable) => {
+            let request_id = domain::request_id();
+            let path = state_dir()?;
+            let state = match ipc::ensure_state_dir(&path, true)? {
+                Some(state) => state,
+                None => unreachable!("pause and resume create the state directory"),
+            };
+            match ipc::acquire_lock(&state) {
+                Ok(_lock) => {
+                    let mut lifecycle = Lifecycle::load(&state)?;
+                    lifecycle.set_paused(paused)?;
+                    Ok(lifecycle_value(
+                        request_id,
+                        "stopped",
+                        lifecycle.preferences(),
+                        installed_at_login(),
+                    ))
+                }
+                Err(ipc::Error::AlreadyRunning) => request_with(command, json!({}), false),
+                Err(error) => Err(error.into()),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn print_ready(
+    schema_version: i64,
+    state: &Path,
+    preferences: Preferences,
+) -> Result<(), ServiceError> {
     let envelope = Envelope::success(
         domain::request_id(),
         json!({"service": "local"}),
@@ -266,6 +459,25 @@ fn print_ready(schema_version: i64, state: &Path) -> Result<(), ServiceError> {
             "pid": std::process::id(),
             "schema_version": schema_version,
             "state_dir": state.display().to_string(),
+            "paused": preferences.paused,
+            "manual_stop": preferences.manual_stop,
+        }),
+    );
+    println!("{envelope}");
+    io::stdout().flush()?;
+    Ok(())
+}
+
+fn print_skipped(state: &Path, preferences: Preferences) -> Result<(), ServiceError> {
+    let envelope = Envelope::success(
+        domain::request_id(),
+        json!({"service": "local"}),
+        json!({
+            "state": "skipped",
+            "reason": "manual_stop",
+            "state_dir": state.display().to_string(),
+            "paused": preferences.paused,
+            "manual_stop": preferences.manual_stop,
         }),
     );
     println!("{envelope}");
@@ -280,7 +492,7 @@ fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Val
         Some(path) => path,
         None => {
             return if allow_stopped {
-                Ok(stopped_value(request_id))
+                stopped_state_value()
             } else {
                 Err(ServiceError::Unavailable)
             };
@@ -290,7 +502,7 @@ fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Val
         Ok(connection) => connection,
         Err(ipc::Error::Unavailable) => {
             return if allow_stopped {
-                Ok(stopped_value(request_id))
+                stopped_state_value()
             } else {
                 Err(ServiceError::Unavailable)
             };
@@ -373,16 +585,11 @@ fn validate_response(value: &Value, expected_id: &str) -> Result<(), ServiceErro
     Ok(())
 }
 
-fn stopped_value(request_id: String) -> Value {
-    Envelope::success(
-        request_id,
-        json!({"service": "local"}),
-        json!({"state": "stopped"}),
-    )
-    .to_json()
-}
-
-fn handle_connection(connection: &mut Connection, journal: &mut Journal) -> (Envelope, bool) {
+fn handle_connection(
+    connection: &mut Connection,
+    journal: &mut Journal,
+    lifecycle: &mut Lifecycle,
+) -> (Envelope, bool) {
     let buffer = match connection.recv(REQUEST_LIMIT) {
         Ok(buffer) => buffer,
         Err(ipc::Error::InvalidState(_)) => {
@@ -424,20 +631,74 @@ fn handle_connection(connection: &mut Connection, journal: &mut Journal) -> (Env
 
     let handled = match command {
         "status" => match journal.schema_version() {
-            Ok(schema_version) => (
+            Ok(schema_version) => {
+                let preferences = lifecycle.preferences();
+                (
+                    success(
+                        request_id,
+                        json!({
+                            "state": "running",
+                            "pid": std::process::id(),
+                            "schema_version": schema_version,
+                            "paused": preferences.paused,
+                            "manual_stop": preferences.manual_stop,
+                        }),
+                    ),
+                    false,
+                )
+            }
+            Err(_) => (failure(request_id, bindings::journal_error()), false),
+        },
+        "state" => match journal.schema_version() {
+            Ok(schema_version) => {
+                let preferences = lifecycle.preferences();
+                (
+                    success(
+                        request_id,
+                        json!({
+                            "state": "running",
+                            "pid": std::process::id(),
+                            "schema_version": schema_version,
+                            "paused": preferences.paused,
+                            "manual_stop": preferences.manual_stop,
+                            "installed_at_login": installed_at_login(),
+                        }),
+                    ),
+                    false,
+                )
+            }
+            Err(_) => (failure(request_id, bindings::journal_error()), false),
+        },
+        "pause" => match lifecycle.set_paused(true) {
+            Ok(()) => (
                 success(
                     request_id,
-                    json!({
-                        "state": "running",
-                        "pid": std::process::id(),
-                        "schema_version": schema_version,
-                    }),
+                    lifecycle_value_data("running", lifecycle.preferences(), installed_at_login()),
                 ),
                 false,
             ),
-            Err(_) => (failure(request_id, bindings::journal_error()), false),
+            Err(_) => (failure(request_id, lifecycle_error()), false),
         },
-        "stop" => (success(request_id, json!({"state": "stopped"})), true),
+        "resume" => match lifecycle.set_paused(false) {
+            Ok(()) => (
+                success(
+                    request_id,
+                    lifecycle_value_data("running", lifecycle.preferences(), installed_at_login()),
+                ),
+                false,
+            ),
+            Err(_) => (failure(request_id, lifecycle_error()), false),
+        },
+        "stop" => match lifecycle.set_manual_stop(true) {
+            Ok(()) => (
+                success(
+                    request_id,
+                    lifecycle_value_data("stopped", lifecycle.preferences(), installed_at_login()),
+                ),
+                true,
+            ),
+            Err(_) => (failure(request_id, lifecycle_error()), false),
+        },
         "channel_create" => {
             let result = (|| {
                 let channel = field(&value, "channel")?;
@@ -482,24 +743,34 @@ fn handle_connection(connection: &mut Connection, journal: &mut Journal) -> (Env
             }
         }
         "send" => {
-            let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                let context = bindings::resolve_context(journal.connection(), cwd)?;
-                let context_json = context.to_json();
-                let data = messages::send(journal.connection_mut(), &context, &payload(&value))?;
-                Ok((context_json, data))
-            })();
-            context_command(request_id, result)
+            if lifecycle.preferences().paused {
+                (failure(request_id, service_paused()), false)
+            } else {
+                let result = (|| {
+                    let cwd = field(&value, "cwd")?;
+                    let context = bindings::resolve_context(journal.connection(), cwd)?;
+                    let context_json = context.to_json();
+                    let data =
+                        messages::send(journal.connection_mut(), &context, &payload(&value))?;
+                    Ok((context_json, data))
+                })();
+                context_command(request_id, result)
+            }
         }
         "reply" => {
-            let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                let context = bindings::resolve_context(journal.connection(), cwd)?;
-                let context_json = context.to_json();
-                let data = messages::reply(journal.connection_mut(), &context, &payload(&value))?;
-                Ok((context_json, data))
-            })();
-            context_command(request_id, result)
+            if lifecycle.preferences().paused {
+                (failure(request_id, service_paused()), false)
+            } else {
+                let result = (|| {
+                    let cwd = field(&value, "cwd")?;
+                    let context = bindings::resolve_context(journal.connection(), cwd)?;
+                    let context_json = context.to_json();
+                    let data =
+                        messages::reply(journal.connection_mut(), &context, &payload(&value))?;
+                    Ok((context_json, data))
+                })();
+                context_command(request_id, result)
+            }
         }
         "inbox" => {
             let result = (|| {
@@ -615,6 +886,22 @@ fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, ErrorBody> {
 
 fn invalid_request() -> ErrorBody {
     ErrorBody::new("invalid_request", false, "The request is invalid.")
+}
+
+fn lifecycle_error() -> ErrorBody {
+    ErrorBody::new(
+        "lifecycle_error",
+        false,
+        "The service lifecycle state could not be saved.",
+    )
+}
+
+fn service_paused() -> ErrorBody {
+    ErrorBody::new(
+        "service_paused",
+        true,
+        "The local service is paused. Resume before sending.",
+    )
 }
 
 fn request_too_large() -> ErrorBody {
