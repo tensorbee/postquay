@@ -1,27 +1,27 @@
-# Current Sprint, S01
+# Current Sprint, S02
 
-Branch: `sprint/s01`
+Branch: `sprint/s02`
 
-## S01, Durable local inbox
+## S02, Native daemon and live terminal
 
 Milestone: Local client
 
-Goal: Run a local service, deliver one message between two bindings and recover it after a restart.
+Goal: Replace sample data in the primary terminal with daemon snapshots across all three operating systems.
 
-Exit: Two CLI sessions exchange a question and reply through the service. A restart preserves IDs, threads and independent channel switches.
+Exit: Closing the terminal keeps the daemon running. Reboot, reconnect and resize tests pass on Windows, macOS and Linux.
 
-Design: [docs/system.md](../system.md)
+Design: [docs/experience.md](../experience.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-008 | [plan](../../.claude/plans/F-008-design.md) | Separate demo and production entry points | S | done | - | F-004, F-007 |
-| F-009 | [plan](../../.claude/plans/F-009-design.md) | SQLite journal and schema baseline | M | done | - | F-008 |
-| F-010 | [plan](../../.claude/plans/F-010-design.md) | Run one foreground daemon per user | M | done | - | F-009 |
-| F-011 | [plan](../../.claude/plans/F-011-design.md) | Local channels and workspace bindings | M | done | - | F-010 |
-| F-012 | [plan](../../.claude/plans/F-012-design.md) | Deliver a question and reply locally | M | done | - | F-011 |
+| F-013 | - | OS-specific IPC and storage | M | pending | - | F-010 |
+| F-014 | - | Service install and lifecycle | M | pending | - | F-013 |
+| F-015 | - | Bind CLI sessions to approved projects | M | pending | - | F-011, F-013 |
+| F-016 | - | Live channel list and thread browser | M | pending | - | F-012, F-015 |
+| F-017 | - | Real onboarding and service controls | S | pending | - | F-014, F-016 |
 
-Ready to start: none
+Ready to start: F-013
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.
