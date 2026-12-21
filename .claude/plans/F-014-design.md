@@ -12,7 +12,7 @@ Approved by Codex as sprint coordinator on 2026-12-21.
 
 ## Tests
 
-On each disposable host install, start, pause, resume, stop, log in again, explicitly restart and uninstall. Exercise failed registration and repeated uninstall. Run scripts/verify.py and record separate Linux, macOS and Windows results. Keep missing native evidence open.
+On each disposable host install, start, pause, resume, stop, log in again, explicitly restart and uninstall. Exercise failed registration and repeated uninstall. Run scripts/verify.py and the native Linux checks. Per the operator decision on 2026-12-21, track macOS and Windows implementation gaps and native evidence in F-063 before packaging.
 
 ## Risks
 

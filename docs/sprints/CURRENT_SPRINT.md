@@ -6,9 +6,9 @@ Branch: `sprint/s02`
 
 Milestone: Local client
 
-Goal: Replace sample data in the primary terminal with daemon snapshots across all three operating systems.
+Goal: Replace sample data in the primary terminal with daemon snapshots on Linux. Carry macOS and Windows acceptance to F-063.
 
-Exit: Closing the terminal keeps the daemon running. Reboot, reconnect and resize tests pass on Windows, macOS and Linux.
+Exit: Closing the terminal keeps the daemon running. Reboot, reconnect and resize tests pass on Linux.
 
 Design: [docs/experience.md](../experience.md)
 

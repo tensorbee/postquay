@@ -62,7 +62,8 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-054 | Legacy share adapter | S10 | M | pending | - | F-012, F-053 |
 | F-055 | Idempotent history import | S10 | M | pending | - | F-047, F-053 |
 | F-056 | Cutover and rollback rehearsal | S10 | M | pending | - | F-052, F-054, F-055 |
-| F-057 | Cross-platform packaging and upgrades | S11 | M | pending | - | F-014, F-049 |
+| F-063 | Native macOS and Windows acceptance | S11 | L | pending | - | F-014, F-015, F-016, F-017, F-052, F-056 |
+| F-057 | Cross-platform packaging and upgrades | S11 | M | pending | - | F-014, F-049, F-063 |
 | F-058 | Terminal accessibility and fault handling | S11 | S | pending | - | F-038, F-048 |
 | F-059 | Operational drills and diagnostic redaction | S11 | M | pending | - | F-032, F-047, F-051 |
 | F-061 | One-command installation from a stable URL | S11 | S | pending | - | F-057 |

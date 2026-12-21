@@ -84,13 +84,13 @@ Implement scoped context, send, inbox, thread and receipt commands with an opera
 
 Implement private Unix sockets and Windows named pipes with peer checks and user-specific state roots.
 
-**Acceptance**  Exercise same-user access, disallowed peers, long paths and stale endpoints on each OS.
+**Acceptance**  Exercise same-user access, disallowed peers, long paths and stale endpoints on Linux. F-063 covers macOS and Windows.
 
 ### F-014, Service install and lifecycle
 
 Support foreground mode and opt-in LaunchAgent, systemd user service or Windows scheduled task.
 
-**Acceptance**  Install, start, pause, stop, restart and uninstall per platform. An intentional stop survives login until explicit start.
+**Acceptance**  Install, start, pause, stop, restart and uninstall on Linux. Repeat on macOS and Windows in F-063. An intentional stop survives login until explicit start.
 
 ### F-015, Bind CLI sessions to approved projects
 
@@ -361,6 +361,12 @@ Freeze old writers, capture a delta, compare parity and export new events for a 
 **Acceptance**  Recover from a failure between freeze and activation. Quarantine unrepresentable events and document the operator decision before any real cutover.
 
 ## S11, Cross-platform production readiness
+
+### F-063, Native macOS and Windows acceptance
+
+Complete the deferred macOS and Windows implementation and native checks from S02 through S10 before packaging. Retain the original Linux gates and portable interfaces throughout development.
+
+**Acceptance**  On both macOS and Windows, record same-user and denied-peer IPC, long paths, stale endpoints, installation and removal of startup integration, login after intentional stop, reboot, session isolation and revocation, two live terminal views, keyboard onboarding, reconnect and resize. Repeat the local question and answer recovery test. Trace later platform-specific deferrals by F-ID and record native results. Cross-compilation alone cannot pass this gate.
 
 ### F-057, Cross-platform packaging and upgrades
 

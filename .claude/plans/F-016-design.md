@@ -12,7 +12,7 @@ Approved by Codex as sprint coordinator on 2026-12-21.
 
 ## Tests
 
-Run two views against synthetic state. Close one and query the daemon. Disconnect, reconnect and resize through narrow layouts with NO_COLOR. Exercise keyboard exit and restoration. Run scripts/verify.py and record separate Linux, macOS and Windows results. Keep missing native evidence open.
+Run two views against synthetic state. Close one and query the daemon. Disconnect, reconnect and resize through narrow layouts with NO_COLOR. Exercise keyboard exit and restoration. Run scripts/verify.py and the native Linux checks. Per the operator decision on 2026-12-21, track macOS and Windows implementation gaps and native evidence in F-063 before packaging.
 
 ## Risks
 
