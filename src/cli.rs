@@ -347,13 +347,16 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
         service::ServiceError::Io(_) => {
             ErrorBody::new("io_error", false, "Local service I/O failed.")
         }
-        #[cfg(unix)]
         service::ServiceError::Unavailable => ErrorBody::new(
             "service_unavailable",
             true,
             "The local service is not running.",
         ),
-        #[cfg(unix)]
+        service::ServiceError::PeerRejected => ErrorBody::new(
+            "peer_rejected",
+            false,
+            "The local service peer is not the current user.",
+        ),
         service::ServiceError::Protocol(_) => ErrorBody::new(
             "protocol_error",
             false,
@@ -429,7 +432,7 @@ Agent commands:
   context, inbox, thread, attachment, claim, renew, release,
   send, reply, resolve, receipt, wait
 
-The foreground service is available on Unix only; Windows IPC is pending.
+The foreground service is available on Unix and Windows.
 Local context, send, reply, inbox, thread and receipt are implemented; other
 agent commands fail closed until the agent API exists. Messages are synthetic,
 plaintext and local only. Only `postquay demo` opens sample data.

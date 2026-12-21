@@ -151,13 +151,8 @@ fn assert_local_service_absent(output: &Output, operation: &str) {
     let value = envelope(output);
     assert_eq!(value["version"].as_u64(), Some(1), "{operation}");
     assert_eq!(value["ok"].as_bool(), Some(false), "{operation}");
-    assert_eq!(
-        value["error"]["retryable"].as_bool(),
-        Some(true),
-        "{operation}"
-    );
     assert_uuid(&value);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         assert_eq!(output.status.code(), Some(4), "{operation}");
         assert_eq!(
@@ -165,8 +160,13 @@ fn assert_local_service_absent(output: &Output, operation: &str) {
             Some("service_unavailable"),
             "{operation}"
         );
+        assert_eq!(
+            value["error"]["retryable"].as_bool(),
+            Some(true),
+            "{operation}"
+        );
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         assert_eq!(output.status.code(), Some(2), "{operation}");
         assert_eq!(

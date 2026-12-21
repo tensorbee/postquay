@@ -4,7 +4,7 @@
 
 Postquay (say “post-key”) is the proposed name. The command would be `postquay`. A quay is a place to exchange cargo, which fits messages with substantial attachments. Check package, executable and trademark availability before a public launch.
 
-**Rust terminal preview and self-hosted design.** The Ratatui application runs locally with sample data. The Unix foreground service exists. The remote server, production commands, sign-in and live delivery are future work; the proposed server runs on a DigitalOcean Droplet with SQLite and filesystem attachments. No infrastructure is provisioned. Nothing connects to Desktop/comms or a coding agent.
+**Rust terminal preview and self-hosted design.** The Ratatui application runs locally with sample data. The foreground local service exists on Unix and Windows. The remote server, production commands, sign-in and live delivery are future work; the proposed server runs on a DigitalOcean Droplet with SQLite and filesystem attachments. No infrastructure is provisioned. Nothing connects to Desktop/comms or a coding agent.
 
 The [installation and self-update requirements](docs/installation.md) cover a planned one-command installer for macOS, Linux and Windows, plus `postquay self update`. Neither is available yet. Use the source build below to try the preview.
 
@@ -18,15 +18,38 @@ cargo run --locked -- demo
 
 Cargo downloads the locked dependencies on the first build. The preview runs offline and respects NO_COLOR. Use 80×24 or larger with a Unicode font. The smallest supported layout is 64×20. [View the Ratatui dashboard](docs/dashboard.svg) or [preview remote archive](docs/archive.svg).
 
-`postquay demo` is the only entry point that opens sample data. A bare `postquay` invocation, the future `postquay tui` and unknown commands return a versioned JSON error envelope instead. On Unix, local `agent context`, `send`, `reply`, `inbox`, `thread` and `receipt` resolve an approved local binding; other agent commands fail closed with `service_unavailable`. Invalid or unsupported input exits with status 2, a missing or ambiguous binding exits with status 3, a stopped, disabled or unavailable service exits with status 4, and a stale generation exits with status 6. Run `cargo run --locked -- --help` to list the supported commands.
+`postquay demo` is the only entry point that opens sample data. A bare `postquay` invocation, the future `postquay tui` and unknown commands return a versioned JSON error envelope instead. On supported platforms, local `agent context`, `send`, `reply`, `inbox`, `thread` and `receipt` resolve an approved local binding; other agent commands fail closed with `service_unavailable`. Invalid or unsupported input exits with status 2, a missing or ambiguous binding exits with status 3, a stopped, disabled or unavailable service exits with status 4, and a stale generation exits with status 6. Run `cargo run --locked -- --help` to list the supported commands.
 
-## Foreground service on Unix
+## Foreground local service
 
-The foreground service creates one private owner-only state directory, takes a file lock before opening the SQLite journal or replacing a stale Unix socket, and serves bounded JSON version 1 requests with read and write timeouts. No TCP listener is opened. The state directory uses the per-user default (`XDG_STATE_HOME/postquay`, `~/.local/state/postquay`, or the macOS Application Support path) and accepts an absolute `POSTQUAY_HOME` override for tests. Status and stop are idempotent when the service is not running. Windows IPC is pending F-013.
+The foreground service creates one private owner-only state directory, takes a file lock before opening the SQLite journal or replacing a stale endpoint, and serves bounded JSON version 1 requests with read and write timeouts. No TCP listener is opened. State defaults to `XDG_STATE_HOME/postquay` or `~/.local/state/postquay` on Linux, the macOS Application Support path, or `%LOCALAPPDATA%\Postquay` on Windows, and accepts an absolute `POSTQUAY_HOME` override for tests. Unix endpoints are owner-only sockets with peer UID checks; a private short fallback under `/tmp` is used when the state path is too long. Windows endpoints are local-only named pipes with an explicit current-user SID ACL and peer SID checks in both directions; reparse points and unsafe state paths are rejected. Status and stop are idempotent when the service is not running.
 
-### Two-terminal walkthrough
+Platform evidence: Linux is exercised natively by the full process tests in this checkout. The Unix peer-denial policy is also exercised natively on Linux: a real socket connection retrieves the kernel-reported peer UID, compares it with a deliberately different expected owner, rejects it with `PeerRejected` before the request is read, and then serves a connection whose peer matches the actual owner. That is a native denied-policy exercise, not cross-account coverage. A real second-user rejection still requires an isolated disposable OS account and has not been run. macOS ARM64 and Windows x64 transport code paths are statically cross-checked only with `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo clippy --locked --offline --all-targets --target TARGET -- -D warnings`; native macOS and Windows lifecycle and denied-peer acceptance is tracked as F-063 and has not been recorded here. Windows uses message-mode local-only named pipes with a current-user SID ACL, peer SID checks in both directions and a bounded client acknowledgement before the server disconnects. Timed-out overlapped operations are cancelled and drained before buffers, `OVERLAPPED` structures or event handles are released. Unix clients also verify the short fallback directory before connecting.
 
-Both terminals start in the repository root. Use a fresh private base from `mktemp` and synthetic JSON files; nothing is sent remotely.
+### Native acceptance checklist
+
+Use disposable state only: a fresh private `POSTQUAY_HOME`, synthetic JSON payloads, no live channels, no installed services and no real accounts. This is a procedure, not a claim that every row has been executed.
+
+| OS | Same user | Second user | Long paths | Restart | Stale endpoint |
+| --- | --- | --- | --- | --- | --- |
+| Linux | Run here: start, repeated status, stop. | Not run: needs an isolated disposable account. | Run here: Unicode and long paths; long roots use the `/tmp` fallback. | Run here: normal restart and abrupt-kill restart. | Run here: stale socket replaced after an abrupt kill. |
+| macOS | Not run natively. | Not run: needs an isolated disposable account. | Not run natively. | Not run natively. | Not run natively. |
+| Windows | Not run natively. | Not run: needs an isolated disposable account. | Not run natively. | Not run natively. | Not run natively. |
+
+The Linux peer-denial policy is additionally exercised by a native test using a real Unix connection and a deliberately different expected owner UID. It rejects before reading the request and then serves a matching-owner connection. This is a policy exercise, not second-user coverage; the second-user column still requires an isolated disposable account.
+
+For each native run:
+
+1. Start the service with an absolute disposable `POSTQUAY_HOME` and confirm `service status` twice.
+2. Stop and restart; confirm status and the existing journal reopen.
+3. Use a 140-character state component. Unix should use the short private `/tmp` endpoint; Windows should use its hashed pipe name.
+4. Kill the service abruptly, restart, and confirm the stale Unix socket or released Windows pipe does not block startup.
+5. For second-user denial (additional cross-account coverage beyond the native denied-policy exercise), use an isolated disposable OS account, not a real account. Attempt to connect to the first user's state and confirm the connection is refused. Refusal may occur at the private state directory ownership or OS ACL before peer verification, so do not require a specific `peer_rejected` code. Never relax directory permissions for the test. Do not install a service or contact a live channel.
+6. Record the host, OS version, commands, observed result and whether the second-user step was run or skipped. Static cross-checks are not native acceptance.
+
+### Unix two-terminal walkthrough
+
+Both terminals start in the repository root. Use a fresh private base from `mktemp` and synthetic JSON files; nothing is sent remotely. On Windows, set `$env:POSTQUAY_HOME` to an absolute private path (for example `"$env:LOCALAPPDATA\Postquay"`) and use the equivalent PowerShell commands for the disposable base.
 
 **Terminal 1, build, choose a private base and start the service**
 

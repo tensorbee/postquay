@@ -1,56 +1,20 @@
-//! Foreground local service and bounded JSON version 1 Unix IPC.
+//! Foreground local service and bounded JSON version 1 native IPC.
 //!
 //! One process owns a private state directory. It takes a file lock before
-//! opening the journal or replacing a stale socket. Clients verify the same
-//! private directory before connecting. Windows IPC is deferred to F-013.
+//! opening the journal or replacing a stale endpoint. Unix clients verify the
+//! peer UID and Windows clients verify the peer user SID before exchanging
+//! content. The same dispatch serves every platform.
 
-use crate::domain::Envelope;
-use serde_json::Value;
-use std::fmt;
-use std::io;
-use std::path::PathBuf;
-
-#[cfg(unix)]
 use crate::bindings;
-#[cfg(unix)]
-use crate::domain::{self, ErrorBody};
-#[cfg(unix)]
+use crate::domain::{self, Envelope, ErrorBody};
+use crate::ipc::{self, Connection, JOURNAL_FILE, PROTOCOL_VERSION, REQUEST_LIMIT, RESPONSE_LIMIT};
 use crate::journal::Journal;
-#[cfg(unix)]
 use crate::messages;
-#[cfg(unix)]
-use serde_json::{Map, json};
-#[cfg(unix)]
-use std::fs::{DirBuilder, File, OpenOptions};
-#[cfg(unix)]
-use std::io::{Read, Write};
-#[cfg(unix)]
-use std::net::Shutdown;
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
-use std::path::Path;
-#[cfg(unix)]
-use std::time::Duration;
-#[cfg(unix)]
+use serde_json::{Map, Value, json};
+use std::fmt;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
-
-#[cfg(unix)]
-const PROTOCOL_VERSION: u64 = 1;
-#[cfg(unix)]
-const REQUEST_LIMIT: usize = 256 * 1024;
-#[cfg(unix)]
-const RESPONSE_LIMIT: usize = 1024 * 1024;
-#[cfg(unix)]
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(unix)]
-const LOCK_FILE: &str = "service.lock";
-#[cfg(unix)]
-const SOCKET_FILE: &str = "service.sock";
-#[cfg(unix)]
-const JOURNAL_FILE: &str = "journal.sqlite";
 
 #[derive(Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -61,9 +25,8 @@ pub enum ServiceError {
     #[allow(dead_code)] // Constructed on unsupported platforms.
     UnsupportedPlatform,
     InvalidStateDir(String),
-    #[cfg(unix)]
     Unavailable,
-    #[cfg(unix)]
+    PeerRejected,
     Protocol(String),
 }
 
@@ -84,9 +47,8 @@ impl fmt::Display for ServiceError {
             Self::InvalidStateDir(message) => {
                 write!(formatter, "invalid service state directory: {message}")
             }
-            #[cfg(unix)]
             Self::Unavailable => write!(formatter, "the local service is not running"),
-            #[cfg(unix)]
+            Self::PeerRejected => write!(formatter, "the local peer is not the current user"),
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
         }
     }
@@ -108,6 +70,22 @@ impl From<io::Error> for ServiceError {
     }
 }
 
+impl From<ipc::Error> for ServiceError {
+    fn from(error: ipc::Error) -> Self {
+        match error {
+            ipc::Error::Io(error) => Self::Io(error),
+            ipc::Error::InvalidState(message) => Self::InvalidStateDir(message),
+            ipc::Error::AlreadyRunning => Self::AlreadyRunning,
+            ipc::Error::Unavailable => Self::Unavailable,
+            ipc::Error::PeerRejected => Self::PeerRejected,
+            ipc::Error::Disconnected => Self::Io(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the local client disconnected",
+            )),
+        }
+    }
+}
+
 impl From<crate::journal::JournalError> for ServiceError {
     fn from(error: crate::journal::JournalError) -> Self {
         Self::Journal(error)
@@ -121,7 +99,6 @@ impl From<rusqlite::Error> for ServiceError {
 }
 
 /// Resolve the per-user state directory or an absolute POSTQUAY_HOME override.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub fn state_dir() -> Result<PathBuf, ServiceError> {
     if let Some(home) = std::env::var_os("POSTQUAY_HOME") {
         let path = PathBuf::from(home);
@@ -187,70 +164,47 @@ fn home_dir() -> Result<PathBuf, ServiceError> {
     Ok(home)
 }
 
-#[cfg(unix)]
 pub fn start() -> Result<(), ServiceError> {
-    let state = match ensure_private_state_dir(true)? {
+    let path = state_dir()?;
+    let state = match ipc::ensure_state_dir(&path, true)? {
         Some(path) => path,
         None => unreachable!("start always creates the state directory"),
     };
-    let _lock = acquire_lock(&state)?;
-    let socket = state.join(SOCKET_FILE);
-    remove_stale_socket(&socket)?;
+    let _lock = ipc::acquire_lock(&state)?;
 
     let journal_path = state.join(JOURNAL_FILE);
-    refuse_symlink(&journal_path, "journal file")?;
+    ipc::refuse_reparse(&journal_path, "journal file")?;
     let mut journal = Journal::open(&journal_path)?;
     let schema_version = journal.schema_version()?;
-    let listener = UnixListener::bind(&socket)?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let mut listener = ipc::bind(&state)?;
     print_ready(schema_version, &state)?;
 
     loop {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                stream.set_read_timeout(Some(IO_TIMEOUT))?;
-                stream.set_write_timeout(Some(IO_TIMEOUT))?;
-                let (response, stop) = handle_connection(&mut stream, &mut journal);
-                let _ = stream.write_all(response.to_string().as_bytes());
-                let _ = stream.flush();
-                if stop {
-                    break;
-                }
-            }
+        let mut connection = match listener.accept() {
+            Ok(connection) => connection,
+            Err(ipc::Error::PeerRejected | ipc::Error::Disconnected) => continue,
             Err(error) => return Err(error.into()),
+        };
+        let (response, stop) = handle_connection(&mut connection, &mut journal);
+        let _ = connection.send(response.to_string().as_bytes());
+        let _ = connection.flush();
+        if stop {
+            break;
         }
     }
 
-    let _ = std::fs::remove_file(&socket);
+    listener.close();
     Ok(())
 }
 
-#[cfg(not(unix))]
-pub fn start() -> Result<(), ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn status() -> Result<Value, ServiceError> {
     request_with("status", json!({}), true)
 }
 
-#[cfg(not(unix))]
-pub fn status() -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn stop() -> Result<Value, ServiceError> {
     request_with("stop", json!({}), true)
 }
 
-#[cfg(not(unix))]
-pub fn stop() -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn channel_create(name: &str, agent: &str) -> Result<Value, ServiceError> {
     request_with(
         "channel_create",
@@ -259,32 +213,14 @@ pub fn channel_create(name: &str, agent: &str) -> Result<Value, ServiceError> {
     )
 }
 
-#[cfg(not(unix))]
-pub fn channel_create(_name: &str, _agent: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn channel_start(name: &str) -> Result<Value, ServiceError> {
     request_with("channel_start", json!({"channel": name}), false)
 }
 
-#[cfg(not(unix))]
-pub fn channel_start(_name: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn channel_stop(name: &str) -> Result<Value, ServiceError> {
     request_with("channel_stop", json!({"channel": name}), false)
 }
 
-#[cfg(not(unix))]
-pub fn channel_stop(_name: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn bind(path: &str, channel: &str, agent: &str) -> Result<Value, ServiceError> {
     request_with(
         "bind",
@@ -293,62 +229,26 @@ pub fn bind(path: &str, channel: &str, agent: &str) -> Result<Value, ServiceErro
     )
 }
 
-#[cfg(not(unix))]
-pub fn bind(_path: &str, _channel: &str, _agent: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn context(cwd: &str) -> Result<Value, ServiceError> {
     request_with("context", json!({"cwd": cwd}), false)
 }
 
-#[cfg(not(unix))]
-pub fn context(_cwd: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn send(fields: Value) -> Result<Value, ServiceError> {
     request_with("send", fields, false)
 }
 
-#[cfg(not(unix))]
-pub fn send(_fields: Value) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn reply(fields: Value) -> Result<Value, ServiceError> {
     request_with("reply", fields, false)
 }
 
-#[cfg(not(unix))]
-pub fn reply(_fields: Value) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn inbox(cwd: &str) -> Result<Value, ServiceError> {
     request_with("inbox", json!({"cwd": cwd}), false)
 }
 
-#[cfg(not(unix))]
-pub fn inbox(_cwd: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn thread(cwd: &str, thread_id: &str) -> Result<Value, ServiceError> {
     request_with("thread", json!({"cwd": cwd, "thread_id": thread_id}), false)
 }
 
-#[cfg(not(unix))]
-pub fn thread(_cwd: &str, _thread_id: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub fn receipt(cwd: &str, operation_id: &str) -> Result<Value, ServiceError> {
     request_with(
         "receipt",
@@ -357,114 +257,6 @@ pub fn receipt(cwd: &str, operation_id: &str) -> Result<Value, ServiceError> {
     )
 }
 
-#[cfg(not(unix))]
-pub fn receipt(_cwd: &str, _operation_id: &str) -> Result<Value, ServiceError> {
-    Err(ServiceError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
-fn ensure_private_state_dir(create: bool) -> Result<Option<PathBuf>, ServiceError> {
-    let path = state_dir()?;
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(ServiceError::InvalidStateDir(
-                    "state directory is a symlink".into(),
-                ));
-            }
-            if !metadata.is_dir() {
-                return Err(ServiceError::InvalidStateDir(
-                    "state path is not a directory".into(),
-                ));
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if !create {
-                return Ok(None);
-            }
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&path)?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    verify_private_dir(&path)?;
-    Ok(Some(path))
-}
-
-#[cfg(unix)]
-fn verify_private_dir(path: &Path) -> Result<(), ServiceError> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(ServiceError::InvalidStateDir(
-            "state directory must be a real directory".into(),
-        ));
-    }
-    if metadata.uid() != unsafe { libc::geteuid() } {
-        return Err(ServiceError::InvalidStateDir(
-            "state directory must be owned by the current user".into(),
-        ));
-    }
-    let mode = metadata.permissions().mode();
-    if mode & 0o077 != 0 || mode & 0o700 != 0o700 {
-        return Err(ServiceError::InvalidStateDir(
-            "state directory must be owner-only".into(),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn refuse_symlink(path: &Path, label: &str) -> Result<(), ServiceError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(ServiceError::InvalidStateDir(
-            format!("{label} is a symlink"),
-        )),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[cfg(unix)]
-fn acquire_lock(state: &Path) -> Result<File, ServiceError> {
-    let path = state.join(LOCK_FILE);
-    refuse_symlink(&path, "lock file")?;
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW);
-    let file = options.open(&path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(ServiceError::AlreadyRunning),
-        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
-    }
-}
-
-#[cfg(unix)]
-fn remove_stale_socket(path: &Path) -> Result<(), ServiceError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if !metadata.file_type().is_socket() {
-                return Err(ServiceError::InvalidStateDir(
-                    "endpoint path is not a socket".into(),
-                ));
-            }
-            std::fs::remove_file(path)?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
 fn print_ready(schema_version: i64, state: &Path) -> Result<(), ServiceError> {
     let envelope = Envelope::success(
         domain::request_id(),
@@ -481,10 +273,10 @@ fn print_ready(schema_version: i64, state: &Path) -> Result<(), ServiceError> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Value, ServiceError> {
     let request_id = domain::request_id();
-    let state = match ensure_private_state_dir(false)? {
+    let path = state_dir()?;
+    let state = match ipc::ensure_state_dir(&path, false)? {
         Some(path) => path,
         None => {
             return if allow_stopped {
@@ -494,10 +286,9 @@ fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Val
             };
         }
     };
-    let socket = state.join(SOCKET_FILE);
-    let mut stream = match UnixStream::connect(&socket) {
-        Ok(stream) => stream,
-        Err(error) if is_not_running(&error) => {
+    let mut connection = match ipc::connect(&state) {
+        Ok(connection) => connection,
+        Err(ipc::Error::Unavailable) => {
             return if allow_stopped {
                 Ok(stopped_value(request_id))
             } else {
@@ -506,8 +297,6 @@ fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Val
         }
         Err(error) => return Err(error.into()),
     };
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
     let mut object = fields
         .as_object()
@@ -521,23 +310,19 @@ fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Val
     if text.len() > REQUEST_LIMIT {
         return Err(ServiceError::Protocol("request exceeds size limit".into()));
     }
-    stream.write_all(text.as_bytes())?;
-    stream.shutdown(Shutdown::Write)?;
+    connection.send(text.as_bytes())?;
+    connection.finish_send()?;
 
-    let mut buffer = Vec::new();
-    stream
-        .take(RESPONSE_LIMIT as u64 + 1)
-        .read_to_end(&mut buffer)?;
-    if buffer.len() > RESPONSE_LIMIT {
-        return Err(ServiceError::Protocol("response exceeds size limit".into()));
-    }
+    let buffer = connection.recv(RESPONSE_LIMIT)?;
+    // The response has been read; confirm it so the Windows server can
+    // disconnect without discarding buffered pipe data.
+    let _ = connection.acknowledge();
     let value: Value = serde_json::from_slice(&buffer)
         .map_err(|_| ServiceError::Protocol("response is not valid JSON".into()))?;
     validate_response(&value, &request_id)?;
     Ok(value)
 }
 
-#[cfg(unix)]
 fn validate_response(value: &Value, expected_id: &str) -> Result<(), ServiceError> {
     let object = value
         .as_object()
@@ -588,15 +373,6 @@ fn validate_response(value: &Value, expected_id: &str) -> Result<(), ServiceErro
     Ok(())
 }
 
-#[cfg(unix)]
-fn is_not_running(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-    )
-}
-
-#[cfg(unix)]
 fn stopped_value(request_id: String) -> Value {
     Envelope::success(
         request_id,
@@ -606,16 +382,14 @@ fn stopped_value(request_id: String) -> Value {
     .to_json()
 }
 
-#[cfg(unix)]
-fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelope, bool) {
-    let mut buffer = Vec::new();
-    let mut reader = stream.take(REQUEST_LIMIT as u64 + 1);
-    if reader.read_to_end(&mut buffer).is_err() {
-        return (failure(domain::request_id(), invalid_request()), false);
-    }
-    if buffer.len() > REQUEST_LIMIT {
-        return (failure(domain::request_id(), request_too_large()), false);
-    }
+fn handle_connection(connection: &mut Connection, journal: &mut Journal) -> (Envelope, bool) {
+    let buffer = match connection.recv(REQUEST_LIMIT) {
+        Ok(buffer) => buffer,
+        Err(ipc::Error::InvalidState(_)) => {
+            return (failure(domain::request_id(), request_too_large()), false);
+        }
+        Err(_) => return (failure(domain::request_id(), invalid_request()), false),
+    };
     let value: Value = match serde_json::from_slice(&buffer) {
         Ok(value) => value,
         Err(_) => return (failure(domain::request_id(), invalid_request()), false),
@@ -783,7 +557,6 @@ fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelop
     (limit_response(handled.0), handled.1)
 }
 
-#[cfg(unix)]
 fn limit_response(response: Envelope) -> Envelope {
     if response.to_string().len() > RESPONSE_LIMIT {
         failure(response.request_id.clone(), response_too_large())
@@ -792,7 +565,6 @@ fn limit_response(response: Envelope) -> Envelope {
     }
 }
 
-#[cfg(unix)]
 fn reject_fields(value: &Value, allowed: &[&str]) -> Result<(), ErrorBody> {
     let object = value.as_object().ok_or_else(invalid_request)?;
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
@@ -801,7 +573,6 @@ fn reject_fields(value: &Value, allowed: &[&str]) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn payload(value: &Value) -> Map<String, Value> {
     let mut object = value.as_object().cloned().unwrap_or_default();
     for key in ["version", "request_id", "command", "cwd"] {
@@ -810,12 +581,10 @@ fn payload(value: &Value) -> Map<String, Value> {
     object
 }
 
-#[cfg(unix)]
 fn success(request_id: String, data: Value) -> Envelope {
     Envelope::success(request_id, json!({"service": "local"}), data)
 }
 
-#[cfg(unix)]
 fn command_result(request_id: String, result: Result<Value, ErrorBody>) -> Envelope {
     match result {
         Ok(data) => success(request_id, data),
@@ -823,7 +592,6 @@ fn command_result(request_id: String, result: Result<Value, ErrorBody>) -> Envel
     }
 }
 
-#[cfg(unix)]
 fn context_command(
     request_id: String,
     result: Result<(Value, Value), ErrorBody>,
@@ -834,12 +602,10 @@ fn context_command(
     }
 }
 
-#[cfg(unix)]
 fn failure(request_id: String, error: ErrorBody) -> Envelope {
     Envelope::failure(request_id, error)
 }
 
-#[cfg(unix)]
 fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, ErrorBody> {
     value
         .get(name)
@@ -847,12 +613,10 @@ fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, ErrorBody> {
         .ok_or_else(invalid_request)
 }
 
-#[cfg(unix)]
 fn invalid_request() -> ErrorBody {
     ErrorBody::new("invalid_request", false, "The request is invalid.")
 }
 
-#[cfg(unix)]
 fn request_too_large() -> ErrorBody {
     ErrorBody::new(
         "request_too_large",
@@ -861,7 +625,6 @@ fn request_too_large() -> ErrorBody {
     )
 }
 
-#[cfg(unix)]
 fn response_too_large() -> ErrorBody {
     ErrorBody::new(
         "response_too_large",
@@ -870,7 +633,7 @@ fn response_too_large() -> ErrorBody {
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

@@ -1,9 +1,11 @@
-#![cfg(unix)]
-
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -103,13 +105,53 @@ fn envelope(output: &Output) -> Value {
         .unwrap_or_else(|error| panic!("invalid envelope {stdout:?}: {error}"))
 }
 
-fn start(home: &Path) -> Child {
-    command(home, &["service", "start"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn service")
+struct ServiceGuard {
+    child: Child,
+}
+
+impl ServiceGuard {
+    fn new(child: Child) -> Self {
+        Self { child }
+    }
+}
+
+impl std::ops::Deref for ServiceGuard {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for ServiceGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        let running = match self.child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => true,
+        };
+        if running {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn start(home: &Path) -> ServiceGuard {
+    ServiceGuard::new(
+        command(home, &["service", "start"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn service"),
+    )
 }
 
 fn wait_ready(home: &Path) {
@@ -145,12 +187,14 @@ fn cleanup(home: &Path) {
     let _ = fs::remove_dir_all(home);
 }
 
+#[cfg(unix)]
 fn read_response(stream: &mut UnixStream) -> Value {
     let mut buffer = Vec::new();
     stream.read_to_end(&mut buffer).expect("read response");
     serde_json::from_slice(&buffer).expect("response envelope")
 }
 
+#[cfg(unix)]
 fn raw_request(home: &Path, value: Value) -> Value {
     let mut stream = UnixStream::connect(home.join("service.sock")).unwrap();
     stream.write_all(value.to_string().as_bytes()).unwrap();
@@ -158,6 +202,7 @@ fn raw_request(home: &Path, value: Value) -> Value {
     read_response(&mut stream)
 }
 
+#[cfg(unix)]
 fn fake_service(
     home: &Path,
     response: impl Fn(&str) -> Value + Send + 'static,
@@ -224,6 +269,22 @@ fn status_reports_running_details_and_stop_is_graceful() {
 }
 
 #[test]
+fn service_guard_kills_a_running_daemon_on_drop() {
+    let home = home();
+    let guard = start(&home);
+    wait_ready(&home);
+    drop(guard);
+
+    // The guard killed and waited for the daemon, releasing the state lock.
+    let mut second = start(&home);
+    wait_ready(&home);
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut second);
+    cleanup(&home);
+}
+
+#[cfg(unix)]
+#[test]
 fn creates_owner_only_state_files() {
     let home = home();
     let mut child = start(&home);
@@ -269,6 +330,7 @@ fn status_and_stop_are_idempotent_when_stopped() {
     cleanup(&home);
 }
 
+#[cfg(unix)]
 #[test]
 fn malformed_and_wrong_protocol_requests_get_error_envelopes() {
     let home = home();
@@ -314,6 +376,7 @@ fn malformed_and_wrong_protocol_requests_get_error_envelopes() {
     cleanup(&home);
 }
 
+#[cfg(unix)]
 #[test]
 fn rejects_a_status_response_with_the_wrong_version() {
     let home = home();
@@ -339,6 +402,7 @@ fn rejects_a_status_response_with_the_wrong_version() {
     cleanup(&home);
 }
 
+#[cfg(unix)]
 #[test]
 fn rejects_a_status_response_with_the_wrong_request_id() {
     let home = home();
@@ -416,6 +480,7 @@ fn unknown_and_inaccessible_directories_do_not_resolve_context() {
     cleanup(&home);
 }
 
+#[cfg(unix)]
 #[test]
 fn rejects_relative_and_non_directory_paths() {
     let home = home();
@@ -482,6 +547,7 @@ fn rejects_relative_and_non_directory_paths() {
     let _ = fs::remove_dir_all(base);
 }
 
+#[cfg(unix)]
 #[test]
 fn creates_channels_binds_agents_and_reports_context() {
     let home = home();
@@ -1302,12 +1368,67 @@ fn delivers_responses_larger_than_4096_without_truncation() {
 }
 
 #[test]
-fn restarts_after_abrupt_death_and_cleans_the_stale_socket() {
+fn handles_unicode_state_paths() {
+    let id = Uuid::new_v4().to_string();
+    let home =
+        std::env::temp_dir().join(format!("pq-{}-café-日本-{}", std::process::id(), &id[..8]));
+    assert!(!home.exists());
+    let mut child = start(&home);
+    wait_ready(&home);
+    let status = run(&home, &["service", "status"]);
+    assert!(status.status.success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+}
+
+#[test]
+fn handles_long_state_paths() {
+    let id = Uuid::new_v4().to_string();
+    let long = "x".repeat(140);
+    let home = std::env::temp_dir().join(format!("pq-long-{}-{}", &id[..8], long));
+    assert!(!home.exists());
+    let mut child = start(&home);
+    wait_ready(&home);
+    assert!(run(&home, &["service", "status"]).status.success());
+    #[cfg(unix)]
+    assert!(!home.join("service.sock").exists());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+
+    let mut child = start(&home);
+    wait_ready(&home);
+    assert!(run(&home, &["service", "status"]).status.success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_conflicting_endpoint_file() {
+    let home = home();
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(home.join("service.sock"), "not a socket").unwrap();
+
+    let output = run(&home, &["service", "start"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        fs::read_to_string(home.join("service.sock")).unwrap(),
+        "not a socket"
+    );
+    cleanup(&home);
+}
+
+#[test]
+fn restarts_after_abrupt_death_and_replaces_the_endpoint() {
     let home = home();
     let mut first = start(&home);
     wait_ready(&home);
     first.kill().expect("kill service");
     let _ = first.wait();
+    #[cfg(unix)]
     assert!(home.join("service.sock").exists());
 
     let mut second = start(&home);
@@ -1322,7 +1443,36 @@ fn restarts_after_abrupt_death_and_cleans_the_stale_socket() {
     cleanup(&home);
 }
 
+#[test]
+fn repeated_status_queries_and_restart_keep_serving() {
+    let home = home();
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    for _ in 0..3 {
+        let status = run(&home, &["service", "status"]);
+        assert!(status.status.success());
+        assert_eq!(envelope(&status)["data"]["state"].as_str(), Some("running"));
+    }
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+
+    let mut child = start(&home);
+    wait_ready(&home);
+    for _ in 0..2 {
+        let status = run(&home, &["service", "status"]);
+        assert!(status.status.success());
+        assert_eq!(envelope(&status)["data"]["state"].as_str(), Some("running"));
+    }
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+}
+
 #[cfg(not(target_os = "macos"))]
+#[cfg(unix)]
 #[test]
 fn requires_an_absolute_xdg_state_home() {
     let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
@@ -1339,6 +1489,7 @@ fn requires_an_absolute_xdg_state_home() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn requires_an_absolute_home() {
     let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
@@ -1356,6 +1507,7 @@ fn requires_an_absolute_home() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn refuses_a_symlink_lock_file() {
     let home = home();
@@ -1375,6 +1527,7 @@ fn refuses_a_symlink_lock_file() {
     cleanup(&home);
 }
 
+#[cfg(unix)]
 #[test]
 fn refuses_a_symlink_journal_file() {
     let home = home();
@@ -1394,6 +1547,7 @@ fn refuses_a_symlink_journal_file() {
     cleanup(&home);
 }
 
+#[cfg(unix)]
 #[test]
 fn refuses_an_insecure_state_directory() {
     let home = home();

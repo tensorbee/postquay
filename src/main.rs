@@ -6,6 +6,7 @@ mod bindings;
 mod cli;
 mod coordinator;
 mod domain;
+mod ipc;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod journal;
 #[cfg_attr(not(unix), allow(dead_code))]
