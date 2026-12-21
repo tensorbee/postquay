@@ -9,3 +9,8 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S00 · [F-005 Coordinator and takeover simulation](as-built/S00/F-005.md) · 2026-12-20
 - S00 · [F-006 Portable agent instructions](as-built/S00/F-006.md) · 2026-12-20
 - S00 · [F-007 Repository and sprint workflow](as-built/S00/F-007.md) · 2026-12-20
+- S01 · [F-008 Separate demo and production entry points](as-built/S01/F-008.md) · 2026-12-20
+- S01 · [F-009 SQLite journal and schema baseline](as-built/S01/F-009.md) · 2026-12-20
+- S01 · [F-010 Run one foreground daemon per user](as-built/S01/F-010.md) · 2026-12-21
+- S01 · [F-011 Local channels and workspace bindings](as-built/S01/F-011.md) · 2026-12-21
+- S01 · [F-012 Deliver a question and reply locally](as-built/S01/F-012.md) · 2026-12-21

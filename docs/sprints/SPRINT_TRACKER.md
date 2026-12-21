@@ -11,3 +11,8 @@ Generated from done stories and completion records.
 | F-005 | Coordinator and takeover simulation | S00 | M | not measured | 2026-12-20 |
 | F-006 | Portable agent instructions | S00 | S | not measured | 2026-12-20 |
 | F-007 | Repository and sprint workflow | S00 | M | not measured | 2026-12-20 |
+| F-008 | Separate demo and production entry points | S01 | S | not measured | 2026-12-20 |
+| F-009 | SQLite journal and schema baseline | S01 | M | not measured | 2026-12-20 |
+| F-010 | Run one foreground daemon per user | S01 | M | not measured | 2026-12-21 |
+| F-011 | Local channels and workspace bindings | S01 | M | not measured | 2026-12-21 |
+| F-012 | Deliver a question and reply locally | S01 | M | not measured | 2026-12-21 |

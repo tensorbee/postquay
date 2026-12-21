@@ -1,0 +1,267 @@
+use serde_json::Value;
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+use uuid::Uuid;
+
+fn postquay(args: &[&str]) -> Output {
+    let home = std::env::temp_dir().join(format!("pq-cli-{}", Uuid::new_v4()));
+    Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(args)
+        .env("POSTQUAY_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run the postquay binary")
+}
+
+fn postquay_stdin(args: &[&str], input: &[u8]) -> Output {
+    let home = std::env::temp_dir().join(format!("pq-cli-{}", Uuid::new_v4()));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(args)
+        .env("POSTQUAY_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the postquay binary");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input)
+        .expect("write stdin");
+    child
+        .wait_with_output()
+        .expect("wait for the postquay binary")
+}
+
+fn envelope(output: &Output) -> Value {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("invalid envelope {stdout:?}: {error}"))
+}
+
+fn assert_uuid(value: &Value) {
+    let id = value["request_id"].as_str().expect("request_id string");
+    Uuid::parse_str(id).expect("request_id is a UUID");
+}
+
+#[test]
+fn help_lists_supported_commands_and_requires_explicit_demo() {
+    let output = postquay(&["--help"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    assert!(help.contains("postquay demo"));
+    assert!(help.contains("postquay agent <command> --json"));
+    assert!(help.contains("postquay agent send --stdin --json"));
+    assert!(help.contains("postquay agent reply --stdin --json"));
+    assert!(help.contains("postquay agent inbox --json"));
+    assert!(help.contains("postquay agent thread ID --json"));
+    assert!(help.contains("postquay agent receipt OPERATION_ID --json"));
+    assert!(help.contains("wait"));
+    assert!(!help.contains("postquay [tui]"));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn bare_invocation_is_a_structured_error_not_the_demo() {
+    let output = postquay(&[]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let value = envelope(&output);
+    assert_eq!(value["version"].as_u64(), Some(1));
+    assert_eq!(value["ok"].as_bool(), Some(false));
+    assert_eq!(value["error"]["code"].as_str(), Some("missing_command"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+    assert_uuid(&value);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("cleanroom"));
+}
+
+#[test]
+fn unknown_operations_fail_closed_without_sample_data() {
+    let output = postquay(&["channel", "list"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let value = envelope(&output);
+    assert_eq!(value["version"].as_u64(), Some(1));
+    assert_eq!(value["ok"].as_bool(), Some(false));
+    assert_eq!(value["error"]["code"].as_str(), Some("unsupported_command"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+    assert_uuid(&value);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("SANDBOX"));
+}
+
+#[test]
+fn agent_operations_require_json_and_a_running_service() {
+    let missing_json = postquay(&["agent", "context"]);
+
+    assert_eq!(missing_json.status.code(), Some(2));
+    let value = envelope(&missing_json);
+    assert_eq!(value["error"]["code"].as_str(), Some("json_required"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+    assert_uuid(&value);
+
+    let context = postquay(&["agent", "context", "--json"]);
+    assert_local_service_absent(&context, "context");
+
+    let inbox = postquay(&["agent", "inbox", "--json"]);
+    assert_local_service_absent(&inbox, "inbox");
+
+    let thread_id = Uuid::new_v4().to_string();
+    let thread = postquay(&["agent", "thread", &thread_id, "--json"]);
+    assert_local_service_absent(&thread, "thread");
+
+    let operation_id = Uuid::new_v4().to_string();
+    let receipt = postquay(&["agent", "receipt", &operation_id, "--json"]);
+    assert_local_service_absent(&receipt, "receipt");
+
+    for operation in ["send", "reply"] {
+        let output = postquay(&["agent", operation, "--json"]);
+        assert_eq!(output.status.code(), Some(2), "{operation}");
+        let value = envelope(&output);
+        assert_eq!(value["error"]["code"].as_str(), Some("stdin_required"));
+
+        let output = postquay_stdin(&["agent", operation, "--stdin", "--json"], b"");
+        assert_eq!(output.status.code(), Some(2), "{operation}");
+        let value = envelope(&output);
+        assert_eq!(value["error"]["code"].as_str(), Some("invalid_payload"));
+
+        let payload = format!(
+            r#"{{"operation_id":"{}","kind":"question","body":"hello","to":"owner"}}"#,
+            Uuid::new_v4()
+        );
+        let output = postquay_stdin(
+            &["agent", operation, "--stdin", "--json"],
+            payload.as_bytes(),
+        );
+        assert_local_service_absent(&output, operation);
+    }
+
+    let wait = postquay(&["agent", "wait", "--json"]);
+    assert_eq!(wait.status.code(), Some(4));
+    let value = envelope(&wait);
+    assert_eq!(value["error"]["code"].as_str(), Some("service_unavailable"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(true));
+    assert_uuid(&value);
+}
+
+fn assert_local_service_absent(output: &Output, operation: &str) {
+    let value = envelope(output);
+    assert_eq!(value["version"].as_u64(), Some(1), "{operation}");
+    assert_eq!(value["ok"].as_bool(), Some(false), "{operation}");
+    assert_eq!(
+        value["error"]["retryable"].as_bool(),
+        Some(true),
+        "{operation}"
+    );
+    assert_uuid(&value);
+    #[cfg(unix)]
+    {
+        assert_eq!(output.status.code(), Some(4), "{operation}");
+        assert_eq!(
+            value["error"]["code"].as_str(),
+            Some("service_unavailable"),
+            "{operation}"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(output.status.code(), Some(2), "{operation}");
+        assert_eq!(
+            value["error"]["code"].as_str(),
+            Some("unsupported_platform"),
+            "{operation}"
+        );
+        assert_eq!(
+            value["error"]["retryable"].as_bool(),
+            Some(false),
+            "{operation}"
+        );
+    }
+}
+
+#[test]
+fn unknown_agent_operation_is_unsupported() {
+    let output = postquay(&["agent", "frobnicate", "--json"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let value = envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("unsupported_command"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+    assert_uuid(&value);
+}
+
+#[test]
+fn error_descriptions_do_not_echo_raw_command_or_operation() {
+    let cases: [(&[&str], &str, &str); 3] = [
+        (&["secret-command"], "secret-command", "unsupported_command"),
+        (
+            &["agent", "secret-operation", "--json"],
+            "secret-operation",
+            "unsupported_command",
+        ),
+        (
+            &["agent", "secret-operation"],
+            "secret-operation",
+            "unsupported_command",
+        ),
+    ];
+
+    for (args, raw, code) in cases {
+        let output = postquay(args);
+        let value = envelope(&output);
+        assert_eq!(value["error"]["code"].as_str(), Some(code));
+        let description = value["error"]["description"]
+            .as_str()
+            .expect("description string");
+        assert!(!description.contains(raw), "{description}");
+        assert_uuid(&value);
+    }
+}
+
+#[test]
+fn production_tui_is_not_implicitly_available() {
+    let output = postquay(&["tui"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let value = envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("unsupported_command"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("SANDBOX"));
+}
+
+#[test]
+fn demo_requires_an_interactive_terminal_and_opens_no_sample_data() {
+    let output = postquay(&["demo"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("interactive terminal"));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn reserved_stdin_fields_are_rejected_before_dispatch() {
+    for field in ["version", "request_id", "command", "cwd"] {
+        let payload = format!(
+            r#"{{"operation_id":"{}","to":"owner","kind":"question","body":"hello","{}":"x"}}"#,
+            Uuid::new_v4(),
+            field
+        );
+        let output = postquay_stdin(&["agent", "send", "--stdin", "--json"], payload.as_bytes());
+        assert_eq!(output.status.code(), Some(2), "{field}");
+        let value = envelope(&output);
+        assert_eq!(
+            value["error"]["code"].as_str(),
+            Some("reserved_field"),
+            "{field}"
+        );
+        assert_eq!(
+            value["error"]["retryable"].as_bool(),
+            Some(false),
+            "{field}"
+        );
+        assert_uuid(&value);
+    }
+}

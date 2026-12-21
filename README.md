@@ -4,19 +4,125 @@
 
 Postquay (say “post-key”) is the proposed name. The command would be `postquay`. A quay is a place to exchange cargo, which fits messages with substantial attachments. Check package, executable and trademark availability before a public launch.
 
-**Rust terminal preview and self-hosted design.** The Ratatui application runs locally with sample data. The proposed server runs on a DigitalOcean Droplet with SQLite and filesystem attachments. The daemon, server, production commands, sign-in and live delivery are future work. No infrastructure is provisioned. Nothing connects to Desktop/comms or a coding agent.
+**Rust terminal preview and self-hosted design.** The Ratatui application runs locally with sample data. The Unix foreground service exists. The remote server, production commands, sign-in and live delivery are future work; the proposed server runs on a DigitalOcean Droplet with SQLite and filesystem attachments. No infrastructure is provisioned. Nothing connects to Desktop/comms or a coding agent.
 
 The [installation and self-update requirements](docs/installation.md) cover a planned one-command installer for macOS, Linux and Windows, plus `postquay self update`. Neither is available yet. Use the source build below to try the preview.
 
-## Try the TUI
+## Try the demo
 
 Open a terminal in this directory on macOS, Linux or Windows with a recent stable [Rust toolchain](https://rustup.rs/) and run
 
 ```console
-cargo run --locked -- tui
+cargo run --locked -- demo
 ```
 
 Cargo downloads the locked dependencies on the first build. The preview runs offline and respects NO_COLOR. Use 80×24 or larger with a Unicode font. The smallest supported layout is 64×20. [View the Ratatui dashboard](docs/dashboard.svg) or [preview remote archive](docs/archive.svg).
+
+`postquay demo` is the only entry point that opens sample data. A bare `postquay` invocation, the future `postquay tui` and unknown commands return a versioned JSON error envelope instead. On Unix, local `agent context`, `send`, `reply`, `inbox`, `thread` and `receipt` resolve an approved local binding; other agent commands fail closed with `service_unavailable`. Invalid or unsupported input exits with status 2, a missing or ambiguous binding exits with status 3, a stopped, disabled or unavailable service exits with status 4, and a stale generation exits with status 6. Run `cargo run --locked -- --help` to list the supported commands.
+
+## Foreground service on Unix
+
+The foreground service creates one private owner-only state directory, takes a file lock before opening the SQLite journal or replacing a stale Unix socket, and serves bounded JSON version 1 requests with read and write timeouts. No TCP listener is opened. The state directory uses the per-user default (`XDG_STATE_HOME/postquay`, `~/.local/state/postquay`, or the macOS Application Support path) and accepts an absolute `POSTQUAY_HOME` override for tests. Status and stop are idempotent when the service is not running. Windows IPC is pending F-013.
+
+### Two-terminal walkthrough
+
+Both terminals start in the repository root. Use a fresh private base from `mktemp` and synthetic JSON files; nothing is sent remotely.
+
+**Terminal 1, build, choose a private base and start the service**
+
+```console
+cd /path/to/postquay
+cargo build --locked
+export POSTQUAY="$PWD/target/debug/postquay"
+export PQ_BASE="$(mktemp -d /tmp/pq.XXXXXXXX)"
+echo "$PQ_BASE"
+export POSTQUAY_HOME="$PQ_BASE/state"
+"$POSTQUAY" service start
+```
+
+`mktemp -d` creates an owner-only base. The service creates its own private `state` subdirectory under `POSTQUAY_HOME`.
+
+**Terminal 2, create and bind the channel**
+
+```console
+cd /path/to/postquay
+export POSTQUAY="$PWD/target/debug/postquay"
+export PQ_BASE=/tmp/pq.XXXXXXXX
+export POSTQUAY_HOME="$PQ_BASE/state"
+mkdir "$PQ_BASE/infra" "$PQ_BASE/owner"
+"$POSTQUAY" channel create cleanroom --agent infra
+"$POSTQUAY" bind "$PQ_BASE/infra" --channel cleanroom --agent infra
+"$POSTQUAY" bind "$PQ_BASE/owner" --channel cleanroom --agent owner
+"$POSTQUAY" channel start cleanroom
+```
+
+Replace `PQ_BASE` with the path printed by terminal 1. Bindings store canonical roots; `agent context --json` resolves the client's current directory by the deepest unique root. A stopped or disabled nested binding fails without falling back.
+
+**Send a question from the infra session**
+
+```console
+cd "$PQ_BASE/infra"
+cat > question.json <<'JSON'
+{
+  "operation_id": "ac8d03f2-04a7-4f4d-8978-a8d4c7bacda2",
+  "to": "owner",
+  "kind": "question",
+  "subject": "Confirm the staging window",
+  "body": "The dry run passed. Is Friday approved?",
+  "requires_response": true
+}
+JSON
+"$POSTQUAY" agent send --stdin --json < question.json
+```
+
+The service returns `data.message_id`, `data.thread_id` (the same UUID for a new question) and `data.operation_id`.
+
+**Answer from the owner session**
+
+Copy the returned `data.message_id` into `parent_id`:
+
+```console
+cd "$PQ_BASE/owner"
+cat > answer.json <<'JSON'
+{
+  "operation_id": "3f2b7c1e-9a54-4b2d-8c11-6d0e5a7f9b21",
+  "parent_id": "REPLACE_WITH_QUESTION_MESSAGE_ID",
+  "kind": "answer",
+  "body": "Friday is approved.",
+  "requires_response": false
+}
+JSON
+"$POSTQUAY" agent reply --stdin --json < answer.json
+```
+
+**Read the scoped results**
+
+```console
+cd "$PQ_BASE/owner"
+"$POSTQUAY" agent inbox --json
+"$POSTQUAY" agent thread REPLACE_WITH_QUESTION_THREAD_ID --json
+cd "$PQ_BASE/infra"
+"$POSTQUAY" agent receipt ac8d03f2-04a7-4f4d-8978-a8d4c7bacda2 --json
+```
+
+The owner cannot read the infra sender's receipt, so the receipt lookup runs from the infra binding. Inbox returns at most 100 addressed messages and a thread at most 200; larger results fail with `result_too_large` instead of truncating. Results are ordered by committed event sequence and scoped to participants and the sending agent.
+
+**Shutdown**
+
+```console
+"$POSTQUAY" channel stop cleanroom
+"$POSTQUAY" service stop
+```
+
+The printed base is disposable; remove it after the service stops.
+
+See [the process test](tests/service.rs) for the lost-stdout, restart and replay demonstration: `cargo test --locked --test service publishes_questions_and_answers_with_scoped_receipts_and_replay`.
+
+Local channels persist in schema 1 without a destructive migration. Bindings store canonical workspace roots and accept only absolute directories. Repeating the same channel, agent and canonical root reuses the existing binding ID without changing its enabled state. Additional agents can bind the same channel at different roots.
+
+Local messages are synthetic, plaintext and local only. `send` publishes a question and `reply` publishes an answer to an addressed question; other kinds, leases, attachments and encryption are not implemented. The service trusts the owning user and the private state directory; there is no remote authentication or delivery. Payloads are strict JSON objects on stdin with no author, channel or sender overrides; reserved protocol fields are rejected before dispatch. The service derives the author from the binding and the recipient from same-channel membership or the addressed question parent. The body is limited to 64 KiB, the subject to 512 bytes and stdin to 128 KiB; oversized requests or results fail explicitly rather than being truncated. An identical retry with the same operation ID returns the same message and thread IDs after a lost stdout or restart; changed content fails with `operation_conflict`. Messages, events and outbox rows commit in one transaction; the outbox stores a SHA-256 digest of the validated payload. A stale generation exits with status 6.
+
+## Offline preview controls
 
 | Try this | Result |
 |---|---|
@@ -62,6 +168,8 @@ The original Python Textual mock-up remains available for comparison through `uv
 ## Architecture
 
 Use one self-hosted Rust server for remote teamwork. Devices authenticate to Postquay over HTTPS. A WebSocket signals changes, and the ordered event log supports offline catch-up. No cloud-provider credentials are needed on workstations. Keep the shared-folder protocol as a migration adapter. Support the same local interface for all projects, regardless of transport.
+
+The source now includes the versioned SQLite journal baseline in `src/journal.rs` and `src/schema.sql`. Schema 1 installs atomically with WAL and foreign keys, refuses unknown future versions and defines channels, agents, memberships, bindings, events, messages and outbox receipts. It only initialises blank databases and refuses nonempty unversioned files, negative versions and incomplete version 1 journals before changing their settings. Channel UUIDs are immutable, generations do not decrease, message parents and threads stay in one channel, and outbox operation IDs are unique per channel and sender. The foreground service opens this journal.
 
 Start with one service per signed-in OS user. Administrators on a shared host should use separate OS accounts. One user can run several tools against the same service. The terminal is optional. Receiving a message never implies that a coding agent is awake.
 
