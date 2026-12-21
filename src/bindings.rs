@@ -213,19 +213,33 @@ pub fn bind_path(
     }))
 }
 
-struct ContextBinding {
-    binding_id: String,
-    root: String,
-    enabled: bool,
-    channel_id: String,
-    channel_name: String,
-    generation: i64,
-    desired: String,
-    agent_id: String,
-    agent_name: String,
+pub struct Context {
+    pub channel_id: String,
+    pub channel: String,
+    pub generation: i64,
+    pub agent_id: String,
+    pub agent: String,
+    pub binding: String,
+    pub desired: String,
+    pub root: String,
 }
 
-pub fn resolve_context(connection: &Connection, cwd: &str) -> Result<Value, ErrorBody> {
+impl Context {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "channel_id": self.channel_id,
+            "channel": self.channel,
+            "generation": self.generation,
+            "agent_id": self.agent_id,
+            "agent": self.agent,
+            "binding": self.binding,
+            "desired": self.desired,
+            "root": self.root,
+        })
+    }
+}
+
+pub fn resolve_context(connection: &Connection, cwd: &str) -> Result<Context, ErrorBody> {
     let canonical = canonical_dir(cwd)?;
     let mut statement = connection
         .prepare(
@@ -240,17 +254,17 @@ pub fn resolve_context(connection: &Connection, cwd: &str) -> Result<Value, Erro
         .map_err(|_| journal_error())?;
     let rows = statement
         .query_map([], |row| {
-            Ok(ContextBinding {
-                binding_id: row.get(0)?,
-                root: row.get(1)?,
-                enabled: row.get::<_, i64>(2)? != 0,
-                channel_id: row.get(3)?,
-                channel_name: row.get(4)?,
-                generation: row.get(5)?,
-                desired: row.get(6)?,
-                agent_id: row.get(7)?,
-                agent_name: row.get(8)?,
-            })
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+            ))
         })
         .map_err(|_| journal_error())?;
 
@@ -258,7 +272,7 @@ pub fn resolve_context(connection: &Connection, cwd: &str) -> Result<Value, Erro
     let mut candidates = Vec::new();
     for row in rows {
         let row = row.map_err(|_| journal_error())?;
-        let root = Path::new(&row.root);
+        let root = Path::new(&row.1);
         if canonical.starts_with(root) {
             let depth = root.components().count();
             if depth > deepest {
@@ -278,22 +292,22 @@ pub fn resolve_context(connection: &Connection, cwd: &str) -> Result<Value, Erro
         return Err(ambiguous_binding());
     }
     let binding = candidates.remove(0);
-    if !binding.enabled {
+    if !binding.2 {
         return Err(binding_disabled());
     }
-    if binding.desired != "running" {
+    if binding.6 != "running" {
         return Err(channel_stopped());
     }
-    Ok(json!({
-        "channel_id": binding.channel_id,
-        "channel": binding.channel_name,
-        "generation": binding.generation,
-        "agent_id": binding.agent_id,
-        "agent": binding.agent_name,
-        "binding": binding.binding_id,
-        "desired": binding.desired,
-        "root": binding.root,
-    }))
+    Ok(Context {
+        channel_id: binding.3,
+        channel: binding.4,
+        generation: binding.5,
+        agent_id: binding.7,
+        agent: binding.8,
+        binding: binding.0,
+        desired: binding.6,
+        root: binding.1,
+    })
 }
 
 fn canonical_dir(path: &str) -> Result<PathBuf, ErrorBody> {

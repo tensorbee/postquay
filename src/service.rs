@@ -17,7 +17,9 @@ use crate::domain::{self, ErrorBody};
 #[cfg(unix)]
 use crate::journal::Journal;
 #[cfg(unix)]
-use serde_json::json;
+use crate::messages;
+#[cfg(unix)]
+use serde_json::{Map, json};
 #[cfg(unix)]
 use std::fs::{DirBuilder, File, OpenOptions};
 #[cfg(unix)]
@@ -38,7 +40,9 @@ use uuid::Uuid;
 #[cfg(unix)]
 const PROTOCOL_VERSION: u64 = 1;
 #[cfg(unix)]
-const MAX_MESSAGE: usize = 4096;
+const REQUEST_LIMIT: usize = 256 * 1024;
+#[cfg(unix)]
+const RESPONSE_LIMIT: usize = 1024 * 1024;
 #[cfg(unix)]
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
@@ -305,6 +309,60 @@ pub fn context(_cwd: &str) -> Result<Value, ServiceError> {
 }
 
 #[cfg(unix)]
+pub fn send(fields: Value) -> Result<Value, ServiceError> {
+    request_with("send", fields, false)
+}
+
+#[cfg(not(unix))]
+pub fn send(_fields: Value) -> Result<Value, ServiceError> {
+    Err(ServiceError::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+pub fn reply(fields: Value) -> Result<Value, ServiceError> {
+    request_with("reply", fields, false)
+}
+
+#[cfg(not(unix))]
+pub fn reply(_fields: Value) -> Result<Value, ServiceError> {
+    Err(ServiceError::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+pub fn inbox(cwd: &str) -> Result<Value, ServiceError> {
+    request_with("inbox", json!({"cwd": cwd}), false)
+}
+
+#[cfg(not(unix))]
+pub fn inbox(_cwd: &str) -> Result<Value, ServiceError> {
+    Err(ServiceError::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+pub fn thread(cwd: &str, thread_id: &str) -> Result<Value, ServiceError> {
+    request_with("thread", json!({"cwd": cwd, "thread_id": thread_id}), false)
+}
+
+#[cfg(not(unix))]
+pub fn thread(_cwd: &str, _thread_id: &str) -> Result<Value, ServiceError> {
+    Err(ServiceError::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+pub fn receipt(cwd: &str, operation_id: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "receipt",
+        json!({"cwd": cwd, "operation_id": operation_id}),
+        false,
+    )
+}
+
+#[cfg(not(unix))]
+pub fn receipt(_cwd: &str, _operation_id: &str) -> Result<Value, ServiceError> {
+    Err(ServiceError::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
 fn ensure_private_state_dir(create: bool) -> Result<Option<PathBuf>, ServiceError> {
     let path = state_dir()?;
     match std::fs::symlink_metadata(&path) {
@@ -459,14 +517,18 @@ fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Val
     object.insert("request_id".into(), json!(request_id.clone()));
     object.insert("command".into(), json!(command));
     let request = Value::Object(object);
-    stream.write_all(request.to_string().as_bytes())?;
+    let text = request.to_string();
+    if text.len() > REQUEST_LIMIT {
+        return Err(ServiceError::Protocol("request exceeds size limit".into()));
+    }
+    stream.write_all(text.as_bytes())?;
     stream.shutdown(Shutdown::Write)?;
 
     let mut buffer = Vec::new();
     stream
-        .take(MAX_MESSAGE as u64 + 1)
+        .take(RESPONSE_LIMIT as u64 + 1)
         .read_to_end(&mut buffer)?;
-    if buffer.len() > MAX_MESSAGE {
+    if buffer.len() > RESPONSE_LIMIT {
         return Err(ServiceError::Protocol("response exceeds size limit".into()));
     }
     let value: Value = serde_json::from_slice(&buffer)
@@ -547,11 +609,11 @@ fn stopped_value(request_id: String) -> Value {
 #[cfg(unix)]
 fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelope, bool) {
     let mut buffer = Vec::new();
-    let mut reader = stream.take(MAX_MESSAGE as u64 + 1);
+    let mut reader = stream.take(REQUEST_LIMIT as u64 + 1);
     if reader.read_to_end(&mut buffer).is_err() {
         return (failure(domain::request_id(), invalid_request()), false);
     }
-    if buffer.len() > MAX_MESSAGE {
+    if buffer.len() > REQUEST_LIMIT {
         return (failure(domain::request_id(), request_too_large()), false);
     }
     let value: Value = match serde_json::from_slice(&buffer) {
@@ -586,7 +648,7 @@ fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelop
         None => return (failure(request_id, invalid_request()), false),
     };
 
-    match command {
+    let handled = match command {
         "status" => match journal.schema_version() {
             Ok(schema_version) => (
                 success(
@@ -632,18 +694,79 @@ fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelop
             (command_result(request_id, result), false)
         }
         "context" => {
-            if value.get("agent").is_some()
-                || value.get("channel").is_some()
-                || value.get("sender").is_some()
-            {
-                return (failure(request_id, invalid_request()), false);
-            }
-            let result = field(&value, "cwd")
-                .and_then(|cwd| bindings::resolve_context(journal.connection(), cwd));
+            let result = (|| {
+                let cwd = field(&value, "cwd")?;
+                if !payload(&value).is_empty() {
+                    return Err(invalid_request());
+                }
+                bindings::resolve_context(journal.connection(), cwd)
+                    .map(|context| context.to_json())
+            })();
             match result {
                 Ok(context) => (Envelope::success(request_id, context, json!({})), false),
                 Err(error) => (failure(request_id, error), false),
             }
+        }
+        "send" => {
+            let result = (|| {
+                let cwd = field(&value, "cwd")?;
+                let context = bindings::resolve_context(journal.connection(), cwd)?;
+                let context_json = context.to_json();
+                let data = messages::send(journal.connection_mut(), &context, &payload(&value))?;
+                Ok((context_json, data))
+            })();
+            context_command(request_id, result)
+        }
+        "reply" => {
+            let result = (|| {
+                let cwd = field(&value, "cwd")?;
+                let context = bindings::resolve_context(journal.connection(), cwd)?;
+                let context_json = context.to_json();
+                let data = messages::reply(journal.connection_mut(), &context, &payload(&value))?;
+                Ok((context_json, data))
+            })();
+            context_command(request_id, result)
+        }
+        "inbox" => {
+            let result = (|| {
+                let cwd = field(&value, "cwd")?;
+                let context = bindings::resolve_context(journal.connection(), cwd)?;
+                reject_fields(&value, &["version", "request_id", "command", "cwd"])?;
+                let context_json = context.to_json();
+                let data = messages::inbox(journal.connection(), &context)?;
+                Ok((context_json, data))
+            })();
+            context_command(request_id, result)
+        }
+        "thread" => {
+            let result = (|| {
+                let cwd = field(&value, "cwd")?;
+                let thread_id = field(&value, "thread_id")?;
+                let context = bindings::resolve_context(journal.connection(), cwd)?;
+                reject_fields(
+                    &value,
+                    &["version", "request_id", "command", "cwd", "thread_id"],
+                )?;
+                let context_json = context.to_json();
+                let data = messages::thread(journal.connection(), &context, thread_id)?;
+                Ok((context_json, data))
+            })();
+            context_command(request_id, result)
+        }
+        "receipt" => {
+            let result = (|| {
+                let cwd = field(&value, "cwd")?;
+                let operation_id = field(&value, "operation_id")?;
+                let context = bindings::resolve_context(journal.connection(), cwd)?;
+                reject_fields(
+                    &value,
+                    &["version", "request_id", "command", "cwd", "operation_id"],
+                )?;
+                let context_json = context.to_json();
+                let data = messages::receipt(journal.connection(), &context, operation_id)?;
+                Ok((context_json, data))
+            })();
+            context_command(request_id, result)
         }
         _ => (
             failure(
@@ -656,7 +779,35 @@ fn handle_connection(stream: &mut UnixStream, journal: &mut Journal) -> (Envelop
             ),
             false,
         ),
+    };
+    (limit_response(handled.0), handled.1)
+}
+
+#[cfg(unix)]
+fn limit_response(response: Envelope) -> Envelope {
+    if response.to_string().len() > RESPONSE_LIMIT {
+        failure(response.request_id.clone(), response_too_large())
+    } else {
+        response
     }
+}
+
+#[cfg(unix)]
+fn reject_fields(value: &Value, allowed: &[&str]) -> Result<(), ErrorBody> {
+    let object = value.as_object().ok_or_else(invalid_request)?;
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(invalid_request());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn payload(value: &Value) -> Map<String, Value> {
+    let mut object = value.as_object().cloned().unwrap_or_default();
+    for key in ["version", "request_id", "command", "cwd"] {
+        object.remove(key);
+    }
+    object
 }
 
 #[cfg(unix)]
@@ -669,6 +820,17 @@ fn command_result(request_id: String, result: Result<Value, ErrorBody>) -> Envel
     match result {
         Ok(data) => success(request_id, data),
         Err(error) => failure(request_id, error),
+    }
+}
+
+#[cfg(unix)]
+fn context_command(
+    request_id: String,
+    result: Result<(Value, Value), ErrorBody>,
+) -> (Envelope, bool) {
+    match result {
+        Ok((context, data)) => (Envelope::success(request_id, context, data), false),
+        Err(error) => (failure(request_id, error), false),
     }
 }
 
@@ -696,6 +858,15 @@ fn request_too_large() -> ErrorBody {
         "request_too_large",
         false,
         "The request exceeds the size limit.",
+    )
+}
+
+#[cfg(unix)]
+fn response_too_large() -> ErrorBody {
+    ErrorBody::new(
+        "response_too_large",
+        false,
+        "The result exceeds the local response limit.",
     )
 }
 

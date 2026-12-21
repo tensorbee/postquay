@@ -13,3 +13,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S01 · [F-009 SQLite journal and schema baseline](as-built/S01/F-009.md) · 2026-12-20
 - S01 · [F-010 Run one foreground daemon per user](as-built/S01/F-010.md) · 2026-12-21
 - S01 · [F-011 Local channels and workspace bindings](as-built/S01/F-011.md) · 2026-12-21
+- S01 · [F-012 Deliver a question and reply locally](as-built/S01/F-012.md) · 2026-12-21

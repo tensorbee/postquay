@@ -33,6 +33,23 @@ fn run_in(home: &Path, cwd: &Path, args: &[&str]) -> Output {
         .expect("run postquay")
 }
 
+fn run_stdin(home: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
+    let mut child = command(home, args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn postquay");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input)
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for postquay")
+}
+
 fn git(cwd: &Path, args: &[&str]) {
     let status = Command::new("git")
         .args(args)
@@ -778,6 +795,507 @@ fn rejects_ties_at_the_deepest_root() {
 
     let service_stop = run(&home, &["service", "stop"]);
     assert!(service_stop.status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
+    let home = home();
+    let (base, first, second) = git_worktrees();
+    let observer = base.join("observer");
+    let third = base.join("third");
+    fs::create_dir_all(&observer).unwrap();
+    fs::create_dir_all(&third).unwrap();
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "cleanroom", "--agent", "infra"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            &home,
+            &[
+                "bind",
+                first.to_str().unwrap(),
+                "--channel",
+                "cleanroom",
+                "--agent",
+                "infra",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            &home,
+            &[
+                "bind",
+                second.to_str().unwrap(),
+                "--channel",
+                "cleanroom",
+                "--agent",
+                "owner",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            &home,
+            &[
+                "bind",
+                observer.to_str().unwrap(),
+                "--channel",
+                "cleanroom",
+                "--agent",
+                "observer",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(&home, &["channel", "start", "cleanroom"])
+            .status
+            .success()
+    );
+
+    assert!(
+        run(&home, &["channel", "create", "payroll", "--agent", "clerk"])
+            .status
+            .success()
+    );
+    assert!(
+        run(
+            &home,
+            &[
+                "bind",
+                third.to_str().unwrap(),
+                "--channel",
+                "payroll",
+                "--agent",
+                "clerk",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let send = |cwd: &Path, payload: &Value| {
+        run_stdin(
+            &home,
+            cwd,
+            &["agent", "send", "--stdin", "--json"],
+            payload.to_string().as_bytes(),
+        )
+    };
+    let reply = |cwd: &Path, payload: &Value| {
+        run_stdin(
+            &home,
+            cwd,
+            &["agent", "reply", "--stdin", "--json"],
+            payload.to_string().as_bytes(),
+        )
+    };
+
+    let operation_id = Uuid::new_v4().to_string();
+    let question = json!({
+        "operation_id": operation_id,
+        "to": "owner",
+        "kind": "question",
+        "subject": "Confirm the staging window",
+        "body": "The dry run passed. Is Friday approved?",
+        "requires_response": true,
+    });
+    assert!(send(&first, &question).status.success());
+    child.kill().expect("kill the service after losing stdout");
+    wait_exit(&mut child);
+
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    let output = run_in(
+        &home,
+        &first,
+        &["agent", "receipt", &operation_id, "--json"],
+    );
+    assert!(output.status.success());
+    let value = envelope(&output);
+    assert_eq!(value["context"]["channel"].as_str(), Some("cleanroom"));
+    assert!(
+        value["context"]["binding"]
+            .as_str()
+            .is_some_and(|binding| !binding.is_empty())
+    );
+    let message_id = value["data"]["message_id"].as_str().unwrap().to_owned();
+    let thread_id = value["data"]["thread_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        value["data"]["operation_id"].as_str(),
+        Some(operation_id.as_str())
+    );
+    assert_eq!(value["data"]["kind"].as_str(), Some("question"));
+    assert_eq!(value["data"]["state"].as_str(), Some("accepted"));
+    assert_eq!(value["data"]["generation"].as_u64(), Some(1));
+    assert_eq!(message_id, thread_id);
+
+    let output = run_in(&home, &second, &["agent", "inbox", "--json"]);
+    assert!(output.status.success());
+    let value = envelope(&output);
+    assert_eq!(value["data"]["count"].as_u64(), Some(1));
+    assert_eq!(
+        value["data"]["messages"][0]["message_id"].as_str(),
+        Some(message_id.as_str())
+    );
+    assert_eq!(
+        value["data"]["messages"][0]["sender"].as_str(),
+        Some("infra")
+    );
+    assert_eq!(value["context"]["channel"].as_str(), Some("cleanroom"));
+
+    let output = run_in(&home, &third, &["agent", "inbox", "--json"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("channel_stopped")
+    );
+
+    let output = run_in(&home, &first, &["agent", "inbox", "--json"]);
+    assert!(output.status.success());
+    assert_eq!(envelope(&output)["data"]["count"].as_u64(), Some(0));
+
+    let output = run_in(&home, &second, &["agent", "thread", &thread_id, "--json"]);
+    assert!(output.status.success());
+    let value = envelope(&output);
+    assert_eq!(value["data"]["count"].as_u64(), Some(1));
+    assert_eq!(value["data"]["messages"][0]["parent_id"].as_str(), None);
+
+    let output = run_in(&home, &observer, &["agent", "thread", &thread_id, "--json"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("unknown_thread")
+    );
+
+    let reply_operation = Uuid::new_v4().to_string();
+    let answer = json!({
+        "operation_id": reply_operation,
+        "parent_id": message_id,
+        "kind": "answer",
+        "body": "Friday is approved.",
+        "requires_response": false,
+    });
+    let output = reply(&second, &answer);
+    assert!(output.status.success());
+    let value = envelope(&output);
+    let answer_id = value["data"]["message_id"].as_str().unwrap().to_owned();
+    assert_ne!(answer_id, message_id);
+    assert_eq!(
+        value["data"]["thread_id"].as_str(),
+        Some(thread_id.as_str())
+    );
+    assert_eq!(
+        value["data"]["parent_id"].as_str(),
+        Some(message_id.as_str())
+    );
+    assert_eq!(value["data"]["kind"].as_str(), Some("answer"));
+
+    let output = run_in(&home, &first, &["agent", "thread", &thread_id, "--json"]);
+    assert!(output.status.success());
+    let value = envelope(&output);
+    assert_eq!(value["data"]["count"].as_u64(), Some(2));
+    assert_eq!(
+        value["data"]["messages"][0]["message_id"].as_str(),
+        Some(message_id.as_str())
+    );
+    assert_eq!(
+        value["data"]["messages"][1]["message_id"].as_str(),
+        Some(answer_id.as_str())
+    );
+    assert_eq!(
+        value["data"]["messages"][1]["parent_id"].as_str(),
+        Some(message_id.as_str())
+    );
+
+    let output = run_in(
+        &home,
+        &first,
+        &["agent", "receipt", &operation_id, "--json"],
+    );
+    assert!(output.status.success());
+    let value = envelope(&output);
+    assert_eq!(value["data"]["state"].as_str(), Some("accepted"));
+    assert_eq!(
+        value["data"]["message_id"].as_str(),
+        Some(message_id.as_str())
+    );
+
+    let output = run_in(
+        &home,
+        &second,
+        &["agent", "receipt", &operation_id, "--json"],
+    );
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("unknown_receipt")
+    );
+
+    let output = send(&first, &question);
+    assert!(output.status.success());
+    let value = envelope(&output);
+    assert_eq!(
+        value["data"]["message_id"].as_str(),
+        Some(message_id.as_str())
+    );
+    assert_eq!(
+        value["data"]["thread_id"].as_str(),
+        Some(thread_id.as_str())
+    );
+
+    let changed = json!({
+        "operation_id": operation_id,
+        "to": "owner",
+        "kind": "question",
+        "subject": "Confirm the staging window",
+        "body": "Changed content.",
+        "requires_response": true,
+    });
+    let output = send(&first, &changed);
+    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("operation_conflict")
+    );
+
+    let override_field = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "to": "owner",
+        "kind": "question",
+        "body": "hello",
+        "agent": "owner",
+    });
+    let output = send(&first, &override_field);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("invalid_payload")
+    );
+
+    let wrong_kind = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "to": "owner",
+        "kind": "answer",
+        "body": "hello",
+    });
+    let output = send(&first, &wrong_kind);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("invalid_payload")
+    );
+
+    let unknown_recipient = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "to": "nobody",
+        "kind": "question",
+        "body": "hello",
+    });
+    let output = send(&first, &unknown_recipient);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("unknown_recipient")
+    );
+
+    let invalid_parent = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "parent_id": Uuid::new_v4().to_string(),
+        "kind": "answer",
+        "body": "hello",
+    });
+    let output = reply(&second, &invalid_parent);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("invalid_parent")
+    );
+
+    let stopped_send = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "to": "clerk",
+        "kind": "question",
+        "body": "payroll?",
+    });
+    let output = send(&third, &stopped_send);
+    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("channel_stopped")
+    );
+    let output = run_in(&home, &third, &["agent", "inbox", "--json"]);
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("channel_stopped")
+    );
+
+    assert!(
+        run(&home, &["channel", "stop", "cleanroom"])
+            .status
+            .success()
+    );
+    let output = send(&first, &question);
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("channel_stopped")
+    );
+    let output = run_in(&home, &second, &["agent", "thread", &thread_id, "--json"]);
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("channel_stopped")
+    );
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+
+    let mut child = start(&home);
+    wait_ready(&home);
+    assert!(
+        run(&home, &["channel", "start", "cleanroom"])
+            .status
+            .success()
+    );
+
+    let output = run_in(
+        &home,
+        &first,
+        &["agent", "receipt", &operation_id, "--json"],
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        envelope(&output)["data"]["message_id"].as_str(),
+        Some(message_id.as_str())
+    );
+
+    let output = run_in(&home, &first, &["agent", "thread", &thread_id, "--json"]);
+    assert!(output.status.success());
+    let value = envelope(&output);
+    assert_eq!(value["data"]["count"].as_u64(), Some(2));
+    assert_eq!(
+        value["data"]["thread_id"].as_str(),
+        Some(thread_id.as_str())
+    );
+
+    let output = send(&first, &question);
+    assert!(output.status.success());
+    let value = envelope(&output);
+    assert_eq!(
+        value["data"]["message_id"].as_str(),
+        Some(message_id.as_str())
+    );
+    assert_eq!(
+        value["data"]["thread_id"].as_str(),
+        Some(thread_id.as_str())
+    );
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn delivers_responses_larger_than_4096_without_truncation() {
+    let home = home();
+    let (base, first, second) = git_worktrees();
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "cleanroom", "--agent", "infra"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            &home,
+            &[
+                "bind",
+                first.to_str().unwrap(),
+                "--channel",
+                "cleanroom",
+                "--agent",
+                "infra",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            &home,
+            &[
+                "bind",
+                second.to_str().unwrap(),
+                "--channel",
+                "cleanroom",
+                "--agent",
+                "owner",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(&home, &["channel", "start", "cleanroom"])
+            .status
+            .success()
+    );
+
+    let body = "x".repeat(8_000);
+    let payload = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "to": "owner",
+        "kind": "question",
+        "subject": "Large synthetic body",
+        "body": body,
+        "requires_response": true,
+    });
+    let output = run_stdin(
+        &home,
+        &first,
+        &["agent", "send", "--stdin", "--json"],
+        payload.to_string().as_bytes(),
+    );
+    assert!(output.status.success());
+    let value = envelope(&output);
+    let thread_id = value["data"]["thread_id"].as_str().unwrap().to_owned();
+
+    let output = run_in(&home, &first, &["agent", "thread", &thread_id, "--json"]);
+    assert!(output.status.success());
+    let value = envelope(&output);
+    assert!(output.stdout.len() > 4096);
+    assert_eq!(
+        value["data"]["messages"][0]["body"].as_str(),
+        Some(body.as_str())
+    );
+
+    assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut child);
     cleanup(&home);
     let _ = fs::remove_dir_all(base);

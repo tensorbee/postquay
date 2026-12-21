@@ -20,8 +20,8 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 | F-009 | [plan](../../.claude/plans/F-009-design.md) | SQLite journal and schema baseline | M | done | - | F-008 |
 | F-010 | [plan](../../.claude/plans/F-010-design.md) | Run one foreground daemon per user | M | done | - | F-009 |
 | F-011 | [plan](../../.claude/plans/F-011-design.md) | Local channels and workspace bindings | M | done | - | F-010 |
-| F-012 | [plan](../../.claude/plans/F-012-design.md) | Deliver a question and reply locally | M | pending | - | F-011 |
+| F-012 | [plan](../../.claude/plans/F-012-design.md) | Deliver a question and reply locally | M | done | - | F-011 |
 
-Ready to start: F-012
+Ready to start: none
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

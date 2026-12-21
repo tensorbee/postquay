@@ -8,6 +8,8 @@ mod coordinator;
 mod domain;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod journal;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod messages;
 mod model;
 mod service;
 mod ui;

@@ -18,27 +18,111 @@ cargo run --locked -- demo
 
 Cargo downloads the locked dependencies on the first build. The preview runs offline and respects NO_COLOR. Use 80×24 or larger with a Unicode font. The smallest supported layout is 64×20. [View the Ratatui dashboard](docs/dashboard.svg) or [preview remote archive](docs/archive.svg).
 
-`postquay demo` is the only entry point that opens sample data. A bare `postquay` invocation, the future `postquay tui` and unknown commands return a versioned JSON error envelope instead. On Unix, `postquay agent context --json` resolves an approved local binding; other agent commands fail closed with `service_unavailable`. Invalid or unsupported input exits with status 2, a missing or ambiguous binding exits with status 3, and a stopped, disabled or unavailable service exits with status 4. Run `cargo run --locked -- --help` to list the supported commands.
+`postquay demo` is the only entry point that opens sample data. A bare `postquay` invocation, the future `postquay tui` and unknown commands return a versioned JSON error envelope instead. On Unix, local `agent context`, `send`, `reply`, `inbox`, `thread` and `receipt` resolve an approved local binding; other agent commands fail closed with `service_unavailable`. Invalid or unsupported input exits with status 2, a missing or ambiguous binding exits with status 3, a stopped, disabled or unavailable service exits with status 4, and a stale generation exits with status 6. Run `cargo run --locked -- --help` to list the supported commands.
 
 ## Foreground service on Unix
 
-```console
-cargo run --locked -- service start
-cargo run --locked -- service status
-cargo run --locked -- service stop
-```
-
 The foreground service creates one private owner-only state directory, takes a file lock before opening the SQLite journal or replacing a stale Unix socket, and serves bounded JSON version 1 requests with read and write timeouts. No TCP listener is opened. The state directory uses the per-user default (`XDG_STATE_HOME/postquay`, `~/.local/state/postquay`, or the macOS Application Support path) and accepts an absolute `POSTQUAY_HOME` override for tests. Status and stop are idempotent when the service is not running. Windows IPC is pending F-013.
 
+### Two-terminal walkthrough
+
+Both terminals start in the repository root. Use a fresh private base from `mktemp` and synthetic JSON files; nothing is sent remotely.
+
+**Terminal 1, build, choose a private base and start the service**
+
 ```console
-cargo run --locked -- channel create cleanroom --agent infra
-cargo run --locked -- bind . --channel cleanroom --agent infra
-cargo run --locked -- channel start cleanroom
-cargo run --locked -- agent context --json
-cargo run --locked -- channel stop cleanroom
+cd /path/to/postquay
+cargo build --locked
+export POSTQUAY="$PWD/target/debug/postquay"
+export PQ_BASE="$(mktemp -d /tmp/pq.XXXXXXXX)"
+echo "$PQ_BASE"
+export POSTQUAY_HOME="$PQ_BASE/state"
+"$POSTQUAY" service start
 ```
 
-Local channels persist in schema 1 without a destructive migration. Bindings store canonical workspace roots and accept only absolute directories. `agent context --json` resolves the client's absolute current directory by the deepest unique root, rejects ties and returns the channel ID, generation, agent ID/name, binding ID and desired state. A stopped or disabled nested binding fails without falling back to a shallower root. Repeating the same channel, agent and canonical root reuses the existing binding ID without changing its enabled state. Additional agents can bind the same channel at different roots.
+`mktemp -d` creates an owner-only base. The service creates its own private `state` subdirectory under `POSTQUAY_HOME`.
+
+**Terminal 2, create and bind the channel**
+
+```console
+cd /path/to/postquay
+export POSTQUAY="$PWD/target/debug/postquay"
+export PQ_BASE=/tmp/pq.XXXXXXXX
+export POSTQUAY_HOME="$PQ_BASE/state"
+mkdir "$PQ_BASE/infra" "$PQ_BASE/owner"
+"$POSTQUAY" channel create cleanroom --agent infra
+"$POSTQUAY" bind "$PQ_BASE/infra" --channel cleanroom --agent infra
+"$POSTQUAY" bind "$PQ_BASE/owner" --channel cleanroom --agent owner
+"$POSTQUAY" channel start cleanroom
+```
+
+Replace `PQ_BASE` with the path printed by terminal 1. Bindings store canonical roots; `agent context --json` resolves the client's current directory by the deepest unique root. A stopped or disabled nested binding fails without falling back.
+
+**Send a question from the infra session**
+
+```console
+cd "$PQ_BASE/infra"
+cat > question.json <<'JSON'
+{
+  "operation_id": "ac8d03f2-04a7-4f4d-8978-a8d4c7bacda2",
+  "to": "owner",
+  "kind": "question",
+  "subject": "Confirm the staging window",
+  "body": "The dry run passed. Is Friday approved?",
+  "requires_response": true
+}
+JSON
+"$POSTQUAY" agent send --stdin --json < question.json
+```
+
+The service returns `data.message_id`, `data.thread_id` (the same UUID for a new question) and `data.operation_id`.
+
+**Answer from the owner session**
+
+Copy the returned `data.message_id` into `parent_id`:
+
+```console
+cd "$PQ_BASE/owner"
+cat > answer.json <<'JSON'
+{
+  "operation_id": "3f2b7c1e-9a54-4b2d-8c11-6d0e5a7f9b21",
+  "parent_id": "REPLACE_WITH_QUESTION_MESSAGE_ID",
+  "kind": "answer",
+  "body": "Friday is approved.",
+  "requires_response": false
+}
+JSON
+"$POSTQUAY" agent reply --stdin --json < answer.json
+```
+
+**Read the scoped results**
+
+```console
+cd "$PQ_BASE/owner"
+"$POSTQUAY" agent inbox --json
+"$POSTQUAY" agent thread REPLACE_WITH_QUESTION_THREAD_ID --json
+cd "$PQ_BASE/infra"
+"$POSTQUAY" agent receipt ac8d03f2-04a7-4f4d-8978-a8d4c7bacda2 --json
+```
+
+The owner cannot read the infra sender's receipt, so the receipt lookup runs from the infra binding. Inbox returns at most 100 addressed messages and a thread at most 200; larger results fail with `result_too_large` instead of truncating. Results are ordered by committed event sequence and scoped to participants and the sending agent.
+
+**Shutdown**
+
+```console
+"$POSTQUAY" channel stop cleanroom
+"$POSTQUAY" service stop
+```
+
+The printed base is disposable; remove it after the service stops.
+
+See [the process test](tests/service.rs) for the lost-stdout, restart and replay demonstration: `cargo test --locked --test service publishes_questions_and_answers_with_scoped_receipts_and_replay`.
+
+Local channels persist in schema 1 without a destructive migration. Bindings store canonical workspace roots and accept only absolute directories. Repeating the same channel, agent and canonical root reuses the existing binding ID without changing its enabled state. Additional agents can bind the same channel at different roots.
+
+Local messages are synthetic, plaintext and local only. `send` publishes a question and `reply` publishes an answer to an addressed question; other kinds, leases, attachments and encryption are not implemented. The service trusts the owning user and the private state directory; there is no remote authentication or delivery. Payloads are strict JSON objects on stdin with no author, channel or sender overrides; reserved protocol fields are rejected before dispatch. The service derives the author from the binding and the recipient from same-channel membership or the addressed question parent. The body is limited to 64 KiB, the subject to 512 bytes and stdin to 128 KiB; oversized requests or results fail explicitly rather than being truncated. An identical retry with the same operation ID returns the same message and thread IDs after a lost stdout or restart; changed content fails with `operation_conflict`. Messages, events and outbox rows commit in one transaction; the outbox stores a SHA-256 digest of the validated payload. A stale generation exits with status 6.
+
+## Offline preview controls
 
 | Try this | Result |
 |---|---|

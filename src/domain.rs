@@ -1,9 +1,10 @@
-//! Versioned command envelope shared by the CLI and the future local service.
+//! Versioned command envelope shared by the CLI and the local service.
 //!
 //! The documented shape is one object with `version`, `ok`, `request_id`,
 //! `context` and either `data` or a structured `error`. Request IDs are UUIDs
-//! generated once per invocation. The foreground service exists, but agent
-//! operations are not implemented yet, so they fail closed through this module.
+//! generated once per invocation. The foreground service implements local
+//! context, send, reply, inbox, thread and receipt; other agent operations
+//! fail closed through this module.
 
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -71,11 +72,44 @@ impl ErrorBody {
         )
     }
 
+    pub fn stdin_required() -> Self {
+        Self::new(
+            "stdin_required",
+            false,
+            "send and reply require JSON on stdin through --stdin.",
+        )
+    }
+
+    pub fn invalid_payload() -> Self {
+        Self::new(
+            "invalid_payload",
+            false,
+            "The message payload is invalid or contains unsupported fields.",
+        )
+    }
+
+    pub fn input_too_large() -> Self {
+        Self::new(
+            "input_too_large",
+            false,
+            "The stdin payload exceeds the local input limit.",
+        )
+    }
+
+    pub fn reserved_field() -> Self {
+        Self::new(
+            "reserved_field",
+            false,
+            "The stdin payload contains a reserved protocol field.",
+        )
+    }
+
     /// Suggested process status from the documented exit codes.
     pub fn exit_code(&self) -> u8 {
         match self.code {
             "service_unavailable" | "channel_stopped" | "binding_disabled" => 4,
             "missing_context" | "ambiguous_binding" => 3,
+            "stale_generation" => 6,
             _ => 2,
         }
     }

@@ -9,6 +9,7 @@ description = "Postquay multi-channel terminal prototype"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
 serde_json = "1"
+sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 

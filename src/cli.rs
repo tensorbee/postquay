@@ -6,9 +6,12 @@ use crate::model::App;
 use crate::service;
 use crate::ui;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+const MAX_STDIN: usize = 128 * 1024;
+const RESERVED_FIELDS: &[&str] = &["version", "request_id", "command", "cwd"];
 
 enum ServiceCommand {
     Start,
@@ -26,6 +29,11 @@ enum Route {
     Demo,
     Help,
     AgentContext,
+    AgentSend,
+    AgentReply,
+    AgentInbox,
+    AgentThread(String),
+    AgentReceipt(String),
     AgentOther,
     Service(ServiceCommand),
     Channel(ChannelCommand),
@@ -45,6 +53,11 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Route::AgentContext => agent_context(),
+        Route::AgentSend => agent_message("send"),
+        Route::AgentReply => agent_message("reply"),
+        Route::AgentInbox => agent_inbox(),
+        Route::AgentThread(thread_id) => agent_thread(&thread_id),
+        Route::AgentReceipt(operation_id) => agent_receipt(&operation_id),
         Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
         Route::Channel(command) => channel_command(command),
@@ -115,22 +128,34 @@ fn route_bind(args: &[String]) -> Route {
 
 fn route_agent(args: &[String]) -> Route {
     let json = args.iter().any(|arg| arg == "--json");
-    let operation = args.iter().find(|arg| arg.as_str() != "--json");
-    match operation {
-        None => Route::Failure(ErrorBody::missing_command()),
-        Some(_) if !json => Route::Failure(ErrorBody::json_required()),
-        Some(operation) if operation == "context" => {
-            if args.len() == 2 {
-                Route::AgentContext
-            } else {
-                Route::Failure(ErrorBody::unsupported())
-            }
-        }
-        Some(operation) if !domain::AGENT_OPERATIONS.contains(&operation.as_str()) => {
-            Route::Failure(ErrorBody::unsupported())
-        }
-        Some(_) => Route::AgentOther,
+    let operation = match args.iter().find(|arg| arg.as_str() != "--json") {
+        Some(operation) => operation.as_str(),
+        None => return Route::Failure(ErrorBody::missing_command()),
+    };
+    if !domain::AGENT_OPERATIONS.contains(&operation) {
+        return Route::Failure(ErrorBody::unsupported());
     }
+    if !json {
+        return Route::Failure(ErrorBody::json_required());
+    }
+    match operation {
+        "context" if exact(args, &["context", "--json"]) => Route::AgentContext,
+        "inbox" if exact(args, &["inbox", "--json"]) => Route::AgentInbox,
+        "thread" if args.len() == 3 && args[2] == "--json" => Route::AgentThread(args[1].clone()),
+        "receipt" if args.len() == 3 && args[2] == "--json" => Route::AgentReceipt(args[1].clone()),
+        "send" if exact(args, &["send", "--stdin", "--json"]) => Route::AgentSend,
+        "reply" if exact(args, &["reply", "--stdin", "--json"]) => Route::AgentReply,
+        "send" | "reply" => Route::Failure(ErrorBody::stdin_required()),
+        _ => Route::AgentOther,
+    }
+}
+
+fn exact(args: &[String], expected: &[&str]) -> bool {
+    args.len() == expected.len()
+        && args
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual == expected)
 }
 
 fn failure(error: ErrorBody) -> ExitCode {
@@ -175,6 +200,70 @@ fn agent_context() -> ExitCode {
     }
 }
 
+fn agent_message(command: &str) -> ExitCode {
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    let cwd = match current_dir_string() {
+        Ok(cwd) => cwd,
+        Err(error) => return failure(error),
+    };
+    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    fields.insert("cwd".into(), serde_json::json!(cwd));
+    let fields = serde_json::Value::Object(fields);
+    let result = match command {
+        "send" => service::send(fields),
+        _ => service::reply(fields),
+    };
+    service_result(result)
+}
+
+fn agent_inbox() -> ExitCode {
+    match current_dir_string() {
+        Ok(cwd) => service_result(service::inbox(&cwd)),
+        Err(error) => failure(error),
+    }
+}
+
+fn agent_thread(thread_id: &str) -> ExitCode {
+    match current_dir_string() {
+        Ok(cwd) => service_result(service::thread(&cwd, thread_id)),
+        Err(error) => failure(error),
+    }
+}
+
+fn agent_receipt(operation_id: &str) -> ExitCode {
+    match current_dir_string() {
+        Ok(cwd) => service_result(service::receipt(&cwd, operation_id)),
+        Err(error) => failure(error),
+    }
+}
+
+fn stdin_payload() -> Result<serde_json::Value, ErrorBody> {
+    let mut buffer = Vec::new();
+    io::stdin()
+        .take(MAX_STDIN as u64 + 1)
+        .read_to_end(&mut buffer)
+        .map_err(|_| ErrorBody::invalid_payload())?;
+    if buffer.len() > MAX_STDIN {
+        return Err(ErrorBody::input_too_large());
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&buffer).map_err(|_| ErrorBody::invalid_payload())?;
+    if !value.is_object() {
+        return Err(ErrorBody::invalid_payload());
+    }
+    if value.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .any(|key| RESERVED_FIELDS.contains(&key.as_str()))
+    }) {
+        return Err(ErrorBody::reserved_field());
+    }
+    Ok(value)
+}
+
 fn service_result(result: Result<serde_json::Value, service::ServiceError>) -> ExitCode {
     match result {
         Ok(value) => print_service_value(&value),
@@ -192,11 +281,16 @@ fn print_service_value(value: &serde_json::Value) -> ExitCode {
         .and_then(|error| error.get("code"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    ExitCode::from(match code {
+    ExitCode::from(service_exit_code(code))
+}
+
+fn service_exit_code(code: &str) -> u8 {
+    match code {
         "missing_context" | "ambiguous_binding" => 3,
         "channel_stopped" | "binding_disabled" | "service_unavailable" => 4,
+        "stale_generation" => 6,
         _ => 2,
-    })
+    }
 }
 
 fn absolute_path(path: &str) -> Result<String, ErrorBody> {
@@ -318,6 +412,15 @@ Usage:
   postquay bind PATH --channel NAME --agent AGENT
                                 Bind a workspace root to a channel and agent.
   postquay agent context --json Read the binding for the current directory.
+  postquay agent send --stdin --json
+                                Publish a local question from JSON on stdin.
+  postquay agent reply --stdin --json
+                                Publish a local answer from JSON on stdin.
+  postquay agent inbox --json   List messages addressed to this agent.
+  postquay agent thread ID --json
+                                Read a thread this agent participates in.
+  postquay agent receipt OPERATION_ID --json
+                                Read a sender-scoped operation receipt.
   postquay agent <command> --json
                                 Route a versioned request envelope to the local service.
   postquay --help, -h           Show this help.
@@ -327,7 +430,24 @@ Agent commands:
   send, reply, resolve, receipt, wait
 
 The foreground service is available on Unix only; Windows IPC is pending.
-Only `context` is implemented; other agent commands fail closed until the agent API exists.
-Only `postquay demo` opens sample data.
+Local context, send, reply, inbox, thread and receipt are implemented; other
+agent commands fail closed until the agent API exists. Messages are synthetic,
+plaintext and local only. Only `postquay demo` opens sample data.
 "
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_documented_service_exit_codes() {
+        assert_eq!(service_exit_code("missing_context"), 3);
+        assert_eq!(service_exit_code("ambiguous_binding"), 3);
+        assert_eq!(service_exit_code("channel_stopped"), 4);
+        assert_eq!(service_exit_code("binding_disabled"), 4);
+        assert_eq!(service_exit_code("service_unavailable"), 4);
+        assert_eq!(service_exit_code("stale_generation"), 6);
+        assert_eq!(service_exit_code("invalid_payload"), 2);
+    }
 }
