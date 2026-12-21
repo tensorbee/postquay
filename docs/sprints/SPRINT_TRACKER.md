@@ -13,3 +13,4 @@ Generated from done stories and completion records.
 | F-007 | Repository and sprint workflow | S00 | M | not measured | 2026-12-20 |
 | F-008 | Separate demo and production entry points | S01 | S | not measured | 2026-12-20 |
 | F-009 | SQLite journal and schema baseline | S01 | M | not measured | 2026-12-20 |
+| F-010 | Run one foreground daemon per user | S01 | M | not measured | 2026-12-21 |

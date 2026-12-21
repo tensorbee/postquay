@@ -1,8 +1,8 @@
 //! SQLite journal baseline for the durable local inbox.
 //!
-//! No service opens the journal yet. Schema 1 is installed atomically on an
-//! empty database with WAL and foreign keys enabled. Unknown future schema
-//! versions are refused before any migration runs.
+//! The foreground service opens schema 1 with WAL and foreign keys enabled.
+//! Unknown future versions, nonempty unversioned databases and incomplete
+//! version 1 journals are refused before any migration runs.
 
 use rusqlite::Connection;
 use std::fmt;
@@ -82,6 +82,7 @@ impl Journal {
     }
 
     /// Open a disposable in-memory journal for tests and diagnostics.
+    #[allow(dead_code)]
     pub fn open_in_memory() -> Result<Self, JournalError> {
         let mut connection = Connection::open_in_memory()?;
         configure(&connection)?;
@@ -89,10 +90,12 @@ impl Journal {
         Ok(Self { connection })
     }
 
+    #[allow(dead_code)]
     pub fn connection(&self) -> &Connection {
         &self.connection
     }
 
+    #[allow(dead_code)]
     pub fn connection_mut(&mut self) -> &mut Connection {
         &mut self.connection
     }

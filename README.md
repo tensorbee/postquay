@@ -4,7 +4,7 @@
 
 Postquay (say “post-key”) is the proposed name. The command would be `postquay`. A quay is a place to exchange cargo, which fits messages with substantial attachments. Check package, executable and trademark availability before a public launch.
 
-**Rust terminal preview and self-hosted design.** The Ratatui application runs locally with sample data. The proposed server runs on a DigitalOcean Droplet with SQLite and filesystem attachments. The daemon, server, production commands, sign-in and live delivery are future work. No infrastructure is provisioned. Nothing connects to Desktop/comms or a coding agent.
+**Rust terminal preview and self-hosted design.** The Ratatui application runs locally with sample data. The Unix foreground service exists. The remote server, production commands, sign-in and live delivery are future work; the proposed server runs on a DigitalOcean Droplet with SQLite and filesystem attachments. No infrastructure is provisioned. Nothing connects to Desktop/comms or a coding agent.
 
 The [installation and self-update requirements](docs/installation.md) cover a planned one-command installer for macOS, Linux and Windows, plus `postquay self update`. Neither is available yet. Use the source build below to try the preview.
 
@@ -18,7 +18,17 @@ cargo run --locked -- demo
 
 Cargo downloads the locked dependencies on the first build. The preview runs offline and respects NO_COLOR. Use 80×24 or larger with a Unicode font. The smallest supported layout is 64×20. [View the Ratatui dashboard](docs/dashboard.svg) or [preview remote archive](docs/archive.svg).
 
-`postquay demo` is the only entry point that opens sample data. A bare `postquay` invocation, the future `postquay tui` and unknown commands return a versioned JSON error envelope instead. Agent commands such as `postquay agent context --json` are routed but fail closed with `service_unavailable` until the local daemon exists. Invalid or unsupported input exits with status 2; an unavailable service exits with status 4. Run `cargo run --locked -- --help` to list the supported commands.
+`postquay demo` is the only entry point that opens sample data. A bare `postquay` invocation, the future `postquay tui` and unknown commands return a versioned JSON error envelope instead. Agent commands such as `postquay agent context --json` are routed but fail closed with `service_unavailable` until the agent API exists. Invalid or unsupported input exits with status 2; an unavailable service exits with status 4. Run `cargo run --locked -- --help` to list the supported commands.
+
+## Foreground service on Unix
+
+```console
+cargo run --locked -- service start
+cargo run --locked -- service status
+cargo run --locked -- service stop
+```
+
+The foreground service creates one private owner-only state directory, takes a file lock before opening the SQLite journal or replacing a stale Unix socket, and serves bounded JSON version 1 requests with read and write timeouts. No TCP listener is opened. The state directory uses the per-user default (`XDG_STATE_HOME/postquay`, `~/.local/state/postquay`, or the macOS Application Support path) and accepts an absolute `POSTQUAY_HOME` override for tests. Status and stop are idempotent when the service is not running. Windows IPC is pending F-013.
 
 | Try this | Result |
 |---|---|
@@ -65,7 +75,7 @@ The original Python Textual mock-up remains available for comparison through `uv
 
 Use one self-hosted Rust server for remote teamwork. Devices authenticate to Postquay over HTTPS. A WebSocket signals changes, and the ordered event log supports offline catch-up. No cloud-provider credentials are needed on workstations. Keep the shared-folder protocol as a migration adapter. Support the same local interface for all projects, regardless of transport.
 
-The source now includes the versioned SQLite journal baseline in `src/journal.rs` and `src/schema.sql`. Schema 1 installs atomically with WAL and foreign keys, refuses unknown future versions and defines channels, agents, memberships, bindings, events, messages and outbox receipts. It only initialises blank databases and refuses nonempty unversioned files, negative versions and incomplete version 1 journals before changing their settings. Channel UUIDs are immutable, generations do not decrease, message parents and threads stay in one channel, and outbox operation IDs are unique per channel and sender. No daemon or CLI command opens the journal yet.
+The source now includes the versioned SQLite journal baseline in `src/journal.rs` and `src/schema.sql`. Schema 1 installs atomically with WAL and foreign keys, refuses unknown future versions and defines channels, agents, memberships, bindings, events, messages and outbox receipts. It only initialises blank databases and refuses nonempty unversioned files, negative versions and incomplete version 1 journals before changing their settings. Channel UUIDs are immutable, generations do not decrease, message parents and threads stay in one channel, and outbox operation IDs are unique per channel and sender. The foreground service opens this journal.
 
 Start with one service per signed-in OS user. Administrators on a shared host should use separate OS accounts. One user can run several tools against the same service. The terminal is optional. Receiving a message never implies that a coding agent is awake.
 

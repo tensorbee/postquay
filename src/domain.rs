@@ -2,8 +2,8 @@
 //!
 //! The documented shape is one object with `version`, `ok`, `request_id`,
 //! `context` and either `data` or a structured `error`. Request IDs are UUIDs
-//! generated once per invocation. The daemon does not exist yet, so every
-//! agent operation fails closed through this module.
+//! generated once per invocation. The foreground service exists, but agent
+//! operations are not implemented yet, so they fail closed through this module.
 
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -67,7 +67,7 @@ impl ErrorBody {
         Self::new(
             "service_unavailable",
             true,
-            "The local service is not running. Agent commands are unavailable until the daemon exists.",
+            "Agent commands are not implemented yet.",
         )
     }
 
@@ -89,8 +89,7 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// Reserved for the local service response path.
-    #[allow(dead_code)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn success(request_id: String, context: Value, data: Value) -> Self {
         Self {
             request_id,
