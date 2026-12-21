@@ -16,6 +16,8 @@ pub mod error;
 pub mod events;
 pub mod fs;
 pub mod http;
+pub mod invitations;
+pub mod membership;
 pub mod migrate;
 pub mod routes;
 pub mod shutdown;
@@ -74,9 +76,12 @@ pub struct AuthRuntime {
     pub jwks: Arc<JwksCache>,
     pub writer: WriterClient,
     pub reader: Arc<dyn AccessTokenReader>,
-    /// Read-only tenant queries (organisation and member reads) open their own
-    /// connection to this database.
+    /// Read-only tenant queries (organisation, member, channel and roster
+    /// reads) open their own connection to this database.
     pub database: std::path::PathBuf,
+    /// Public origin used in invitation links. Required for invite creation
+    /// and preview; unset is reported as `unavailable`.
+    pub public_origin: Option<String>,
 }
 
 /// Shared state for the HTTP handlers and the writer.
@@ -304,6 +309,7 @@ async fn serve_async(
         writer: writer.client(),
         reader: Arc::new(DbAccessTokenReader::new(database.clone())),
         database: database.clone(),
+        public_origin: config.public_origin.clone(),
     });
     state.set_ready();
     if state.readiness() != Readiness::Ready {

@@ -14,6 +14,7 @@ mod lifecycle;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod messages;
 mod model;
+mod names;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod profiles;
 mod server;

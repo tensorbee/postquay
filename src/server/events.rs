@@ -14,15 +14,23 @@ use uuid::Uuid;
 
 const APPEND_ATTEMPTS: u32 = 3;
 
+/// Event kinds appended by F-021 channel and membership mutations. Their
+/// payloads carry opaque IDs and names, never a secret.
+pub const CHANNEL_CREATED: &str = "channel_created";
+pub const MEMBER_JOINED: &str = "member_joined";
+pub const INVITATION_CREATED: &str = "invitation_created";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributionSnapshot {
     pub account_id: String,
     pub device_id: String,
-    pub agent_id: String,
-    pub session_id: String,
-    pub username: String,
-    pub hostname: String,
-    pub agent_name: String,
+    /// The channel agent that acted, when the caller has one in the channel.
+    pub agent_id: Option<String>,
+    /// F-064's agent session; NULL until sessions land.
+    pub session_id: Option<String>,
+    pub username: Option<String>,
+    pub hostname: Option<String>,
+    pub agent_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +120,30 @@ fn append_once(
     clock: &dyn Clock,
 ) -> Result<AppendedEvent, EventError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let created_at = rfc3339_utc(clock.now());
+    let event = append_in_transaction(
+        &transaction,
+        channel_id,
+        kind,
+        payload,
+        attribution,
+        &created_at,
+    )?;
+    transaction.commit()?;
+    Ok(event)
+}
 
+/// Append one event inside a caller-owned `BEGIN IMMEDIATE` transaction. The
+/// sequence insert, head update and the caller's other rows commit together;
+/// a failed append leaves the caller's transaction to roll back.
+pub(crate) fn append_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+    kind: &str,
+    payload: &str,
+    attribution: Option<&AttributionSnapshot>,
+    created_at: &str,
+) -> Result<AppendedEvent, EventError> {
     let head: i64 = transaction
         .query_row(
             "SELECT head_seq FROM channels WHERE channel_id = ?1",
@@ -124,17 +155,16 @@ fn append_once(
     let seq = head + 1;
 
     let event_id = Uuid::new_v4().to_string();
-    let created_at = rfc3339_utc(clock.now());
 
     let (account, device, agent, session, username, hostname, agent_name) = match attribution {
         Some(snapshot) => (
             Some(snapshot.account_id.as_str()),
             Some(snapshot.device_id.as_str()),
-            Some(snapshot.agent_id.as_str()),
-            Some(snapshot.session_id.as_str()),
-            Some(snapshot.username.as_str()),
-            Some(snapshot.hostname.as_str()),
-            Some(snapshot.agent_name.as_str()),
+            snapshot.agent_id.as_deref(),
+            snapshot.session_id.as_deref(),
+            snapshot.username.as_deref(),
+            snapshot.hostname.as_deref(),
+            snapshot.agent_name.as_deref(),
         ),
         None => (None, None, None, None, None, None, None),
     };
@@ -156,17 +186,14 @@ fn append_once(
         params![seq, channel_id, head],
     )?;
     if updated == 0 {
-        // Dropping the transaction rolls back the inserted event.
         return Err(EventError::HeadConflict);
     }
-
-    transaction.commit()?;
 
     Ok(AppendedEvent {
         event_id,
         seq,
         kind: kind.to_owned(),
-        created_at,
+        created_at: created_at.to_owned(),
     })
 }
 
@@ -219,11 +246,11 @@ mod tests {
         AttributionSnapshot {
             account_id: Uuid::new_v4().to_string(),
             device_id: Uuid::new_v4().to_string(),
-            agent_id: Uuid::new_v4().to_string(),
-            session_id: Uuid::new_v4().to_string(),
-            username: "synthetic-user".to_owned(),
-            hostname: "synthetic-host".to_owned(),
-            agent_name: "synthetic-agent".to_owned(),
+            agent_id: Some(Uuid::new_v4().to_string()),
+            session_id: None,
+            username: Some("synthetic-user".to_owned()),
+            hostname: Some("synthetic-host".to_owned()),
+            agent_name: Some("synthetic-agent".to_owned()),
         }
     }
 

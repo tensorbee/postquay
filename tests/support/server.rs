@@ -38,7 +38,8 @@ pub fn config_text(
     organisations: &[OrganisationSeed<'_>],
 ) -> String {
     let mut text = format!(
-        "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+        "public_origin = \"https://comms.example.test\"\n\
+         [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
          [auth]\nissuer = \"{issuer}\"\nclient_id = \"{CLIENT_ID}\"\n\
          allow_loopback_issuer = true\ndevice_code = true\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n",
@@ -168,7 +169,7 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr) {
     let readiness: Value = serde_json::from_str(line.trim())
         .unwrap_or_else(|error| panic!("invalid readiness line {line:?}: {error}"));
     assert_eq!(readiness["ready"].as_bool(), Some(true));
-    assert_eq!(readiness["schema_version"].as_u64(), Some(3));
+    assert_eq!(readiness["schema_version"].as_u64(), Some(4));
     let address: SocketAddr = readiness["listen"]
         .as_str()
         .expect("listen string")

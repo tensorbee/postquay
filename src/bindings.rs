@@ -383,12 +383,14 @@ fn canonical_dir(path: &str) -> Result<PathBuf, ErrorBody> {
 }
 
 fn valid_name(name: &str) -> bool {
-    name.len() <= 32
-        && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && !name.ends_with('-')
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    crate::names::is_valid_short_name(name)
+}
+
+/// Test-only view of the shared validator so the local and server paths can be
+/// asserted to agree.
+#[cfg(test)]
+pub(crate) fn valid_name_for_test(name: &str) -> bool {
+    valid_name(name)
 }
 
 pub(crate) fn journal_error() -> ErrorBody {

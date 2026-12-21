@@ -76,7 +76,6 @@ pub struct ValidatedConfig {
     pub log_level: tracing::Level,
     pub auth: AuthConfig,
     /// Public origin used in invitation links (F-021). Validated when present.
-    #[allow(dead_code)] // Read by F-021 invitation construction.
     pub public_origin: Option<String>,
     /// Operator-pinned organisations and their bootstrap administrators.
     pub organisations: Vec<OrganisationSeed>,

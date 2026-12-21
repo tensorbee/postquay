@@ -9,6 +9,10 @@ use crate::server::auth::tokens::{self, IssuedCredentials};
 use crate::server::context::{AuthContext, MembershipState, OrgRole};
 use crate::server::error::AuthError;
 use crate::server::events::{AppendedEvent, AttributionSnapshot, EventError, append};
+use crate::server::membership::{
+    self, ChannelMembershipResult, CreateChannelInput, CreateInvitationInput, CreatedInvitation,
+    JoinChannelInput,
+};
 use crate::server::tenancy::{self, AddMemberInput, MemberRecord};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
@@ -68,6 +72,30 @@ pub enum WriteRequest {
         context: AuthContext,
         device_id: String,
         reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    CreateChannel {
+        context: AuthContext,
+        input: CreateChannelInput,
+        reply: oneshot::Sender<Result<ChannelMembershipResult, AuthError>>,
+    },
+    CreateInvitation {
+        context: AuthContext,
+        channel_id: String,
+        input: CreateInvitationInput,
+        public_origin: String,
+        reply: oneshot::Sender<Result<CreatedInvitation, AuthError>>,
+    },
+    JoinChannel {
+        context: AuthContext,
+        channel_id: String,
+        input: JoinChannelInput,
+        reply: oneshot::Sender<Result<ChannelMembershipResult, AuthError>>,
+    },
+    RedeemInvitation {
+        context: AuthContext,
+        invite_id: String,
+        secret: Zeroizing<String>,
+        reply: oneshot::Sender<Result<ChannelMembershipResult, AuthError>>,
     },
     Shutdown,
 }
@@ -270,6 +298,66 @@ impl Writer {
                                 &mut connection,
                                 &context,
                                 &device_id,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CreateChannel {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = membership::create_channel(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CreateInvitation {
+                            context,
+                            channel_id,
+                            input,
+                            public_origin,
+                            reply,
+                        } => {
+                            let result = membership::create_invitation(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                &input,
+                                &public_origin,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::JoinChannel {
+                            context,
+                            channel_id,
+                            input,
+                            reply,
+                        } => {
+                            let result = membership::join_channel(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::RedeemInvitation {
+                            context,
+                            invite_id,
+                            secret,
+                            reply,
+                        } => {
+                            let result = membership::redeem(
+                                &mut connection,
+                                &context,
+                                &invite_id,
+                                &secret,
                                 clock.now(),
                             );
                             let _ = reply.send(result);
@@ -543,6 +631,94 @@ impl WriterClient {
             WriteRequest::RevokeDevice {
                 context,
                 device_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_create_channel(
+        &self,
+        context: AuthContext,
+        input: CreateChannelInput,
+    ) -> Result<oneshot::Receiver<Result<ChannelMembershipResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CreateChannel {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_create_invitation(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        input: CreateInvitationInput,
+        public_origin: String,
+    ) -> Result<oneshot::Receiver<Result<CreatedInvitation, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CreateInvitation {
+                context,
+                channel_id,
+                input,
+                public_origin,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_join_channel(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        input: JoinChannelInput,
+    ) -> Result<oneshot::Receiver<Result<ChannelMembershipResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::JoinChannel {
+                context,
+                channel_id,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_redeem_invitation(
+        &self,
+        context: AuthContext,
+        invite_id: String,
+        secret: Zeroizing<String>,
+    ) -> Result<oneshot::Receiver<Result<ChannelMembershipResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::RedeemInvitation {
+                context,
+                invite_id,
+                secret,
                 reply,
             },
         )?;

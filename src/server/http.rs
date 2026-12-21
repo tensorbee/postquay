@@ -59,6 +59,16 @@ pub enum Handler {
     AdminMemberPatch,
     AdminMemberDelete,
     AdminDeviceRevoke,
+    CreateChannel,
+    ListChannels,
+    ChannelDetail,
+    ChannelRoster,
+    ChannelEvents,
+    ChannelJoin,
+    CreateInvitation,
+    ListChannelInvitations,
+    JoinPreview,
+    RedeemInvitation,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +160,66 @@ pub const ROUTES: &[RouteSpec] = &[
         auth: AuthClass::Tenant,
         handler: Handler::AdminDeviceRevoke,
     },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels",
+        auth: AuthClass::Tenant,
+        handler: Handler::CreateChannel,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels",
+        auth: AuthClass::Tenant,
+        handler: Handler::ListChannels,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::ChannelDetail,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/roster",
+        auth: AuthClass::Tenant,
+        handler: Handler::ChannelRoster,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/events",
+        auth: AuthClass::Tenant,
+        handler: Handler::ChannelEvents,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/join",
+        auth: AuthClass::Tenant,
+        handler: Handler::ChannelJoin,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/invitations",
+        auth: AuthClass::Tenant,
+        handler: Handler::CreateInvitation,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/invitations",
+        auth: AuthClass::Tenant,
+        handler: Handler::ListChannelInvitations,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/join-preview",
+        auth: AuthClass::Tenant,
+        handler: Handler::JoinPreview,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/invitations/redeem",
+        auth: AuthClass::Tenant,
+        handler: Handler::RedeemInvitation,
+    },
 ];
 
 pub fn router(state: AppState) -> Router {
@@ -192,6 +262,18 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::PATCH, Handler::AdminMemberPatch) => patch(routes::admin::patch_member),
         (Method::DELETE, Handler::AdminMemberDelete) => delete(routes::admin::delete_member),
         (Method::POST, Handler::AdminDeviceRevoke) => post(routes::admin::revoke_device),
+        (Method::POST, Handler::CreateChannel) => post(routes::channels::create_channel),
+        (Method::GET, Handler::ListChannels) => get(routes::channels::list_channels),
+        (Method::GET, Handler::ChannelDetail) => get(routes::channels::channel_detail),
+        (Method::GET, Handler::ChannelRoster) => get(routes::channels::roster),
+        (Method::GET, Handler::ChannelEvents) => get(routes::channels::events),
+        (Method::POST, Handler::ChannelJoin) => post(routes::channels::join),
+        (Method::POST, Handler::CreateInvitation) => post(routes::invitations::create_invitation),
+        (Method::GET, Handler::ListChannelInvitations) => {
+            get(routes::invitations::list_invitations)
+        }
+        (Method::POST, Handler::JoinPreview) => post(routes::invitations::join_preview),
+        (Method::POST, Handler::RedeemInvitation) => post(routes::invitations::redeem),
         _ => MethodRouter::new(),
     }
 }
@@ -700,6 +782,7 @@ mod tests {
             writer: WriterClient::test_client(),
             reader,
             database: std::path::PathBuf::from("/nonexistent/server.sqlite3"),
+            public_origin: Some("https://comms.example.test".to_owned()),
         });
         state
     }
@@ -750,6 +833,7 @@ mod tests {
     fn concrete_path(path: &str) -> String {
         path.replace("{account_id}", "00000000-0000-4000-8000-000000000001")
             .replace("{device_id}", "00000000-0000-4000-8000-000000000002")
+            .replace("{channel_id}", "00000000-0000-4000-8000-000000000003")
     }
 
     fn empty_request(route: &RouteSpec) -> Request<Body> {
@@ -762,7 +846,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 13);
+        assert_eq!(ROUTES.len(), 23);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -774,7 +858,15 @@ mod tests {
                 | "/v1/org"
                 | "/v1/admin/members"
                 | "/v1/admin/members/{account_id}"
-                | "/v1/admin/devices/{device_id}/revoke" => {
+                | "/v1/admin/devices/{device_id}/revoke"
+                | "/v1/channels"
+                | "/v1/channels/{channel_id}"
+                | "/v1/channels/{channel_id}/roster"
+                | "/v1/channels/{channel_id}/events"
+                | "/v1/channels/{channel_id}/join"
+                | "/v1/channels/{channel_id}/invitations"
+                | "/v1/join-preview"
+                | "/v1/invitations/redeem" => {
                     assert_eq!(route.auth, AuthClass::Tenant, "{}", route.path)
                 }
                 other => panic!("unclassified route {other}"),
@@ -888,13 +980,24 @@ mod tests {
             assert_eq!(body_json(response).await["error"]["code"], "invalid_token");
         }
 
-        for path in ["/v1/channels", "/v1/events"] {
+        for path in [
+            "/v1/events",
+            "/v1/operations/00000000-0000-4000-8000-000000000001",
+        ] {
             let response = router(ready_state())
                 .oneshot(Request::get(path).body(Body::empty()).unwrap())
                 .await
                 .expect("response");
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
+
+        // A channel route now exists and is Tenant-class, so a missing token is
+        // a 401 rather than the old 404 for an unimplemented path.
+        let response = router(ready_state())
+            .oneshot(Request::get("/v1/channels").body(Body::empty()).unwrap())
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -977,6 +1080,7 @@ mod tests {
             writer: WriterClient::test_client(),
             reader: Arc::new(DbAccessTokenReader::new(&path)),
             database: path.clone(),
+            public_origin: Some("https://comms.example.test".to_owned()),
         });
         state.writer_up().store(true, Ordering::SeqCst);
         state.set_ready();

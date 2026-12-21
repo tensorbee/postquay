@@ -2,4 +2,6 @@
 //! here; the F-019 auth handlers remain in `http.rs`.
 
 pub mod admin;
+pub mod channels;
+pub mod invitations;
 pub mod org;
