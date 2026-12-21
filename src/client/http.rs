@@ -197,8 +197,10 @@ pub struct IssuedCredentials {
     pub access_expires_at: String,
     pub refresh_secret: Zeroizing<String>,
     pub refresh_expires_at: String,
-    #[allow(dead_code)] // Parsed for forward compatibility; the CLI echoes the request.
+    /// The verified organisation pinned by the exchange; never taken from the
+    /// request.
     pub organisation_id: Option<String>,
+    pub organisation_name: Option<String>,
 }
 
 impl std::fmt::Debug for IssuedCredentials {
@@ -269,9 +271,20 @@ pub fn parse_credentials(body: &Value) -> Result<IssuedCredentials, ClientError>
         .and_then(Value::as_str)
         .ok_or(ClientError::InvalidResponse)?
         .to_owned();
+    let organisation = body.get("organisation");
     let organisation_id = body
         .get("organisation_id")
         .and_then(Value::as_str)
+        .or_else(|| {
+            organisation
+                .and_then(|value| value.get("org_id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
+    let organisation_name = organisation
+        .and_then(|value| value.get("name"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
         .map(str::to_owned);
 
     Ok(IssuedCredentials {
@@ -286,6 +299,7 @@ pub fn parse_credentials(body: &Value) -> Result<IssuedCredentials, ClientError>
         refresh_secret: Zeroizing::new(refresh_secret.to_owned()),
         refresh_expires_at,
         organisation_id,
+        organisation_name,
     })
 }
 
@@ -316,8 +330,14 @@ mod tests {
             "refresh_secret": "pqr_SECRETREFRESH",
             "refresh_expires_at": "2026-01-31T00:00:00Z",
             "organisation_id": "o",
+            "organisation": {"org_id": "o", "name": "Synthetic A"},
         });
         let credentials = parse_credentials(&body).expect("credentials");
+        assert_eq!(credentials.organisation_id.as_deref(), Some("o"));
+        assert_eq!(
+            credentials.organisation_name.as_deref(),
+            Some("Synthetic A")
+        );
         assert_eq!(credentials.username.as_deref(), Some("synthetic-user"));
         assert_eq!(credentials.subject, "subject-1");
         assert_eq!(credentials.issuer, "https://id.example.test");

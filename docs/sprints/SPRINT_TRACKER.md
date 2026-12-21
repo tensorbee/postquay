@@ -24,3 +24,4 @@ Generated from done stories and completion records.
 | F-017 | Real onboarding and service controls | S02 | S | not measured | 2026-12-21 |
 | F-018 | Rust server and SQLite event log | S03 | M | not measured | 2026-12-21 |
 | F-019 | Sign-in and device credentials | S03 | M | not measured | 2026-12-21 |
+| F-020 | Organisation and administrator grants | S03 | M | not measured | 2026-12-21 |

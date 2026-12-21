@@ -57,6 +57,7 @@ pub struct ProfileRow {
     pub name: String,
     pub origin: String,
     pub organisation_id: Option<String>,
+    pub organisation_name: Option<String>,
     pub subject: Option<String>,
     pub account_id: Option<String>,
     pub device_id: Option<String>,
@@ -72,6 +73,7 @@ pub struct NewProfile<'a> {
     pub name: &'a str,
     pub origin: &'a str,
     pub organisation_id: Option<&'a str>,
+    pub organisation_name: Option<&'a str>,
     pub subject: Option<&'a str>,
     pub account_id: &'a str,
     pub device_id: &'a str,
@@ -85,8 +87,9 @@ pub fn find_by_name(
 ) -> Result<Option<ProfileRow>, ProfileError> {
     connection
         .query_row(
-            "SELECT profile_id, name, origin, organisation_id, subject, account_id,
-                    device_id, credential_ref, desired_state, observed_state, last_error
+            "SELECT profile_id, name, origin, organisation_id, organisation_name,
+                    subject, account_id, device_id, credential_ref, desired_state,
+                    observed_state, last_error
              FROM profiles WHERE name = ?1",
             params![name],
             row_to_profile,
@@ -101,8 +104,9 @@ pub fn find_by_id(
 ) -> Result<Option<ProfileRow>, ProfileError> {
     connection
         .query_row(
-            "SELECT profile_id, name, origin, organisation_id, subject, account_id,
-                    device_id, credential_ref, desired_state, observed_state, last_error
+            "SELECT profile_id, name, origin, organisation_id, organisation_name,
+                    subject, account_id, device_id, credential_ref, desired_state,
+                    observed_state, last_error
              FROM profiles WHERE profile_id = ?1",
             params![profile_id],
             row_to_profile,
@@ -113,8 +117,9 @@ pub fn find_by_id(
 
 pub fn list(connection: &Connection) -> Result<Vec<ProfileRow>, ProfileError> {
     let mut statement = connection.prepare(
-        "SELECT profile_id, name, origin, organisation_id, subject, account_id,
-                device_id, credential_ref, desired_state, observed_state, last_error
+        "SELECT profile_id, name, origin, organisation_id, organisation_name,
+                subject, account_id, device_id, credential_ref, desired_state,
+                observed_state, last_error
          FROM profiles ORDER BY name",
     )?;
     let rows = statement
@@ -150,13 +155,15 @@ pub fn upsert_signed_in(
             transaction
                 .execute(
                     "UPDATE profiles
-                 SET origin = ?1, organisation_id = ?2, subject = ?3, account_id = ?4,
-                     device_id = ?5, credential_ref = ?6, desired_state = ?7,
-                     observed_state = ?8, last_error = NULL, updated_at = ?9
-                 WHERE profile_id = ?10",
+                 SET origin = ?1, organisation_id = ?2, organisation_name = ?3,
+                     subject = ?4, account_id = ?5, device_id = ?6,
+                     credential_ref = ?7, desired_state = ?8, observed_state = ?9,
+                     last_error = NULL, updated_at = ?10
+                 WHERE profile_id = ?11",
                     params![
                         profile.origin,
                         profile.organisation_id,
+                        profile.organisation_name,
                         profile.subject,
                         profile.account_id,
                         profile.device_id,
@@ -174,15 +181,16 @@ pub fn upsert_signed_in(
             transaction
                 .execute(
                     "INSERT INTO profiles
-                     (profile_id, name, origin, organisation_id, subject, account_id,
-                      device_id, credential_ref, desired_state, observed_state,
-                      last_error, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?11)",
+                     (profile_id, name, origin, organisation_id, organisation_name,
+                      subject, account_id, device_id, credential_ref, desired_state,
+                      observed_state, last_error, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?12)",
                     params![
                         profile.profile_id,
                         profile.name,
                         profile.origin,
                         profile.organisation_id,
+                        profile.organisation_name,
                         profile.subject,
                         profile.account_id,
                         profile.device_id,
@@ -231,6 +239,7 @@ pub struct RuntimeProfile {
     pub name: String,
     pub origin: String,
     pub organisation_id: Option<String>,
+    pub organisation_name: Option<String>,
     pub access_token: Option<Zeroizing<String>>,
     pub access_expires_at: Option<String>,
     pub refresh_present: bool,
@@ -302,6 +311,7 @@ impl ProfileRuntime {
                     name: row.name,
                     origin: row.origin,
                     organisation_id: row.organisation_id,
+                    organisation_name: row.organisation_name,
                     access_token: None,
                     access_expires_at: None,
                     refresh_present,
@@ -356,13 +366,14 @@ fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileRow> {
         name: row.get(1)?,
         origin: row.get(2)?,
         organisation_id: row.get(3)?,
-        subject: row.get(4)?,
-        account_id: row.get(5)?,
-        device_id: row.get(6)?,
-        credential_ref: row.get(7)?,
-        desired_state: row.get(8)?,
-        observed_state: row.get(9)?,
-        last_error: row.get(10)?,
+        organisation_name: row.get(4)?,
+        subject: row.get(5)?,
+        account_id: row.get(6)?,
+        device_id: row.get(7)?,
+        credential_ref: row.get(8)?,
+        desired_state: row.get(9)?,
+        observed_state: row.get(10)?,
+        last_error: row.get(11)?,
     })
 }
 
@@ -383,6 +394,7 @@ mod tests {
             name,
             origin: "https://comms.example.test",
             organisation_id: None,
+            organisation_name: None,
             subject: Some("subject-1"),
             account_id: "account-1",
             device_id: "device-1",
@@ -557,6 +569,7 @@ mod tests {
             name: "engineering".to_owned(),
             origin: "https://comms.example.test".to_owned(),
             organisation_id: None,
+            organisation_name: None,
             access_token: Some(Zeroizing::new("pqa_synthetic".to_owned())),
             access_expires_at: Some("2026-01-01T00:15:00Z".to_owned()),
             refresh_present: true,

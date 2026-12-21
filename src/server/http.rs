@@ -8,19 +8,19 @@
 //! method, matched route template, status and latency.
 
 use crate::server::AppState;
-use crate::server::auth::SessionContext;
 use crate::server::auth::extractor::require_session;
 use crate::server::auth::oidc::{self, Flow};
 use crate::server::auth::tokens::{self, IssuedCredentials};
 use crate::server::db::WriterError;
 use crate::server::error::AuthError;
 use crate::server::events::EventError;
+use crate::server::routes;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, MatchedPath, Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, get, post};
+use axum::routing::{MethodRouter, delete, get, patch, post};
 use axum::{Json, Router};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -53,6 +53,12 @@ pub enum Handler {
     Refresh,
     Logout,
     Session,
+    Org,
+    AdminMembersList,
+    AdminMembersAdd,
+    AdminMemberPatch,
+    AdminMemberDelete,
+    AdminDeviceRevoke,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +114,42 @@ pub const ROUTES: &[RouteSpec] = &[
         auth: AuthClass::Tenant,
         handler: Handler::Session,
     },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/org",
+        auth: AuthClass::Tenant,
+        handler: Handler::Org,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/admin/members",
+        auth: AuthClass::Tenant,
+        handler: Handler::AdminMembersList,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/members",
+        auth: AuthClass::Tenant,
+        handler: Handler::AdminMembersAdd,
+    },
+    RouteSpec {
+        method: Method::PATCH,
+        path: "/v1/admin/members/{account_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::AdminMemberPatch,
+    },
+    RouteSpec {
+        method: Method::DELETE,
+        path: "/v1/admin/members/{account_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::AdminMemberDelete,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/devices/{device_id}/revoke",
+        auth: AuthClass::Tenant,
+        handler: Handler::AdminDeviceRevoke,
+    },
 ];
 
 pub fn router(state: AppState) -> Router {
@@ -143,7 +185,13 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::Exchange) => post(exchange),
         (Method::POST, Handler::Refresh) => post(refresh),
         (Method::POST, Handler::Logout) => post(logout),
-        (Method::GET, Handler::Session) => get(session),
+        (Method::GET, Handler::Session) => get(routes::org::session),
+        (Method::GET, Handler::Org) => get(routes::org::org),
+        (Method::GET, Handler::AdminMembersList) => get(routes::admin::list_members),
+        (Method::POST, Handler::AdminMembersAdd) => post(routes::admin::add_member),
+        (Method::PATCH, Handler::AdminMemberPatch) => patch(routes::admin::patch_member),
+        (Method::DELETE, Handler::AdminMemberDelete) => delete(routes::admin::delete_member),
+        (Method::POST, Handler::AdminDeviceRevoke) => post(routes::admin::revoke_device),
         _ => MethodRouter::new(),
     }
 }
@@ -332,24 +380,6 @@ async fn logout(
     }
 }
 
-async fn session(Extension(context): Extension<SessionContext>) -> Response {
-    Json(json!({
-        "subject": context.subject,
-        "issuer": context.issuer,
-        "account": {
-            "account_id": context.account_id,
-            "username": context.username,
-        },
-        "device": {
-            "device_id": context.device_id,
-            "hostname_label": context.hostname_label,
-        },
-        "expires_at": context.expires_at,
-        "grant_id": context.grant_id,
-    }))
-    .into_response()
-}
-
 fn parse_exchange(value: &Value) -> Result<ExchangeBody, AuthError> {
     let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
     let allowed = ["id_token", "flow", "nonce", "organisation_id", "device"];
@@ -507,6 +537,15 @@ fn credentials_json(credentials: &IssuedCredentials) -> Value {
             "organisation_id".into(),
             Value::String(organisation_id.clone()),
         );
+        if let Some(organisation_name) = &credentials.organisation_name {
+            body.insert(
+                "organisation".into(),
+                json!({
+                    "org_id": organisation_id,
+                    "name": organisation_name,
+                }),
+            );
+        }
     }
     Value::Object(body)
 }
@@ -595,6 +634,7 @@ mod tests {
     use crate::server::auth::AccessTokenReader;
     use crate::server::auth::config::AuthConfig;
     use crate::server::auth::jwks::{FetchError, JwksCache, OidcFetcher};
+    use crate::server::context::AuthContext;
     use crate::server::db::WriterClient;
     use crate::server::test_support::FixedClock;
     use axum::body::Body;
@@ -620,7 +660,7 @@ mod tests {
             &self,
             _token_hash: &[u8; 32],
             _now: SystemTime,
-        ) -> Result<Option<SessionContext>, AuthError> {
+        ) -> Result<Option<AuthContext>, AuthError> {
             Ok(None)
         }
     }
@@ -628,7 +668,7 @@ mod tests {
     fn state() -> AppState {
         AppState::new(
             "127.0.0.1:0".parse().expect("address"),
-            2,
+            3,
             Arc::new(FixedClock::at(0)),
         )
     }
@@ -659,6 +699,7 @@ mod tests {
             )),
             writer: WriterClient::test_client(),
             reader,
+            database: std::path::PathBuf::from("/nonexistent/server.sqlite3"),
         });
         state
     }
@@ -704,9 +745,24 @@ mod tests {
         assert!(!debug.contains("nonce-secret"));
     }
 
+    /// Replace every path parameter with a synthetic UUID so a route can be
+    /// exercised without a real target.
+    fn concrete_path(path: &str) -> String {
+        path.replace("{account_id}", "00000000-0000-4000-8000-000000000001")
+            .replace("{device_id}", "00000000-0000-4000-8000-000000000002")
+    }
+
+    fn empty_request(route: &RouteSpec) -> Request<Body> {
+        Request::builder()
+            .method(route.method.clone())
+            .uri(concrete_path(route.path))
+            .body(Body::empty())
+            .expect("request")
+    }
+
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 7);
+        assert_eq!(ROUTES.len(), 13);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -714,18 +770,40 @@ mod tests {
                 | "/v1/auth/logout" => {
                     assert_eq!(route.auth, AuthClass::PreAuth, "{}", route.path)
                 }
-                "/v1/session" => assert_eq!(route.auth, AuthClass::Tenant),
+                "/v1/session"
+                | "/v1/org"
+                | "/v1/admin/members"
+                | "/v1/admin/members/{account_id}"
+                | "/v1/admin/devices/{device_id}/revoke" => {
+                    assert_eq!(route.auth, AuthClass::Tenant, "{}", route.path)
+                }
                 other => panic!("unclassified route {other}"),
             }
         }
     }
 
-    #[test]
-    fn every_tenant_route_is_guarded_by_the_session_extractor() {
+    #[tokio::test]
+    async fn every_tenant_route_returns_401_without_a_token() {
         for route in ROUTES {
-            if route.auth == AuthClass::Tenant {
-                assert_eq!(route.handler, Handler::Session);
+            if route.auth != AuthClass::Tenant {
+                continue;
             }
+            let response = router(ready_state())
+                .oneshot(empty_request(route))
+                .await
+                .expect("response");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{}",
+                route.path
+            );
+            assert_eq!(
+                body_json(response).await["error"]["code"],
+                "invalid_token",
+                "{}",
+                route.path
+            );
         }
     }
 
@@ -795,27 +873,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tenant_routes_require_a_bearer_access_token() {
-        for path in ["/v1/session"] {
+    async fn tenant_routes_reject_a_malformed_or_unknown_bearer_token() {
+        for token in ["pqa_synthetic", "pqr_wrongprefix"] {
             let response = router(ready_state())
-                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .oneshot(
+                    Request::get("/v1/session")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .expect("response");
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{token}");
             assert_eq!(body_json(response).await["error"]["code"], "invalid_token");
         }
-
-        let response = router(ready_state())
-            .oneshot(
-                Request::get("/v1/session")
-                    .header("authorization", "Bearer pqa_synthetic")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(body_json(response).await["error"]["code"], "invalid_token");
 
         for path in ["/v1/channels", "/v1/events"] {
             let response = router(ready_state())
@@ -834,6 +905,30 @@ mod tests {
         use std::time::UNIX_EPOCH;
 
         let (directory, path, connection) = temp_database();
+        let org_id = uuid::Uuid::new_v4().to_string();
+        let account_id = uuid::Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES (?1, 'Synthetic A', '2026-01-01T00:00:00Z')",
+                rusqlite::params![org_id],
+            )
+            .expect("organisation");
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'subject-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![account_id],
+            )
+            .expect("account");
+        connection
+            .execute(
+                "INSERT INTO org_memberships
+                 (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'admin', 'human', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![org_id, account_id],
+            )
+            .expect("membership");
         let issued = {
             let mut connection = connection;
             tokens::exchange(
@@ -858,7 +953,7 @@ mod tests {
 
         let state = AppState::new(
             "127.0.0.1:0".parse().expect("address"),
-            2,
+            3,
             Arc::new(FixedClock::at(2_000)),
         );
         state.set_auth(crate::server::AuthRuntime {
@@ -881,6 +976,7 @@ mod tests {
             )),
             writer: WriterClient::test_client(),
             reader: Arc::new(DbAccessTokenReader::new(&path)),
+            database: path.clone(),
         });
         state.writer_up().store(true, Ordering::SeqCst);
         state.set_ready();

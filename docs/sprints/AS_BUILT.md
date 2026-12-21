@@ -22,3 +22,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S02 · [F-017 Real onboarding and service controls](as-built/S02/F-017.md) · 2026-12-21
 - S03 · [F-018 Rust server and SQLite event log](as-built/S03/F-018.md) · 2026-12-21
 - S03 · [F-019 Sign-in and device credentials](as-built/S03/F-019.md) · 2026-12-21
+- S03 · [F-020 Organisation and administrator grants](as-built/S03/F-020.md) · 2026-12-21

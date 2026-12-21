@@ -3,19 +3,23 @@
 //! The server owns a separate SQLite database with ordered per-channel events.
 //! One dedicated thread owns the write connection; requests are queued on a
 //! bounded channel and readers open separate read-only connections. F-019 adds
-//! the auth routes and the authenticated `GET /v1/session`; tenant data routes,
-//! TLS termination and organisation membership arrive in later stories. No TLS
-//! or tenant isolation is claimed here.
+//! the auth routes and opaque credentials; F-020 pins an organisation on every
+//! credential, bootstraps the configured administrators, and enforces tenant
+//! isolation on every tenant route. TLS termination and channel data routes
+//! arrive in later stories; no TLS is claimed here.
 
 pub mod auth;
 pub mod config;
+pub mod context;
 pub mod db;
 pub mod error;
 pub mod events;
 pub mod fs;
 pub mod http;
 pub mod migrate;
+pub mod routes;
 pub mod shutdown;
+pub mod tenancy;
 
 use crate::domain::{self, Envelope, ErrorBody};
 use crate::server::auth::config::AuthConfig;
@@ -70,6 +74,9 @@ pub struct AuthRuntime {
     pub jwks: Arc<JwksCache>,
     pub writer: WriterClient,
     pub reader: Arc<dyn AccessTokenReader>,
+    /// Read-only tenant queries (organisation and member reads) open their own
+    /// connection to this database.
+    pub database: std::path::PathBuf,
 }
 
 /// Shared state for the HTTP handlers and the writer.
@@ -271,7 +278,14 @@ async fn serve_async(
         )
     })?;
 
-    let state = AppState::new(listen, schema_version, Arc::new(SystemClock));
+    // Bootstrap runs after migration 003 and before readiness, in one
+    // transaction, and only restores an administrator when the organisation
+    // has no active human admin.
+    let clock = Arc::new(SystemClock);
+    tenancy::bootstrap(&mut connection, &config.organisations, clock.now())
+        .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
+
+    let state = AppState::new(listen, schema_version, clock.clone());
     let writer = db::Writer::start(
         connection,
         db::WRITER_QUEUE_CAPACITY,
@@ -289,6 +303,7 @@ async fn serve_async(
         jwks,
         writer: writer.client(),
         reader: Arc::new(DbAccessTokenReader::new(database.clone())),
+        database: database.clone(),
     });
     state.set_ready();
     if state.readiness() != Readiness::Ready {

@@ -2,3 +2,4 @@
 //! and are never part of the production binary.
 
 pub mod oidc;
+pub mod server;

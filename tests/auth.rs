@@ -33,12 +33,17 @@ fn config_text(
     device_code: bool,
     access_ttl: u64,
 ) -> String {
+    // One operator-pinned organisation whose bootstrap administrator is the
+    // synthetic subject every test signs in as.
     format!(
         "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
          [auth]\nissuer = \"{issuer}\"\nclient_id = \"{CLIENT_ID}\"\n\
          allow_loopback_issuer = true\ndevice_code = {device_code}\n\
-         access_token_ttl_seconds = {access_ttl}\nrefresh_token_ttl_seconds = 2592000\n",
-        data_dir.display()
+         access_token_ttl_seconds = {access_ttl}\nrefresh_token_ttl_seconds = 2592000\n\
+         [[organisations]]\nid = \"{}\"\nname = \"Synthetic A\"\n\
+         bootstrap_admin_issuer = \"{issuer}\"\nbootstrap_admin_subject = \"subject-1\"\n",
+        data_dir.display(),
+        "00000000-0000-4000-8000-0000000000a1"
     )
 }
 
@@ -74,7 +79,7 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr) {
     let readiness: Value = serde_json::from_str(line.trim())
         .unwrap_or_else(|error| panic!("invalid readiness line {line:?}: {error}"));
     assert_eq!(readiness["ready"].as_bool(), Some(true));
-    assert_eq!(readiness["schema_version"].as_u64(), Some(2));
+    assert_eq!(readiness["schema_version"].as_u64(), Some(3));
     let address: SocketAddr = readiness["listen"]
         .as_str()
         .expect("listen string")
@@ -304,25 +309,38 @@ fn exchange_issues_credentials_and_session_reads_them() {
     );
     assert!(issued["access_expires_at"].as_str().is_some());
     assert!(issued["refresh_expires_at"].as_str().is_some());
+    assert_eq!(
+        issued["organisation_id"].as_str(),
+        Some("00000000-0000-4000-8000-0000000000a1")
+    );
+    assert_eq!(
+        issued["organisation"]["org_id"].as_str(),
+        Some("00000000-0000-4000-8000-0000000000a1")
+    );
+    assert_eq!(issued["organisation"]["name"].as_str(), Some("Synthetic A"));
 
     let (status, session) = get(server.address, "/v1/session", Some(&access_token));
     assert_eq!(status, 200, "session failed: {session}");
-    assert_eq!(session["subject"].as_str(), Some("subject-1"));
-    assert_eq!(session["issuer"].as_str(), Some(issuer.issuer()));
     assert_eq!(
-        session["account"]["account_id"].as_str(),
+        session["account_id"].as_str(),
         issued["account"]["account_id"].as_str()
     );
     assert_eq!(
-        session["device"]["device_id"].as_str(),
+        session["device_id"].as_str(),
         issued["device"]["device_id"].as_str()
     );
     assert_eq!(
-        session["device"]["hostname_label"].as_str(),
-        Some("synthetic-host")
+        session["org"]["id"].as_str(),
+        Some("00000000-0000-4000-8000-0000000000a1")
     );
-    assert!(session["grant_id"].as_str().is_some());
+    assert_eq!(session["org"]["name"].as_str(), Some("Synthetic A"));
+    assert_eq!(session["org"]["role"].as_str(), Some("admin"));
+    assert_eq!(session["org"]["kind"].as_str(), Some("human"));
     assert!(session["expires_at"].as_str().is_some());
+    assert!(
+        session.get("grant_id").is_none(),
+        "no credential id is exposed"
+    );
 
     let _ = server.stop_gracefully();
 }
@@ -340,7 +358,10 @@ fn credentials_survive_a_server_restart() {
 
     let (status, session) = get(server.address, "/v1/session", Some(&access_token));
     assert_eq!(status, 200, "the access token survives restart: {session}");
-    assert_eq!(session["subject"].as_str(), Some("subject-1"));
+    assert_eq!(
+        session["org"]["id"].as_str(),
+        Some("00000000-0000-4000-8000-0000000000a1")
+    );
 
     let (status, rotated) = post(
         server.address,

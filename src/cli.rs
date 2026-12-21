@@ -668,11 +668,16 @@ fn login(options: LoginOptions) -> ExitCode {
             .unwrap_or(credentials.account_id.as_str())
     );
     eprintln!("Device label: {}.", credentials.hostname_label);
-    if let Some(organisation_id) = &organisation_id {
-        eprintln!(
-            "Requested organisation: {organisation_id} (not verified until organisation membership is implemented)."
-        );
-    }
+    // The server resolves and verifies the organisation during exchange. Show
+    // it before the confirmation prompt and save the verified values.
+    let (Some(verified_organisation_id), Some(verified_organisation_name)) = (
+        credentials.organisation_id.as_deref(),
+        credentials.organisation_name.as_deref(),
+    ) else {
+        let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
+        return failure(ClientError::InvalidResponse.to_error_body());
+    };
+    eprintln!("Verified organisation: {verified_organisation_name} ({verified_organisation_id}).");
     if !options.yes {
         if !io::stdin().is_terminal() {
             let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
@@ -698,7 +703,8 @@ fn login(options: LoginOptions) -> ExitCode {
         profile: &options.profile,
         origin: &origin,
         issuer: &issuer,
-        organisation_id: organisation_id.as_deref(),
+        organisation_id: Some(verified_organisation_id),
+        organisation_name: Some(verified_organisation_name),
         account_id: &credentials.account_id,
         username: credentials.username.as_deref(),
         subject: &credentials.subject,

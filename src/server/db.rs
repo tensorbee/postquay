@@ -6,8 +6,10 @@
 //! timeout are set on every connection; the writer uses `synchronous=FULL`.
 
 use crate::server::auth::tokens::{self, IssuedCredentials};
+use crate::server::context::{AuthContext, MembershipState, OrgRole};
 use crate::server::error::AuthError;
 use crate::server::events::{AppendedEvent, AttributionSnapshot, EventError, append};
+use crate::server::tenancy::{self, AddMemberInput, MemberRecord};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::sync::Arc;
@@ -43,6 +45,28 @@ pub enum WriteRequest {
     },
     Logout {
         refresh_secret: Zeroizing<String>,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    AddMember {
+        context: AuthContext,
+        input: AddMemberInput,
+        reply: oneshot::Sender<Result<MemberRecord, AuthError>>,
+    },
+    PatchMember {
+        context: AuthContext,
+        target_account_id: String,
+        role: Option<OrgRole>,
+        state: Option<MembershipState>,
+        reply: oneshot::Sender<Result<MemberRecord, AuthError>>,
+    },
+    DeleteMember {
+        context: AuthContext,
+        target_account_id: String,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    RevokeDevice {
+        context: AuthContext,
+        device_id: String,
         reply: oneshot::Sender<Result<(), AuthError>>,
     },
     Shutdown,
@@ -196,6 +220,58 @@ impl Writer {
                         } => {
                             let result =
                                 tokens::logout(&mut connection, &refresh_secret, clock.now());
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::AddMember {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result =
+                                tenancy::add_member(&mut connection, &context, &input, clock.now());
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PatchMember {
+                            context,
+                            target_account_id,
+                            role,
+                            state,
+                            reply,
+                        } => {
+                            let result = tenancy::patch_member(
+                                &mut connection,
+                                &context,
+                                &target_account_id,
+                                role,
+                                state,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::DeleteMember {
+                            context,
+                            target_account_id,
+                            reply,
+                        } => {
+                            let result = tenancy::delete_member(
+                                &mut connection,
+                                &context,
+                                &target_account_id,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::RevokeDevice {
+                            context,
+                            device_id,
+                            reply,
+                        } => {
+                            let result = tenancy::revoke_device(
+                                &mut connection,
+                                &context,
+                                &device_id,
+                                clock.now(),
+                            );
                             let _ = reply.send(result);
                         }
                         WriteRequest::Shutdown => break,
@@ -383,6 +459,90 @@ impl WriterClient {
                 kind,
                 payload,
                 attribution,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_add_member(
+        &self,
+        context: AuthContext,
+        input: AddMemberInput,
+    ) -> Result<oneshot::Receiver<Result<MemberRecord, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::AddMember {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_patch_member(
+        &self,
+        context: AuthContext,
+        target_account_id: String,
+        role: Option<OrgRole>,
+        state: Option<MembershipState>,
+    ) -> Result<oneshot::Receiver<Result<MemberRecord, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PatchMember {
+                context,
+                target_account_id,
+                role,
+                state,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_delete_member(
+        &self,
+        context: AuthContext,
+        target_account_id: String,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::DeleteMember {
+                context,
+                target_account_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_revoke_device(
+        &self,
+        context: AuthContext,
+        device_id: String,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::RevokeDevice {
+                context,
+                device_id,
                 reply,
             },
         )?;

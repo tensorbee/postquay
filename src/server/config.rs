@@ -8,7 +8,9 @@ use crate::server::auth::config::{
     AuthConfig, AuthConfigError, DEFAULT_ACCESS_TOKEN_TTL_SECONDS, DEFAULT_CLOCK_SKEW_SECONDS,
     DEFAULT_JWKS_CACHE_SECONDS, DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
 };
+use crate::server::tenancy::{MAX_ORG_NAME, OrganisationSeed};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -73,6 +75,11 @@ pub struct ValidatedConfig {
     pub shutdown_timeout: Duration,
     pub log_level: tracing::Level,
     pub auth: AuthConfig,
+    /// Public origin used in invitation links (F-021). Validated when present.
+    #[allow(dead_code)] // Read by F-021 invitation construction.
+    pub public_origin: Option<String>,
+    /// Operator-pinned organisations and their bootstrap administrators.
+    pub organisations: Vec<OrganisationSeed>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +87,19 @@ pub struct ValidatedConfig {
 struct Config {
     server: ServerSection,
     auth: AuthSection,
+    #[serde(default)]
+    public_origin: Option<String>,
+    #[serde(default)]
+    organisations: Vec<OrganisationEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrganisationEntry {
+    id: String,
+    name: String,
+    bootstrap_admin_issuer: String,
+    bootstrap_admin_subject: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -215,12 +235,64 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
         config.auth.allow_loopback_issuer,
     )?;
 
+    let public_origin = match config.public_origin.as_deref() {
+        None => None,
+        Some(origin) => Some(crate::client::validate_origin(origin).map_err(|_| {
+            ConfigError::Invalid(
+                "public_origin must be an https origin (loopback http for development) without a path, query or fragment.",
+            )
+        })?),
+    };
+
+    let mut organisations = Vec::with_capacity(config.organisations.len());
+    let mut ids = HashSet::new();
+    for entry in config.organisations {
+        if uuid::Uuid::parse_str(&entry.id).is_err() {
+            return Err(ConfigError::Invalid("Each organisation id must be a UUID."));
+        }
+        if !ids.insert(entry.id.clone()) {
+            return Err(ConfigError::Invalid(
+                "Organisation ids must be unique in the configuration.",
+            ));
+        }
+        let name = entry.name.trim();
+        if name.is_empty() || name.len() > MAX_ORG_NAME || name.chars().any(char::is_control) {
+            return Err(ConfigError::Invalid(
+                "Each organisation name must be 1-128 characters without control characters.",
+            ));
+        }
+        if entry.bootstrap_admin_issuer.trim().is_empty()
+            || entry.bootstrap_admin_issuer.len() > 512
+            || entry.bootstrap_admin_issuer.chars().any(char::is_control)
+        {
+            return Err(ConfigError::Invalid(
+                "Each bootstrap_admin_issuer must be a non-empty identity issuer without control characters.",
+            ));
+        }
+        if entry.bootstrap_admin_subject.trim().is_empty()
+            || entry.bootstrap_admin_subject.len() > 256
+            || entry.bootstrap_admin_subject.chars().any(char::is_control)
+        {
+            return Err(ConfigError::Invalid(
+                "Each bootstrap_admin_subject must be a non-empty subject without control characters.",
+            ));
+        }
+        organisations.push(OrganisationSeed {
+            id: entry.id,
+            name: name.to_owned(),
+            bootstrap_issuer: entry.bootstrap_admin_issuer,
+            bootstrap_subject: entry.bootstrap_admin_subject,
+        });
+    }
+
     Ok(ValidatedConfig {
         listen,
         data_dir: server.data_dir,
         shutdown_timeout: Duration::from_secs(server.shutdown_timeout_seconds),
         log_level,
         auth,
+        public_origin,
+        organisations,
     })
 }
 
@@ -263,6 +335,69 @@ mod tests {
         );
         assert_eq!(config.auth.jwks_cache, Duration::from_secs(300));
         assert_eq!(config.auth.clock_skew, Duration::from_secs(60));
+        assert_eq!(config.public_origin, None);
+        assert!(config.organisations.is_empty());
+    }
+
+    fn with_organisations(entries: &str) -> String {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = \"/tmp/postquay-server\"\n{}\n{entries}",
+            auth_section("")
+        )
+    }
+
+    #[test]
+    fn accepts_operator_pinned_organisations_and_a_public_origin() {
+        let org_a = uuid::Uuid::new_v4();
+        let org_b = uuid::Uuid::new_v4();
+        let text = format!(
+            "public_origin = \"https://comms.example.test\"\n{}",
+            with_organisations(&format!(
+                "[[organisations]]\nid = \"{org_a}\"\nname = \"Engineering\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"subject-a\"\n\
+                 [[organisations]]\nid = \"{org_b}\"\nname = \"Operations\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"subject-b\"\n"
+            ))
+        );
+        let config = parse(&text).expect("valid");
+        assert_eq!(
+            config.public_origin.as_deref(),
+            Some("https://comms.example.test")
+        );
+        assert_eq!(config.organisations.len(), 2);
+        assert_eq!(config.organisations[0].id, org_a.to_string());
+        assert_eq!(config.organisations[0].name, "Engineering");
+        assert_eq!(
+            config.organisations[0].bootstrap_subject.as_str(),
+            "subject-a"
+        );
+    }
+
+    #[test]
+    fn refuses_invalid_organisation_entries() {
+        let id = uuid::Uuid::new_v4();
+        for entries in [
+            "[[organisations]]\nid = \"not-a-uuid\"\nname = \"A\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"s\"\n".to_owned(),
+            format!("[[organisations]]\nid = \"{id}\"\nname = \"  \"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"s\"\n"),
+            format!("[[organisations]]\nid = \"{id}\"\nname = \"A\"\nbootstrap_admin_issuer = \"\"\nbootstrap_admin_subject = \"s\"\n"),
+            format!("[[organisations]]\nid = \"{id}\"\nname = \"A\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"\"\n"),
+            format!("[[organisations]]\nid = \"{id}\"\nname = \"A\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"s\"\nextra = \"x\"\n"),
+            format!("[[organisations]]\nid = \"{id}\"\nname = \"A\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"s\"\n[[organisations]]\nid = \"{id}\"\nname = \"B\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"t\"\n"),
+        ] {
+            let error = parse(&with_organisations(&entries)).expect_err("refused");
+            assert_eq!(error.code(), "invalid_config", "{entries}");
+        }
+    }
+
+    #[test]
+    fn refuses_an_insecure_public_origin() {
+        for origin in [
+            "http://comms.example.test",
+            "https://comms.example.test/app",
+            "https://comms.example.test?x=1",
+        ] {
+            let text = format!("public_origin = \"{origin}\"\n{}", with_organisations(""));
+            let error = parse(&text).expect_err("refused");
+            assert_eq!(error.code(), "invalid_config", "{origin}");
+        }
     }
 
     #[test]

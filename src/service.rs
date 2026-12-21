@@ -417,6 +417,7 @@ pub struct LoginCompletion<'a> {
     pub origin: &'a str,
     pub issuer: &'a str,
     pub organisation_id: Option<&'a str>,
+    pub organisation_name: Option<&'a str>,
     pub account_id: &'a str,
     pub username: Option<&'a str>,
     pub subject: &'a str,
@@ -443,6 +444,9 @@ pub fn login_complete(completion: LoginCompletion<'_>) -> Result<Value, ServiceE
     fields.insert("issuer".into(), json!(completion.issuer));
     if let Some(organisation_id) = completion.organisation_id {
         fields.insert("organisation_id".into(), json!(organisation_id));
+    }
+    if let Some(organisation_name) = completion.organisation_name {
+        fields.insert("organisation_name".into(), json!(organisation_name));
     }
     fields.insert("account".into(), Value::Object(account));
     fields.insert("device".into(), Value::Object(device));
@@ -1054,6 +1058,7 @@ fn dispatch(
                         "origin",
                         "issuer",
                         "organisation_id",
+                        "organisation_name",
                         "account",
                         "device",
                         "refresh_secret",
@@ -1074,6 +1079,10 @@ fn dispatch(
                 let issuer = client::validate_issuer(field(value, "issuer")?)
                     .map_err(ClientError::to_error_body)?;
                 let organisation_id = optional_uuid(value, "organisation_id")?;
+                let organisation_name = optional_text(value, "organisation_name", 128)?;
+                if organisation_name.is_some() != organisation_id.is_some() {
+                    return Err(invalid_request());
+                }
                 let account = parse_login_account(value)?;
                 let device = parse_login_device(value)?;
                 let refresh_secret = field(value, "refresh_secret")?;
@@ -1135,6 +1144,7 @@ fn dispatch(
                     name: profile,
                     origin: &origin,
                     organisation_id: organisation_id.as_deref(),
+                    organisation_name: organisation_name.as_deref(),
                     subject: Some(&account.subject),
                     account_id: &account.account_id,
                     device_id: &device.device_id,
@@ -1154,6 +1164,7 @@ fn dispatch(
                     name: row.name.clone(),
                     origin: row.origin.clone(),
                     organisation_id: row.organisation_id.clone(),
+                    organisation_name: row.organisation_name.clone(),
                     access_token: Some(Zeroizing::new(access_token.to_owned())),
                     access_expires_at: Some(access_expires_at),
                     refresh_present: true,
@@ -1174,6 +1185,7 @@ fn dispatch(
                         "hostname_label": device.hostname_label,
                     },
                     "organisation_id": row.organisation_id,
+                    "organisation_name": row.organisation_name,
                     "observed_state": row.observed_state,
                 }))
             })();
@@ -1368,6 +1380,23 @@ fn optional_uuid(value: &Value, name: &str) -> Result<Option<String>, ErrorBody>
         Some(Value::String(text)) => Uuid::parse_str(text)
             .map(|_| Some(text.clone()))
             .map_err(|_| invalid_request()),
+        Some(_) => Err(invalid_request()),
+    }
+}
+
+fn optional_text(value: &Value, name: &str, maximum: usize) -> Result<Option<String>, ErrorBody> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > maximum
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(invalid_request());
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
         Some(_) => Err(invalid_request()),
     }
 }
@@ -1731,6 +1760,7 @@ mod tests {
                 name: "engineering",
                 origin: "https://comms.example.test",
                 organisation_id: None,
+                organisation_name: None,
                 subject: Some("subject-1"),
                 account_id: "00000000-0000-4000-8000-000000000001",
                 device_id: "00000000-0000-4000-8000-000000000002",
@@ -1750,6 +1780,7 @@ mod tests {
             name: row.name.clone(),
             origin: row.origin.clone(),
             organisation_id: row.organisation_id.clone(),
+            organisation_name: row.organisation_name.clone(),
             access_token: None,
             access_expires_at: None,
             refresh_present: true,

@@ -119,8 +119,12 @@ fn run_disposable_flow() {
             "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
              [auth]\nissuer = \"{}\"\nclient_id = \"{CLIENT_ID}\"\n\
              allow_loopback_issuer = true\ndevice_code = true\n\
-             access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n",
+             access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
+             [[organisations]]\nid = \"00000000-0000-4000-8000-0000000000a1\"\n\
+             name = \"Synthetic A\"\nbootstrap_admin_issuer = \"{}\"\n\
+             bootstrap_admin_subject = \"synthetic-subject\"\n",
             server_dir.path().display(),
+            issuer.issuer(),
             issuer.issuer()
         ),
     )
@@ -246,6 +250,29 @@ fn run_disposable_flow() {
         subject.as_deref(),
         Some("synthetic-subject"),
         "the verified subject is recorded"
+    );
+    let (organisation_id, organisation_name): (Option<String>, Option<String>) = journal
+        .query_row(
+            "SELECT organisation_id, organisation_name
+             FROM profiles WHERE name = 'engineering'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("organisation");
+    assert_eq!(
+        organisation_id.as_deref(),
+        Some("00000000-0000-4000-8000-0000000000a1"),
+        "the verified organisation id is recorded"
+    );
+    assert_eq!(
+        organisation_name.as_deref(),
+        Some("Synthetic A"),
+        "the verified organisation name is recorded"
+    );
+    assert!(
+        String::from_utf8_lossy(&login.stderr)
+            .contains("Verified organisation: Synthetic A (00000000-0000-4000-8000-0000000000a1)."),
+        "the verified organisation is shown before saving"
     );
 
     // The secret is never echoed by the CLI and never written to the journal.

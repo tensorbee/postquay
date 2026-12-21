@@ -10,12 +10,13 @@
 use rusqlite::Connection;
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema/001_init.sql")),
     (2, include_str!("schema/002_auth.sql")),
+    (3, include_str!("schema/003_tenancy.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -39,6 +40,14 @@ const V2_INDEXES: &[&str] = &[
     "devices_by_account",
     "refresh_by_device",
     "access_by_device",
+];
+
+const V3_TABLES: &[&str] = &["org_memberships", "device_org_grants", "org_audit"];
+const V3_INDEXES: &[&str] = &[
+    "active_human_admins",
+    "device_org_grant_active",
+    "device_org_grants_by_org",
+    "org_audit_by_org",
 ];
 
 #[derive(Debug)]
@@ -204,7 +213,8 @@ fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError
 
 /// Validate the schema objects expected at `version` without touching the
 /// database. Version 0 is an empty database; version 1 requires the F-018
-/// objects; version 2 additionally requires the F-019 objects.
+/// objects; version 2 additionally requires the F-019 objects; version 3
+/// requires the F-020 tenancy objects and the org-scoped credential columns.
 fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
     if version == 0 {
         return Ok(());
@@ -238,6 +248,23 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             }
         }
     }
+    if version >= 3 {
+        for table in V3_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V3_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        for table in ["refresh_credentials", "access_tokens"] {
+            if !column_exists(connection, table, "org_id")? {
+                missing.push(format!("column {table}.org_id"));
+            }
+        }
+    }
     if !missing.is_empty() {
         return Err(MigrationError::InvalidSchema { missing });
     }
@@ -251,6 +278,22 @@ fn object_exists(connection: &Connection, kind: &str, name: &str) -> Result<bool
         |row| row.get(0),
     )?;
     Ok(count == 1)
+}
+
+fn column_exists(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, MigrationError> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_user_version(connection: &Connection) -> Result<i64, MigrationError> {
@@ -284,19 +327,62 @@ mod tests {
     }
 
     #[test]
-    fn migrates_a_version_one_database_to_version_two() {
+    fn migrates_a_version_one_database_to_the_current_version() {
         let mut connection = Connection::open_in_memory().expect("open");
         apply_one(&mut connection, 1, MIGRATIONS[0].1).expect("schema 1");
         assert_eq!(read_user_version(&connection).unwrap(), 1);
         let version = run(&mut connection).expect("upgrade");
-        assert_eq!(version, 2);
-        assert_eq!(read_user_version(&connection).unwrap(), 2);
-        for table in V2_TABLES {
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
+        for table in V2_TABLES.iter().chain(V3_TABLES.iter()) {
             assert!(
                 object_exists(&connection, "table", table).expect("lookup"),
                 "missing {table}"
             );
         }
+    }
+
+    #[test]
+    fn migrates_a_version_two_database_and_drops_org_less_credentials() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        apply_one(&mut connection, 1, MIGRATIONS[0].1).expect("schema 1");
+        apply_one(&mut connection, 2, MIGRATIONS[1].1).expect("schema 2");
+        assert_eq!(read_user_version(&connection).unwrap(), 2);
+        connection
+            .execute_batch(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000001', 'https://id.example.test', 'subject-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO devices (device_id, account_id, hostname_label, created_at, updated_at, last_seen_at)
+                 VALUES ('00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000001', 'synthetic-host', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO refresh_credentials (grant_id, device_id, account_id, refresh_hash, issued_at, expires_at)
+                 VALUES ('00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000001', zeroblob(32), '2026-01-01T00:00:00Z', '2026-01-31T00:00:00Z');
+                 INSERT INTO access_tokens (token_hash, account_id, device_id, grant_id, issued_at, expires_at)
+                 VALUES (zeroblob(32), '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000003', '2026-01-01T00:00:00Z', '2026-01-01T00:15:00Z');",
+            )
+            .expect("org-less credentials");
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        for table in ["refresh_credentials", "access_tokens"] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count");
+            assert_eq!(count, 0, "pre-003 credentials are dropped");
+            assert!(
+                column_exists(&connection, table, "org_id").expect("column"),
+                "{table} gains org_id"
+            );
+        }
+        let missing_org = connection.execute(
+            "INSERT INTO refresh_credentials (grant_id, device_id, account_id, refresh_hash, issued_at, expires_at)
+             VALUES ('00000000-0000-4000-8000-000000000004', '00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000001', zeroblob(32), '2026-01-01T00:00:00Z', '2026-01-31T00:00:00Z')",
+            [],
+        );
+        assert!(missing_org.is_err(), "org_id is mandatory");
     }
 
     #[test]

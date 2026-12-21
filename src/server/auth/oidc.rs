@@ -414,6 +414,30 @@ mod tests {
         );
 
         let mut connection = migrated_connection();
+        let org_id = uuid::Uuid::new_v4().to_string();
+        let account_id = uuid::Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES (?1, 'Synthetic A', '2026-01-01T00:00:00Z')",
+                rusqlite::params![org_id],
+            )
+            .expect("organisation");
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, ?2, 'subject-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![account_id, ISSUER],
+            )
+            .expect("account");
+        connection
+            .execute(
+                "INSERT INTO org_memberships
+                 (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'admin', 'human', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![org_id, account_id],
+            )
+            .expect("membership");
         let input = |hash| ExchangeInput {
             issuer: ISSUER.to_owned(),
             subject: "subject-1".to_owned(),
