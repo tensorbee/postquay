@@ -70,7 +70,57 @@ fn run_stdin(base: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
     child.wait_with_output().expect("wait for postquay")
 }
 
-fn send(base: &Path, cwd: &Path, body: &str) -> Output {
+fn bind(base: &Path, path: &Path, channel: &str, agent: &str) -> String {
+    let output = run(
+        base,
+        &[
+            "bind",
+            path.to_str().unwrap(),
+            "--channel",
+            channel,
+            "--agent",
+            agent,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "bind failed: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    envelope(&output)["data"]["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn session_args<'a>(binding: &'a str, args: &'a [&'a str]) -> Vec<&'a str> {
+    let mut all = vec![
+        "session",
+        "launch",
+        "--binding",
+        binding,
+        "--",
+        env!("CARGO_BIN_EXE_postquay"),
+    ];
+    all.extend_from_slice(args);
+    all
+}
+
+fn session_run_in(base: &Path, cwd: &Path, binding: &str, args: &[&str]) -> Output {
+    run_in(base, cwd, &session_args(binding, args))
+}
+
+fn session_run_stdin(
+    base: &Path,
+    cwd: &Path,
+    binding: &str,
+    args: &[&str],
+    input: &[u8],
+) -> Output {
+    run_stdin(base, cwd, &session_args(binding, args), input)
+}
+
+fn send(base: &Path, cwd: &Path, binding: &str, body: &str) -> Output {
     let payload = json!({
         "operation_id": Uuid::new_v4().to_string(),
         "to": "owner",
@@ -79,16 +129,17 @@ fn send(base: &Path, cwd: &Path, body: &str) -> Output {
         "body": body,
         "requires_response": true,
     });
-    run_stdin(
+    session_run_stdin(
         base,
         cwd,
+        binding,
         &["agent", "send", "--stdin", "--json"],
         payload.to_string().as_bytes(),
     )
 }
 
-fn inbox_count(base: &Path, cwd: &Path) -> u64 {
-    let output = run_in(base, cwd, &["agent", "inbox", "--json"]);
+fn inbox_count(base: &Path, cwd: &Path, binding: &str) -> u64 {
+    let output = session_run_in(base, cwd, binding, &["agent", "inbox", "--json"]);
     assert!(
         output.status.success(),
         "inbox failed: {}",
@@ -288,21 +339,7 @@ fn start_clears_manual_stop_and_preserves_pause_and_stopped_channels() {
         .status
         .success()
     );
-    assert!(
-        run(
-            &base,
-            &[
-                "bind",
-                workspace.to_str().unwrap(),
-                "--channel",
-                "cleanroom",
-                "--agent",
-                "infra",
-            ],
-        )
-        .status
-        .success()
-    );
+    let binding = bind(&base, &workspace, "cleanroom", "infra");
     assert!(
         run(&base, &["channel", "start", "cleanroom"])
             .status
@@ -335,7 +372,7 @@ fn start_clears_manual_stop_and_preserves_pause_and_stopped_channels() {
     assert_eq!(value["data"]["paused"].as_bool(), Some(true));
     assert_eq!(value["data"]["manual_stop"].as_bool(), Some(false));
 
-    let context = run_in(&base, &workspace, &["agent", "context", "--json"]);
+    let context = session_run_in(&base, &workspace, &binding, &["agent", "context", "--json"]);
     assert!(!context.status.success());
     assert_eq!(
         envelope(&context)["error"]["code"].as_str(),
@@ -344,7 +381,7 @@ fn start_clears_manual_stop_and_preserves_pause_and_stopped_channels() {
 
     let value = envelope(&run(&base, &["service", "resume"]));
     assert_eq!(value["data"]["paused"].as_bool(), Some(false));
-    let context = run_in(&base, &workspace, &["agent", "context", "--json"]);
+    let context = session_run_in(&base, &workspace, &binding, &["agent", "context", "--json"]);
     assert!(!context.status.success());
     assert_eq!(
         envelope(&context)["error"]["code"].as_str(),
@@ -356,7 +393,7 @@ fn start_clears_manual_stop_and_preserves_pause_and_stopped_channels() {
             .status
             .success()
     );
-    let context = run_in(&base, &workspace, &["agent", "context", "--json"]);
+    let context = session_run_in(&base, &workspace, &binding, &["agent", "context", "--json"]);
     assert!(context.status.success());
     assert_eq!(
         envelope(&context)["context"]["desired"].as_str(),
@@ -386,60 +423,37 @@ fn pause_blocks_sends_until_resume_across_restart() {
         .status
         .success()
     );
-    assert!(
-        run(
-            &base,
-            &[
-                "bind",
-                infra.to_str().unwrap(),
-                "--channel",
-                "cleanroom",
-                "--agent",
-                "infra",
-            ],
-        )
-        .status
-        .success()
-    );
-    assert!(
-        run(
-            &base,
-            &[
-                "bind",
-                owner.to_str().unwrap(),
-                "--channel",
-                "cleanroom",
-                "--agent",
-                "owner",
-            ],
-        )
-        .status
-        .success()
-    );
+    let infra_binding = bind(&base, &infra, "cleanroom", "infra");
+    let owner_binding = bind(&base, &owner, "cleanroom", "owner");
     assert!(
         run(&base, &["channel", "start", "cleanroom"])
             .status
             .success()
     );
 
-    let first = send(&base, &infra, "first");
+    let first = send(&base, &infra, &infra_binding, "first");
     assert!(first.status.success());
     let first_value = envelope(&first);
     let first_operation = first_value["data"]["operation_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(inbox_count(&base, &owner), 1);
+    assert_eq!(inbox_count(&base, &owner, &owner_binding), 1);
 
     let value = envelope(&run(&base, &["service", "pause"]));
     assert_eq!(value["data"]["paused"].as_bool(), Some(true));
     assert!(
-        run_in(&base, &infra, &["agent", "context", "--json"])
-            .status
-            .success()
+        session_run_in(
+            &base,
+            &infra,
+            &infra_binding,
+            &["agent", "context", "--json"]
+        )
+        .status
+        .success()
     );
 
-    let blocked = send(&base, &infra, "second");
+    let blocked = send(&base, &infra, &infra_binding, "second");
     assert_eq!(blocked.status.code(), Some(4));
     assert_eq!(
         envelope(&blocked)["error"]["code"].as_str(),
@@ -449,11 +463,12 @@ fn pause_blocks_sends_until_resume_across_restart() {
         envelope(&blocked)["error"]["retryable"].as_bool(),
         Some(true)
     );
-    assert_eq!(inbox_count(&base, &owner), 1);
+    assert_eq!(inbox_count(&base, &owner, &owner_binding), 1);
     assert!(
-        run_in(
+        session_run_in(
             &base,
             &infra,
+            &infra_binding,
             &["agent", "receipt", &first_operation, "--json"]
         )
         .status
@@ -469,17 +484,18 @@ fn pause_blocks_sends_until_resume_across_restart() {
     assert_eq!(value["data"]["paused"].as_bool(), Some(true));
     assert_eq!(value["data"]["manual_stop"].as_bool(), Some(false));
 
-    let blocked = send(&base, &infra, "second");
+    let blocked = send(&base, &infra, &infra_binding, "second");
     assert_eq!(blocked.status.code(), Some(4));
     assert_eq!(
         envelope(&blocked)["error"]["code"].as_str(),
         Some("service_paused")
     );
-    assert_eq!(inbox_count(&base, &owner), 1);
+    assert_eq!(inbox_count(&base, &owner, &owner_binding), 1);
     assert!(
-        run_in(
+        session_run_in(
             &base,
             &infra,
+            &infra_binding,
             &["agent", "receipt", &first_operation, "--json"]
         )
         .status
@@ -488,8 +504,12 @@ fn pause_blocks_sends_until_resume_across_restart() {
 
     let value = envelope(&run(&base, &["service", "resume"]));
     assert_eq!(value["data"]["paused"].as_bool(), Some(false));
-    assert!(send(&base, &infra, "second").status.success());
-    assert_eq!(inbox_count(&base, &owner), 2);
+    assert!(
+        send(&base, &infra, &infra_binding, "second")
+            .status
+            .success()
+    );
+    assert_eq!(inbox_count(&base, &owner, &owner_binding), 2);
 
     assert!(run(&base, &["service", "stop"]).status.success());
     wait_exit(&mut child);
@@ -514,43 +534,15 @@ fn pause_blocks_replies_and_keeps_existing_receipts() {
         .status
         .success()
     );
-    assert!(
-        run(
-            &base,
-            &[
-                "bind",
-                infra.to_str().unwrap(),
-                "--channel",
-                "cleanroom",
-                "--agent",
-                "infra",
-            ],
-        )
-        .status
-        .success()
-    );
-    assert!(
-        run(
-            &base,
-            &[
-                "bind",
-                owner.to_str().unwrap(),
-                "--channel",
-                "cleanroom",
-                "--agent",
-                "owner",
-            ],
-        )
-        .status
-        .success()
-    );
+    let infra_binding = bind(&base, &infra, "cleanroom", "infra");
+    let owner_binding = bind(&base, &owner, "cleanroom", "owner");
     assert!(
         run(&base, &["channel", "start", "cleanroom"])
             .status
             .success()
     );
 
-    let first = send(&base, &infra, "question");
+    let first = send(&base, &infra, &infra_binding, "question");
     assert!(first.status.success());
     let first_value = envelope(&first);
     let message_id = first_value["data"]["message_id"]
@@ -578,9 +570,10 @@ fn pause_blocks_replies_and_keeps_existing_receipts() {
         "body": "blocked",
         "requires_response": false,
     });
-    let reply = run_stdin(
+    let reply = session_run_stdin(
         &base,
         &owner,
+        &owner_binding,
         &["agent", "reply", "--stdin", "--json"],
         reply_payload.to_string().as_bytes(),
     );
@@ -590,9 +583,10 @@ fn pause_blocks_replies_and_keeps_existing_receipts() {
         Some("service_paused")
     );
     assert!(
-        run_in(
+        session_run_in(
             &base,
             &infra,
+            &infra_binding,
             &["agent", "receipt", &operation_id, "--json"]
         )
         .status
@@ -603,14 +597,20 @@ fn pause_blocks_replies_and_keeps_existing_receipts() {
         envelope(&run(&base, &["service", "resume"]))["data"]["paused"].as_bool(),
         Some(false)
     );
-    let reply = run_stdin(
+    let reply = session_run_stdin(
         &base,
         &owner,
+        &owner_binding,
         &["agent", "reply", "--stdin", "--json"],
         reply_payload.to_string().as_bytes(),
     );
     assert!(reply.status.success());
-    let thread = run_in(&base, &infra, &["agent", "thread", &thread_id, "--json"]);
+    let thread = session_run_in(
+        &base,
+        &infra,
+        &infra_binding,
+        &["agent", "thread", &thread_id, "--json"],
+    );
     assert!(thread.status.success());
     assert_eq!(envelope(&thread)["data"]["count"].as_u64(), Some(2));
 

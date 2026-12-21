@@ -14,6 +14,7 @@ mod lifecycle;
 mod messages;
 mod model;
 mod service;
+mod session;
 mod supervisor;
 mod ui;
 mod work;

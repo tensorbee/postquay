@@ -16,3 +16,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S01 · [F-012 Deliver a question and reply locally](as-built/S01/F-012.md) · 2026-12-21
 - S02 · [F-013 OS-specific IPC and storage](as-built/S02/F-013.md) · 2026-12-21
 - S02 · [F-014 Service install and lifecycle](as-built/S02/F-014.md) · 2026-12-21
+- S02 · [F-015 Bind CLI sessions to approved projects](as-built/S02/F-015.md) · 2026-12-21

@@ -52,6 +52,56 @@ fn run_stdin(home: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
     child.wait_with_output().expect("wait for postquay")
 }
 
+fn bind(home: &Path, path: &Path, channel: &str, agent: &str) -> String {
+    let output = run(
+        home,
+        &[
+            "bind",
+            path.to_str().unwrap(),
+            "--channel",
+            channel,
+            "--agent",
+            agent,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "bind failed: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    envelope(&output)["data"]["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn session_args<'a>(binding: &'a str, args: &'a [&'a str]) -> Vec<&'a str> {
+    let mut all = vec![
+        "session",
+        "launch",
+        "--binding",
+        binding,
+        "--",
+        env!("CARGO_BIN_EXE_postquay"),
+    ];
+    all.extend_from_slice(args);
+    all
+}
+
+fn session_run_in(home: &Path, cwd: &Path, binding: &str, args: &[&str]) -> Output {
+    run_in(home, cwd, &session_args(binding, args))
+}
+
+fn session_run_stdin(
+    home: &Path,
+    cwd: &Path,
+    binding: &str,
+    args: &[&str],
+    input: &[u8],
+) -> Output {
+    run_stdin(home, cwd, &session_args(binding, args), input)
+}
+
 fn git(cwd: &Path, args: &[&str]) {
     let status = Command::new("git")
         .args(args)
@@ -429,7 +479,7 @@ fn rejects_a_status_response_with_the_wrong_request_id() {
 }
 
 #[test]
-fn unknown_and_inaccessible_directories_do_not_resolve_context() {
+fn unknown_bindings_and_inaccessible_directories_fail_closed() {
     let home = home();
     let mut child = start(&home);
     wait_ready(&home);
@@ -448,12 +498,34 @@ fn unknown_and_inaccessible_directories_do_not_resolve_context() {
             .success()
     );
 
-    let unknown = run_in(&home, &home, &["agent", "context", "--json"]);
+    let unknown_binding = Uuid::new_v4().to_string();
+    let unknown = run(
+        &home,
+        &[
+            "session",
+            "launch",
+            "--binding",
+            &unknown_binding,
+            "--",
+            env!("CARGO_BIN_EXE_postquay"),
+            "agent",
+            "context",
+            "--json",
+        ],
+    );
     assert!(!unknown.status.success());
     assert_eq!(unknown.status.code(), Some(3));
     assert_eq!(
         envelope(&unknown)["error"]["code"].as_str(),
-        Some("missing_context")
+        Some("unknown_binding")
+    );
+
+    let direct = run_in(&home, &home, &["agent", "context", "--json"]);
+    assert!(!direct.status.success());
+    assert_eq!(direct.status.code(), Some(5));
+    assert_eq!(
+        envelope(&direct)["error"]["code"].as_str(),
+        Some("session_required")
     );
 
     let missing = home.join("does-not-exist");
@@ -482,7 +554,7 @@ fn unknown_and_inaccessible_directories_do_not_resolve_context() {
 
 #[cfg(unix)]
 #[test]
-fn rejects_relative_and_non_directory_paths() {
+fn rejects_relative_and_non_directory_binding_paths() {
     let home = home();
     let (base, first, _) = git_worktrees();
     let mut child = start(&home);
@@ -514,32 +586,37 @@ fn rejects_relative_and_non_directory_paths() {
         Some("invalid_path")
     );
 
-    let relative_context = raw_request(
+    let file_bind = run(
         &home,
-        json!({
-            "version": 1,
-            "request_id": Uuid::new_v4().to_string(),
-            "command": "context",
-            "cwd": ".",
-        }),
+        &[
+            "bind",
+            first.join("README.md").to_str().unwrap(),
+            "--channel",
+            "cleanroom",
+            "--agent",
+            "infra",
+        ],
     );
-    assert_eq!(relative_context["ok"].as_bool(), Some(false));
+    assert!(!file_bind.status.success());
     assert_eq!(
-        relative_context["error"]["code"].as_str(),
+        envelope(&file_bind)["error"]["code"].as_str(),
         Some("invalid_path")
     );
 
-    let file_context = raw_request(
+    let ambient_context = raw_request(
         &home,
         json!({
             "version": 1,
             "request_id": Uuid::new_v4().to_string(),
             "command": "context",
-            "cwd": first.join("README.md").to_str().unwrap(),
+            "cwd": first.to_str().unwrap(),
         }),
     );
-    assert_eq!(file_context["ok"].as_bool(), Some(false));
-    assert_eq!(file_context["error"]["code"].as_str(), Some("invalid_path"));
+    assert_eq!(ambient_context["ok"].as_bool(), Some(false));
+    assert_eq!(
+        ambient_context["error"]["code"].as_str(),
+        Some("session_required")
+    );
 
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut child);
@@ -630,7 +707,12 @@ fn creates_channels_binds_agents_and_reports_context() {
         Some("running")
     );
 
-    let context = run_in(&home, &first, &["agent", "context", "--json"]);
+    let context = session_run_in(
+        &home,
+        &first,
+        &first_binding,
+        &["agent", "context", "--json"],
+    );
     assert!(context.status.success());
     let value = envelope(&context);
     assert_eq!(
@@ -649,8 +731,21 @@ fn creates_channels_binds_agents_and_reports_context() {
         Some(first_binding.as_str())
     );
     assert_eq!(value["context"]["desired"].as_str(), Some("running"));
+    assert!(value["context"]["session_id"].as_str().is_some());
+    assert!(value["context"]["instance_id"].as_str().is_some());
+    assert!(
+        value["context"]["session_expires_in_seconds"]
+            .as_u64()
+            .is_some()
+    );
+    assert_eq!(value["context"]["actions"][0].as_str(), Some("context"));
 
-    let context = run_in(&home, &second, &["agent", "context", "--json"]);
+    let context = session_run_in(
+        &home,
+        &second,
+        &second_binding,
+        &["agent", "context", "--json"],
+    );
     assert!(context.status.success());
     let value = envelope(&context);
     assert_eq!(value["context"]["agent"].as_str(), Some("owner"));
@@ -677,11 +772,16 @@ fn creates_channels_binds_agents_and_reports_context() {
     stream.shutdown(std::net::Shutdown::Write).unwrap();
     let response = read_response(&mut stream);
     assert_eq!(response["ok"].as_bool(), Some(false));
-    assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
+    assert_eq!(response["error"]["code"].as_str(), Some("session_required"));
 
     let stop = run(&home, &["channel", "stop", "cleanroom"]);
     assert!(stop.status.success());
-    let context = run_in(&home, &first, &["agent", "context", "--json"]);
+    let context = session_run_in(
+        &home,
+        &first,
+        &first_binding,
+        &["agent", "context", "--json"],
+    );
     assert!(!context.status.success());
     assert_eq!(
         envelope(&context)["error"]["code"].as_str(),
@@ -709,21 +809,7 @@ fn nested_stopped_binding_does_not_fall_back_after_restart() {
             .status
             .success()
     );
-    assert!(
-        run(
-            &home,
-            &[
-                "bind",
-                first.to_str().unwrap(),
-                "--channel",
-                "outer",
-                "--agent",
-                "infra",
-            ],
-        )
-        .status
-        .success()
-    );
+    let outer_binding = bind(&home, &first, "outer", "infra");
     assert!(run(&home, &["channel", "start", "outer"]).status.success());
 
     assert!(
@@ -734,30 +820,26 @@ fn nested_stopped_binding_does_not_fall_back_after_restart() {
         .status
         .success()
     );
-    assert!(
-        run(
-            &home,
-            &[
-                "bind",
-                nested.to_str().unwrap(),
-                "--channel",
-                "inner",
-                "--agent",
-                "reviewer",
-            ],
-        )
-        .status
-        .success()
-    );
+    let inner_binding = bind(&home, &nested, "inner", "reviewer");
 
-    let context = run_in(&home, &nested, &["agent", "context", "--json"]);
+    let context = session_run_in(
+        &home,
+        &nested,
+        &inner_binding,
+        &["agent", "context", "--json"],
+    );
     assert!(!context.status.success());
     assert_eq!(
         envelope(&context)["error"]["code"].as_str(),
         Some("channel_stopped")
     );
 
-    let context = run_in(&home, &first, &["agent", "context", "--json"]);
+    let context = session_run_in(
+        &home,
+        &first,
+        &outer_binding,
+        &["agent", "context", "--json"],
+    );
     assert!(context.status.success());
     assert_eq!(
         envelope(&context)["context"]["channel"].as_str(),
@@ -765,7 +847,12 @@ fn nested_stopped_binding_does_not_fall_back_after_restart() {
     );
 
     assert!(run(&home, &["channel", "start", "inner"]).status.success());
-    let context = run_in(&home, &nested, &["agent", "context", "--json"]);
+    let context = session_run_in(
+        &home,
+        &nested,
+        &inner_binding,
+        &["agent", "context", "--json"],
+    );
     assert!(context.status.success());
     assert_eq!(
         envelope(&context)["context"]["channel"].as_str(),
@@ -780,13 +867,23 @@ fn nested_stopped_binding_does_not_fall_back_after_restart() {
 
     let mut child = start(&home);
     wait_ready(&home);
-    let context = run_in(&home, &nested, &["agent", "context", "--json"]);
+    let context = session_run_in(
+        &home,
+        &nested,
+        &inner_binding,
+        &["agent", "context", "--json"],
+    );
     assert!(!context.status.success());
     assert_eq!(
         envelope(&context)["error"]["code"].as_str(),
         Some("channel_stopped")
     );
-    let context = run_in(&home, &first, &["agent", "context", "--json"]);
+    let context = session_run_in(
+        &home,
+        &first,
+        &outer_binding,
+        &["agent", "context", "--json"],
+    );
     assert!(context.status.success());
     assert_eq!(
         envelope(&context)["context"]["channel"].as_str(),
@@ -800,8 +897,9 @@ fn nested_stopped_binding_does_not_fall_back_after_restart() {
     let _ = fs::remove_dir_all(base);
 }
 
+#[cfg(unix)]
 #[test]
-fn rejects_ties_at_the_deepest_root() {
+fn explicit_binding_disambiguates_ties_at_the_same_root() {
     let home = home();
     let (base, first, _) = git_worktrees();
     let mut child = start(&home);
@@ -812,21 +910,7 @@ fn rejects_ties_at_the_deepest_root() {
             .status
             .success()
     );
-    assert!(
-        run(
-            &home,
-            &[
-                "bind",
-                first.to_str().unwrap(),
-                "--channel",
-                "one",
-                "--agent",
-                "alpha",
-            ],
-        )
-        .status
-        .success()
-    );
+    let one_binding = bind(&home, &first, "one", "alpha");
     assert!(run(&home, &["channel", "start", "one"]).status.success());
 
     assert!(
@@ -834,30 +918,34 @@ fn rejects_ties_at_the_deepest_root() {
             .status
             .success()
     );
-    assert!(
-        run(
-            &home,
-            &[
-                "bind",
-                first.to_str().unwrap(),
-                "--channel",
-                "two",
-                "--agent",
-                "beta",
-            ],
-        )
-        .status
-        .success()
-    );
+    let two_binding = bind(&home, &first, "two", "beta");
     assert!(run(&home, &["channel", "start", "two"]).status.success());
 
-    let context = run_in(&home, &first, &["agent", "context", "--json"]);
-    assert!(!context.status.success());
-    assert_eq!(context.status.code(), Some(3));
+    let context = session_run_in(&home, &first, &one_binding, &["agent", "context", "--json"]);
+    assert!(context.status.success());
     assert_eq!(
-        envelope(&context)["error"]["code"].as_str(),
-        Some("ambiguous_binding")
+        envelope(&context)["context"]["channel"].as_str(),
+        Some("one")
     );
+
+    let context = session_run_in(&home, &first, &two_binding, &["agent", "context", "--json"]);
+    assert!(context.status.success());
+    assert_eq!(
+        envelope(&context)["context"]["channel"].as_str(),
+        Some("two")
+    );
+
+    let ambient = raw_request(
+        &home,
+        json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "context",
+            "cwd": first.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(ambient["ok"].as_bool(), Some(false));
+    assert_eq!(ambient["error"]["code"].as_str(), Some("session_required"));
 
     let service_stop = run(&home, &["service", "stop"]);
     assert!(service_stop.status.success());
@@ -885,51 +973,9 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         .status
         .success()
     );
-    assert!(
-        run(
-            &home,
-            &[
-                "bind",
-                first.to_str().unwrap(),
-                "--channel",
-                "cleanroom",
-                "--agent",
-                "infra",
-            ],
-        )
-        .status
-        .success()
-    );
-    assert!(
-        run(
-            &home,
-            &[
-                "bind",
-                second.to_str().unwrap(),
-                "--channel",
-                "cleanroom",
-                "--agent",
-                "owner",
-            ],
-        )
-        .status
-        .success()
-    );
-    assert!(
-        run(
-            &home,
-            &[
-                "bind",
-                observer.to_str().unwrap(),
-                "--channel",
-                "cleanroom",
-                "--agent",
-                "observer",
-            ],
-        )
-        .status
-        .success()
-    );
+    let infra_binding = bind(&home, &first, "cleanroom", "infra");
+    let owner_binding = bind(&home, &second, "cleanroom", "owner");
+    let observer_binding = bind(&home, &observer, "cleanroom", "observer");
     assert!(
         run(&home, &["channel", "start", "cleanroom"])
             .status
@@ -941,34 +987,22 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
             .status
             .success()
     );
-    assert!(
-        run(
-            &home,
-            &[
-                "bind",
-                third.to_str().unwrap(),
-                "--channel",
-                "payroll",
-                "--agent",
-                "clerk",
-            ],
-        )
-        .status
-        .success()
-    );
+    let clerk_binding = bind(&home, &third, "payroll", "clerk");
 
-    let send = |cwd: &Path, payload: &Value| {
-        run_stdin(
+    let send = |binding: &str, cwd: &Path, payload: &Value| {
+        session_run_stdin(
             &home,
             cwd,
+            binding,
             &["agent", "send", "--stdin", "--json"],
             payload.to_string().as_bytes(),
         )
     };
-    let reply = |cwd: &Path, payload: &Value| {
-        run_stdin(
+    let reply = |binding: &str, cwd: &Path, payload: &Value| {
+        session_run_stdin(
             &home,
             cwd,
+            binding,
             &["agent", "reply", "--stdin", "--json"],
             payload.to_string().as_bytes(),
         )
@@ -983,16 +1017,17 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         "body": "The dry run passed. Is Friday approved?",
         "requires_response": true,
     });
-    assert!(send(&first, &question).status.success());
+    assert!(send(&infra_binding, &first, &question).status.success());
     child.kill().expect("kill the service after losing stdout");
     wait_exit(&mut child);
 
     let mut child = start(&home);
     wait_ready(&home);
 
-    let output = run_in(
+    let output = session_run_in(
         &home,
         &first,
+        &infra_binding,
         &["agent", "receipt", &operation_id, "--json"],
     );
     assert!(output.status.success());
@@ -1014,7 +1049,12 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
     assert_eq!(value["data"]["generation"].as_u64(), Some(1));
     assert_eq!(message_id, thread_id);
 
-    let output = run_in(&home, &second, &["agent", "inbox", "--json"]);
+    let output = session_run_in(
+        &home,
+        &second,
+        &owner_binding,
+        &["agent", "inbox", "--json"],
+    );
     assert!(output.status.success());
     let value = envelope(&output);
     assert_eq!(value["data"]["count"].as_u64(), Some(1));
@@ -1028,24 +1068,34 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
     );
     assert_eq!(value["context"]["channel"].as_str(), Some("cleanroom"));
 
-    let output = run_in(&home, &third, &["agent", "inbox", "--json"]);
+    let output = session_run_in(&home, &third, &clerk_binding, &["agent", "inbox", "--json"]);
     assert!(!output.status.success());
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
         Some("channel_stopped")
     );
 
-    let output = run_in(&home, &first, &["agent", "inbox", "--json"]);
+    let output = session_run_in(&home, &first, &infra_binding, &["agent", "inbox", "--json"]);
     assert!(output.status.success());
     assert_eq!(envelope(&output)["data"]["count"].as_u64(), Some(0));
 
-    let output = run_in(&home, &second, &["agent", "thread", &thread_id, "--json"]);
+    let output = session_run_in(
+        &home,
+        &second,
+        &owner_binding,
+        &["agent", "thread", &thread_id, "--json"],
+    );
     assert!(output.status.success());
     let value = envelope(&output);
     assert_eq!(value["data"]["count"].as_u64(), Some(1));
     assert_eq!(value["data"]["messages"][0]["parent_id"].as_str(), None);
 
-    let output = run_in(&home, &observer, &["agent", "thread", &thread_id, "--json"]);
+    let output = session_run_in(
+        &home,
+        &observer,
+        &observer_binding,
+        &["agent", "thread", &thread_id, "--json"],
+    );
     assert!(!output.status.success());
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
@@ -1060,7 +1110,7 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         "body": "Friday is approved.",
         "requires_response": false,
     });
-    let output = reply(&second, &answer);
+    let output = reply(&owner_binding, &second, &answer);
     assert!(output.status.success());
     let value = envelope(&output);
     let answer_id = value["data"]["message_id"].as_str().unwrap().to_owned();
@@ -1075,7 +1125,12 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
     );
     assert_eq!(value["data"]["kind"].as_str(), Some("answer"));
 
-    let output = run_in(&home, &first, &["agent", "thread", &thread_id, "--json"]);
+    let output = session_run_in(
+        &home,
+        &first,
+        &infra_binding,
+        &["agent", "thread", &thread_id, "--json"],
+    );
     assert!(output.status.success());
     let value = envelope(&output);
     assert_eq!(value["data"]["count"].as_u64(), Some(2));
@@ -1092,9 +1147,10 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         Some(message_id.as_str())
     );
 
-    let output = run_in(
+    let output = session_run_in(
         &home,
         &first,
+        &infra_binding,
         &["agent", "receipt", &operation_id, "--json"],
     );
     assert!(output.status.success());
@@ -1105,9 +1161,10 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         Some(message_id.as_str())
     );
 
-    let output = run_in(
+    let output = session_run_in(
         &home,
         &second,
+        &owner_binding,
         &["agent", "receipt", &operation_id, "--json"],
     );
     assert!(!output.status.success());
@@ -1116,7 +1173,7 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         Some("unknown_receipt")
     );
 
-    let output = send(&first, &question);
+    let output = send(&infra_binding, &first, &question);
     assert!(output.status.success());
     let value = envelope(&output);
     assert_eq!(
@@ -1136,7 +1193,7 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         "body": "Changed content.",
         "requires_response": true,
     });
-    let output = send(&first, &changed);
+    let output = send(&infra_binding, &first, &changed);
     assert!(!output.status.success());
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
@@ -1151,11 +1208,11 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         "body": "hello",
         "agent": "owner",
     });
-    let output = send(&first, &override_field);
+    let output = send(&infra_binding, &first, &override_field);
     assert!(!output.status.success());
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
-        Some("invalid_payload")
+        Some("reserved_field")
     );
 
     let wrong_kind = json!({
@@ -1164,7 +1221,7 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         "kind": "answer",
         "body": "hello",
     });
-    let output = send(&first, &wrong_kind);
+    let output = send(&infra_binding, &first, &wrong_kind);
     assert!(!output.status.success());
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
@@ -1177,7 +1234,7 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         "kind": "question",
         "body": "hello",
     });
-    let output = send(&first, &unknown_recipient);
+    let output = send(&infra_binding, &first, &unknown_recipient);
     assert!(!output.status.success());
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
@@ -1190,7 +1247,7 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         "kind": "answer",
         "body": "hello",
     });
-    let output = reply(&second, &invalid_parent);
+    let output = reply(&owner_binding, &second, &invalid_parent);
     assert!(!output.status.success());
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
@@ -1203,14 +1260,14 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         "kind": "question",
         "body": "payroll?",
     });
-    let output = send(&third, &stopped_send);
+    let output = send(&clerk_binding, &third, &stopped_send);
     assert!(!output.status.success());
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
         Some("channel_stopped")
     );
-    let output = run_in(&home, &third, &["agent", "inbox", "--json"]);
+    let output = session_run_in(&home, &third, &clerk_binding, &["agent", "inbox", "--json"]);
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
         Some("channel_stopped")
@@ -1221,13 +1278,18 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
             .status
             .success()
     );
-    let output = send(&first, &question);
+    let output = send(&infra_binding, &first, &question);
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
         Some("channel_stopped")
     );
-    let output = run_in(&home, &second, &["agent", "thread", &thread_id, "--json"]);
+    let output = session_run_in(
+        &home,
+        &second,
+        &owner_binding,
+        &["agent", "thread", &thread_id, "--json"],
+    );
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
         Some("channel_stopped")
@@ -1244,9 +1306,10 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
             .success()
     );
 
-    let output = run_in(
+    let output = session_run_in(
         &home,
         &first,
+        &infra_binding,
         &["agent", "receipt", &operation_id, "--json"],
     );
     assert!(output.status.success());
@@ -1255,7 +1318,12 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         Some(message_id.as_str())
     );
 
-    let output = run_in(&home, &first, &["agent", "thread", &thread_id, "--json"]);
+    let output = session_run_in(
+        &home,
+        &first,
+        &infra_binding,
+        &["agent", "thread", &thread_id, "--json"],
+    );
     assert!(output.status.success());
     let value = envelope(&output);
     assert_eq!(value["data"]["count"].as_u64(), Some(2));
@@ -1264,7 +1332,7 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
         Some(thread_id.as_str())
     );
 
-    let output = send(&first, &question);
+    let output = send(&infra_binding, &first, &question);
     assert!(output.status.success());
     let value = envelope(&output);
     assert_eq!(
@@ -1297,36 +1365,8 @@ fn delivers_responses_larger_than_4096_without_truncation() {
         .status
         .success()
     );
-    assert!(
-        run(
-            &home,
-            &[
-                "bind",
-                first.to_str().unwrap(),
-                "--channel",
-                "cleanroom",
-                "--agent",
-                "infra",
-            ],
-        )
-        .status
-        .success()
-    );
-    assert!(
-        run(
-            &home,
-            &[
-                "bind",
-                second.to_str().unwrap(),
-                "--channel",
-                "cleanroom",
-                "--agent",
-                "owner",
-            ],
-        )
-        .status
-        .success()
-    );
+    let infra_binding = bind(&home, &first, "cleanroom", "infra");
+    bind(&home, &second, "cleanroom", "owner");
     assert!(
         run(&home, &["channel", "start", "cleanroom"])
             .status
@@ -1342,9 +1382,10 @@ fn delivers_responses_larger_than_4096_without_truncation() {
         "body": body,
         "requires_response": true,
     });
-    let output = run_stdin(
+    let output = session_run_stdin(
         &home,
         &first,
+        &infra_binding,
         &["agent", "send", "--stdin", "--json"],
         payload.to_string().as_bytes(),
     );
@@ -1352,7 +1393,12 @@ fn delivers_responses_larger_than_4096_without_truncation() {
     let value = envelope(&output);
     let thread_id = value["data"]["thread_id"].as_str().unwrap().to_owned();
 
-    let output = run_in(&home, &first, &["agent", "thread", &thread_id, "--json"]);
+    let output = session_run_in(
+        &home,
+        &first,
+        &infra_binding,
+        &["agent", "thread", &thread_id, "--json"],
+    );
     assert!(output.status.success());
     let value = envelope(&output);
     assert!(output.stdout.len() > 4096);

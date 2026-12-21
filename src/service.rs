@@ -11,6 +11,7 @@ use crate::ipc::{self, Connection, JOURNAL_FILE, PROTOCOL_VERSION, REQUEST_LIMIT
 use crate::journal::Journal;
 use crate::lifecycle::{Lifecycle, LifecycleError, Preferences};
 use crate::messages;
+use crate::session::{self, Sessions};
 use crate::supervisor::{self, SupervisorError};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -220,6 +221,7 @@ fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
         return Err(error.into());
     }
     print_ready(schema_version, &state, lifecycle.preferences())?;
+    let mut sessions = Sessions::default();
 
     loop {
         let mut connection = match listener.accept() {
@@ -227,7 +229,8 @@ fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
             Err(ipc::Error::PeerRejected | ipc::Error::Disconnected) => continue,
             Err(error) => return Err(error.into()),
         };
-        let (response, stop) = handle_connection(&mut connection, &mut journal, &mut lifecycle);
+        let (response, stop) =
+            handle_connection(&mut connection, &mut journal, &mut lifecycle, &mut sessions);
         let _ = connection.send(response.to_string().as_bytes());
         let _ = connection.flush();
         if stop {
@@ -322,8 +325,20 @@ pub fn bind(path: &str, channel: &str, agent: &str) -> Result<Value, ServiceErro
     )
 }
 
-pub fn context(cwd: &str) -> Result<Value, ServiceError> {
-    request_with("context", json!({"cwd": cwd}), false)
+pub fn session_launch(binding_id: &str, ttl_seconds: u64) -> Result<Value, ServiceError> {
+    request_with(
+        "session_launch",
+        json!({"binding_id": binding_id, "ttl_seconds": ttl_seconds}),
+        false,
+    )
+}
+
+pub fn session_revoke(session_id: &str) -> Result<Value, ServiceError> {
+    request_with("session_revoke", json!({"session_id": session_id}), false)
+}
+
+pub fn context(session: &str) -> Result<Value, ServiceError> {
+    request_with("context", json!({"session": session}), false)
 }
 
 pub fn send(fields: Value) -> Result<Value, ServiceError> {
@@ -334,18 +349,22 @@ pub fn reply(fields: Value) -> Result<Value, ServiceError> {
     request_with("reply", fields, false)
 }
 
-pub fn inbox(cwd: &str) -> Result<Value, ServiceError> {
-    request_with("inbox", json!({"cwd": cwd}), false)
+pub fn inbox(session: &str) -> Result<Value, ServiceError> {
+    request_with("inbox", json!({"session": session}), false)
 }
 
-pub fn thread(cwd: &str, thread_id: &str) -> Result<Value, ServiceError> {
-    request_with("thread", json!({"cwd": cwd, "thread_id": thread_id}), false)
+pub fn thread(session: &str, thread_id: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "thread",
+        json!({"session": session, "thread_id": thread_id}),
+        false,
+    )
 }
 
-pub fn receipt(cwd: &str, operation_id: &str) -> Result<Value, ServiceError> {
+pub fn receipt(session: &str, operation_id: &str) -> Result<Value, ServiceError> {
     request_with(
         "receipt",
-        json!({"cwd": cwd, "operation_id": operation_id}),
+        json!({"session": session, "operation_id": operation_id}),
         false,
     )
 }
@@ -589,6 +608,7 @@ fn handle_connection(
     connection: &mut Connection,
     journal: &mut Journal,
     lifecycle: &mut Lifecycle,
+    sessions: &mut Sessions,
 ) -> (Envelope, bool) {
     let buffer = match connection.recv(REQUEST_LIMIT) {
         Ok(buffer) => buffer,
@@ -628,6 +648,22 @@ fn handle_connection(
         Some(command) => command,
         None => return (failure(request_id, invalid_request()), false),
     };
+
+    let agent_command = matches!(
+        command,
+        "context" | "send" | "reply" | "inbox" | "thread" | "receipt"
+    );
+    if !agent_command && value.get("session").is_some() {
+        return (failure(request_id, ErrorBody::operator_forbidden()), false);
+    }
+    let session_token = value
+        .get("session")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if agent_command && session_token.is_none() {
+        return (failure(request_id, ErrorBody::session_required()), false);
+    }
+    let session_token = session_token.unwrap_or_default();
 
     let handled = match command {
         "status" => match journal.schema_version() {
@@ -699,6 +735,64 @@ fn handle_connection(
             ),
             Err(_) => (failure(request_id, lifecycle_error()), false),
         },
+        "session_launch" => {
+            let result = (|| {
+                if !cfg!(target_os = "linux") {
+                    return Err(ErrorBody::unsupported_platform());
+                }
+                reject_fields(
+                    &value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "binding_id",
+                        "ttl_seconds",
+                    ],
+                )?;
+                let binding_id = field(&value, "binding_id")?;
+                let ttl_seconds = match value.get("ttl_seconds") {
+                    Some(ttl) => ttl.as_u64().ok_or_else(ErrorBody::invalid_ttl)?,
+                    None => session::DEFAULT_TTL_SECONDS,
+                };
+                let context = bindings::binding_context(journal.connection(), binding_id)?;
+                let (grant, capability) = sessions.create(&context, ttl_seconds)?;
+                let expires_in_seconds = grant.expires_in_seconds();
+                let expires_at = grant.expires_at_epoch;
+                Ok(json!({
+                    "session_id": grant.session_id,
+                    "instance_id": grant.instance_id,
+                    "binding_id": grant.binding_id,
+                    "channel_id": grant.channel_id,
+                    "channel": grant.channel,
+                    "generation": grant.generation,
+                    "agent_id": grant.agent_id,
+                    "agent": grant.agent,
+                    "root": grant.root,
+                    "actions": grant.actions,
+                    "expires_in_seconds": expires_in_seconds,
+                    "expires_at": expires_at,
+                    "capability": capability,
+                }))
+            })();
+            (command_result(request_id, result), false)
+        }
+        "session_revoke" => {
+            let result = (|| {
+                if !cfg!(target_os = "linux") {
+                    return Err(ErrorBody::unsupported_platform());
+                }
+                reject_fields(&value, &["version", "request_id", "command", "session_id"])?;
+                let session_id = field(&value, "session_id")?;
+                let changed = sessions.revoke(session_id)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "revoked": true,
+                    "changed": changed,
+                }))
+            })();
+            (command_result(request_id, result), false)
+        }
         "channel_create" => {
             let result = (|| {
                 let channel = field(&value, "channel")?;
@@ -730,12 +824,10 @@ fn handle_connection(
         }
         "context" => {
             let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                if !payload(&value).is_empty() {
-                    return Err(invalid_request());
-                }
-                bindings::resolve_context(journal.connection(), cwd)
-                    .map(|context| context.to_json())
+                reject_fields(&value, &["version", "request_id", "command", "session"])?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "context")?;
+                Ok(context_with_session(&context, &grant))
             })();
             match result {
                 Ok(context) => (Envelope::success(request_id, context, json!({})), false),
@@ -743,73 +835,99 @@ fn handle_connection(
             }
         }
         "send" => {
-            if lifecycle.preferences().paused {
-                (failure(request_id, service_paused()), false)
-            } else {
-                let result = (|| {
-                    let cwd = field(&value, "cwd")?;
-                    let context = bindings::resolve_context(journal.connection(), cwd)?;
-                    let context_json = context.to_json();
-                    let data =
-                        messages::send(journal.connection_mut(), &context, &payload(&value))?;
-                    Ok((context_json, data))
-                })();
-                context_command(request_id, result)
-            }
+            let result = (|| {
+                reject_fields(
+                    &value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "session",
+                        "operation_id",
+                        "to",
+                        "kind",
+                        "subject",
+                        "body",
+                        "requires_response",
+                    ],
+                )?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "send")?;
+                if lifecycle.preferences().paused {
+                    return Err(service_paused());
+                }
+                let data = messages::send(journal.connection_mut(), &context, &payload(&value))?;
+                Ok((context_with_session(&context, &grant), data))
+            })();
+            context_command(request_id, result)
         }
         "reply" => {
-            if lifecycle.preferences().paused {
-                (failure(request_id, service_paused()), false)
-            } else {
-                let result = (|| {
-                    let cwd = field(&value, "cwd")?;
-                    let context = bindings::resolve_context(journal.connection(), cwd)?;
-                    let context_json = context.to_json();
-                    let data =
-                        messages::reply(journal.connection_mut(), &context, &payload(&value))?;
-                    Ok((context_json, data))
-                })();
-                context_command(request_id, result)
-            }
+            let result = (|| {
+                reject_fields(
+                    &value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "session",
+                        "operation_id",
+                        "parent_id",
+                        "kind",
+                        "body",
+                        "requires_response",
+                    ],
+                )?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "reply")?;
+                if lifecycle.preferences().paused {
+                    return Err(service_paused());
+                }
+                let data = messages::reply(journal.connection_mut(), &context, &payload(&value))?;
+                Ok((context_with_session(&context, &grant), data))
+            })();
+            context_command(request_id, result)
         }
         "inbox" => {
             let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                let context = bindings::resolve_context(journal.connection(), cwd)?;
-                reject_fields(&value, &["version", "request_id", "command", "cwd"])?;
-                let context_json = context.to_json();
+                reject_fields(&value, &["version", "request_id", "command", "session"])?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "inbox")?;
                 let data = messages::inbox(journal.connection(), &context)?;
-                Ok((context_json, data))
+                Ok((context_with_session(&context, &grant), data))
             })();
             context_command(request_id, result)
         }
         "thread" => {
             let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                let thread_id = field(&value, "thread_id")?;
-                let context = bindings::resolve_context(journal.connection(), cwd)?;
                 reject_fields(
                     &value,
-                    &["version", "request_id", "command", "cwd", "thread_id"],
+                    &["version", "request_id", "command", "session", "thread_id"],
                 )?;
-                let context_json = context.to_json();
+                let thread_id = field(&value, "thread_id")?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "thread")?;
                 let data = messages::thread(journal.connection(), &context, thread_id)?;
-                Ok((context_json, data))
+                Ok((context_with_session(&context, &grant), data))
             })();
             context_command(request_id, result)
         }
         "receipt" => {
             let result = (|| {
-                let cwd = field(&value, "cwd")?;
-                let operation_id = field(&value, "operation_id")?;
-                let context = bindings::resolve_context(journal.connection(), cwd)?;
                 reject_fields(
                     &value,
-                    &["version", "request_id", "command", "cwd", "operation_id"],
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "session",
+                        "operation_id",
+                    ],
                 )?;
-                let context_json = context.to_json();
+                let operation_id = field(&value, "operation_id")?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "receipt")?;
                 let data = messages::receipt(journal.connection(), &context, operation_id)?;
-                Ok((context_json, data))
+                Ok((context_with_session(&context, &grant), data))
             })();
             context_command(request_id, result)
         }
@@ -826,6 +944,32 @@ fn handle_connection(
         ),
     };
     (limit_response(handled.0), handled.1)
+}
+
+fn authorize_session(
+    sessions: &mut Sessions,
+    capability: &str,
+    journal: &Journal,
+    action: &str,
+) -> Result<(bindings::Context, session::Grant), ErrorBody> {
+    let grant = sessions.authorize(capability)?;
+    let context = bindings::validate_session_context(journal.connection(), &grant, action)?;
+    Ok((context, grant))
+}
+
+fn context_with_session(context: &bindings::Context, grant: &session::Grant) -> Value {
+    let mut value = context.to_json();
+    if let Some(object) = value.as_object_mut() {
+        object.insert("session_id".into(), json!(grant.session_id.clone()));
+        object.insert("instance_id".into(), json!(grant.instance_id.clone()));
+        object.insert(
+            "session_expires_in_seconds".into(),
+            json!(grant.expires_in_seconds()),
+        );
+        object.insert("session_expires_at".into(), json!(grant.expires_at_epoch));
+        object.insert("actions".into(), json!(grant.actions.clone()));
+    }
+    value
 }
 
 fn limit_response(response: Envelope) -> Envelope {
@@ -846,7 +990,7 @@ fn reject_fields(value: &Value, allowed: &[&str]) -> Result<(), ErrorBody> {
 
 fn payload(value: &Value) -> Map<String, Value> {
     let mut object = value.as_object().cloned().unwrap_or_default();
-    for key in ["version", "request_id", "command", "cwd"] {
+    for key in ["version", "request_id", "command", "session"] {
         object.remove(key);
     }
     object

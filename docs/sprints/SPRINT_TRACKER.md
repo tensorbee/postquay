@@ -18,3 +18,4 @@ Generated from done stories and completion records.
 | F-012 | Deliver a question and reply locally | S01 | M | not measured | 2026-12-21 |
 | F-013 | OS-specific IPC and storage | S02 | M | not measured | 2026-12-21 |
 | F-014 | Service install and lifecycle | S02 | M | not measured | 2026-12-21 |
+| F-015 | Bind CLI sessions to approved projects | S02 | M | not measured | 2026-12-21 |

@@ -1,9 +1,9 @@
 //! Local channels, memberships and workspace bindings.
 //!
 //! Channel switches and bindings persist in journal schema 1. Binding requests
-//! must carry an absolute directory. Context resolution selects the deepest
-//! unique canonical root and never falls back from a stopped or disabled
-//! nested binding.
+//! must carry an absolute directory. Agent work is scoped by an approved
+//! session that pins one binding, channel generation, agent and canonical
+//! root; there is no ambient directory fallback.
 
 use crate::domain::ErrorBody;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -239,75 +239,134 @@ impl Context {
     }
 }
 
-pub fn resolve_context(connection: &Connection, cwd: &str) -> Result<Context, ErrorBody> {
-    let canonical = canonical_dir(cwd)?;
-    let mut statement = connection
-        .prepare(
-            "SELECT b.binding_id, b.canonical_root, b.enabled,
-                    c.channel_id, c.name, c.generation, c.desired_state,
-                    b.agent_id, m.display_name
+/// Resolve an operator-selected binding for an approved session launch.
+pub fn binding_context(connection: &Connection, binding_id: &str) -> Result<Context, ErrorBody> {
+    let row = connection
+        .query_row(
+            "SELECT b.binding_id, b.canonical_root, b.enabled, b.channel_id, b.agent_id,
+                    c.name, c.generation, c.desired_state
              FROM bindings b
              JOIN channels c ON c.channel_id = b.channel_id
-             JOIN memberships m ON m.channel_id = b.channel_id
-                               AND m.agent_id = b.agent_id",
+             WHERE b.binding_id = ?1",
+            params![binding_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            },
         )
-        .map_err(|_| journal_error())?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)? != 0,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, String>(8)?,
-            ))
-        })
-        .map_err(|_| journal_error())?;
-
-    let mut deepest = 0;
-    let mut candidates = Vec::new();
-    for row in rows {
-        let row = row.map_err(|_| journal_error())?;
-        let root = Path::new(&row.1);
-        if canonical.starts_with(root) {
-            let depth = root.components().count();
-            if depth > deepest {
-                deepest = depth;
-                candidates.clear();
-                candidates.push(row);
-            } else if depth == deepest {
-                candidates.push(row);
-            }
-        }
-    }
-
-    if candidates.is_empty() {
-        return Err(missing_context());
-    }
-    if candidates.len() > 1 {
-        return Err(ambiguous_binding());
-    }
-    let binding = candidates.remove(0);
-    if !binding.2 {
+        .optional()
+        .map_err(|_| journal_error())?
+        .ok_or_else(unknown_binding)?;
+    if !row.2 {
         return Err(binding_disabled());
     }
-    if binding.6 != "running" {
+    let agent = membership_name(connection, &row.3, &row.4)?;
+    verify_root(&row.1, invalid_path)?;
+    Ok(context_from_row(row, agent))
+}
+
+/// Revalidate a session grant against current membership, generation,
+/// binding and workspace state before an agent action.
+pub fn validate_session_context(
+    connection: &Connection,
+    grant: &crate::session::Grant,
+    action: &str,
+) -> Result<Context, ErrorBody> {
+    if !grant.allows(action) {
+        return Err(action_not_allowed());
+    }
+    let row = connection
+        .query_row(
+            "SELECT b.binding_id, b.canonical_root, b.enabled, b.channel_id, b.agent_id,
+                    c.name, c.generation, c.desired_state
+             FROM bindings b
+             JOIN channels c ON c.channel_id = b.channel_id
+             WHERE b.binding_id = ?1",
+            params![&grant.binding_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| journal_error())?
+        .ok_or_else(session_invalid)?;
+    if !row.2 {
+        return Err(binding_disabled());
+    }
+    if row.0 != grant.binding_id
+        || row.1 != grant.root
+        || row.3 != grant.channel_id
+        || row.4 != grant.agent_id
+    {
+        return Err(session_invalid());
+    }
+    let agent = membership_name(connection, &row.3, &row.4).map_err(|_| membership_revoked())?;
+    if row.6 != grant.generation {
+        return Err(stale_generation());
+    }
+    if row.7 != "running" {
         return Err(channel_stopped());
     }
-    Ok(Context {
-        channel_id: binding.3,
-        channel: binding.4,
-        generation: binding.5,
-        agent_id: binding.7,
-        agent: binding.8,
-        binding: binding.0,
-        desired: binding.6,
-        root: binding.1,
-    })
+    verify_root(&grant.root, session_invalid)?;
+    Ok(context_from_row(row, agent))
+}
+
+fn membership_name(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<String, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT display_name FROM memberships
+             WHERE channel_id = ?1 AND agent_id = ?2",
+            params![channel_id, agent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?
+        .ok_or_else(membership_revoked)
+}
+
+fn context_from_row(
+    row: (String, String, bool, String, String, String, i64, String),
+    agent: String,
+) -> Context {
+    Context {
+        channel_id: row.3,
+        channel: row.5,
+        generation: row.6,
+        agent_id: row.4,
+        agent,
+        binding: row.0,
+        desired: row.7,
+        root: row.1,
+    }
+}
+
+fn verify_root(root: &str, error: fn() -> ErrorBody) -> Result<(), ErrorBody> {
+    let canonical = canonical_dir(root).map_err(|_| error())?;
+    if canonical.to_str() != Some(root) {
+        return Err(error());
+    }
+    Ok(())
 }
 
 fn canonical_dir(path: &str) -> Result<PathBuf, ErrorBody> {
@@ -364,34 +423,34 @@ fn invalid_path() -> ErrorBody {
     )
 }
 
-fn missing_context() -> ErrorBody {
-    ErrorBody::new(
-        "missing_context",
-        false,
-        "No binding matches the current directory.",
-    )
-}
-
-fn ambiguous_binding() -> ErrorBody {
-    ErrorBody::new(
-        "ambiguous_binding",
-        false,
-        "More than one binding matches the deepest root.",
-    )
+fn unknown_binding() -> ErrorBody {
+    ErrorBody::unknown_binding()
 }
 
 fn binding_disabled() -> ErrorBody {
-    ErrorBody::new(
-        "binding_disabled",
-        false,
-        "The deepest matching binding is disabled.",
-    )
+    ErrorBody::new("binding_disabled", false, "The binding is disabled.")
 }
 
 fn channel_stopped() -> ErrorBody {
+    ErrorBody::new("channel_stopped", false, "The channel is stopped.")
+}
+
+fn session_invalid() -> ErrorBody {
+    ErrorBody::session_invalid()
+}
+
+fn membership_revoked() -> ErrorBody {
+    ErrorBody::membership_revoked()
+}
+
+fn action_not_allowed() -> ErrorBody {
+    ErrorBody::action_not_allowed()
+}
+
+fn stale_generation() -> ErrorBody {
     ErrorBody::new(
-        "channel_stopped",
+        "stale_generation",
         false,
-        "The deepest matching channel is stopped.",
+        "The channel generation changed. Launch a new approved session.",
     )
 }
