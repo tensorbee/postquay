@@ -29,11 +29,16 @@ fn private_tempdir() -> tempfile::TempDir {
     directory
 }
 
+fn auth_section() -> &'static str {
+    "[auth]\nissuer = \"https://id.example.test\"\nclient_id = \"postquay-client\"\n"
+}
+
 fn config_text(data_dir: &Path, listen: &str) -> String {
     // A TOML literal string keeps Windows backslashes intact.
     format!(
-        "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n",
-        data_dir.display()
+        "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n{}",
+        data_dir.display(),
+        auth_section()
     )
 }
 
@@ -82,7 +87,7 @@ fn start_server(config: PathBuf) -> Server {
     );
     assert_eq!(
         readiness["schema_version"].as_u64(),
-        Some(1),
+        Some(2),
         "readiness line: {readiness}"
     );
     let address: SocketAddr = readiness["listen"]
@@ -250,8 +255,21 @@ fn serve_reports_readiness_and_health() {
     let readyz: Value = serde_json::from_str(&body).expect("readyz body");
     assert_eq!(readyz["status"].as_str(), Some("ready"));
 
-    let (status, _) = get(server.address, "/v1/session").expect("unknown route response");
-    assert_eq!(status, 404, "no unauthenticated data route exists");
+    let (status, body) = get(server.address, "/v1/auth/config").expect("auth config response");
+    assert_eq!(status, 200);
+    let auth_config: Value = serde_json::from_str(&body).expect("auth config body");
+    assert_eq!(
+        auth_config["issuer"].as_str(),
+        Some("https://id.example.test")
+    );
+    assert_eq!(auth_config["client_id"].as_str(), Some("postquay-client"));
+    assert!(auth_config.get("account").is_none());
+    assert!(auth_config.get("access_token").is_none());
+
+    let (status, body) = get(server.address, "/v1/session").expect("session response");
+    assert_eq!(status, 401, "tenant routes require a bearer token");
+    let session: Value = serde_json::from_str(&body).expect("session body");
+    assert_eq!(session["error"]["code"].as_str(), Some("invalid_token"));
 
     let (status, stderr) = server.stop_gracefully();
     #[cfg(unix)]
@@ -280,6 +298,14 @@ fn serve_rejects_invalid_configuration() {
     let missing = directory.path().join("absent.toml");
     assert_refused(&run_serve(&missing), 2, "config_unreadable");
 
+    let no_auth = directory.path().join("no-auth.toml");
+    std::fs::write(
+        &no_auth,
+        format!("[server]\ndata_dir = '{}'\n", directory.path().display()),
+    )
+    .expect("write");
+    assert_refused(&run_serve(&no_auth), 2, "invalid_config");
+
     let malformed = directory.path().join("malformed.toml");
     std::fs::write(&malformed, "this is not toml").expect("write");
     assert_refused(&run_serve(&malformed), 2, "invalid_config");
@@ -288,23 +314,29 @@ fn serve_rejects_invalid_configuration() {
     std::fs::write(
         &unknown,
         format!(
-            "[server]\ndata_dir = '{}'\nclient_secret = 'secret'\n",
-            directory.path().display()
+            "[server]\ndata_dir = '{}'\nclient_secret = 'secret'\n{}",
+            directory.path().display(),
+            auth_section()
         ),
     )
     .expect("write");
     assert_refused(&run_serve(&unknown), 2, "invalid_config");
 
     let relative = directory.path().join("relative.toml");
-    std::fs::write(&relative, "[server]\ndata_dir = 'relative/path'\n").expect("write");
+    std::fs::write(
+        &relative,
+        format!("[server]\ndata_dir = 'relative/path'\n{}", auth_section()),
+    )
+    .expect("write");
     assert_refused(&run_serve(&relative), 2, "invalid_config");
 
     let non_loopback = directory.path().join("non-loopback.toml");
     std::fs::write(
         &non_loopback,
         format!(
-            "[server]\nlisten = \"0.0.0.0:8787\"\ndata_dir = '{}'\n",
-            directory.path().display()
+            "[server]\nlisten = \"0.0.0.0:8787\"\ndata_dir = '{}'\n{}",
+            directory.path().display(),
+            auth_section()
         ),
     )
     .expect("write");
@@ -314,8 +346,9 @@ fn serve_rejects_invalid_configuration() {
     std::fs::write(
         &bad_listen,
         format!(
-            "[server]\nlisten = \"localhost:8787\"\ndata_dir = '{}'\n",
-            directory.path().display()
+            "[server]\nlisten = \"localhost:8787\"\ndata_dir = '{}'\n{}",
+            directory.path().display(),
+            auth_section()
         ),
     )
     .expect("write");
@@ -444,7 +477,7 @@ fn serve_recovers_after_abrupt_termination() {
 
     let restarted = start_server(config.clone());
     wait_until_ready(restarted.address);
-    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(1));
+    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(2));
     let (status, body) = get(restarted.address, "/readyz").expect("readyz after restart");
     assert_eq!(status, 200);
     assert!(body.contains("\"ready\""));
@@ -461,8 +494,9 @@ fn serve_refuses_an_insecure_data_directory() {
     std::fs::write(
         &config,
         format!(
-            "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n",
-            file.display()
+            "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n{}",
+            file.display(),
+            auth_section()
         ),
     )
     .expect("write");
@@ -478,8 +512,9 @@ fn serve_refuses_an_insecure_data_directory() {
         std::fs::write(
             &wide_config,
             format!(
-                "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n",
-                wide.display()
+                "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n{}",
+                wide.display(),
+                auth_section()
             ),
         )
         .expect("write");
@@ -575,8 +610,9 @@ fn serve_sigterm_after_uptime_exits_cleanly() {
     std::fs::write(
         &config,
         format!(
-            "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\nshutdown_timeout_seconds = 1\n",
-            directory.path().display()
+            "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\nshutdown_timeout_seconds = 1\n{}",
+            directory.path().display(),
+            auth_section()
         ),
     )
     .expect("write");

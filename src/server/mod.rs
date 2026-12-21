@@ -2,13 +2,15 @@
 //!
 //! The server owns a separate SQLite database with ordered per-channel events.
 //! One dedicated thread owns the write connection; requests are queued on a
-//! bounded channel and readers open separate read-only connections. F-018
-//! exposes only the public health routes; authenticated tenant routes arrive
-//! in later stories. No TLS, authentication or tenant isolation is claimed
-//! here.
+//! bounded channel and readers open separate read-only connections. F-019 adds
+//! the auth routes and the authenticated `GET /v1/session`; tenant data routes,
+//! TLS termination and organisation membership arrive in later stories. No TLS
+//! or tenant isolation is claimed here.
 
+pub mod auth;
 pub mod config;
 pub mod db;
+pub mod error;
 pub mod events;
 pub mod fs;
 pub mod http;
@@ -16,13 +18,17 @@ pub mod migrate;
 pub mod shutdown;
 
 use crate::domain::{self, Envelope, ErrorBody};
+use crate::server::auth::config::AuthConfig;
+use crate::server::auth::jwks::{JwksCache, UreqFetcher};
+use crate::server::auth::{AccessTokenReader, DbAccessTokenReader};
+use crate::server::db::WriterClient;
 use std::future::IntoFuture;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 use tokio::sync::Notify;
 
@@ -57,6 +63,15 @@ impl Readiness {
     }
 }
 
+/// Runtime authentication dependencies. The clock is shared with server state
+/// so token expiry and JWKS cache freshness use the injected time source.
+pub struct AuthRuntime {
+    pub config: AuthConfig,
+    pub jwks: Arc<JwksCache>,
+    pub writer: WriterClient,
+    pub reader: Arc<dyn AccessTokenReader>,
+}
+
 /// Shared state for the HTTP handlers and the writer.
 #[derive(Clone)]
 pub struct AppState {
@@ -69,6 +84,7 @@ struct StateInner {
     listen: SocketAddr,
     schema_version: i64,
     clock: Arc<dyn Clock>,
+    auth: RwLock<Option<Arc<AuthRuntime>>>,
 }
 
 impl AppState {
@@ -80,8 +96,24 @@ impl AppState {
                 listen,
                 schema_version,
                 clock,
+                auth: RwLock::new(None),
             }),
         }
+    }
+
+    /// Attach the authentication runtime after the writer and database are up.
+    pub fn set_auth(&self, auth: AuthRuntime) {
+        if let Ok(mut slot) = self.inner.auth.write() {
+            *slot = Some(Arc::new(auth));
+        }
+    }
+
+    pub fn auth(&self) -> Option<Arc<AuthRuntime>> {
+        self.inner
+            .auth
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(Arc::clone))
     }
 
     pub fn set_ready(&self) {
@@ -247,6 +279,17 @@ async fn serve_async(
         state.clock(),
     )
     .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
+    let jwks = Arc::new(JwksCache::new(
+        Arc::new(UreqFetcher::new()),
+        state.clock(),
+        config.auth.jwks_cache,
+    ));
+    state.set_auth(AuthRuntime {
+        config: config.auth.clone(),
+        jwks,
+        writer: writer.client(),
+        reader: Arc::new(DbAccessTokenReader::new(database.clone())),
+    });
     state.set_ready();
     if state.readiness() != Readiness::Ready {
         return Err(ServeError::runtime(

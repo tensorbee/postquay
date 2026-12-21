@@ -10,18 +10,35 @@
 use rusqlite::Connection;
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("schema/001_init.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("schema/001_init.sql")),
+    (2, include_str!("schema/002_auth.sql")),
+];
 
-const REQUIRED_TABLES: &[&str] = &["organisations", "channels", "events"];
-const REQUIRED_INDEXES: &[&str] = &["events_by_kind"];
-const REQUIRED_TRIGGERS: &[&str] = &[
+const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
+const V1_INDEXES: &[&str] = &["events_by_kind"];
+const V1_TRIGGERS: &[&str] = &[
     "events_contiguous",
     "events_immutable_update",
     "events_immutable_delete",
     "channels_head_matches_max",
+];
+
+const V2_TABLES: &[&str] = &[
+    "accounts",
+    "devices",
+    "refresh_credentials",
+    "access_tokens",
+    "exchanged_id_tokens",
+];
+const V2_INDEXES: &[&str] = &[
+    "accounts_by_subject",
+    "devices_by_account",
+    "refresh_by_device",
+    "access_by_device",
 ];
 
 #[derive(Debug)]
@@ -115,13 +132,18 @@ pub fn run(connection: &mut Connection) -> Result<i64, MigrationError> {
         });
     }
 
+    // Refuse an incomplete current schema before applying anything. Otherwise
+    // a damaged version-1 database could gain version-2 tables and a bumped
+    // version before the post-migration validation rejects it.
+    validate_objects(connection, version)?;
+
     for (target, sql) in MIGRATIONS {
         if *target > version {
             apply_one(connection, *target, sql)?;
         }
     }
 
-    validate(connection)
+    validate(connection, SCHEMA_VERSION)
 }
 
 /// Apply one migration inside a single transaction. The version and (for the
@@ -162,11 +184,11 @@ pub(crate) fn apply_one(
     Ok(())
 }
 
-fn validate(connection: &Connection) -> Result<i64, MigrationError> {
-    let version = read_user_version(connection)?;
-    if version != SCHEMA_VERSION {
+fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError> {
+    let found = read_user_version(connection)?;
+    if found != version {
         return Err(MigrationError::InvalidSchema {
-            missing: vec![format!("schema version {SCHEMA_VERSION}")],
+            missing: vec![format!("schema version {version}")],
         });
     }
     let application_id = read_application_id(connection)?;
@@ -176,27 +198,50 @@ fn validate(connection: &Connection) -> Result<i64, MigrationError> {
         });
     }
 
+    validate_objects(connection, version)?;
+    Ok(version)
+}
+
+/// Validate the schema objects expected at `version` without touching the
+/// database. Version 0 is an empty database; version 1 requires the F-018
+/// objects; version 2 additionally requires the F-019 objects.
+fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
+    if version == 0 {
+        return Ok(());
+    }
+
     let mut missing = Vec::new();
-    for table in REQUIRED_TABLES {
+    for table in V1_TABLES {
         if !object_exists(connection, "table", table)? {
             missing.push(format!("table {table}"));
         }
     }
-    for index in REQUIRED_INDEXES {
+    for index in V1_INDEXES {
         if !object_exists(connection, "index", index)? {
             missing.push(format!("index {index}"));
         }
     }
-    for trigger in REQUIRED_TRIGGERS {
+    for trigger in V1_TRIGGERS {
         if !object_exists(connection, "trigger", trigger)? {
             missing.push(format!("trigger {trigger}"));
+        }
+    }
+    if version >= 2 {
+        for table in V2_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V2_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
         }
     }
     if !missing.is_empty() {
         return Err(MigrationError::InvalidSchema { missing });
     }
-
-    Ok(version)
+    Ok(())
 }
 
 fn object_exists(connection: &Connection, kind: &str, name: &str) -> Result<bool, MigrationError> {
@@ -236,6 +281,38 @@ mod tests {
         run(&mut connection).expect("first");
         run(&mut connection).expect("second");
         assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migrates_a_version_one_database_to_version_two() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        apply_one(&mut connection, 1, MIGRATIONS[0].1).expect("schema 1");
+        assert_eq!(read_user_version(&connection).unwrap(), 1);
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, 2);
+        assert_eq!(read_user_version(&connection).unwrap(), 2);
+        for table in V2_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_version_two_migration_leaves_version_one_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        apply_one(&mut connection, 1, MIGRATIONS[0].1).expect("schema 1");
+        let error = apply_one(
+            &mut connection,
+            2,
+            "CREATE TABLE partial_auth (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 1);
+        assert!(!object_exists(&connection, "table", "partial_auth").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "accounts").expect("lookup"));
     }
 
     #[test]
@@ -282,6 +359,24 @@ mod tests {
         let error = run(&mut connection).expect_err("refused");
         assert_eq!(error.code(), "foreign_database");
         assert_eq!(read_user_version(&connection).unwrap(), 0);
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_one_before_migrating() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        apply_one(&mut connection, 1, MIGRATIONS[0].1).expect("schema 1");
+        connection
+            .execute_batch("DROP TRIGGER events_contiguous")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        assert_eq!(read_user_version(&connection).unwrap(), 1);
+        for table in V2_TABLES {
+            assert!(
+                !object_exists(&connection, "table", table).expect("lookup"),
+                "a refused version-1 database must not gain {table}"
+            );
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ Start with a Linux LTS image on one general-purpose or basic Droplet in [London 
 
 The Droplet is a single point of failure. If it goes offline, each workstation keeps its durable inbox and holds authorised pending sends. No new claims or remote administration until recovery. An operator can move the server by restoring the data directory on another compatible host. A second active writer against the same database is unsafe; `postquay serve` enforces one writer by holding an exclusive lock on `server.lock` in the data directory for its lifetime and refusing a second instance with `data_dir_locked` before it opens or migrates the database. If busy writers become a measured bottleneck or failover becomes essential, move the server's record store to PostgreSQL behind the same API.
 
-The first implementation slice is `postquay serve --config /etc/postquay/server.toml`. It binds loopback only by default, owns `/var/lib/postquay/server.sqlite3` with schema version 1, and exposes only `GET /livez` and `GET /readyz`. TLS, authentication, tenant isolation and the data routes below are not implemented yet.
+The F-018 implementation slice was `postquay serve --config /etc/postquay/server.toml`, binding loopback only by default, owning `/var/lib/postquay/server.sqlite3` with schema version 1 and exposing only `GET /livez` and `GET /readyz`. F-019 adds schema version 2 and the auth routes (`/v1/auth/config`, `/v1/auth/exchange`, `/v1/auth/refresh`, `/v1/auth/logout`) plus the authenticated `GET /v1/session`. TLS termination, organisation membership, tenant isolation and the data routes below remain later stories.
 
 ## Deployment boundary
 
@@ -32,7 +32,7 @@ The first implementation slice is `postquay serve --config /etc/postquay/server.
 - Use key-based administration and a dedicated unprivileged service user. Run the server under systemd with restart on failure, a bounded shutdown, a restrictive file creation mask and write access limited to its state directory. Keep configuration in /etc/postquay. Use service credentials or another protected secret source. Never put secrets into command-line options or public logs.
 - Use Caddy for TLS and [WebSocket upgrades](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy). Accept forwarded addresses only from the local proxy. Stream large file requests in bounded chunks. Disable caching of private data. Redact headers, body, query parameters, invitation codes and file names from logs. Expose a minimal liveness response and keep detailed readiness checks internal.
 - Each operator signs in to Postquay through the configured OIDC provider. Bootstrap the first admin by pinning the expected issuer and subject during server setup. Never grant admin to the first anonymous arrival. Invite additional accounts privately. Keep a tested operator recovery path. Neither the server process nor any coding workstation needs a DigitalOcean control-plane token for normal operation.
-- Run the server with `postquay serve --config /etc/postquay/server.toml`. The `[server]` table accepts `listen` (default `127.0.0.1:8787`), an absolute required `data_dir`, `allow_non_loopback` (default `false`), `shutdown_timeout_seconds` (default `10`) and `log_level` (default `info`). Unknown keys are refused and no secret may be given on the command line or inline; a non-loopback listener requires the explicit opt-in. The server takes an exclusive data-directory lock first, binds, applies migrations, starts the writer and prints one JSON readiness line on stdout; a second instance on the same data directory exits 1 with `data_dir_locked` before binding or opening the database. A startup failure prints the versioned error envelope, no readiness line and exits non-zero (2 for configuration or usage, 1 for startup or runtime). SIGTERM or Ctrl-C drains, checkpoints the WAL and exits 0. Logs contain only method, route template, status and latency.
+- Run the server with `postquay serve --config /etc/postquay/server.toml`. The `[server]` table accepts `listen` (default `127.0.0.1:8787`), an absolute required `data_dir`, `allow_non_loopback` (default `false`), `shutdown_timeout_seconds` (default `10`) and `log_level` (default `info`). The required `[auth]` table accepts `issuer` (https, or loopback http only with `allow_loopback_issuer = true` for development), `client_id`, `scopes` (default `openid profile email`), `device_code` (default `false`), `access_token_ttl_seconds` (default `900`), `refresh_token_ttl_seconds` (default `2592000`), `jwks_cache_seconds` (default `300`) and `clock_skew_seconds` (default `60`). This is a public PKCE client with no client secret. Unknown keys are refused and no secret may be given on the command line or inline; a non-loopback listener requires the explicit opt-in. The server takes an exclusive data-directory lock first, binds, applies migrations, starts the writer and prints one JSON readiness line on stdout; a second instance on the same data directory exits 1 with `data_dir_locked` before binding or opening the database. A startup failure prints the versioned error envelope, no readiness line and exits non-zero (2 for configuration or usage, 1 for startup or runtime). SIGTERM or Ctrl-C drains, checkpoints the WAL and exits 0. Logs contain only method, route template, status and latency; never tokens, ID tokens, codes, verifiers, state, nonce, request bodies, headers or query strings.
 - Track TLS renewal, memory, disk headroom, failed logins, queue age, SQLite write latency, WAL growth, open transfers, backup age and most recent restore test. Give on-call staff clear alarms for stale backups and a held purge.
 
 Example Caddy site once the server exists. Replace the reserved example name with the real host.
@@ -48,14 +48,14 @@ comms.example.com {
 ```text
 /var/lib/postquay/
   server.lock                    exclusive single-writer lock (owner-only, never deleted)
-  server.sqlite3                 schema 1: organisations, channels, ordered events
+  server.sqlite3                 schema 2: organisations, channels, ordered events, accounts, devices, credentials
   server.sqlite3-wal, -shm       SQLite WAL and shared memory (transient)
   files/<channel-id>/<blob-id>   immutable bytes
   stage/<channel-id>/<upload-id> resumable writes on the same filesystem
   maintenance/                   durable job state and checkpoints
 ```
 
-F-018 creates the data directory 0700 under a umask of 0077 and `server.sqlite3` 0600. An existing data directory must already be owner-only; group or other permission bits are refused rather than changed. `server.lock` is 0600 and held exclusively for the process lifetime, so a second `serve` on the same directory exits 1 with `data_dir_locked` before opening or migrating the database. The database carries `application_id` 0x50515356 ("PQSV") and `user_version` 1. One dedicated thread owns the only write connection; reads use separate read-only connections. Each migration is one transaction and forward-only; a newer schema, an unversioned nonempty database and a foreign database are refused without modification. Back up the database before an upgrade and never copy a live database file in isolation.
+F-018 creates the data directory 0700 under a umask of 0077 and `server.sqlite3` 0600. An existing data directory must already be owner-only; group or other permission bits are refused rather than changed. `server.lock` is 0600 and held exclusively for the process lifetime, so a second `serve` on the same directory exits 1 with `data_dir_locked` before opening or migrating the database. The database carries `application_id` 0x50515356 ("PQSV") and `user_version` 2. Schema 2 adds `accounts`, `devices`, `refresh_credentials`, `access_tokens` and `exchanged_id_tokens`; only SHA-256 hashes of access and refresh credentials are stored, and replay rows hash the JWS signing input rather than the encoded signature. One dedicated thread owns the only write connection; reads use separate read-only connections. Each migration is one transaction and forward-only; a newer schema, an unversioned nonempty database, a foreign database and an incomplete current schema are refused without modification. Back up the database before an upgrade and never copy a live database file in isolation.
 
 Represent every path component with a server-generated opaque ID. Forbid executable permissions on uploads. Keep the entire tree outside the web root. Authorise downloads by channel, membership, agent grant and message association. An ID alone grants no access. Encrypt stored message content and attachments with a vetted library, protect the wrapping keys separately, and test recovery with the necessary key versions. The service can read the data.
 
@@ -63,7 +63,11 @@ Represent every path component with a server-generated opaque ID. Forbid executa
 
 | Request | Responsibility |
 |---|---|
-| GET /v1/session | Verify subject, device approval, expiry and permitted profiles |
+| GET /v1/auth/config | Pre-auth; return the issuer, client id, scopes and device-code availability |
+| POST /v1/auth/exchange | Pre-auth; validate an ID token and replay keyed on the JWS signing input, then issue opaque access and refresh credentials and return the verified subject and issuer |
+| POST /v1/auth/refresh | Pre-auth; consume and rotate a refresh secret, detect reuse and revoke the device |
+| POST /v1/auth/logout | Pre-auth; revoke the device grant from the refresh secret, idempotent for a revoked secret |
+| GET /v1/session | Tenant; verify subject, device approval and expiry; F-020 adds organisation and role |
 | GET /v1/channels | List authorised memberships, generations, roles and lifecycle state |
 | POST /v1/channels and POST /v1/invitations/redeem | Create a private channel or redeem a one-use grant transactionally |
 | GET /v1/events over WSS | Authenticated change hints for authorised channels, multiplexed per profile |
@@ -80,7 +84,7 @@ Represent every path component with a server-generated opaque ID. Forbid executa
 | POST /v1/admin/channels/{id}/preview | Return current impact and a time-limited action ticket |
 | POST /v1/admin/channels/{id}/{action} | Archive, restore or start a purge under a freshly authenticated human grant |
 
-Use authenticated headers, including the WebSocket opening handshake. Keep credentials out of URLs. A stream indicates that a channel changed. The durable changes feed carries the actual messages. Drop subscriptions when membership lapses. On reconnect check permissions and generation before sending any queued operation. A dropped notification cannot lose a committed message.
+Every route is classified `Public` (health), `PreAuth` (the auth endpoints) or `Tenant` (everything else); a `Tenant` route is wrapped with the `SessionContext` extractor, so it cannot run without a valid access token, and there is no optional tenant context. Use authenticated headers, including the WebSocket opening handshake. Keep credentials out of URLs. A stream indicates that a channel changed. The durable changes feed carries the actual messages. Drop subscriptions when membership lapses. On reconnect check permissions and generation before sending any queued operation. A dropped notification cannot lose a committed message.
 
 ## Backup and restore runbook
 

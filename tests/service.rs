@@ -309,7 +309,7 @@ fn status_reports_running_details_and_stop_is_graceful() {
     assert_eq!(value["ok"].as_bool(), Some(true));
     assert_eq!(value["data"]["state"].as_str(), Some("running"));
     assert!(value["data"]["pid"].as_u64().is_some());
-    assert_eq!(value["data"]["schema_version"].as_u64(), Some(1));
+    assert_eq!(value["data"]["schema_version"].as_u64(), Some(2));
 
     let stop = run(&home, &["service", "stop"]);
     assert!(stop.status.success());
@@ -475,6 +475,126 @@ fn rejects_a_status_response_with_the_wrong_request_id() {
         envelope(&output)["error"]["code"].as_str(),
         Some("protocol_error")
     );
+    cleanup(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn login_ipc_contracts_reject_invalid_input_before_the_credential_store() {
+    let home = home();
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    let base = |command: &str| {
+        json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": command,
+        })
+    };
+
+    // Invalid profile names and origins are rejected before any store probe.
+    let mut request = base("login_preflight");
+    request["profile"] = json!("Bad_Name");
+    request["origin"] = json!("https://comms.example.test");
+    let response = raw_request(&home, request);
+    assert_eq!(response["ok"].as_bool(), Some(false));
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_profile"));
+
+    let mut request = base("login_preflight");
+    request["profile"] = json!("engineering");
+    request["origin"] = json!("http://comms.example.test");
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("insecure_origin"));
+
+    let mut request = base("login_preflight");
+    request["profile"] = json!("engineering");
+    request["origin"] = json!("comms.example.test");
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_origin"));
+
+    // A secret-bearing field is an unknown field and is refused.
+    let mut request = base("login_preflight");
+    request["profile"] = json!("engineering");
+    request["origin"] = json!("https://comms.example.test");
+    request["refresh_secret"] = json!("pqr_SYNTHETICSECRET");
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
+    assert!(
+        !response.to_string().contains("SYNTHETICSECRET"),
+        "the response must not echo the secret: {response}"
+    );
+
+    // login_complete without a successful preflight is refused.
+    let mut request = base("login_complete");
+    request["profile"] = json!("engineering");
+    request["origin"] = json!("https://comms.example.test");
+    request["issuer"] = json!("https://id.example.test");
+    request["account"] = json!({"account_id": "00000000-0000-4000-8000-000000000001"});
+    request["device"] = json!({
+        "device_id": "00000000-0000-4000-8000-000000000002",
+        "hostname_label": "synthetic-host",
+    });
+    request["refresh_secret"] = json!("pqr_SYNTHETICSECRET");
+    request["access_token"] = json!("pqa_SYNTHETICACCESS");
+    request["access_expires_at"] = json!("2026-01-01T00:15:00Z");
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
+    assert!(!response.to_string().contains("SYNTHETICSECRET"));
+
+    // An extra identity-token field is refused before the preflight check.
+    let mut request = base("login_complete");
+    request["profile"] = json!("engineering");
+    request["origin"] = json!("https://comms.example.test");
+    request["issuer"] = json!("https://id.example.test");
+    request["account"] = json!({"account_id": "00000000-0000-4000-8000-000000000001"});
+    request["device"] = json!({
+        "device_id": "00000000-0000-4000-8000-000000000002",
+        "hostname_label": "synthetic-host",
+    });
+    request["refresh_secret"] = json!("pqr_SYNTHETICSECRET");
+    request["access_token"] = json!("pqa_SYNTHETICACCESS");
+    request["access_expires_at"] = json!("2026-01-01T00:15:00Z");
+    request["id_token"] = json!("header.payload.signature");
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
+
+    // A malformed account or device shape is refused.
+    let mut request = base("login_complete");
+    request["profile"] = json!("engineering");
+    request["origin"] = json!("https://comms.example.test");
+    request["issuer"] = json!("https://id.example.test");
+    request["account"] = json!({"account_id": "not-a-uuid"});
+    request["device"] = json!({
+        "device_id": "00000000-0000-4000-8000-000000000002",
+        "hostname_label": "synthetic-host",
+    });
+    request["refresh_secret"] = json!("pqr_SYNTHETICSECRET");
+    request["access_token"] = json!("pqa_SYNTHETICACCESS");
+    request["access_expires_at"] = json!("2026-01-01T00:15:00Z");
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
+
+    // profile_logout validates the name and the row before touching the store.
+    let mut request = base("profile_logout");
+    request["profile"] = json!("Bad_Name");
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_profile"));
+
+    let mut request = base("profile_logout");
+    request["profile"] = json!("engineering");
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_profile"));
+
+    let mut request = base("profile_logout");
+    request["profile"] = json!("engineering");
+    request["refresh_secret"] = json!("pqr_SYNTHETICSECRET");
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
+    assert!(!response.to_string().contains("SYNTHETICSECRET"));
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
     cleanup(&home);
 }
 

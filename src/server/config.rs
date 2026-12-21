@@ -4,6 +4,10 @@
 //! secret cannot be placed inline; secret material is referenced by file path
 //! elsewhere. A non-loopback listener requires an explicit opt-in.
 
+use crate::server::auth::config::{
+    AuthConfig, AuthConfigError, DEFAULT_ACCESS_TOKEN_TTL_SECONDS, DEFAULT_CLOCK_SKEW_SECONDS,
+    DEFAULT_JWKS_CACHE_SECONDS, DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
+};
 use serde::Deserialize;
 use std::fmt;
 use std::net::SocketAddr;
@@ -47,6 +51,12 @@ impl ConfigError {
     }
 }
 
+impl From<AuthConfigError> for ConfigError {
+    fn from(error: AuthConfigError) -> Self {
+        Self::Invalid(error.description())
+    }
+}
+
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.description())
@@ -62,12 +72,14 @@ pub struct ValidatedConfig {
     pub data_dir: PathBuf,
     pub shutdown_timeout: Duration,
     pub log_level: tracing::Level,
+    pub auth: AuthConfig,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     server: ServerSection,
+    auth: AuthSection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +96,27 @@ struct ServerSection {
     log_level: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthSection {
+    issuer: String,
+    client_id: String,
+    #[serde(default = "default_scopes")]
+    scopes: Vec<String>,
+    #[serde(default)]
+    device_code: bool,
+    #[serde(default = "default_access_ttl")]
+    access_token_ttl_seconds: u64,
+    #[serde(default = "default_refresh_ttl")]
+    refresh_token_ttl_seconds: u64,
+    #[serde(default = "default_jwks_cache")]
+    jwks_cache_seconds: u64,
+    #[serde(default = "default_clock_skew")]
+    clock_skew_seconds: u64,
+    #[serde(default)]
+    allow_loopback_issuer: bool,
+}
+
 fn default_listen() -> String {
     DEFAULT_LISTEN.to_owned()
 }
@@ -94,6 +127,30 @@ fn default_shutdown_timeout() -> u64 {
 
 fn default_log_level() -> String {
     DEFAULT_LOG_LEVEL.to_owned()
+}
+
+fn default_scopes() -> Vec<String> {
+    vec![
+        "openid".to_owned(),
+        "profile".to_owned(),
+        "email".to_owned(),
+    ]
+}
+
+fn default_access_ttl() -> u64 {
+    DEFAULT_ACCESS_TOKEN_TTL_SECONDS
+}
+
+fn default_refresh_ttl() -> u64 {
+    DEFAULT_REFRESH_TOKEN_TTL_SECONDS
+}
+
+fn default_jwks_cache() -> u64 {
+    DEFAULT_JWKS_CACHE_SECONDS
+}
+
+fn default_clock_skew() -> u64 {
+    DEFAULT_CLOCK_SKEW_SECONDS
 }
 
 pub fn load(path: &Path) -> Result<ValidatedConfig, ConfigError> {
@@ -146,11 +203,24 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
         }
     };
 
+    let auth = AuthConfig::validate(
+        &config.auth.issuer,
+        &config.auth.client_id,
+        &config.auth.scopes,
+        config.auth.device_code,
+        config.auth.access_token_ttl_seconds,
+        config.auth.refresh_token_ttl_seconds,
+        config.auth.jwks_cache_seconds,
+        config.auth.clock_skew_seconds,
+        config.auth.allow_loopback_issuer,
+    )?;
+
     Ok(ValidatedConfig {
         listen,
         data_dir: server.data_dir,
         shutdown_timeout: Duration::from_secs(server.shutdown_timeout_seconds),
         log_level,
+        auth,
     })
 }
 
@@ -158,17 +228,41 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
 mod tests {
     use super::*;
 
-    fn valid(extra: &str) -> String {
-        format!("[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = \"/tmp/postquay-server\"\n{extra}")
+    fn auth_section(extra: &str) -> String {
+        format!(
+            "[auth]\nissuer = \"https://id.example.test\"\nclient_id = \"postquay-client\"\n{extra}"
+        )
+    }
+
+    fn valid(server_extra: &str) -> String {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = \"/tmp/postquay-server\"\n{server_extra}\n{}",
+            auth_section("")
+        )
     }
 
     #[test]
     fn applies_documented_defaults() {
-        let config = parse("[server]\ndata_dir = \"/var/lib/postquay\"\n").expect("valid");
+        let config = parse(&format!(
+            "[server]\ndata_dir = \"/var/lib/postquay\"\n{}",
+            auth_section("")
+        ))
+        .expect("valid");
         assert_eq!(config.listen.to_string(), DEFAULT_LISTEN);
         assert_eq!(config.shutdown_timeout, Duration::from_secs(10));
         assert_eq!(config.log_level, tracing::Level::INFO);
         assert!(config.listen.ip().is_loopback());
+        assert_eq!(config.auth.issuer, "https://id.example.test");
+        assert_eq!(config.auth.client_id, "postquay-client");
+        assert_eq!(config.auth.scope_string(), "openid profile email");
+        assert!(!config.auth.device_code);
+        assert_eq!(config.auth.access_token_ttl, Duration::from_secs(900));
+        assert_eq!(
+            config.auth.refresh_token_ttl,
+            Duration::from_secs(2_592_000)
+        );
+        assert_eq!(config.auth.jwks_cache, Duration::from_secs(300));
+        assert_eq!(config.auth.clock_skew, Duration::from_secs(60));
     }
 
     #[test]
@@ -180,18 +274,39 @@ mod tests {
 
     #[test]
     fn refuses_a_relative_data_dir() {
-        let error = parse("[server]\ndata_dir = \"relative/path\"\n").expect_err("refused");
+        let error = parse(&format!(
+            "[server]\ndata_dir = \"relative/path\"\n{}",
+            auth_section("")
+        ))
+        .expect_err("refused");
+        assert_eq!(error.code(), "invalid_config");
+    }
+
+    #[test]
+    fn refuses_a_missing_auth_section() {
+        let error = parse("[server]\ndata_dir = \"/tmp/x\"\n").expect_err("refused");
         assert_eq!(error.code(), "invalid_config");
     }
 
     #[test]
     fn refuses_unknown_keys_including_inline_secrets() {
-        for extra in ["token = \"secret\"\n", "client_secret = \"secret\"\n"] {
-            let error = parse(&valid(extra)).expect_err("refused");
+        for server_extra in ["token = \"secret\"\n", "client_secret = \"secret\"\n"] {
+            let error = parse(&valid(server_extra)).expect_err("refused");
             assert_eq!(error.code(), "invalid_config");
         }
-        let error = parse("[server]\ndata_dir = \"/tmp/x\"\n[identity]\nissuer = \"https://x\"\n")
-            .expect_err("refused");
+        for auth_extra in ["client_secret = \"secret\"\n", "token = \"secret\"\n"] {
+            let text = format!(
+                "[server]\ndata_dir = \"/tmp/x\"\n{}",
+                auth_section(auth_extra)
+            );
+            let error = parse(&text).expect_err("refused");
+            assert_eq!(error.code(), "invalid_config");
+        }
+        let error = parse(&format!(
+            "[server]\ndata_dir = \"/tmp/x\"\n[identity]\nissuer = \"https://x\"\n{}",
+            auth_section("")
+        ))
+        .expect_err("refused");
         assert_eq!(error.code(), "invalid_config");
     }
 
@@ -205,34 +320,42 @@ mod tests {
 
     #[test]
     fn refuses_an_invalid_listener() {
-        let error = parse("[server]\nlisten = \"localhost:8787\"\ndata_dir = \"/tmp/x\"\n")
-            .expect_err("refused");
+        let error = parse(&format!(
+            "[server]\nlisten = \"localhost:8787\"\ndata_dir = \"/tmp/x\"\n{}",
+            auth_section("")
+        ))
+        .expect_err("refused");
         assert_eq!(error.code(), "invalid_listen_address");
     }
 
     #[test]
     fn refuses_a_non_loopback_listener_without_opt_in() {
-        let error = parse("[server]\nlisten = \"0.0.0.0:8787\"\ndata_dir = \"/tmp/x\"\n")
+        for listen in ["0.0.0.0:8787", "[::]:8787"] {
+            let error = parse(&format!(
+                "[server]\nlisten = \"{listen}\"\ndata_dir = \"/tmp/x\"\n{}",
+                auth_section("")
+            ))
             .expect_err("refused");
-        assert_eq!(error.code(), "non_loopback_listener");
-
-        let error = parse("[server]\nlisten = \"[::]:8787\"\ndata_dir = \"/tmp/x\"\n")
-            .expect_err("refused");
-        assert_eq!(error.code(), "non_loopback_listener");
+            assert_eq!(error.code(), "non_loopback_listener", "{listen}");
+        }
     }
 
     #[test]
     fn accepts_ipv6_loopback() {
-        let config =
-            parse("[server]\nlisten = \"[::1]:0\"\ndata_dir = \"/tmp/x\"\n").expect("valid");
+        let config = parse(&format!(
+            "[server]\nlisten = \"[::1]:0\"\ndata_dir = \"/tmp/x\"\n{}",
+            auth_section("")
+        ))
+        .expect("valid");
         assert!(config.listen.ip().is_loopback());
     }
 
     #[test]
     fn accepts_a_non_loopback_listener_with_explicit_opt_in() {
-        let config = parse(
-            "[server]\nlisten = \"0.0.0.0:8787\"\ndata_dir = \"/tmp/x\"\nallow_non_loopback = true\n",
-        )
+        let config = parse(&format!(
+            "[server]\nlisten = \"0.0.0.0:8787\"\ndata_dir = \"/tmp/x\"\nallow_non_loopback = true\n{}",
+            auth_section("")
+        ))
         .expect("valid");
         assert!(!config.listen.ip().is_loopback());
     }
@@ -250,5 +373,16 @@ mod tests {
     fn refuses_an_unknown_log_level() {
         let error = parse(&valid("log_level = \"verbose\"\n")).expect_err("refused");
         assert_eq!(error.code(), "invalid_config");
+    }
+
+    #[test]
+    fn refuses_a_loopback_issuer_without_the_development_opt_in() {
+        let text = "[server]\ndata_dir = \"/tmp/x\"\n[auth]\nissuer = \"http://127.0.0.1:8080\"\nclient_id = \"postquay-client\"\n";
+        let error = parse(text).expect_err("refused");
+        assert_eq!(error.code(), "invalid_config");
+
+        let text = "[server]\ndata_dir = \"/tmp/x\"\n[auth]\nissuer = \"http://127.0.0.1:8080\"\nclient_id = \"postquay-client\"\nallow_loopback_issuer = true\n";
+        let config = parse(text).expect("valid loopback issuer");
+        assert_eq!(config.auth.issuer, "http://127.0.0.1:8080");
     }
 }

@@ -5,6 +5,8 @@
 //! separate read-only connection per request. WAL, foreign keys and a busy
 //! timeout are set on every connection; the writer uses `synchronous=FULL`.
 
+use crate::server::auth::tokens::{self, IssuedCredentials};
+use crate::server::error::AuthError;
 use crate::server::events::{AppendedEvent, AttributionSnapshot, EventError, append};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
@@ -14,6 +16,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+use zeroize::Zeroizing;
 
 pub const WRITER_QUEUE_CAPACITY: usize = 64;
 pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -27,6 +30,20 @@ pub enum WriteRequest {
         payload: String,
         attribution: Option<AttributionSnapshot>,
         reply: oneshot::Sender<Result<AppendedEvent, EventError>>,
+    },
+    Exchange {
+        input: tokens::ExchangeInput,
+        reply: oneshot::Sender<Result<IssuedCredentials, AuthError>>,
+    },
+    Refresh {
+        refresh_secret: Zeroizing<String>,
+        access_ttl: Duration,
+        refresh_ttl: Duration,
+        reply: oneshot::Sender<Result<IssuedCredentials, AuthError>>,
+    },
+    Logout {
+        refresh_secret: Zeroizing<String>,
+        reply: oneshot::Sender<Result<(), AuthError>>,
     },
     Shutdown,
 }
@@ -154,6 +171,33 @@ impl Writer {
                             );
                             let _ = reply.send(result);
                         }
+                        WriteRequest::Exchange { input, reply } => {
+                            let result = tokens::exchange(&mut connection, &input);
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::Refresh {
+                            refresh_secret,
+                            access_ttl,
+                            refresh_ttl,
+                            reply,
+                        } => {
+                            let result = tokens::refresh(
+                                &mut connection,
+                                &refresh_secret,
+                                clock.now(),
+                                access_ttl,
+                                refresh_ttl,
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::Logout {
+                            refresh_secret,
+                            reply,
+                        } => {
+                            let result =
+                                tokens::logout(&mut connection, &refresh_secret, clock.now());
+                            let _ = reply.send(result);
+                        }
                         WriteRequest::Shutdown => break,
                     }
                 }
@@ -182,6 +226,15 @@ impl Writer {
         self.up.load(Ordering::SeqCst)
     }
 
+    /// A cloneable client for the request handlers. The owning `Writer` keeps
+    /// the join handle for a bounded shutdown.
+    pub fn client(&self) -> WriterClient {
+        WriterClient {
+            sender: self.sender.clone(),
+            up: Arc::clone(&self.up),
+        }
+    }
+
     /// Queue one append. The caller awaits the oneshot for the committed event
     /// or a retryable head conflict.
     #[allow(dead_code)] // Append routes arrive in F-019 onward; unit tests exercise this.
@@ -192,21 +245,8 @@ impl Writer {
         payload: String,
         attribution: Option<AttributionSnapshot>,
     ) -> Result<oneshot::Receiver<Result<AppendedEvent, EventError>>, WriterError> {
-        if !self.is_up() {
-            return Err(WriterError::WriterDown);
-        }
-        let (reply, receiver) = oneshot::channel();
-        send_request(
-            &self.sender,
-            WriteRequest::AppendEvent {
-                channel_id,
-                kind,
-                payload,
-                attribution,
-                reply,
-            },
-        )?;
-        Ok(receiver)
+        self.client()
+            .try_append(channel_id, kind, payload, attribution)
     }
 
     /// Stop accepting writes, checkpoint the WAL and close the connection,
@@ -248,7 +288,109 @@ impl Drop for WriterGuard {
     }
 }
 
-#[allow(dead_code)] // Append routes arrive in F-019 onward; unit tests exercise this.
+/// Cloneable request handle used by the HTTP handlers. A downed writer fails
+/// closed with a retryable `WriterDown`; a full queue reports `QueueFull`.
+#[derive(Clone)]
+pub struct WriterClient {
+    sender: SyncSender<WriteRequest>,
+    up: Arc<AtomicBool>,
+}
+
+impl WriterClient {
+    /// A disconnected client for route unit tests that never reach the writer.
+    #[cfg(test)]
+    pub fn test_client() -> Self {
+        let (sender, receiver) = sync_channel(1);
+        drop(receiver);
+        Self {
+            sender,
+            up: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub fn is_up(&self) -> bool {
+        self.up.load(Ordering::SeqCst)
+    }
+
+    pub fn try_exchange(
+        &self,
+        input: tokens::ExchangeInput,
+    ) -> Result<oneshot::Receiver<Result<IssuedCredentials, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(&self.sender, WriteRequest::Exchange { input, reply })?;
+        Ok(receiver)
+    }
+
+    pub fn try_refresh(
+        &self,
+        refresh_secret: Zeroizing<String>,
+        access_ttl: Duration,
+        refresh_ttl: Duration,
+    ) -> Result<oneshot::Receiver<Result<IssuedCredentials, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::Refresh {
+                refresh_secret,
+                access_ttl,
+                refresh_ttl,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_logout(
+        &self,
+        refresh_secret: Zeroizing<String>,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::Logout {
+                refresh_secret,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    #[allow(dead_code)] // Append routes arrive in F-020 onward; unit tests exercise this.
+    pub fn try_append(
+        &self,
+        channel_id: String,
+        kind: String,
+        payload: String,
+        attribution: Option<AttributionSnapshot>,
+    ) -> Result<oneshot::Receiver<Result<AppendedEvent, EventError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::AppendEvent {
+                channel_id,
+                kind,
+                payload,
+                attribution,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+}
+
+#[allow(dead_code)] // Append routes arrive in F-020 onward; unit tests exercise this.
 fn send_request(
     sender: &SyncSender<WriteRequest>,
     request: WriteRequest,

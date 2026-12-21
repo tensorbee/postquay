@@ -4,6 +4,7 @@
 #[cfg_attr(not(unix), allow(dead_code))]
 mod bindings;
 mod cli;
+mod client;
 mod coordinator;
 mod domain;
 mod ipc;
@@ -13,6 +14,8 @@ mod lifecycle;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod messages;
 mod model;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod profiles;
 mod server;
 mod service;
 mod session;

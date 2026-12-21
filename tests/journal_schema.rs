@@ -1,0 +1,233 @@
+//! Local journal schema 2 migration through the real `postquay service start`
+//! binary. The detailed migration unit tests live in `src/journal.rs`; this
+//! test proves the checked-in schema-1 fixture upgrades in place, stays at
+//! version 2 across restarts and creates no plaintext profile sidecar.
+
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+fn home() -> PathBuf {
+    let id = Uuid::new_v4().to_string();
+    let path = std::env::temp_dir().join(format!("pq-journal-{}-{}", std::process::id(), &id[..8]));
+    fs::create_dir_all(&path).expect("state dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+    path
+}
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/journal_schema1.sqlite")
+}
+
+fn run(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(args)
+        .env("POSTQUAY_HOME", home)
+        .output()
+        .expect("run postquay")
+}
+
+fn envelope(output: &Output) -> Value {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("invalid envelope {stdout:?}: {error}"))
+}
+
+struct ServiceGuard(Child);
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn start(home: &Path) -> ServiceGuard {
+    ServiceGuard(
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["service", "start"])
+            .env("POSTQUAY_HOME", home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn service"),
+    )
+}
+
+fn wait_ready(home: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = run(home, &["service", "status"]);
+        if envelope(&output)["data"]["state"].as_str() == Some("running") {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("service did not become ready");
+        }
+        sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_exit(child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("service did not exit");
+        }
+        sleep(Duration::from_millis(25));
+    }
+}
+
+fn stop(home: &Path, mut guard: ServiceGuard) {
+    assert!(run(home, &["service", "stop"]).status.success());
+    wait_exit(&mut guard.0);
+}
+
+fn version(database: &Path) -> i64 {
+    let connection = rusqlite::Connection::open(database).expect("open database");
+    connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("user_version")
+}
+
+fn profiles_empty(database: &Path) -> bool {
+    let connection = rusqlite::Connection::open(database).expect("open database");
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='profiles')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("profiles table");
+    if !exists {
+        return false;
+    }
+    let count: i64 = connection
+        .query_row("SELECT count(*) FROM profiles", [], |row| row.get(0))
+        .expect("profiles count");
+    count == 0
+}
+
+#[test]
+fn upgrades_the_schema_one_fixture_and_keeps_version_two_across_restarts() {
+    let home = home();
+    let database = home.join("journal.sqlite");
+    fs::copy(fixture(), &database).expect("copy fixture");
+    assert_eq!(version(&database), 1);
+
+    let guard = start(&home);
+    wait_ready(&home);
+    stop(&home, guard);
+
+    assert_eq!(version(&database), 2);
+    assert!(profiles_empty(&database));
+
+    for _ in 0..2 {
+        let guard = start(&home);
+        wait_ready(&home);
+        stop(&home, guard);
+        assert_eq!(version(&database), 2);
+        assert!(profiles_empty(&database));
+    }
+
+    let names: Vec<String> = fs::read_dir(&home)
+        .expect("read state dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    for name in &names {
+        assert!(
+            !name.contains("profile"),
+            "unexpected profile sidecar {name}"
+        );
+    }
+    assert!(!home.join("profiles.json").exists());
+    assert!(database.exists());
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn refuses_a_newer_unversioned_or_incomplete_journal() {
+    // Newer schema.
+    let newer = home();
+    let database = newer.join("journal.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open");
+        connection
+            .execute_batch("PRAGMA user_version = 3;")
+            .expect("version");
+    }
+    let output = run(&newer, &["service", "start"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("journal_error")
+    );
+    assert_eq!(
+        version(&database),
+        3,
+        "the refusal must not modify the database"
+    );
+    let _ = fs::remove_dir_all(&newer);
+
+    // Unversioned but nonempty.
+    let unversioned = home();
+    let database = unversioned.join("journal.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open");
+        connection
+            .execute_batch("CREATE TABLE unrelated (x INTEGER);")
+            .expect("table");
+    }
+    let output = run(&unversioned, &["service", "start"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("journal_error")
+    );
+    let _ = fs::remove_dir_all(&unversioned);
+
+    // Version 2 without the profiles table.
+    let incomplete = home();
+    let database = incomplete.join("journal.sqlite");
+    fs::copy(fixture(), &database).expect("copy fixture");
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open");
+        connection
+            .execute_batch("PRAGMA user_version = 2;")
+            .expect("version");
+    }
+    let output = run(&incomplete, &["service", "start"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("journal_error")
+    );
+    assert_eq!(
+        version(&database),
+        2,
+        "an incomplete version 2 must be refused without migration"
+    );
+    let _ = fs::remove_dir_all(&incomplete);
+}
