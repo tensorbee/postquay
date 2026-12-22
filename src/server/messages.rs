@@ -292,6 +292,24 @@ pub fn publish_with_hints(
         });
     }
 
+    // A client that reuses a committed message ID under a different operation
+    // ID is not replaying: its receipt lookup above found nothing, yet the
+    // messages primary key `(channel_id, message_id)` already holds the row.
+    // Answer the documented, non-retryable 409 `operation_conflict` instead of
+    // letting the insert constraint surface as `internal_error`. The writer is
+    // sequential, so this scoped lookup inside the IMMEDIATE transaction is
+    // authoritative.
+    let duplicate_message: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE channel_id = ?1 AND message_id = ?2)",
+            params![channel.channel_id, input.message_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if duplicate_message {
+        return Err(AuthError::OperationConflict);
+    }
+
     // A new message needs an open channel at the caller's generation. The
     // lifecycle state is checked before the generation (plan order).
     if channel.state != ChannelState::Open {
@@ -1573,6 +1591,48 @@ mod tests {
             )
             .expect("count");
         assert_eq!(messages, 1, "replays write nothing");
+    }
+
+    #[test]
+    fn a_duplicate_message_id_under_a_new_operation_id_is_a_stable_conflict() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let input = question(&fixture);
+        let first = publish(
+            &mut connection,
+            &fixture.admin,
+            &input,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("first");
+
+        // A client that reuses the committed message ID under a fresh operation
+        // ID (the narrow resubmit race) is not replaying. The messages primary
+        // key `(channel_id, message_id)` already holds the row, so the server
+        // answers a documented, non-retryable conflict rather than an internal
+        // error.
+        let mut duplicate = input.clone();
+        duplicate.operation_id = Uuid::new_v4().to_string();
+        let error = publish(
+            &mut connection,
+            &fixture.admin,
+            &duplicate,
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect_err("duplicate message id");
+        assert_eq!(error, AuthError::OperationConflict);
+        assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+        assert!(!error.retryable(), "operation_conflict is non-retryable");
+        assert_eq!(
+            write_counts(&connection, &fixture.channel_id),
+            (1, 4, 1),
+            "the conflict writes nothing"
+        );
+
+        // The original receipt still answers its own operation.
+        let receipt = receipt(&connection, &fixture.admin, &input.operation_id).expect("receipt");
+        assert_eq!(receipt.message_id, first.message_id);
+        assert_eq!(receipt.seq, first.seq);
     }
 
     #[test]

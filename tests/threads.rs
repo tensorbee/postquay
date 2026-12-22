@@ -794,6 +794,10 @@ mod acceptance {
         let output = agent_resolve(home_a.path(), workspace_a.path(), &binding_a, &resolution);
         let resolved = envelope(&output);
         assert!(output.status.success(), "resolve failed: {resolved}");
+        let resolution_id = resolved["data"]["message_id"]
+            .as_str()
+            .expect("resolution id")
+            .to_owned();
         daemon_a = restart(home_a.path(), daemon_a);
         daemon_b = restart(home_b.path(), daemon_b);
 
@@ -813,6 +817,16 @@ mod acceptance {
         );
 
         // Both machines read the same derived state, requester and rows once.
+        let mut expected_thread_ids = vec![
+            root_id.clone(),
+            ack_id.clone(),
+            answer_id.clone(),
+            clarification_id.clone(),
+            second_answer_id.clone(),
+            resolution_id.clone(),
+        ];
+        expected_thread_ids.sort_unstable();
+        let mut observed_thread_ids: Vec<String> = Vec::new();
         for (home, workspace, binding) in [
             (home_a.path(), workspace_a.path(), binding_a.as_str()),
             (home_b.path(), workspace_b.path(), binding_b.as_str()),
@@ -853,16 +867,36 @@ mod acceptance {
                 .iter()
                 .filter(|message| message["thread_id"].as_str() == Some(thread_id.as_str()))
                 .collect();
-            assert!(
-                !rows.is_empty(),
-                "the thread appears in the inbox once or more"
+            // The inbox is recipient-scoped, so each side holds the three
+            // thread messages addressed to it: exactly one row per message ID,
+            // never a duplicate from a re-fetch or restart.
+            assert_eq!(
+                rows.len(),
+                3,
+                "each inbox holds one row for each of its three addressed messages: {inbox}"
             );
+            let mut ids: Vec<&str> = Vec::new();
+            for message in &rows {
+                let id = message["message_id"].as_str().expect("inbox message id");
+                assert!(
+                    !ids.contains(&id),
+                    "duplicate inbox row for message {id}: {inbox}"
+                );
+                ids.push(id);
+                observed_thread_ids.push(id.to_owned());
+            }
             assert!(
                 rows.iter()
                     .all(|message| message["thread_state"].as_str() == Some("resolved")),
                 "{inbox}"
             );
         }
+        observed_thread_ids.sort_unstable();
+        observed_thread_ids.dedup();
+        assert_eq!(
+            observed_thread_ids, expected_thread_ids,
+            "the two inboxes together hold each distinct thread message exactly once"
+        );
 
         // Restart both machines: no duplicate rows and the state survives.
         kill_daemon(daemon_a);

@@ -1428,7 +1428,8 @@ fn service_exit_code(code: &str) -> u8 {
         | "jwks_unavailable"
         | "remote_unavailable"
         | "profile_offline"
-        | "queue_expired" => 4,
+        | "queue_expired"
+        | "cursor_expired" => 4,
         "missing_context"
         | "ambiguous_binding"
         | "unknown_binding"
@@ -1839,6 +1840,7 @@ mod tests {
         assert_eq!(service_exit_code("operation_conflict"), 6);
         assert_eq!(service_exit_code("uncertain_outcome"), 7);
         assert_eq!(service_exit_code("queue_expired"), 4);
+        assert_eq!(service_exit_code("cursor_expired"), 4);
         assert_eq!(service_exit_code("profile_logged_out"), 5);
         assert_eq!(service_exit_code("channel_not_open"), 2);
         assert_eq!(service_exit_code("invalid_recipient"), 2);

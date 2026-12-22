@@ -277,7 +277,7 @@ impl AuthError {
             Self::InviteConsumed => "The invitation has already been used.",
             Self::InviteWrongAccount => "The invitation is bound to a different account.",
             Self::OperationConflict => {
-                "The operation ID was already used with a different request body."
+                "The operation ID or message ID conflicts with an earlier committed request."
             }
             Self::StaleGeneration => {
                 "The channel generation is stale; refresh the channel and retry."
