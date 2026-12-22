@@ -87,7 +87,7 @@ fn start_server(config: PathBuf) -> Server {
     );
     assert_eq!(
         readiness["schema_version"].as_u64(),
-        Some(5),
+        Some(6),
         "readiness line: {readiness}"
     );
     let address: SocketAddr = readiness["listen"]
@@ -409,7 +409,7 @@ fn serve_enforces_the_request_body_limit() {
     let server = start_server(config);
     wait_until_ready(server.address);
 
-    let body = vec![b'x'; 70_000];
+    let body = vec![b'x'; 140_000];
     let mut request = format!(
         "POST /livez HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         server.address,
@@ -477,7 +477,7 @@ fn serve_recovers_after_abrupt_termination() {
 
     let restarted = start_server(config.clone());
     wait_until_ready(restarted.address);
-    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(5));
+    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(6));
     let (status, body) = get(restarted.address, "/readyz").expect("readyz after restart");
     assert_eq!(status, 200);
     assert!(body.contains("\"ready\""));

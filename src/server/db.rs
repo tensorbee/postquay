@@ -14,6 +14,7 @@ use crate::server::membership::{
     self, ChannelMembershipResult, CreateChannelInput, CreateInvitationInput, CreatedInvitation,
     JoinChannelInput,
 };
+use crate::server::messages::{self, PublishInput, PublishResult};
 use crate::server::sessions::{self, CreateSessionInput, SessionRecord};
 use crate::server::tenancy::{self, AddMemberInput, MemberRecord};
 use rusqlite::{Connection, OpenFlags};
@@ -133,6 +134,11 @@ pub enum WriteRequest {
         agent_id: String,
         input: AssignAgentInput,
         reply: oneshot::Sender<Result<AssignResult, AuthError>>,
+    },
+    PublishMessage {
+        context: AuthContext,
+        input: PublishInput,
+        reply: oneshot::Sender<Result<PublishResult, AuthError>>,
     },
     Shutdown,
 }
@@ -485,6 +491,15 @@ impl Writer {
                                 &input,
                                 clock.now(),
                             );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PublishMessage {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result =
+                                messages::publish(&mut connection, &context, &input, clock.now());
                             let _ = reply.send(result);
                         }
                         WriteRequest::Shutdown => break,
@@ -974,6 +989,26 @@ impl WriterClient {
                 context,
                 channel_id,
                 agent_id,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_publish_message(
+        &self,
+        context: AuthContext,
+        input: PublishInput,
+    ) -> Result<oneshot::Receiver<Result<PublishResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PublishMessage {
+                context,
                 input,
                 reply,
             },

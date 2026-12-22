@@ -1,0 +1,1276 @@
+//! Durable message publication and replay receipts (F-023).
+//!
+//! One `BEGIN IMMEDIATE` transaction re-reads the caller's organisation
+//! membership, the channel scoped by organisation, the caller's active channel
+//! membership and agent assignment, the caller's open agent session, and (for a
+//! reply) the parent message. It then inserts the message, appends
+//! `message_published` through the shared append helper, and inserts the receipt
+//! carrying the appended sequence. A failed append rolls back the message and
+//! the receipt.
+//!
+//! Identity is never taken from the request: the sender comes from the session
+//! and membership rows, the recipient from the addressed name or the parent, and
+//! the thread is derived server-side. Bodies and subjects are plaintext columns
+//! (S4-R7); the length checks bound plaintext only.
+
+use crate::server::context::AuthContext;
+use crate::server::error::AuthError;
+use crate::server::events::{append_in_transaction, rfc3339_utc};
+use crate::server::membership::{
+    ChannelState, append_error, require_active_member, resolve_channel,
+};
+use crate::server::sessions;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+use std::time::SystemTime;
+use uuid::Uuid;
+
+/// The event kind appended for a committed message.
+pub const MESSAGE_PUBLISHED: &str = "message_published";
+/// Plaintext bounds. The server schema repeats them as CHECKs.
+pub const MAX_SUBJECT: usize = 512;
+pub const MAX_BODY: usize = 65_536;
+/// Only question and answer are accepted until F-027 broadens the kind table.
+pub const ACCEPTED_KINDS: &[&str] = &["question", "answer"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishInput {
+    pub channel_id: String,
+    pub message_id: String,
+    pub operation_id: String,
+    pub generation: i64,
+    pub session_id: String,
+    pub kind: String,
+    /// The addressed agent's current short name. The server resolves it to the
+    /// agent ID inside the transaction.
+    pub recipient: Option<String>,
+    pub reply_to: Option<String>,
+    pub subject: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishResult {
+    pub message_id: String,
+    pub seq: i64,
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptRecord {
+    pub operation_id: String,
+    pub channel_id: String,
+    pub message_id: String,
+    pub seq: i64,
+    pub created_at: String,
+}
+
+/// Validate the documented request shape before any lookup. Caller identity
+/// fields are rejected by the route parser, not here.
+pub fn validate_input(input: &PublishInput) -> Result<(), AuthError> {
+    if Uuid::parse_str(&input.channel_id).is_err()
+        || Uuid::parse_str(&input.message_id).is_err()
+        || Uuid::parse_str(&input.operation_id).is_err()
+        || Uuid::parse_str(&input.session_id).is_err()
+    {
+        return Err(AuthError::InvalidPayload);
+    }
+    if let Some(reply_to) = &input.reply_to
+        && Uuid::parse_str(reply_to).is_err()
+    {
+        return Err(AuthError::InvalidPayload);
+    }
+    if input.generation < 1 {
+        return Err(AuthError::InvalidPayload);
+    }
+    if !ACCEPTED_KINDS.contains(&input.kind.as_str()) {
+        return Err(AuthError::InvalidPayload);
+    }
+    match input.kind.as_str() {
+        "question" => {
+            if input.reply_to.is_some() {
+                return Err(AuthError::InvalidPayload);
+            }
+            if let Some(recipient) = &input.recipient
+                && !crate::names::is_valid_short_name(recipient)
+            {
+                return Err(AuthError::InvalidRecipient);
+            }
+        }
+        "answer" => {
+            if input.reply_to.is_none() || input.recipient.is_some() {
+                return Err(AuthError::InvalidPayload);
+            }
+        }
+        _ => return Err(AuthError::InvalidPayload),
+    }
+    if input.subject.chars().count() > MAX_SUBJECT {
+        return Err(AuthError::MessageTooLarge);
+    }
+    if input.body.len() > MAX_BODY || input.body.chars().count() > MAX_BODY {
+        return Err(AuthError::MessageTooLarge);
+    }
+    Ok(())
+}
+
+/// Commit one message, its event and its receipt in one writer transaction.
+pub fn publish(
+    connection: &mut Connection,
+    context: &AuthContext,
+    input: &PublishInput,
+    now: SystemTime,
+) -> Result<PublishResult, AuthError> {
+    validate_input(input)?;
+    let now_text = rfc3339_utc(now);
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    require_active_member(&transaction, context)?;
+    let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
+        .ok_or(AuthError::NotFound)?;
+
+    // The session must belong to this caller's account, device and agent. The
+    // agent must still be active in the channel with an active membership.
+    let session: Option<(String, String, String, String)> = transaction
+        .query_row(
+            "SELECT agent_id, account_id, device_id, org_id FROM agent_sessions
+             WHERE session_id = ?1 AND channel_id = ?2
+               AND ended_at IS NULL AND revoked_at IS NULL",
+            params![input.session_id, channel.channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some((agent_id, session_account, session_device, session_org)) = session else {
+        return Err(AuthError::SessionClosed);
+    };
+    if session_account != context.account_id
+        || session_device != context.device_id
+        || session_org != context.org.org_id
+    {
+        return Err(AuthError::SessionClosed);
+    }
+    let agent_active: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channel_agents
+             WHERE agent_id = ?1 AND channel_id = ?2 AND account_id = ?3 AND state = 'active')",
+            params![agent_id, channel.channel_id, context.account_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let membership_active: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channel_memberships
+             WHERE channel_id = ?1 AND agent_id = ?2 AND account_id = ?3 AND state = 'active')",
+            params![channel.channel_id, agent_id, context.account_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if !agent_active || !membership_active {
+        return Err(AuthError::NotFound);
+    }
+
+    // The digest covers exactly the submitted fields, so a replay still matches
+    // after a recipient rename or reassignment, or after a parent or generation
+    // change. The receipt is read before the recipient and parent are resolved
+    // and before the lifecycle checks: it answers the in-command S4-R1 retry
+    // with the original IDs even when the current names or state differ.
+    let digest = request_digest(input);
+    let existing: Option<(String, String, i64)> = transaction
+        .query_row(
+            "SELECT digest, message_id, seq FROM message_receipts
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![channel.channel_id, agent_id, input.operation_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    if let Some((stored_digest, message_id, seq)) = existing {
+        if stored_digest != digest {
+            return Err(AuthError::OperationConflict);
+        }
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(PublishResult {
+            message_id,
+            seq,
+            replayed: true,
+        });
+    }
+
+    // A new message needs an open channel at the caller's generation. The
+    // lifecycle state is checked before the generation (plan order).
+    if channel.state != ChannelState::Open {
+        return Err(AuthError::ChannelNotOpen);
+    }
+    if channel.generation != input.generation {
+        return Err(AuthError::StaleGeneration);
+    }
+
+    let (parent_id, thread_id, recipient_id) = match &input.reply_to {
+        Some(parent_id) => {
+            let parent: Option<(String, String, Option<String>, String)> = transaction
+                .query_row(
+                    "SELECT thread_id, sender_agent_id, recipient_agent_id, kind
+                     FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                    params![channel.channel_id, parent_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()
+                .map_err(|_| AuthError::Internal)?;
+            let Some((parent_thread, parent_sender, parent_recipient, parent_kind)) = parent else {
+                return Err(AuthError::InvalidParent);
+            };
+            if parent_kind != "question"
+                || parent_recipient.as_deref() != Some(agent_id.as_str())
+                || parent_sender == agent_id
+            {
+                return Err(AuthError::InvalidParent);
+            }
+            (Some(parent_id.clone()), parent_thread, Some(parent_sender))
+        }
+        None => {
+            let recipient = match &input.recipient {
+                Some(name) => {
+                    let resolved: Option<String> = transaction
+                        .query_row(
+                            "SELECT a.agent_id FROM channel_agents a
+                             JOIN channel_agent_names n
+                                 ON n.agent_id = a.agent_id AND n.channel_id = a.channel_id
+                             WHERE a.channel_id = ?1 AND n.name = ?2
+                               AND a.state = 'active' AND n.retired_at IS NULL",
+                            params![channel.channel_id, name],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|_| AuthError::Internal)?;
+                    let Some(recipient) = resolved else {
+                        return Err(AuthError::InvalidRecipient);
+                    };
+                    if recipient == agent_id {
+                        return Err(AuthError::InvalidRecipient);
+                    }
+                    let active: bool = transaction
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM channel_memberships
+                             WHERE channel_id = ?1 AND agent_id = ?2 AND state = 'active')",
+                            params![channel.channel_id, recipient],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| AuthError::Internal)?;
+                    if !active {
+                        return Err(AuthError::InvalidRecipient);
+                    }
+                    Some(recipient)
+                }
+                None => None,
+            };
+            (None, input.message_id.clone(), recipient)
+        }
+    };
+
+    let requires_response = i64::from(input.kind == "question");
+    transaction
+        .execute(
+            "INSERT INTO messages (
+                channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                recipient_agent_id, kind, requires_response, subject, body, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                channel.channel_id,
+                input.message_id,
+                thread_id,
+                parent_id,
+                agent_id,
+                recipient_id,
+                input.kind,
+                requires_response,
+                input.subject,
+                input.body,
+                now_text
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+
+    let attribution = sessions::attribution_for(&transaction, context, &channel.channel_id)?;
+    let payload = serde_json::json!({
+        "message_id": input.message_id,
+        "thread_id": thread_id,
+        "parent_id": parent_id,
+        "kind": input.kind,
+        "recipient": recipient_id,
+    })
+    .to_string();
+    let appended = append_in_transaction(
+        &transaction,
+        &channel.channel_id,
+        MESSAGE_PUBLISHED,
+        &payload,
+        Some(&attribution),
+        &now_text,
+    )
+    .map_err(append_error)?;
+
+    transaction
+        .execute(
+            "INSERT INTO message_receipts (
+                channel_id, sender_agent_id, operation_id, digest,
+                message_id, seq, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                channel.channel_id,
+                agent_id,
+                input.operation_id,
+                digest,
+                input.message_id,
+                appended.seq,
+                now_text
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+
+    Ok(PublishResult {
+        message_id: input.message_id.clone(),
+        seq: appended.seq,
+        replayed: false,
+    })
+}
+
+/// Read one receipt for its authorised submitter. The caller's account and
+/// pinned organisation must own the submitting agent; anything else is the
+/// uniform 404.
+pub fn receipt(
+    connection: &Connection,
+    context: &AuthContext,
+    operation_id: &str,
+) -> Result<ReceiptRecord, AuthError> {
+    if Uuid::parse_str(operation_id).is_err() {
+        return Err(AuthError::NotFound);
+    }
+    connection
+        .query_row(
+            "SELECT r.operation_id, r.channel_id, r.message_id, r.seq, r.created_at
+             FROM message_receipts r
+             JOIN channels c ON c.channel_id = r.channel_id
+             JOIN channel_agents a ON a.agent_id = r.sender_agent_id
+             WHERE r.operation_id = ?1 AND c.org_id = ?2 AND a.account_id = ?3
+             ORDER BY r.created_at, r.channel_id LIMIT 1",
+            params![operation_id, context.org.org_id, context.account_id],
+            |row| {
+                Ok(ReceiptRecord {
+                    operation_id: row.get(0)?,
+                    channel_id: row.get(1)?,
+                    message_id: row.get(2)?,
+                    seq: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?
+        .ok_or(AuthError::NotFound)
+}
+
+/// SHA-256 over the NUL-separated submitted fields. The recipient is the name
+/// as sent (or empty), and `reply_to` is the parent ID as sent (or empty), so
+/// the digest never depends on a name resolution that can change later. The
+/// client computes the same definition for its outbox dedupe.
+pub fn request_digest(input: &PublishInput) -> String {
+    digest_fields(
+        &input.message_id,
+        &input.kind,
+        input.recipient.as_deref().unwrap_or(""),
+        input.reply_to.as_deref().unwrap_or(""),
+        &input.subject,
+        &input.body,
+    )
+}
+
+/// The shared digest definition for one remote publish request.
+pub fn digest_fields(
+    message_id: &str,
+    kind: &str,
+    recipient: &str,
+    reply_to: &str,
+    subject: &str,
+    body: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    let fields = [message_id, kind, recipient, reply_to, subject, body];
+    for (index, field) in fields.iter().enumerate() {
+        if index > 0 {
+            hasher.update([0]);
+        }
+        hasher.update(field.as_bytes());
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    crate::server::invitations::hash_hex(&digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::Clock;
+    use crate::server::context::{OrgContext, OrgKind, OrgRole};
+    use crate::server::membership;
+    use crate::server::membership::{ChannelVisibility, CreateChannelInput, HistoryPolicy};
+    use crate::server::sessions::{CreateSessionInput, SessionRecord};
+    use crate::server::test_support::{FixedClock, migrated_connection};
+
+    const ISSUER: &str = "https://id.example.test";
+    const T0: u64 = 1_000_000;
+
+    struct Fixture {
+        admin: AuthContext,
+        member: AuthContext,
+        channel_id: String,
+        admin_agent: String,
+        member_agent: String,
+        admin_session: SessionRecord,
+        member_session: SessionRecord,
+    }
+
+    fn organisation(connection: &Connection, name: &str) -> String {
+        let org_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                params![org_id, name],
+            )
+            .expect("organisation");
+        org_id
+    }
+
+    fn account(connection: &Connection, subject: &str, username: &str) -> String {
+        let account_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![account_id, ISSUER, subject, username],
+            )
+            .expect("account");
+        account_id
+    }
+
+    fn device(connection: &Connection, account_id: &str, label: &str) -> String {
+        let device_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO devices
+                 (device_id, account_id, hostname_label, created_at, updated_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![device_id, account_id, label],
+            )
+            .expect("device");
+        device_id
+    }
+
+    fn grant(connection: &Connection, device_id: &str, org_id: &str, account_id: &str) {
+        connection
+            .execute(
+                "INSERT INTO device_org_grants
+                 (grant_id, device_id, org_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'active', '2026-01-01T00:00:00Z')",
+                params![Uuid::new_v4().to_string(), device_id, org_id, account_id],
+            )
+            .expect("device grant");
+    }
+
+    fn org_membership(connection: &Connection, org_id: &str, account_id: &str, role: OrgRole) {
+        connection
+            .execute(
+                "INSERT INTO org_memberships
+                 (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'human', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![org_id, account_id, role.as_str()],
+            )
+            .expect("org membership");
+    }
+
+    fn context(org_id: &str, account_id: &str, device_id: &str, role: OrgRole) -> AuthContext {
+        AuthContext {
+            account_id: account_id.to_owned(),
+            device_id: device_id.to_owned(),
+            credential_id: Uuid::new_v4().to_string(),
+            expires_at: "2026-01-01T00:15:00Z".to_owned(),
+            org: OrgContext {
+                org_id: org_id.to_owned(),
+                name: "Synthetic".to_owned(),
+                role,
+                kind: OrgKind::Human,
+            },
+        }
+    }
+
+    fn fixture(connection: &mut Connection) -> Fixture {
+        let org_id = organisation(connection, "Synthetic A");
+        let admin_account = account(connection, "subject-admin", "alex");
+        let admin_device = device(connection, &admin_account, "dev-admin");
+        grant(connection, &admin_device, &org_id, &admin_account);
+        org_membership(connection, &org_id, &admin_account, OrgRole::Admin);
+        let member_account = account(connection, "subject-member", "sam");
+        let member_device = device(connection, &member_account, "dev-member");
+        grant(connection, &member_device, &org_id, &member_account);
+        org_membership(connection, &org_id, &member_account, OrgRole::Member);
+        let admin = context(&org_id, &admin_account, &admin_device, OrgRole::Admin);
+        let member = context(&org_id, &member_account, &member_device, OrgRole::Member);
+
+        let created = membership::create_channel(
+            connection,
+            &admin,
+            &CreateChannelInput {
+                name: "infra".to_owned(),
+                display_name: None,
+                visibility: ChannelVisibility::Private,
+                history_policy: HistoryPolicy::FromJoin,
+                agent_name: "infra".to_owned(),
+                operation_id: None,
+            },
+            FixedClock::at(T0).now(),
+        )
+        .expect("channel");
+        let channel_id = created.channel.channel_id;
+        let member_agent = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', '2026-01-01T00:00:00Z')",
+                params![member_agent, channel_id, member_account],
+            )
+            .expect("agent");
+        connection
+            .execute(
+                "INSERT INTO channel_agent_names (channel_id, name, agent_id, retired_at)
+                 VALUES (?1, 'sam', ?2, NULL)",
+                params![channel_id, member_agent],
+            )
+            .expect("name");
+        connection
+            .execute(
+                "INSERT INTO channel_memberships
+                 (channel_id, agent_id, account_id, device_id, role, visible_from_seq, state, joined_at)
+                 VALUES (?1, ?2, ?3, ?4, 'member', 1, 'active', '2026-01-01T00:00:00Z')",
+                params![channel_id, member_agent, member_account, member_device],
+            )
+            .expect("membership");
+
+        let admin_session = sessions::create_session(
+            connection,
+            &admin,
+            &CreateSessionInput {
+                channel_id: channel_id.clone(),
+                agent_id: created.agent_id.clone(),
+                tool_label: Some("codex".to_owned()),
+            },
+            FixedClock::at(T0).now(),
+        )
+        .expect("admin session");
+        let member_session = sessions::create_session(
+            connection,
+            &member,
+            &CreateSessionInput {
+                channel_id: channel_id.clone(),
+                agent_id: member_agent.clone(),
+                tool_label: None,
+            },
+            FixedClock::at(T0).now(),
+        )
+        .expect("member session");
+        Fixture {
+            admin,
+            member,
+            channel_id,
+            admin_agent: created.agent_id,
+            member_agent,
+            admin_session,
+            member_session,
+        }
+    }
+
+    fn question(fixture: &Fixture) -> PublishInput {
+        PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: fixture.admin_session.session_id.clone(),
+            kind: "question".to_owned(),
+            recipient: Some("sam".to_owned()),
+            reply_to: None,
+            subject: "deploy".to_owned(),
+            body: "Can you deploy?".to_owned(),
+        }
+    }
+
+    #[test]
+    fn commits_a_message_event_and_receipt_together() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let input = question(&fixture);
+        let result = publish(
+            &mut connection,
+            &fixture.admin,
+            &input,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("publish");
+        assert_eq!(result.message_id, input.message_id);
+        assert_eq!(result.seq, 4, "three setup events precede the message");
+        assert!(!result.replayed);
+
+        let row: (String, String, Option<String>, String, i64) = connection
+            .query_row(
+                "SELECT sender_agent_id, thread_id, recipient_agent_id, kind, requires_response
+                 FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                params![fixture.channel_id, input.message_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("message row");
+        assert_eq!(row.0, fixture.admin_agent);
+        assert_eq!(row.1, input.message_id, "a root thread is its own message");
+        assert_eq!(row.2.as_deref(), Some(fixture.member_agent.as_str()));
+        assert_eq!(row.3, "question");
+        assert_eq!(row.4, 1);
+
+        let receipt = receipt(&connection, &fixture.admin, &input.operation_id).expect("receipt");
+        assert_eq!(receipt.message_id, input.message_id);
+        assert_eq!(receipt.seq, 4);
+
+        let event: (String, String) = connection
+            .query_row(
+                "SELECT kind, payload FROM events WHERE channel_id = ?1 AND seq = 4",
+                params![fixture.channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("event");
+        assert_eq!(event.0, MESSAGE_PUBLISHED);
+        let payload: serde_json::Value = serde_json::from_str(&event.1).expect("payload");
+        assert_eq!(
+            payload["message_id"].as_str(),
+            Some(input.message_id.as_str())
+        );
+        assert_eq!(
+            payload["recipient"].as_str(),
+            Some(fixture.member_agent.as_str())
+        );
+        assert!(
+            !event.1.contains("Can you deploy?"),
+            "message bodies never live in the event payload"
+        );
+
+        // The seven actor columns are copied from committed rows at commit.
+        let attribution: (String, String, String, String) = connection
+            .query_row(
+                "SELECT actor_account_id, actor_device_id, actor_agent_id, actor_session_id
+                 FROM events WHERE channel_id = ?1 AND seq = 4",
+                params![fixture.channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("attribution");
+        assert_eq!(attribution.0, fixture.admin.account_id);
+        assert_eq!(attribution.1, fixture.admin.device_id);
+        assert_eq!(attribution.2, fixture.admin_agent);
+        assert_eq!(attribution.3, fixture.admin_session.session_id);
+    }
+
+    #[test]
+    fn a_byte_identical_replay_returns_the_same_ids_and_changed_content_conflicts() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let input = question(&fixture);
+        let first = publish(
+            &mut connection,
+            &fixture.admin,
+            &input,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("first");
+        let replay = publish(
+            &mut connection,
+            &fixture.admin,
+            &input,
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("replay");
+        assert!(replay.replayed);
+        assert_eq!(replay.message_id, first.message_id);
+        assert_eq!(replay.seq, first.seq);
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM messages WHERE channel_id = ?1",
+                params![fixture.channel_id],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 1, "a replay writes nothing");
+
+        let mut changed = input.clone();
+        changed.body = "Different content.".to_owned();
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.admin,
+                &changed,
+                FixedClock::at(T0 + 30).now()
+            )
+            .expect_err("conflict"),
+            AuthError::OperationConflict
+        );
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM messages WHERE channel_id = ?1",
+                params![fixture.channel_id],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 1, "a conflict writes nothing");
+    }
+
+    #[test]
+    fn a_replay_answers_after_a_generation_change() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let input = question(&fixture);
+        let first = publish(
+            &mut connection,
+            &fixture.admin,
+            &input,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("first");
+        connection
+            .execute(
+                "UPDATE channels SET generation = 2 WHERE channel_id = ?1",
+                params![fixture.channel_id],
+            )
+            .expect("generation");
+        let replay = publish(
+            &mut connection,
+            &fixture.admin,
+            &input,
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("replay");
+        assert!(replay.replayed);
+        assert_eq!(replay.seq, first.seq);
+
+        let mut stale = question(&fixture);
+        stale.generation = 1;
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.admin,
+                &stale,
+                FixedClock::at(T0 + 30).now()
+            )
+            .expect_err("stale generation"),
+            AuthError::StaleGeneration
+        );
+    }
+
+    #[test]
+    fn refuses_a_closed_session_and_a_revoked_membership() {
+        let mut connection = migrated_connection();
+        let first = fixture(&mut connection);
+        let input = question(&first);
+        connection
+            .execute(
+                "UPDATE agent_sessions SET ended_at = '2026-01-01T00:00:00Z' WHERE session_id = ?1",
+                params![first.admin_session.session_id],
+            )
+            .expect("end session");
+        assert_eq!(
+            publish(
+                &mut connection,
+                &first.admin,
+                &input,
+                FixedClock::at(T0 + 10).now()
+            )
+            .expect_err("closed session"),
+            AuthError::SessionClosed
+        );
+
+        let mut connection = migrated_connection();
+        let second = fixture(&mut connection);
+        connection
+            .execute(
+                "UPDATE channel_memberships SET state = 'revoked' WHERE agent_id = ?1",
+                params![second.admin_agent],
+            )
+            .expect("revoke");
+        assert_eq!(
+            publish(
+                &mut connection,
+                &second.admin,
+                &question(&second),
+                FixedClock::at(T0 + 10).now()
+            )
+            .expect_err("revoked membership"),
+            AuthError::NotFound
+        );
+    }
+
+    #[test]
+    fn refuses_an_archived_channel_an_invalid_recipient_and_an_invalid_parent() {
+        let mut connection = migrated_connection();
+        let archived = fixture(&mut connection);
+        connection
+            .execute(
+                "UPDATE channels SET state = 'archived' WHERE channel_id = ?1",
+                params![archived.channel_id],
+            )
+            .expect("archive");
+        assert_eq!(
+            publish(
+                &mut connection,
+                &archived.admin,
+                &question(&archived),
+                FixedClock::at(T0 + 10).now()
+            )
+            .expect_err("archived"),
+            AuthError::ChannelNotOpen
+        );
+
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let mut unknown = question(&fixture);
+        unknown.recipient = Some("nobody".to_owned());
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.admin,
+                &unknown,
+                FixedClock::at(T0 + 10).now()
+            )
+            .expect_err("unknown recipient"),
+            AuthError::InvalidRecipient
+        );
+        let mut self_send = question(&fixture);
+        self_send.recipient = Some("infra".to_owned());
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.admin,
+                &self_send,
+                FixedClock::at(T0 + 10).now()
+            )
+            .expect_err("self recipient"),
+            AuthError::InvalidRecipient
+        );
+
+        let mut reply = question(&fixture);
+        reply.kind = "answer".to_owned();
+        reply.recipient = None;
+        reply.reply_to = Some(Uuid::new_v4().to_string());
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.admin,
+                &reply,
+                FixedClock::at(T0 + 10).now()
+            )
+            .expect_err("unknown parent"),
+            AuthError::InvalidParent
+        );
+    }
+
+    #[test]
+    fn a_reply_derives_its_thread_and_recipient_from_the_parent() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let question = question(&fixture);
+        let root = publish(
+            &mut connection,
+            &fixture.admin,
+            &question,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("question");
+        let answer = PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: fixture.member_session.session_id.clone(),
+            kind: "answer".to_owned(),
+            recipient: None,
+            reply_to: Some(root.message_id.clone()),
+            subject: String::new(),
+            body: "Deployed.".to_owned(),
+        };
+        let result = publish(
+            &mut connection,
+            &fixture.member,
+            &answer,
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("answer");
+        let row: (String, Option<String>, String) = connection
+            .query_row(
+                "SELECT thread_id, recipient_agent_id, sender_agent_id
+                 FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                params![fixture.channel_id, result.message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("answer row");
+        assert_eq!(row.0, root.message_id, "the reply joins the root thread");
+        assert_eq!(row.1.as_deref(), Some(fixture.admin_agent.as_str()));
+        assert_eq!(row.2, fixture.member_agent);
+    }
+
+    #[test]
+    fn a_failed_append_leaves_no_message_or_receipt() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        // A synthetic temp trigger advances the head inside the append
+        // transaction, so the conditional head update finds no matching row and
+        // the whole transaction rolls back.
+        connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER test_advance_head AFTER INSERT ON events
+                 BEGIN
+                     UPDATE channels SET head_seq = NEW.seq WHERE channel_id = NEW.channel_id;
+                 END;",
+            )
+            .expect("temp trigger");
+        let input = question(&fixture);
+        let error = publish(
+            &mut connection,
+            &fixture.admin,
+            &input,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect_err("append fails");
+        assert_eq!(error, AuthError::Internal);
+        let messages: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM messages WHERE channel_id = ?1",
+                params![fixture.channel_id],
+                |row| row.get(0),
+            )
+            .expect("messages");
+        let receipts: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM message_receipts WHERE channel_id = ?1",
+                params![fixture.channel_id],
+                |row| row.get(0),
+            )
+            .expect("receipts");
+        assert_eq!((messages, receipts), (0, 0));
+    }
+
+    #[test]
+    fn receipts_are_scoped_to_the_submitting_account_and_organisation() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let input = question(&fixture);
+        publish(
+            &mut connection,
+            &fixture.admin,
+            &input,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("publish");
+        // The addressed member never sees the sender's receipt.
+        assert_eq!(
+            receipt(&connection, &fixture.member, &input.operation_id).expect_err("other account"),
+            AuthError::NotFound
+        );
+
+        let other_org = organisation(&connection, "Synthetic B");
+        let other_account = account(&connection, "subject-other", "other");
+        let other_device = device(&connection, &other_account, "other-host");
+        grant(&connection, &other_device, &other_org, &other_account);
+        org_membership(&connection, &other_org, &other_account, OrgRole::Member);
+        let other = context(&other_org, &other_account, &other_device, OrgRole::Member);
+        assert_eq!(
+            receipt(&connection, &other, &input.operation_id).expect_err("other org"),
+            AuthError::NotFound
+        );
+    }
+
+    #[test]
+    fn digest_changes_with_every_submitted_field() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let base = question(&fixture);
+        let digest = request_digest(&base);
+        assert_eq!(digest.len(), 64);
+        assert_eq!(request_digest(&base), digest, "the digest is stable");
+        for mutate in [
+            |input: &mut PublishInput| input.message_id = Uuid::new_v4().to_string(),
+            |input: &mut PublishInput| input.kind = "answer".to_owned(),
+            |input: &mut PublishInput| input.recipient = Some("other".to_owned()),
+            |input: &mut PublishInput| input.reply_to = Some(Uuid::new_v4().to_string()),
+            |input: &mut PublishInput| input.subject = "other".to_owned(),
+            |input: &mut PublishInput| input.body = "other".to_owned(),
+        ] {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert_ne!(request_digest(&changed), digest);
+        }
+        let mut no_recipient = base.clone();
+        no_recipient.recipient = None;
+        assert_ne!(request_digest(&no_recipient), digest);
+        assert_eq!(
+            request_digest(&base),
+            digest_fields(
+                &base.message_id,
+                "question",
+                "sam",
+                "",
+                "deploy",
+                "Can you deploy?"
+            ),
+            "the client and server share one definition"
+        );
+    }
+
+    #[test]
+    fn a_replay_survives_a_recipient_rename_and_reassignment() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let input = question(&fixture);
+        let first = publish(
+            &mut connection,
+            &fixture.admin,
+            &input,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("first");
+
+        // The recipient is renamed: the old name is retired and the agent ID is
+        // unchanged. The identical replay must still return the receipt.
+        connection
+            .execute(
+                "UPDATE channel_agent_names SET retired_at = '2026-01-02T00:00:00Z'
+                 WHERE channel_id = ?1 AND name = 'sam'",
+                params![fixture.channel_id],
+            )
+            .expect("retire name");
+        connection
+            .execute(
+                "INSERT INTO channel_agent_names (channel_id, name, agent_id, retired_at)
+                 VALUES (?1, 'sam-renamed', ?2, NULL)",
+                params![fixture.channel_id, fixture.member_agent],
+            )
+            .expect("new name");
+        let replay = publish(
+            &mut connection,
+            &fixture.admin,
+            &input,
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("replay after rename");
+        assert!(replay.replayed);
+        assert_eq!(replay.message_id, first.message_id);
+        assert_eq!(replay.seq, first.seq);
+
+        // A changed body under the same operation ID is still a conflict.
+        let mut changed = input.clone();
+        changed.body = "Different content.".to_owned();
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.admin,
+                &changed,
+                FixedClock::at(T0 + 30).now()
+            )
+            .expect_err("conflict"),
+            AuthError::OperationConflict
+        );
+
+        // Reassign the recipient agent to another account and replay again.
+        let reassigned = account(&connection, "subject-reassigned", "reassigned");
+        connection
+            .execute(
+                "UPDATE channel_agents SET account_id = ?1 WHERE agent_id = ?2",
+                params![reassigned, fixture.member_agent],
+            )
+            .expect("reassign agent");
+        connection
+            .execute(
+                "UPDATE channel_memberships SET account_id = ?1 WHERE agent_id = ?2",
+                params![reassigned, fixture.member_agent],
+            )
+            .expect("reassign membership");
+        let replay = publish(
+            &mut connection,
+            &fixture.admin,
+            &input,
+            FixedClock::at(T0 + 40).now(),
+        )
+        .expect("replay after reassignment");
+        assert!(replay.replayed);
+        assert_eq!(replay.message_id, first.message_id);
+        assert_eq!(replay.seq, first.seq);
+        let messages: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM messages WHERE channel_id = ?1",
+                params![fixture.channel_id],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(messages, 1, "replays write nothing");
+    }
+
+    #[test]
+    fn a_reply_replay_answers_after_the_channel_and_thread_change() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let root_input = question(&fixture);
+        let root = publish(
+            &mut connection,
+            &fixture.admin,
+            &root_input,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("question");
+        let answer = PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: fixture.member_session.session_id.clone(),
+            kind: "answer".to_owned(),
+            recipient: None,
+            reply_to: Some(root.message_id.clone()),
+            subject: String::new(),
+            body: "Deployed.".to_owned(),
+        };
+        let first = publish(
+            &mut connection,
+            &fixture.member,
+            &answer,
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("answer");
+
+        // The thread gains a later status event and the channel is archived at
+        // a new generation: a new reply is refused, but the committed reply
+        // still answers its receipt with the original IDs.
+        connection
+            .execute(
+                "INSERT INTO events
+                 (channel_id, seq, event_id, kind, actor_agent_id, created_at, payload)
+                 VALUES (?1, 6, ?2, 'status', ?3, '2026-01-02T00:00:00Z', ?4)",
+                params![
+                    fixture.channel_id,
+                    Uuid::new_v4().to_string(),
+                    fixture.admin_agent,
+                    serde_json::json!({"thread_id": root.message_id, "state": "open"}).to_string()
+                ],
+            )
+            .expect("thread status");
+        connection
+            .execute(
+                "UPDATE channels SET head_seq = 6, state = 'archived', generation = 2
+                 WHERE channel_id = ?1",
+                params![fixture.channel_id],
+            )
+            .expect("archive");
+        let replay = publish(
+            &mut connection,
+            &fixture.member,
+            &answer,
+            FixedClock::at(T0 + 30).now(),
+        )
+        .expect("replay after the thread and channel change");
+        assert!(replay.replayed);
+        assert_eq!(replay.message_id, first.message_id);
+        assert_eq!(replay.seq, first.seq);
+
+        let mut fresh = answer.clone();
+        fresh.message_id = Uuid::new_v4().to_string();
+        fresh.operation_id = Uuid::new_v4().to_string();
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.member,
+                &fresh,
+                FixedClock::at(T0 + 40).now()
+            )
+            .expect_err("archived channel"),
+            AuthError::ChannelNotOpen
+        );
+    }
+
+    #[test]
+    fn refuses_an_archived_channel_before_a_stale_generation() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        connection
+            .execute(
+                "UPDATE channels SET state = 'archived', generation = 2 WHERE channel_id = ?1",
+                params![fixture.channel_id],
+            )
+            .expect("archive");
+        let mut stale = question(&fixture);
+        stale.generation = 1;
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.admin,
+                &stale,
+                FixedClock::at(T0 + 10).now()
+            )
+            .expect_err("state is checked before generation"),
+            AuthError::ChannelNotOpen
+        );
+    }
+
+    #[test]
+    fn validation_bounds_the_request_before_any_write() {
+        let fixture_input = |body: String, subject: String| PublishInput {
+            channel_id: Uuid::new_v4().to_string(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: Uuid::new_v4().to_string(),
+            kind: "question".to_owned(),
+            recipient: None,
+            reply_to: None,
+            subject,
+            body,
+        };
+        assert!(
+            validate_input(&fixture_input(
+                "b".repeat(MAX_BODY),
+                "s".repeat(MAX_SUBJECT)
+            ))
+            .is_ok()
+        );
+        assert_eq!(
+            validate_input(&fixture_input("b".repeat(MAX_BODY + 1), String::new()))
+                .expect_err("body too large"),
+            AuthError::MessageTooLarge
+        );
+        assert_eq!(
+            validate_input(&fixture_input(String::new(), "s".repeat(MAX_SUBJECT + 1)))
+                .expect_err("subject too large"),
+            AuthError::MessageTooLarge
+        );
+        let mut wrong_kind = fixture_input(String::new(), String::new());
+        wrong_kind.kind = "ack".to_owned();
+        assert_eq!(
+            validate_input(&wrong_kind).expect_err("kind"),
+            AuthError::InvalidPayload
+        );
+        let mut missing_parent = fixture_input(String::new(), String::new());
+        missing_parent.kind = "answer".to_owned();
+        assert_eq!(
+            validate_input(&missing_parent).expect_err("answer needs a parent"),
+            AuthError::InvalidPayload
+        );
+    }
+}

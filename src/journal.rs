@@ -5,7 +5,8 @@
 //! outbox receipts; schema 2 adds the non-secret `profiles` table (F-019);
 //! schema 3 adds the channel profile and remote identity columns, the scoped
 //! name indexes and `memberships.visible_from_seq` (F-022); schema 4 adds the
-//! immutable message attribution snapshot (F-064). Unknown future
+//! immutable message attribution snapshot (F-064); schema 5 adds the remote
+//! sequence learned after an accepted remote send (F-023). Unknown future
 //! versions, nonempty unversioned databases and incomplete journals are refused
 //! before any migration runs. Each migration is one transaction, so a failure
 //! leaves the previous version intact.
@@ -14,13 +15,14 @@ use rusqlite::Connection;
 use std::fmt;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
     (2, include_str!("schema_002.sql")),
     (3, include_str!("schema_003.sql")),
     (4, include_str!("schema_004.sql")),
+    (5, include_str!("schema_005.sql")),
 ];
 
 #[derive(Debug)]
@@ -153,6 +155,8 @@ const V4_MESSAGE_COLUMNS: &[&str] = &[
     "actor_session_id",
 ];
 
+const V5_OUTBOX_COLUMNS: &[&str] = &["remote_seq"];
+
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
         return Err(JournalError::InvalidSchema { found: version });
@@ -190,6 +194,9 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     }
     if version >= 4 {
         missing.extend(missing_columns(connection, "messages", V4_MESSAGE_COLUMNS)?);
+    }
+    if version >= 5 {
+        missing.extend(missing_columns(connection, "outbox", V5_OUTBOX_COLUMNS)?);
     }
     if !missing.is_empty() {
         return Err(JournalError::IncompleteSchema { missing });
@@ -864,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_a_version_one_journal_to_version_four() {
+    fn upgrades_a_version_one_journal_to_version_five() {
         let path = temp_path();
         {
             let mut connection = Connection::open(&path).unwrap();
@@ -872,7 +879,7 @@ mod tests {
             assert_eq!(read_schema_version(&connection).unwrap(), 1);
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 4);
+        assert_eq!(journal.schema_version().unwrap(), 5);
         assert_eq!(table_count(journal.connection()), 8);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
@@ -880,7 +887,7 @@ mod tests {
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 4);
+            assert_eq!(journal.schema_version().unwrap(), 5);
             assert_eq!(count(journal.connection(), "profiles"), 0);
         }
         cleanup(&path);
@@ -920,7 +927,7 @@ mod tests {
 
         let journal = Journal::open(&path).expect("upgrade");
         let connection = journal.connection();
-        assert_eq!(journal.schema_version().unwrap(), 4);
+        assert_eq!(journal.schema_version().unwrap(), 5);
         let (profile_id, remote_channel_id, remote_operation_id): (
             Option<String>,
             Option<String>,
@@ -959,7 +966,7 @@ mod tests {
 
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 4);
+            assert_eq!(journal.schema_version().unwrap(), 5);
             assert_eq!(count(journal.connection(), "channels"), 1);
         }
         cleanup(&path);
@@ -1020,19 +1027,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_five_journal() {
+    fn refuses_a_version_six_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 5).unwrap();
+            connection.pragma_update(None, "user_version", 6).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 5 must be refused"),
+            Ok(_) => panic!("schema 6 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 5);
+                assert_eq!(found, 6);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),
@@ -1087,7 +1094,7 @@ mod tests {
             assert_eq!(read_schema_version(&connection).unwrap(), 3);
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 4);
+        assert_eq!(journal.schema_version().unwrap(), 5);
         for column in V4_MESSAGE_COLUMNS {
             let value: String = journal
                 .connection()
@@ -1100,7 +1107,7 @@ mod tests {
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 4);
+            assert_eq!(journal.schema_version().unwrap(), 5);
         }
         cleanup(&path);
     }
@@ -1130,6 +1137,103 @@ mod tests {
         {
             let connection = Connection::open(&path).unwrap();
             assert_eq!(read_schema_version(&connection).unwrap(), 4);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn upgrades_a_real_version_four_journal_to_version_five() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..4] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            let channel = uuid();
+            let agent = uuid();
+            insert_channel(&connection, &channel, "cleanroom").unwrap();
+            insert_agent(&connection, &agent, "infra").unwrap();
+            insert_membership(&connection, &channel, &agent, "infra").unwrap();
+            connection
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'accepted', ?5, ?5)",
+                    params![channel, agent, uuid(), uuid(), TIMESTAMP],
+                )
+                .unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 4);
+        }
+        let journal = Journal::open(&path).expect("upgrade");
+        assert_eq!(journal.schema_version().unwrap(), 5);
+        let remote_seq: Option<i64> = journal
+            .connection()
+            .query_row("SELECT remote_seq FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remote_seq, None, "pre-005 outbox rows keep a NULL sequence");
+        assert_eq!(count(journal.connection(), "outbox"), 1);
+        drop(journal);
+        for _ in 0..2 {
+            let journal = Journal::open(&path).expect("reopen");
+            assert_eq!(journal.schema_version().unwrap(), 5);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_five_journal() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..4] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            connection.pragma_update(None, "user_version", 5).unwrap();
+        }
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("incomplete schema 5 must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::IncompleteSchema { missing } => {
+                assert!(missing.contains(&"remote_seq"));
+                assert!(!missing.contains(&"outbox"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 5);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_version_five_migration_leaves_version_four_intact() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..4] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            let error = apply_migration(
+                &mut connection,
+                5,
+                "ALTER TABLE outbox ADD COLUMN remote_seq INTEGER; CREATE TABLE broken (",
+            )
+            .expect_err("failed migration");
+            assert!(
+                error.to_string().contains("syntax error")
+                    || error.to_string().contains("incomplete")
+            );
+            assert_eq!(read_schema_version(&connection).unwrap(), 4);
+            assert!(
+                !missing_columns(&connection, "outbox", &["remote_seq"])
+                    .unwrap()
+                    .is_empty(),
+                "the partial column was rolled back"
+            );
         }
         cleanup(&path);
     }
@@ -1219,7 +1323,7 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("journal.sqlite");
         let journal = Journal::open(&path).expect("open");
-        assert_eq!(journal.schema_version().unwrap(), 4);
+        assert_eq!(journal.schema_version().unwrap(), 5);
         drop(journal);
 
         let names: Vec<String> = std::fs::read_dir(&directory)

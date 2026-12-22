@@ -335,6 +335,14 @@ impl ErrorBody {
         )
     }
 
+    pub fn uncertain_outcome() -> Self {
+        Self::new(
+            "uncertain_outcome",
+            false,
+            "The remote send may have committed; run agent receipt before retrying.",
+        )
+    }
+
     pub fn invitation_required() -> Self {
         Self::new(
             "invitation_required",
@@ -443,6 +451,11 @@ impl ErrorBody {
             "account_disabled" => "account_disabled",
             "forbidden" => "forbidden",
             "operation_conflict" => "operation_conflict",
+            "stale_generation" => "stale_generation",
+            "invalid_recipient" => "invalid_recipient",
+            "invalid_parent" => "invalid_parent",
+            "message_too_large" => "message_too_large",
+            "uncertain_outcome" => "uncertain_outcome",
             "session_closed" => "session_closed",
             "agent_name_conflict" => "agent_name_conflict",
             "name_retired" => "name_retired",
@@ -497,6 +510,8 @@ impl ErrorBody {
             | "session_closed"
             | "forbidden" => 5,
             "stale_generation" | "operation_conflict" => 6,
+            "uncertain_outcome" => 7,
+            "channel_not_open" | "invalid_recipient" | "invalid_parent" | "message_too_large" => 2,
             "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
             _ => 2,
         }
@@ -607,6 +622,20 @@ mod tests {
         assert_eq!(
             ErrorBody::new("operation_conflict", false, "").exit_code(),
             6
+        );
+        assert_eq!(
+            ErrorBody::new("uncertain_outcome", false, "").exit_code(),
+            7
+        );
+        assert_eq!(ErrorBody::new("channel_not_open", false, "").exit_code(), 2);
+        assert_eq!(
+            ErrorBody::new("invalid_recipient", false, "").exit_code(),
+            2
+        );
+        assert_eq!(ErrorBody::new("invalid_parent", false, "").exit_code(), 2);
+        assert_eq!(
+            ErrorBody::new("message_too_large", false, "").exit_code(),
+            2
         );
 
         // A remote failure keeps its own code instead of collapsing to

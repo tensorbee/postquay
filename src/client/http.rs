@@ -372,6 +372,47 @@ pub trait RemoteApi: Send + Sync {
         invite_id: &str,
         secret: &str,
     ) -> Result<HttpResponse, ClientError>;
+    fn create_session(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn heartbeat_session(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _session_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn end_session(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _session_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn publish_message(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn fetch_operation(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _operation_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
 }
 
 fn bearer_get(url: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
@@ -421,6 +462,27 @@ fn bearer_post(url: &str, access_token: &str, body: &Value) -> Result<HttpRespon
         .post(url)
         .set("authorization", &format!("Bearer {access_token}"))
         .send_json(body.clone())
+    {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+fn bearer_delete(url: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
+    match agent()
+        .delete(url)
+        .set("authorization", &format!("Bearer {access_token}"))
+        .call()
     {
         Ok(response) => {
             let status = response.status();
@@ -538,6 +600,63 @@ impl RemoteApi for UreqRemoteApi {
             &format!("{origin}/v1/invitations/redeem"),
             access_token,
             &json!({"invite_id": invite_id, "secret": secret}),
+        )
+    }
+
+    fn create_session(
+        &self,
+        origin: &str,
+        access_token: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(&format!("{origin}/v1/sessions"), access_token, body)
+    }
+
+    fn heartbeat_session(
+        &self,
+        origin: &str,
+        access_token: &str,
+        session_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/sessions/{session_id}/heartbeat"),
+            access_token,
+            &json!({}),
+        )
+    }
+
+    fn end_session(
+        &self,
+        origin: &str,
+        access_token: &str,
+        session_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_delete(&format!("{origin}/v1/sessions/{session_id}"), access_token)
+    }
+
+    fn publish_message(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/messages"),
+            access_token,
+            body,
+        )
+    }
+
+    fn fetch_operation(
+        &self,
+        origin: &str,
+        access_token: &str,
+        operation_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/operations/{operation_id}"),
+            access_token,
         )
     }
 }

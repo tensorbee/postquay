@@ -1332,6 +1332,8 @@ fn service_exit_code(code: &str) -> u8 {
         | "session_closed"
         | "forbidden" => 5,
         "stale_generation" | "operation_conflict" => 6,
+        "uncertain_outcome" => 7,
+        "channel_not_open" | "invalid_recipient" | "invalid_parent" | "message_too_large" => 2,
         "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
         _ => 2,
     }
@@ -1537,9 +1539,11 @@ Usage:
                                 Revoke an approved local session.
   postquay agent context --json Read the session binding.
   postquay agent send --stdin --json
-                                Publish a local question from JSON on stdin.
+                                Publish a question from JSON on stdin; local
+                                channels commit locally, profile channels defer.
   postquay agent reply --stdin --json
-                                Publish a local answer from JSON on stdin.
+                                Publish an answer from JSON on stdin; local
+                                channels commit locally, profile channels defer.
   postquay agent inbox --json   List messages addressed to this agent.
   postquay agent thread ID --json
                                 Read a thread this agent participates in.
@@ -1562,9 +1566,12 @@ a new session to continue. Direct agent commands fail with session_required.
 Linux session handles are implemented; macOS and Windows session launch is
 deferred to F-065. The foreground service is available on Unix and Windows.
 Login installation is implemented for Linux systemd user units; macOS and
-Windows login integration is deferred to F-065. Local context, send, reply,
-inbox, thread and receipt are implemented; other agent commands fail closed
-until the agent API exists. Messages are synthetic, plaintext and local only.
+Windows login integration is deferred to F-065. Context, send, reply and
+receipt are implemented for local channels and for remote profile channels;
+inbox and thread are local-only, and remote inbox/thread fail
+`unsupported_remote`. Messages are plaintext; a remote send stages an outbox
+row, publishes through the profile worker and records the server sequence, or
+stays `uncertain` after an exhausted receipt lookup and two identical re-posts.
 Roster rows are one per open agent session: agent, account, username, hostname,
 device, session, tool and a server-derived active/stale/offline status. Local
 channels use the fixed identity `local`/`local`/`unknown` plus a deterministic
@@ -1584,8 +1591,11 @@ Named profiles share one journal: `profile list` shows the verified origin,
 organisation, account, device and connection state; remote channels are created
 and joined through a selected profile. A 401, failed refresh or locked credential
 store pauses only that profile's channels, while local channels and other
-profiles keep running; re-login resumes them. Remote inbox, thread, send and
-reply fail `unsupported` until F-023.
+profiles keep running; re-login resumes them. Remote send, reply and receipt are
+implemented; remote inbox and thread fail `unsupported_remote`. A transport
+failure after a remote publish checks the server receipt, then re-posts the
+identical request at most twice, and an exhausted retry exits 7
+`uncertain_outcome`.
 Only `postquay demo` opens sample data. `postquay serve --config PATH` runs
 the private self-hosted server. It binds loopback only unless
 allow_non_loopback is set, prints one JSON readiness line after migrations and
@@ -1595,7 +1605,8 @@ authenticated GET /v1/session, and organisation-scoped channel, invitation and
 membership routes. Sign-in uses the configured OIDC issuer with browser PKCE or
 the device code flow; tokens are opaque and only hashes are stored server-side.
 Refresh secrets live in the OS credential store, never in a plaintext file.
-TLS termination, remote delivery and files remain future stories. Native server
+TLS termination, remote inbox/thread reads and files remain future stories.
+Native server
 acceptance is Linux-only for now; macOS and Windows are cross-checked with
 Clippy and their native acceptance is deferred.
 `postquay tui` reads bounded
@@ -1637,6 +1648,11 @@ mod tests {
         assert_eq!(service_exit_code("no_eligible_device"), 2);
         assert_eq!(service_exit_code("stale_generation"), 6);
         assert_eq!(service_exit_code("operation_conflict"), 6);
+        assert_eq!(service_exit_code("uncertain_outcome"), 7);
+        assert_eq!(service_exit_code("channel_not_open"), 2);
+        assert_eq!(service_exit_code("invalid_recipient"), 2);
+        assert_eq!(service_exit_code("invalid_parent"), 2);
+        assert_eq!(service_exit_code("message_too_large"), 2);
         assert_eq!(service_exit_code("invalid_payload"), 2);
     }
 

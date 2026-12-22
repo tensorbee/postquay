@@ -25,7 +25,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::oidc::TestIssuer;
-use support::server::{TestServer, post, private_tempdir, wait_until_ready};
+use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
 use uuid::Uuid;
 
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE";
@@ -149,6 +149,51 @@ fn run_stdin(home: &Path, args: &[&str], input: &str) -> Output {
         .write_all(input.as_bytes())
         .expect("write stdin");
     child.wait_with_output().expect("wait for postquay")
+}
+
+fn session_args<'a>(binding: &'a str, args: &'a [&'a str]) -> Vec<&'a str> {
+    let mut all = vec![
+        "session",
+        "launch",
+        "--binding",
+        binding,
+        "--",
+        env!("CARGO_BIN_EXE_postquay"),
+    ];
+    all.extend_from_slice(args);
+    all
+}
+
+fn session_run(home: &Path, cwd: &Path, binding: &str, args: &[&str]) -> Output {
+    command(home)
+        .current_dir(cwd)
+        .args(session_args(binding, args))
+        .output()
+        .expect("run session")
+}
+
+fn session_run_stdin(
+    home: &Path,
+    cwd: &Path,
+    binding: &str,
+    args: &[&str],
+    input: &[u8],
+) -> Output {
+    let mut child = command(home)
+        .current_dir(cwd)
+        .args(session_args(binding, args))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn session");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input)
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for session")
 }
 
 fn envelope(output: &Output) -> Value {
@@ -697,7 +742,7 @@ fn run_flow() {
         envelope(&unknown_agent)["error"]["code"].as_str(),
         Some("unknown_agent")
     );
-    ok(
+    let ops_bound = ok(
         home.path(),
         &[
             "bind",
@@ -710,6 +755,10 @@ fn run_flow() {
             "builder",
         ],
     );
+    let ops_binding = ops_bound["data"]["binding"]
+        .as_str()
+        .expect("ops binding")
+        .to_owned();
 
     let roster = ok(home.path(), &["roster", "--profile", "ops", "--json"]);
     assert!(
@@ -720,6 +769,149 @@ fn run_flow() {
             .any(|membership| membership["name"].as_str() == Some("builder")
                 && membership["channel"].as_str() == Some("eng-remote"))
     );
+
+    // Remote send/reply/receipt: the worker creates the server session, publishes
+    // atomically and returns the server sequence; the receipt reconciles it.
+    let eng_workspace = tempfile::tempdir().expect("eng workspace");
+    let eng_bound = ok(
+        home.path(),
+        &[
+            "bind",
+            eng_workspace.path().to_str().expect("path"),
+            "--channel",
+            "eng-remote",
+            "--profile",
+            "eng",
+            "--agent",
+            "infra",
+        ],
+    );
+    let eng_binding = eng_bound["data"]["binding"]
+        .as_str()
+        .expect("eng binding")
+        .to_owned();
+    let remote_operation = Uuid::new_v4().to_string();
+    let remote_question = json!({
+        "operation_id": remote_operation,
+        "to": "builder",
+        "kind": "question",
+        "subject": "Remote staging window",
+        "body": "Can you deploy the remote build?",
+        "requires_response": true,
+    });
+    let sent = session_run_stdin(
+        home.path(),
+        eng_workspace.path(),
+        &eng_binding,
+        &["agent", "send", "--stdin", "--json"],
+        remote_question.to_string().as_bytes(),
+    );
+    let sent_value = envelope(&sent);
+    assert!(
+        sent.status.success(),
+        "remote send failed: {sent_value} stderr={}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    assert_eq!(sent_value["data"]["state"].as_str(), Some("accepted"));
+    let remote_seq = sent_value["data"]["remote_seq"]
+        .as_i64()
+        .expect("remote sequence");
+    assert!(remote_seq >= 1, "{sent_value}");
+    assert_eq!(sent_value["data"]["replayed"].as_bool(), Some(false));
+    let remote_message_id = sent_value["data"]["message_id"]
+        .as_str()
+        .expect("remote message id")
+        .to_owned();
+
+    let receipt = session_run(
+        home.path(),
+        eng_workspace.path(),
+        &eng_binding,
+        &["agent", "receipt", &remote_operation, "--json"],
+    );
+    let receipt_value = envelope(&receipt);
+    assert!(receipt.status.success(), "{receipt_value}");
+    assert_eq!(receipt_value["data"]["state"].as_str(), Some("accepted"));
+    assert_eq!(
+        receipt_value["data"]["message_id"].as_str(),
+        Some(remote_message_id.as_str())
+    );
+    assert_eq!(
+        receipt_value["data"]["remote_seq"].as_i64(),
+        Some(remote_seq)
+    );
+
+    // The addressed builder answers; the server derives the thread. Ops had
+    // stopped its copy earlier, so start it before the session-bound reply.
+    ok(
+        home.path(),
+        &["channel", "start", "eng-remote", "--profile", "ops"],
+    );
+    let reply_operation = Uuid::new_v4().to_string();
+    let remote_answer = json!({
+        "operation_id": reply_operation,
+        "parent_id": remote_message_id,
+        "kind": "answer",
+        "body": "Remote build deployed.",
+        "requires_response": false,
+    });
+    let replied = session_run_stdin(
+        home.path(),
+        workspace.path(),
+        &ops_binding,
+        &["agent", "reply", "--stdin", "--json"],
+        remote_answer.to_string().as_bytes(),
+    );
+    let replied_value = envelope(&replied);
+    assert!(
+        replied.status.success(),
+        "remote reply failed: {replied_value} stderr={}",
+        String::from_utf8_lossy(&replied.stderr)
+    );
+    assert_eq!(replied_value["data"]["state"].as_str(), Some("accepted"));
+    assert_eq!(
+        replied_value["data"]["operation_id"].as_str(),
+        Some(reply_operation.as_str())
+    );
+    assert!(
+        replied_value["data"]["remote_seq"]
+            .as_i64()
+            .is_some_and(|seq| seq >= 1)
+    );
+    assert!(
+        replied_value["data"]["message_id"]
+            .as_str()
+            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+    );
+
+    // The worker's session is attributed to the caller's device and appears in
+    // the server roster with the client tool label.
+    let (status, remote_roster) = get(
+        server.address,
+        &format!("/v1/channels/{eng_remote_id}/roster"),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 200, "{remote_roster}");
+    let infra_row = remote_roster["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .find(|agent| agent["name"].as_str() == Some("infra"))
+        .unwrap_or_else(|| panic!("infra roster row missing: {remote_roster}"));
+    assert_eq!(infra_row["tool"].as_str(), Some("postquay"));
+    assert!(
+        infra_row["session_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "{infra_row}"
+    );
+    assert!(
+        infra_row["hostname"]
+            .as_str()
+            .is_some_and(|host| !host.is_empty()),
+        "{infra_row}"
+    );
+    assert_eq!(infra_row["status"].as_str(), Some("active"));
 
     // Revoking eng's device pauses only eng; ops and the local project keep
     // running, and eng must sign in again.

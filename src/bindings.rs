@@ -1002,6 +1002,49 @@ pub fn channel_profile(
         .map_err(|_| journal_error())
 }
 
+/// The remote channel ID and the profile's remote agent ID for a profile-owned
+/// channel. `None` for a local channel or one not yet provisioned remotely.
+pub fn remote_session_target(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<Option<(String, String, String)>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT c.profile_id, c.remote_channel_id, m.agent_id
+             FROM channels c
+             JOIN memberships m ON m.channel_id = c.channel_id
+             WHERE c.channel_id = ?1
+               AND c.profile_id IS NOT NULL AND c.remote_channel_id IS NOT NULL
+             ORDER BY m.joined_at, m.agent_id LIMIT 1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+/// Every running remote channel with its profile and remote agent ID, for the
+/// daemon's 30 second session heartbeat.
+pub fn running_remote_targets(
+    connection: &Connection,
+) -> Result<Vec<(String, String, String)>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT c.profile_id, c.remote_channel_id, m.agent_id
+             FROM channels c
+             JOIN memberships m ON m.channel_id = c.channel_id
+             WHERE c.profile_id IS NOT NULL AND c.remote_channel_id IS NOT NULL
+               AND c.desired_state = 'running'
+             ORDER BY c.profile_id, m.joined_at, m.agent_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
 /// Test-only view of the shared validator so the local and server paths can be
 /// asserted to agree.
 #[cfg(test)]

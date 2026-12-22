@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
-pub const MAX_REQUEST_BODY: usize = 64 * 1024;
+pub const MAX_REQUEST_BODY: usize = 128 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_HOSTNAME_LABEL: usize = 128;
 pub const MAX_PLATFORM_LENGTH: usize = 64;
@@ -75,6 +75,8 @@ pub enum Handler {
     PatchDevice,
     RenameAgent,
     AssignAgent,
+    PublishMessage,
+    MessageReceipt,
 }
 
 #[derive(Debug, Clone)]
@@ -262,6 +264,18 @@ pub const ROUTES: &[RouteSpec] = &[
         auth: AuthClass::Tenant,
         handler: Handler::AssignAgent,
     },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/messages",
+        auth: AuthClass::Tenant,
+        handler: Handler::PublishMessage,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/operations/{operation_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::MessageReceipt,
+    },
 ];
 
 pub fn router(state: AppState) -> Router {
@@ -322,6 +336,8 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::PATCH, Handler::PatchDevice) => patch(routes::sessions::patch_device),
         (Method::POST, Handler::RenameAgent) => post(routes::sessions::rename_agent),
         (Method::POST, Handler::AssignAgent) => post(routes::sessions::assign_agent),
+        (Method::POST, Handler::PublishMessage) => post(routes::messages::publish),
+        (Method::GET, Handler::MessageReceipt) => get(routes::messages::receipt),
         _ => MethodRouter::new(),
     }
 }
@@ -896,7 +912,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 29);
+        assert_eq!(ROUTES.len(), 31);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -922,7 +938,9 @@ mod tests {
                 | "/v1/sessions/{session_id}"
                 | "/v1/devices/{device_id}"
                 | "/v1/channels/{channel_id}/agents/{agent_id}/rename"
-                | "/v1/channels/{channel_id}/agents/{agent_id}/assign" => {
+                | "/v1/channels/{channel_id}/agents/{agent_id}/assign"
+                | "/v1/channels/{channel_id}/messages"
+                | "/v1/operations/{operation_id}" => {
                     assert_eq!(route.auth, AuthClass::Tenant, "{}", route.path)
                 }
                 other => panic!("unclassified route {other}"),
@@ -1036,10 +1054,7 @@ mod tests {
             assert_eq!(body_json(response).await["error"]["code"], "invalid_token");
         }
 
-        for path in [
-            "/v1/events",
-            "/v1/operations/00000000-0000-4000-8000-000000000001",
-        ] {
+        for path in ["/v1/events"] {
             let response = router(ready_state())
                 .oneshot(Request::get(path).body(Body::empty()).unwrap())
                 .await

@@ -21,8 +21,9 @@ use crate::session::{self, Sessions};
 use crate::snapshot;
 use crate::supervisor::{self, SupervisorError};
 use crate::workers::{
-    ReconcileOutcome, ReplayOutcome, WORKER_POLL, WORKER_RESULT_TIMEOUT, WorkerFailure,
-    WorkerIdentity, WorkerOutcome, WorkerRegistry, WorkerReport, WorkerRequest, WorkerStatus,
+    PublishRequest, ReconcileOutcome, ReplayOutcome, SESSION_HEARTBEAT, WORKER_POLL,
+    WORKER_RESULT_TIMEOUT, WorkerFailure, WorkerIdentity, WorkerOutcome, WorkerRegistry,
+    WorkerReport, WorkerRequest, WorkerStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -365,6 +366,7 @@ fn daemon_loop(
     connection_rx: &Receiver<Connection>,
     pending: &mut Vec<PendingRemote>,
 ) -> Result<(), ServiceError> {
+    let mut last_heartbeat = Instant::now();
     loop {
         // The accepting thread is the only place that can fail to accept. If
         // it died, stop instead of serving forever without new clients.
@@ -390,6 +392,19 @@ fn daemon_loop(
                 }
             } else {
                 index += 1;
+            }
+        }
+
+        if last_heartbeat.elapsed() >= SESSION_HEARTBEAT {
+            last_heartbeat = Instant::now();
+            for deferred in background_heartbeats(journal, profiles, workers) {
+                if pending.len() < MAX_PENDING_REMOTE {
+                    pending.push(PendingRemote {
+                        deferred,
+                        connection: None,
+                        deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                    });
+                }
             }
         }
 
@@ -426,6 +441,22 @@ fn daemon_loop(
                                 connection: Some(connection),
                                 deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
                             });
+                        }
+                    }
+                    DispatchResult::ReplyThenBackground(envelope, stop, background) => {
+                        let _ = connection.send(limit_response(envelope).to_string().as_bytes());
+                        let _ = connection.flush();
+                        for deferred in background {
+                            if pending.len() < MAX_PENDING_REMOTE {
+                                pending.push(PendingRemote {
+                                    deferred,
+                                    connection: None,
+                                    deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                                });
+                            }
+                        }
+                        if stop {
+                            break;
                         }
                     }
                 }
@@ -999,7 +1030,10 @@ fn client_read_timeout(command: &str) -> Duration {
         | "roster_remote"
         | "agent_rename"
         | "agent_assign"
-        | "device_set_label" => ipc::DEFERRED_READ_TIMEOUT,
+        | "device_set_label"
+        | "send"
+        | "reply"
+        | "receipt" => ipc::DEFERRED_READ_TIMEOUT,
         _ => ipc::IO_TIMEOUT,
     }
 }
@@ -1219,6 +1253,18 @@ enum DeferredKind {
     DeviceLabel {
         row: ProfileRow,
     },
+    Publish {
+        channel_id: String,
+        agent_id: String,
+        message_id: String,
+        operation_id: String,
+    },
+    Receipt {
+        channel_id: String,
+        agent_id: String,
+        operation_id: String,
+    },
+    Session,
     ReconcileBackground,
 }
 
@@ -1251,6 +1297,8 @@ impl DeferredRemote {
 enum DispatchResult {
     Reply(Envelope, bool),
     Deferred(Box<DeferredRemote>),
+    /// Answer the local command now, then poll background session jobs.
+    ReplyThenBackground(Envelope, bool, Vec<DeferredRemote>),
 }
 
 #[allow(clippy::too_many_arguments)] // The injected runtime state is passed explicitly; grouping hides the daemon wiring.
@@ -1352,6 +1400,7 @@ fn dispatch_async(
         return result;
     }
 
+    let mut pending_result: Option<DispatchResult> = None;
     let (envelope, stop) = match command {
         "status" => match journal.schema_version() {
             Ok(schema_version) => {
@@ -1551,7 +1600,27 @@ fn dispatch_async(
                     "running",
                 )
             })();
-            (command_result(request_id, result), false)
+            match result {
+                Ok(data) => {
+                    let mut background = Vec::new();
+                    if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str)
+                        && let Some(deferred) =
+                            session_background(journal, profiles, workers, channel_id, true)
+                    {
+                        background.push(deferred);
+                    }
+                    pending_result = Some(DispatchResult::ReplyThenBackground(
+                        success(request_id, data),
+                        false,
+                        background,
+                    ));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
         }
         "channel_stop" => {
             let result = (|| {
@@ -1568,7 +1637,27 @@ fn dispatch_async(
                     "stopped",
                 )
             })();
-            (command_result(request_id, result), false)
+            match result {
+                Ok(data) => {
+                    let mut background = Vec::new();
+                    if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str)
+                        && let Some(deferred) =
+                            session_background(journal, profiles, workers, channel_id, false)
+                    {
+                        background.push(deferred);
+                    }
+                    pending_result = Some(DispatchResult::ReplyThenBackground(
+                        success(request_id, data),
+                        false,
+                        background,
+                    ));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
         }
         "bind" => {
             let result = (|| {
@@ -1841,7 +1930,7 @@ fn dispatch_async(
             }
         }
         "send" => {
-            let result = (|| {
+            let parsed = (|| {
                 reject_fields(
                     value,
                     &[
@@ -1859,22 +1948,67 @@ fn dispatch_async(
                 )?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "send")?;
-                remote_message_guard(journal.connection(), profiles, &context)?;
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
-                let data = messages::send(
-                    journal.connection_mut(),
-                    &context,
-                    &message_attribution(&grant),
-                    &payload(value),
-                )?;
-                Ok((context_with_session(&context, &grant), data))
+                let profile_id = remote_profile(journal.connection(), profiles, &context)?;
+                Ok((context, grant, payload(value), profile_id))
             })();
-            context_command(request_id, result)
+            match parsed {
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Ok((context, grant, fields, None)) => {
+                    match messages::send(
+                        journal.connection_mut(),
+                        &context,
+                        &message_attribution(&grant),
+                        &fields,
+                    ) {
+                        Ok(data) => (
+                            Envelope::success(
+                                request_id,
+                                context_with_session(&context, &grant),
+                                data,
+                            ),
+                            false,
+                        ),
+                        Err(error) => {
+                            pending_result =
+                                Some(DispatchResult::Reply(failure(request_id, error), false));
+                            (success(domain::request_id(), Value::Null), false)
+                        }
+                    }
+                }
+                Ok((context, _grant, fields, Some(profile_id))) => {
+                    match messages::send_remote(journal.connection_mut(), &context, &fields)
+                        .and_then(|staged| {
+                            submit_publish(
+                                journal,
+                                profiles,
+                                workers,
+                                request_id.clone(),
+                                &profile_id,
+                                &context,
+                                &staged,
+                            )
+                        }) {
+                        Ok(deferred) => {
+                            pending_result = Some(DispatchResult::Deferred(Box::new(deferred)));
+                            (success(domain::request_id(), Value::Null), false)
+                        }
+                        Err(error) => {
+                            pending_result =
+                                Some(DispatchResult::Reply(failure(request_id, error), false));
+                            (success(domain::request_id(), Value::Null), false)
+                        }
+                    }
+                }
+            }
         }
         "reply" => {
-            let result = (|| {
+            let parsed = (|| {
                 reject_fields(
                     value,
                     &[
@@ -1891,19 +2025,64 @@ fn dispatch_async(
                 )?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "reply")?;
-                remote_message_guard(journal.connection(), profiles, &context)?;
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
-                let data = messages::reply(
-                    journal.connection_mut(),
-                    &context,
-                    &message_attribution(&grant),
-                    &payload(value),
-                )?;
-                Ok((context_with_session(&context, &grant), data))
+                let profile_id = remote_profile(journal.connection(), profiles, &context)?;
+                Ok((context, grant, payload(value), profile_id))
             })();
-            context_command(request_id, result)
+            match parsed {
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Ok((context, grant, fields, None)) => {
+                    match messages::reply(
+                        journal.connection_mut(),
+                        &context,
+                        &message_attribution(&grant),
+                        &fields,
+                    ) {
+                        Ok(data) => (
+                            Envelope::success(
+                                request_id,
+                                context_with_session(&context, &grant),
+                                data,
+                            ),
+                            false,
+                        ),
+                        Err(error) => {
+                            pending_result =
+                                Some(DispatchResult::Reply(failure(request_id, error), false));
+                            (success(domain::request_id(), Value::Null), false)
+                        }
+                    }
+                }
+                Ok((context, _grant, fields, Some(profile_id))) => {
+                    match messages::reply_remote(journal.connection_mut(), &context, &fields)
+                        .and_then(|staged| {
+                            submit_publish(
+                                journal,
+                                profiles,
+                                workers,
+                                request_id.clone(),
+                                &profile_id,
+                                &context,
+                                &staged,
+                            )
+                        }) {
+                        Ok(deferred) => {
+                            pending_result = Some(DispatchResult::Deferred(Box::new(deferred)));
+                            (success(domain::request_id(), Value::Null), false)
+                        }
+                        Err(error) => {
+                            pending_result =
+                                Some(DispatchResult::Reply(failure(request_id, error), false));
+                            (success(domain::request_id(), Value::Null), false)
+                        }
+                    }
+                }
+            }
         }
         "inbox" => {
             let result = (|| {
@@ -1946,10 +2125,56 @@ fn dispatch_async(
                 let operation_id = field(value, "operation_id")?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "receipt")?;
-                let data = messages::receipt(journal.connection(), &context, operation_id)?;
-                Ok((context_with_session(&context, &grant), data))
+                let profile_id = remote_profile(journal.connection(), profiles, &context)?;
+                let state = messages::outbox_state(journal.connection(), &context, operation_id)?;
+                Ok((context, grant, operation_id.to_owned(), profile_id, state))
             })();
-            context_command(request_id, result)
+            match result {
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Ok((context, _grant, operation_id, Some(profile_id), Some(state)))
+                    if state == "uncertain" =>
+                {
+                    match submit_receipt(
+                        journal,
+                        profiles,
+                        workers,
+                        request_id.clone(),
+                        &profile_id,
+                        &context,
+                        &operation_id,
+                    ) {
+                        Ok(deferred) => {
+                            pending_result = Some(DispatchResult::Deferred(Box::new(deferred)));
+                            (success(domain::request_id(), Value::Null), false)
+                        }
+                        Err(error) => {
+                            pending_result =
+                                Some(DispatchResult::Reply(failure(request_id, error), false));
+                            (success(domain::request_id(), Value::Null), false)
+                        }
+                    }
+                }
+                Ok((context, grant, operation_id, _, _)) => {
+                    match messages::receipt(journal.connection(), &context, &operation_id) {
+                        Ok(data) => (
+                            Envelope::success(
+                                request_id,
+                                context_with_session(&context, &grant),
+                                data,
+                            ),
+                            false,
+                        ),
+                        Err(error) => {
+                            pending_result =
+                                Some(DispatchResult::Reply(failure(request_id, error), false));
+                            (success(domain::request_id(), Value::Null), false)
+                        }
+                    }
+                }
+            }
         }
         _ => (
             failure(
@@ -1963,7 +2188,10 @@ fn dispatch_async(
             false,
         ),
     };
-    DispatchResult::Reply(envelope, stop)
+    match pending_result {
+        Some(result) => result,
+        None => DispatchResult::Reply(envelope, stop),
+    }
 }
 
 fn parse_invitation(text: &str) -> Result<client::Invitation, ErrorBody> {
@@ -2039,6 +2267,17 @@ fn dispatch(
             }
             let envelope = resolve_deferred(deferred, journal, profiles, workers, store);
             (envelope, false)
+        }
+        DispatchResult::ReplyThenBackground(envelope, stop, background) => {
+            for deferred in background {
+                let mut deferred = deferred;
+                let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
+                while !deferred.poll() && Instant::now() < deadline {
+                    thread::sleep(WORKER_POLL);
+                }
+                let _ = resolve_deferred(deferred, journal, profiles, workers, store);
+            }
+            (envelope, stop)
         }
     }
 }
@@ -2670,6 +2909,7 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
         WorkerFailure::Remote(code) => ErrorBody::invite_error(code),
         WorkerFailure::InvalidResponse => invalid_remote_response(),
         WorkerFailure::OrgMismatch => ErrorBody::profile_org_mismatch(),
+        WorkerFailure::Uncertain => ErrorBody::uncertain_outcome(),
     }
 }
 
@@ -3153,6 +3393,161 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
+        DeferredKind::Publish {
+            channel_id,
+            agent_id,
+            message_id,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status(
+                journal,
+                profiles,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::MessagePublished {
+                    message_id: returned,
+                    seq,
+                    replayed,
+                } => {
+                    if returned != message_id {
+                        return failure(request_id, invalid_remote_response());
+                    }
+                    if let Err(error) = messages::mark_accepted(
+                        journal.connection(),
+                        &channel_id,
+                        &agent_id,
+                        &operation_id,
+                        seq,
+                    ) {
+                        return failure(request_id, error);
+                    }
+                    match messages::receipt_for_owner(
+                        journal.connection(),
+                        &channel_id,
+                        &agent_id,
+                        &operation_id,
+                    ) {
+                        Ok(mut data) => {
+                            data["replayed"] = json!(replayed);
+                            success(request_id, data)
+                        }
+                        Err(error) => failure(request_id, error),
+                    }
+                }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => {
+                    let _ = messages::mark_state(
+                        journal.connection(),
+                        &channel_id,
+                        &agent_id,
+                        &operation_id,
+                        "uncertain",
+                        Some("uncertain_outcome"),
+                    );
+                    failure(request_id, ErrorBody::uncertain_outcome())
+                }
+                WorkerOutcome::Failed(worker_failure) => {
+                    let body = remote_failure_body(&worker_failure, RemoteFailureClass::Command);
+                    let _ = messages::mark_state(
+                        journal.connection(),
+                        &channel_id,
+                        &agent_id,
+                        &operation_id,
+                        "failed",
+                        Some(body.code),
+                    );
+                    failure(request_id, body)
+                }
+                WorkerOutcome::Panicked => {
+                    // A panic during a publish says nothing about whether the
+                    // request committed; it is uncertain, not reauth_required.
+                    let _ = messages::mark_state(
+                        journal.connection(),
+                        &channel_id,
+                        &agent_id,
+                        &operation_id,
+                        "uncertain",
+                        Some("uncertain_outcome"),
+                    );
+                    failure(request_id, ErrorBody::uncertain_outcome())
+                }
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::Receipt {
+            channel_id,
+            agent_id,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status(
+                journal,
+                profiles,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::OperationFound {
+                    channel_id: returned,
+                    seq,
+                    ..
+                } => {
+                    if returned != channel_id {
+                        return failure(request_id, invalid_remote_response());
+                    }
+                    if let Err(error) = messages::mark_accepted(
+                        journal.connection(),
+                        &channel_id,
+                        &agent_id,
+                        &operation_id,
+                        seq,
+                    ) {
+                        return failure(request_id, error);
+                    }
+                }
+                WorkerOutcome::OperationMissing => {}
+                WorkerOutcome::Failed(worker_failure) => {
+                    return failure(
+                        request_id,
+                        remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                    );
+                }
+                WorkerOutcome::Panicked => {
+                    return failure(request_id, ErrorBody::reauth_required());
+                }
+                _ => return failure(request_id, invalid_remote_response()),
+            }
+            match messages::receipt_for_owner(
+                journal.connection(),
+                &channel_id,
+                &agent_id,
+                &operation_id,
+            ) {
+                Ok(data) => success(request_id, data),
+                Err(error) => failure(request_id, error),
+            }
+        }
+        DeferredKind::Session => {
+            for (profile_id, report) in reports {
+                let _ = apply_worker_status(
+                    journal,
+                    profiles,
+                    &profile_id,
+                    &report.status,
+                    report.last_sync.as_deref(),
+                );
+            }
+            // No client is waiting for a background session job.
+            success(request_id, json!({"session": "synced"}))
+        }
         DeferredKind::ReconcileBackground => {
             for (profile_id, report) in reports {
                 let _ = apply_worker_status(
@@ -3391,6 +3786,239 @@ fn invalid_remote_response() -> ErrorBody {
         false,
         "The remote service returned an invalid response.",
     )
+}
+
+/// Resolve a profile-owned channel and fail closed when its profile needs
+/// reauthentication. `None` means a local channel.
+fn remote_profile(
+    connection: &rusqlite::Connection,
+    profiles: &ProfileRuntime,
+    context: &bindings::Context,
+) -> Result<Option<String>, ErrorBody> {
+    let Some((profile_id, _)) = bindings::channel_profile(connection, &context.channel_id)? else {
+        return Ok(None);
+    };
+    let status = profiles
+        .by_id(&profile_id)
+        .map(|entry| entry.status.clone())
+        .or_else(|| {
+            profiles::find_by_id(connection, &profile_id)
+                .ok()
+                .flatten()
+                .map(|row| row.observed_state)
+        });
+    match status.as_deref() {
+        Some(profiles::REAUTH_REQUIRED) | Some(profiles::LOCKED) => {
+            Err(ErrorBody::reauth_required())
+        }
+        _ => Ok(Some(profile_id)),
+    }
+}
+
+/// Load one signed-in profile row and ensure its worker is running. No network
+/// call happens here; the worker refreshes the token on the first job.
+fn worker_profile(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    profile_id: &str,
+) -> Result<ProfileRow, ErrorBody> {
+    let row = profiles::find_by_id(journal.connection(), profile_id)
+        .map_err(profile_error_body)?
+        .ok_or_else(ErrorBody::unknown_profile)?;
+    if row.desired_state != profiles::SIGNED_IN {
+        return Err(ErrorBody::profile_offline());
+    }
+    if let Some(entry) = profiles.by_id(profile_id) {
+        match entry.status.as_str() {
+            profiles::REAUTH_REQUIRED => return Err(ErrorBody::reauth_required()),
+            profiles::LOCKED => return Err(credential_store_unavailable()),
+            _ => {}
+        }
+    }
+    if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+        return Err(ErrorBody::profile_offline());
+    }
+    Ok(row)
+}
+
+#[allow(clippy::too_many_arguments)] // The journal, registry and staged message are explicit.
+fn submit_publish(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    request_id: String,
+    profile_id: &str,
+    context: &bindings::Context,
+    staged: &messages::RemoteMessage,
+) -> Result<DeferredRemote, ErrorBody> {
+    worker_profile(journal, profiles, workers, profile_id)?;
+    let request = PublishRequest {
+        // The worker speaks to the server channel; the local channel ID keys
+        // only the outbox and receipt rows.
+        channel_id: staged.remote_channel_id.clone(),
+        agent_id: context.agent_id.clone(),
+        message_id: staged.message_id.clone(),
+        operation_id: staged.operation_id.clone(),
+        generation: staged.generation,
+        kind: staged.kind.clone(),
+        recipient: staged.recipient.clone(),
+        reply_to: staged.reply_to.clone(),
+        subject: staged.subject.clone(),
+        body: staged.body.clone(),
+    };
+    let receiver = workers
+        .submit(profile_id, WorkerRequest::PublishMessage { request })
+        .ok_or_else(ErrorBody::remote_unavailable)?;
+    Ok(DeferredRemote {
+        request_id,
+        kind: DeferredKind::Publish {
+            channel_id: staged.channel_id.clone(),
+            agent_id: context.agent_id.clone(),
+            message_id: staged.message_id.clone(),
+            operation_id: staged.operation_id.clone(),
+        },
+        replies: vec![PendingReply {
+            profile_id: profile_id.to_owned(),
+            receiver,
+            report: None,
+        }],
+    })
+}
+
+#[allow(clippy::too_many_arguments)] // Mirrors submit_publish; the IDs are explicit.
+fn submit_receipt(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    request_id: String,
+    profile_id: &str,
+    context: &bindings::Context,
+    operation_id: &str,
+) -> Result<DeferredRemote, ErrorBody> {
+    worker_profile(journal, profiles, workers, profile_id)?;
+    let remote_channel_id = context.remote_channel_id.clone().unwrap_or_default();
+    let receiver = workers
+        .submit(
+            profile_id,
+            WorkerRequest::FetchOperation {
+                channel_id: remote_channel_id,
+                operation_id: operation_id.to_owned(),
+            },
+        )
+        .ok_or_else(ErrorBody::remote_unavailable)?;
+    Ok(DeferredRemote {
+        request_id,
+        kind: DeferredKind::Receipt {
+            channel_id: context.channel_id.clone(),
+            agent_id: context.agent_id.clone(),
+            operation_id: operation_id.to_owned(),
+        },
+        replies: vec![PendingReply {
+            profile_id: profile_id.to_owned(),
+            receiver,
+            report: None,
+        }],
+    })
+}
+
+/// Submit a background start or end of the profile's server agent session.
+/// The local `channel start|stop` answer is never delayed by this job.
+fn session_background(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    channel_id: &str,
+    start: bool,
+) -> Option<DeferredRemote> {
+    let (profile_id, remote_channel_id, agent_id) =
+        bindings::remote_session_target(journal.connection(), channel_id).ok()??;
+    let row = profiles::find_by_id(journal.connection(), &profile_id).ok()??;
+    if row.desired_state != profiles::SIGNED_IN {
+        return None;
+    }
+    if let Some(entry) = profiles.by_id(&profile_id)
+        && matches!(
+            entry.status.as_str(),
+            profiles::REAUTH_REQUIRED | profiles::LOCKED
+        )
+    {
+        return None;
+    }
+    if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+        return None;
+    }
+    let request = if start {
+        WorkerRequest::StartSession {
+            channel_id: remote_channel_id,
+            agent_id,
+        }
+    } else {
+        WorkerRequest::EndSession {
+            channel_id: remote_channel_id,
+        }
+    };
+    let receiver = workers.submit(&profile_id, request)?;
+    Some(DeferredRemote {
+        request_id: domain::request_id(),
+        kind: DeferredKind::Session,
+        replies: vec![PendingReply {
+            profile_id,
+            receiver,
+            report: None,
+        }],
+    })
+}
+
+/// One heartbeat job per running remote channel. The worker reuses a fresh
+/// cached session without a network call and renews a stale one.
+fn background_heartbeats(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> Vec<DeferredRemote> {
+    let Ok(targets) = bindings::running_remote_targets(journal.connection()) else {
+        return Vec::new();
+    };
+    let mut jobs = Vec::new();
+    for (profile_id, remote_channel_id, agent_id) in targets {
+        let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
+            continue;
+        };
+        if row.desired_state != profiles::SIGNED_IN {
+            continue;
+        }
+        if let Some(entry) = profiles.by_id(&profile_id)
+            && matches!(
+                entry.status.as_str(),
+                profiles::REAUTH_REQUIRED | profiles::LOCKED
+            )
+        {
+            continue;
+        }
+        if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+            continue;
+        }
+        let Some(receiver) = workers.submit(
+            &profile_id,
+            WorkerRequest::HeartbeatSession {
+                channel_id: remote_channel_id,
+                agent_id,
+            },
+        ) else {
+            continue;
+        };
+        jobs.push(DeferredRemote {
+            request_id: domain::request_id(),
+            kind: DeferredKind::Session,
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        });
+    }
+    jobs
 }
 
 /// Remote reads and sends are unsupported until F-023. A paused profile fails
@@ -5184,6 +5812,9 @@ mod tests {
                 "channel_join",
                 "channel_list",
                 "profile_logout",
+                "send",
+                "reply",
+                "receipt",
             ] {
                 let budget = client_read_timeout(command);
                 assert_eq!(budget, ipc::DEFERRED_READ_TIMEOUT, "{command}");
@@ -5297,6 +5928,576 @@ mod tests {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .expect("provisioning row")
+        }
+
+        #[cfg(target_os = "linux")]
+        fn seed_remote_channel(state: &Path, workspace: &Path, profile_id: &str) -> String {
+            let mut journal = Journal::open(state.join(JOURNAL_FILE)).expect("journal");
+            let remote_channel_id = Uuid::new_v4().to_string();
+            let agent_id = Uuid::new_v4().to_string();
+            bindings::adopt_remote_channel(
+                journal.connection_mut(),
+                profile_id,
+                &remote_channel_id,
+                "remote",
+                1,
+                1,
+                Some((&agent_id, "alpha")),
+            )
+            .expect("remote channel");
+            bindings::set_channel_state(
+                journal.connection(),
+                "remote",
+                Some("engineering"),
+                "running",
+            )
+            .expect("running");
+            let bound = bindings::bind_path(
+                journal.connection_mut(),
+                workspace.to_str().expect("utf8 workspace"),
+                "remote",
+                "alpha",
+                Some("engineering"),
+            )
+            .expect("remote binding");
+            bound["binding_id"].as_str().expect("binding id").to_owned()
+        }
+
+        #[cfg(target_os = "linux")]
+        #[derive(Default)]
+        struct PublishingRemote {
+            sessions: AtomicUsize,
+            publishes: AtomicUsize,
+        }
+
+        #[cfg(target_os = "linux")]
+        impl RemoteApi for PublishingRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(refresh_response())
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn create_session(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                self.sessions.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpResponse {
+                    status: 201,
+                    body: json!({"session_id": Uuid::new_v4().to_string()}),
+                })
+            }
+            fn publish_message(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                body: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                self.publishes.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpResponse {
+                    status: 201,
+                    body: json!({
+                        "message_id": body["message_id"],
+                        "seq": 7,
+                        "replayed": false,
+                    }),
+                })
+            }
+            fn fetch_operation(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("a successful publish needs no receipt lookup")
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[derive(Default)]
+        struct DroppingRemote {
+            publishes: AtomicUsize,
+            fetches: AtomicUsize,
+        }
+
+        #[cfg(target_os = "linux")]
+        impl RemoteApi for DroppingRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(refresh_response())
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn create_session(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 201,
+                    body: json!({"session_id": Uuid::new_v4().to_string()}),
+                })
+            }
+            fn publish_message(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                self.publishes.fetch_add(1, Ordering::SeqCst);
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn fetch_operation(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                self.fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpResponse {
+                    status: 404,
+                    body: json!({"error": {"code": "not_found"}}),
+                })
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn outbox_row(state: &Path) -> (String, Option<i64>) {
+            let journal = Journal::open(state.join(JOURNAL_FILE)).expect("journal");
+            journal
+                .connection()
+                .query_row(
+                    "SELECT state, remote_seq FROM outbox ORDER BY created_at DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("outbox row")
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn remote_send_defers_then_marks_the_outbox_accepted() {
+            let directory = tempfile::tempdir().expect("state dir");
+            let workspace = tempfile::tempdir().expect("workspace");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            let binding_id = seed_remote_channel(&state, workspace.path(), PROFILE_A);
+            let remote = Arc::new(PublishingRemote::default());
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store, auth_http, remote.clone());
+            wait_ready(&state, Duration::from_secs(3));
+
+            let capability = launch_session(&state, &binding_id);
+            let send = send_request(&state, &send_value(&capability)).expect("send response");
+            assert_eq!(send["ok"], true, "response: {send}");
+            assert_eq!(send["data"]["state"].as_str(), Some("accepted"));
+            assert_eq!(send["data"]["remote_seq"].as_i64(), Some(7));
+            assert!(
+                send["data"]["message_id"]
+                    .as_str()
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok())
+            );
+            assert_eq!(remote.sessions.load(Ordering::SeqCst), 1);
+            assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
+            assert_eq!(outbox_row(&state), ("accepted".to_owned(), Some(7)));
+
+            stop_daemon(daemon);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn an_exhausted_remote_send_stays_uncertain_with_exit_seven() {
+            let directory = tempfile::tempdir().expect("state dir");
+            let workspace = tempfile::tempdir().expect("workspace");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            let binding_id = seed_remote_channel(&state, workspace.path(), PROFILE_A);
+            let remote = Arc::new(DroppingRemote::default());
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store, auth_http, remote.clone());
+            wait_ready(&state, Duration::from_secs(3));
+
+            let capability = launch_session(&state, &binding_id);
+            let send = send_request(&state, &send_value(&capability)).expect("send response");
+            assert_eq!(send["ok"], false, "response: {send}");
+            assert_eq!(send["error"]["code"].as_str(), Some("uncertain_outcome"));
+            assert_eq!(remote.publishes.load(Ordering::SeqCst), 3);
+            assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+            assert_eq!(outbox_row(&state), ("uncertain".to_owned(), None));
+
+            stop_daemon(daemon);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[derive(Clone, Copy, Debug)]
+        enum PublishFault {
+            /// The receipt lookup gets a 401 and the refresh after it fails.
+            LookupUnauthorized,
+            /// The receipt lookup gets a coded 500.
+            LookupServerError,
+            /// Both re-posts get an unparseable 502.
+            RepostBadGateway,
+        }
+
+        #[cfg(target_os = "linux")]
+        struct FaultyPublishRemote {
+            fault: PublishFault,
+            publishes: AtomicUsize,
+            fetches: AtomicUsize,
+            refreshes: AtomicUsize,
+        }
+
+        #[cfg(target_os = "linux")]
+        impl RemoteApi for FaultyPublishRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                let call = self.refreshes.fetch_add(1, Ordering::SeqCst);
+                match self.fault {
+                    PublishFault::LookupUnauthorized if call > 0 => {
+                        Err(ClientError::ServiceUnavailable)
+                    }
+                    _ => Ok(refresh_response()),
+                }
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn create_session(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 201,
+                    body: json!({"session_id": Uuid::new_v4().to_string()}),
+                })
+            }
+            fn publish_message(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                let call = self.publishes.fetch_add(1, Ordering::SeqCst);
+                match self.fault {
+                    PublishFault::LookupUnauthorized | PublishFault::LookupServerError => {
+                        Err(ClientError::ServiceUnavailable)
+                    }
+                    PublishFault::RepostBadGateway if call == 0 => {
+                        Err(ClientError::ServiceUnavailable)
+                    }
+                    PublishFault::RepostBadGateway => Ok(HttpResponse {
+                        status: 502,
+                        body: json!({}),
+                    }),
+                }
+            }
+            fn fetch_operation(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                self.fetches.fetch_add(1, Ordering::SeqCst);
+                match self.fault {
+                    PublishFault::LookupUnauthorized => Ok(HttpResponse {
+                        status: 401,
+                        body: json!({"error": {"code": "invalid_token"}}),
+                    }),
+                    PublishFault::LookupServerError => Ok(HttpResponse {
+                        status: 500,
+                        body: json!({"error": {"code": "internal_error"}}),
+                    }),
+                    PublishFault::RepostBadGateway => Ok(HttpResponse {
+                        status: 404,
+                        body: json!({"error": {"code": "not_found"}}),
+                    }),
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        struct PanicOnPublish;
+
+        #[cfg(target_os = "linux")]
+        impl RemoteApi for PanicOnPublish {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(refresh_response())
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("unused")
+            }
+            fn create_session(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 201,
+                    body: json!({"session_id": Uuid::new_v4().to_string()}),
+                })
+            }
+            fn publish_message(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("synthetic publish panic")
+            }
+            fn fetch_operation(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("a panic needs no receipt lookup")
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn publish_failures_that_may_have_committed_leave_the_row_uncertain() {
+            for fault in [
+                PublishFault::LookupUnauthorized,
+                PublishFault::LookupServerError,
+                PublishFault::RepostBadGateway,
+            ] {
+                let directory = tempfile::tempdir().expect("state dir");
+                let workspace = tempfile::tempdir().expect("workspace");
+                let state = directory.path().to_path_buf();
+                let store = Arc::new(MemoryStore::new());
+                seed_profile(
+                    &state,
+                    store.as_ref(),
+                    PROFILE_A,
+                    "engineering",
+                    "pqr_SYNTHETIC",
+                );
+                let binding_id = seed_remote_channel(&state, workspace.path(), PROFILE_A);
+                let remote = Arc::new(FaultyPublishRemote {
+                    fault,
+                    publishes: AtomicUsize::new(0),
+                    fetches: AtomicUsize::new(0),
+                    refreshes: AtomicUsize::new(0),
+                });
+                let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+                let daemon = start_daemon(state.clone(), store, auth_http, remote.clone());
+                wait_ready(&state, Duration::from_secs(3));
+
+                let capability = launch_session(&state, &binding_id);
+                let send = send_request(&state, &send_value(&capability)).expect("send response");
+                assert_eq!(send["ok"], false, "{fault:?}: {send}");
+                assert_eq!(
+                    send["error"]["code"].as_str(),
+                    Some("uncertain_outcome"),
+                    "{fault:?}: a send that may have committed is never failed"
+                );
+                assert_eq!(
+                    outbox_row(&state),
+                    ("uncertain".to_owned(), None),
+                    "{fault:?}"
+                );
+                assert_eq!(remote.fetches.load(Ordering::SeqCst), 1, "{fault:?}");
+                let expected_publishes = match fault {
+                    PublishFault::RepostBadGateway => 3,
+                    _ => 1,
+                };
+                assert_eq!(
+                    remote.publishes.load(Ordering::SeqCst),
+                    expected_publishes,
+                    "{fault:?}"
+                );
+
+                stop_daemon(daemon);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_publish_panic_records_uncertain_and_exits_seven() {
+            let directory = tempfile::tempdir().expect("state dir");
+            let workspace = tempfile::tempdir().expect("workspace");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            let binding_id = seed_remote_channel(&state, workspace.path(), PROFILE_A);
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store, auth_http, Arc::new(PanicOnPublish));
+            wait_ready(&state, Duration::from_secs(3));
+
+            let capability = launch_session(&state, &binding_id);
+            let send = send_request(&state, &send_value(&capability)).expect("panic response");
+            assert_eq!(send["ok"], false, "response: {send}");
+            assert_eq!(send["error"]["code"].as_str(), Some("uncertain_outcome"));
+            assert_eq!(outbox_row(&state), ("uncertain".to_owned(), None));
+
+            stop_daemon(daemon);
         }
 
         #[test]

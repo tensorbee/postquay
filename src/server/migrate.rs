@@ -10,7 +10,7 @@
 use rusqlite::Connection;
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -19,6 +19,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("schema/003_tenancy.sql")),
     (4, include_str!("schema/004_membership.sql")),
     (5, include_str!("schema/005_attribution.sql")),
+    (6, include_str!("schema/006_messages.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -80,6 +81,9 @@ const V4_CHANNEL_COLUMNS: &[&str] = &[
 
 const V5_TABLES: &[&str] = &["agent_sessions"];
 const V5_INDEXES: &[&str] = &["agent_sessions_active", "agent_sessions_by_channel"];
+
+const V6_TABLES: &[&str] = &["messages", "message_receipts"];
+const V6_TRIGGERS: &[&str] = &["messages_immutable_update", "messages_immutable_delete"];
 
 #[derive(Debug)]
 #[allow(dead_code)] // Fields are diagnostics for tests and logs; public descriptions stay generic.
@@ -247,7 +251,8 @@ fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError
 /// objects; version 2 additionally requires the F-019 objects; version 3
 /// requires the F-020 tenancy objects and the org-scoped credential columns;
 /// version 4 requires the F-021 channel, membership and invitation objects;
-/// version 5 requires F-064's agent session table and its indexes.
+/// version 5 requires F-064's agent session table and its indexes; version 6
+/// requires F-023's messages, receipts and immutability triggers.
 fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
     if version == 0 {
         return Ok(());
@@ -327,6 +332,18 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             }
         }
     }
+    if version >= 6 {
+        for table in V6_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for trigger in V6_TRIGGERS {
+            if !object_exists(connection, "trigger", trigger)? {
+                missing.push(format!("trigger {trigger}"));
+            }
+        }
+    }
     if !missing.is_empty() {
         return Err(MigrationError::InvalidSchema { missing });
     }
@@ -370,6 +387,7 @@ fn read_application_id(connection: &Connection) -> Result<i64, MigrationError> {
 mod tests {
     use super::*;
     use crate::server::test_support;
+    use uuid::Uuid;
 
     #[test]
     fn migrates_a_blank_database() {
@@ -568,6 +586,154 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn migrates_a_version_five_database_and_keeps_sessions() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..5] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 5);
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000040', 'https://id.example.test', 'subject-1', 'alex', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, name, display_name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010', 'infra', 'Infra', '2026-01-01T00:00:00Z');
+                 INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000030', '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000040', 'active', '2026-01-01T00:00:00Z');",
+            )
+            .expect("pre-006 rows");
+
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        for table in V6_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        for trigger in V6_TRIGGERS {
+            assert!(
+                object_exists(&connection, "trigger", trigger).expect("lookup"),
+                "missing {trigger}"
+            );
+        }
+        let agent: String = connection
+            .query_row(
+                "SELECT agent_id FROM channel_agents WHERE agent_id = '00000000-0000-4000-8000-000000000030'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("pre-006 agent is kept");
+        assert_eq!(agent, "00000000-0000-4000-8000-000000000030");
+    }
+
+    #[test]
+    fn a_failed_version_six_migration_leaves_version_five_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..5] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            6,
+            "CREATE TABLE partial_messages (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 5);
+        assert!(!object_exists(&connection, "table", "partial_messages").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "messages").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "message_receipts").expect("lookup"));
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_six_schema() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .execute_batch("DROP TRIGGER messages_immutable_update")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        match error {
+            MigrationError::InvalidSchema { missing } => {
+                assert!(
+                    missing
+                        .iter()
+                        .any(|item| item.contains("messages_immutable_update"))
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schema_six_stores_a_maximal_plaintext_message_and_refuses_rewrites() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        let channel = test_support::fixture_channel(&connection);
+        let agent = Uuid::new_v4().to_string();
+        let account = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'subject-1', 'alex', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![account],
+            )
+            .expect("account");
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', '2026-01-01T00:00:00Z')",
+                rusqlite::params![agent, channel, account],
+            )
+            .expect("agent");
+        let message = Uuid::new_v4().to_string();
+        let subject = "s".repeat(512);
+        let body = "b".repeat(65_536);
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'question', 1, ?4, ?5, '2026-01-01T00:00:00Z')",
+                rusqlite::params![channel, message, agent, subject, body],
+            )
+            .expect("maximal plaintext message");
+        let stored: (i64, i64) = connection
+            .query_row(
+                "SELECT length(subject), length(body) FROM messages WHERE message_id = ?1",
+                rusqlite::params![message],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("stored lengths");
+        assert_eq!(stored, (512, 65_536));
+        assert!(
+            connection
+                .execute(
+                    "UPDATE messages SET body = 'rewritten' WHERE message_id = ?1",
+                    rusqlite::params![message]
+                )
+                .is_err(),
+            "messages are immutable"
+        );
+        assert!(
+            connection
+                .execute(
+                    "DELETE FROM messages WHERE message_id = ?1",
+                    rusqlite::params![message]
+                )
+                .is_err(),
+            "messages are immutable"
+        );
     }
 
     #[test]

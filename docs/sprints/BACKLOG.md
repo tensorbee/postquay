@@ -30,7 +30,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-021 | Private invitations and team-open membership | S03 | M | done | - | F-020 |
 | F-022 | Profile and channel registry | S03 | S | done | - | F-017, F-021 |
 | F-064 | Attribute live agent sessions to users and devices | S03 | M | done | - | F-015, F-021, F-022, F-063 |
-| F-023 | Atomic publish and durable receipts | S04 | M | pending | - | F-012, F-020, F-064 |
+| F-023 | Atomic publish and durable receipts | S04 | M | done | - | F-012, F-020, F-064 |
 | F-024 | Ordered catch-up and cursor repair | S04 | M | pending | - | F-023 |
 | F-025 | WebSocket hints and polling fallback | S04 | S | pending | - | F-022, F-024 |
 | F-026 | Offline journal and uncertain sends | S04 | M | pending | - | F-023, F-024 |

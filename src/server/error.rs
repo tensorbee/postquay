@@ -74,6 +74,15 @@ pub enum AuthError {
     InviteWrongAccount,
     /// The operation ID was reused with a different body.
     OperationConflict,
+    /// The channel generation in the request is not the current generation.
+    StaleGeneration,
+    /// The addressed recipient name is unknown, retired, inactive or the sender.
+    InvalidRecipient,
+    /// The reply target is unknown, not a question addressed to the sender, or
+    /// belongs to another thread.
+    InvalidParent,
+    /// A message subject or body exceeds its plaintext bound.
+    MessageTooLarge,
     /// The agent session is ended, revoked, expired or otherwise closed.
     SessionClosed,
     /// The requested agent name is already active in the channel.
@@ -125,6 +134,10 @@ impl AuthError {
             Self::InviteConsumed => "invite_consumed",
             Self::InviteWrongAccount => "invite_wrong_account",
             Self::OperationConflict => "operation_conflict",
+            Self::StaleGeneration => "stale_generation",
+            Self::InvalidRecipient => "invalid_recipient",
+            Self::InvalidParent => "invalid_parent",
+            Self::MessageTooLarge => "message_too_large",
             Self::SessionClosed => "session_closed",
             Self::AgentNameConflict => "agent_name_conflict",
             Self::NameRetired => "name_retired",
@@ -140,6 +153,9 @@ impl AuthError {
             Self::InvalidRequest
             | Self::InvalidPayload
             | Self::InvalidName
+            | Self::InvalidRecipient
+            | Self::InvalidParent
+            | Self::MessageTooLarge
             | Self::OrganisationRequired { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidToken
             | Self::TokenExpired
@@ -163,6 +179,7 @@ impl AuthError {
             | Self::OrgLimit
             | Self::ChannelFull
             | Self::OperationConflict
+            | Self::StaleGeneration
             | Self::SessionClosed
             | Self::AgentNameConflict
             | Self::NameRetired
@@ -235,6 +252,16 @@ impl AuthError {
             Self::OperationConflict => {
                 "The operation ID was already used with a different request body."
             }
+            Self::StaleGeneration => {
+                "The channel generation is stale; refresh the channel and retry."
+            }
+            Self::InvalidRecipient => {
+                "The addressed agent is unknown, retired, inactive or the sender."
+            }
+            Self::InvalidParent => {
+                "The reply target is unknown, not a question addressed to the sender, or in another thread."
+            }
+            Self::MessageTooLarge => "The message subject or body exceeds its accepted size.",
             Self::SessionClosed => "The agent session is closed; register a new session.",
             Self::AgentNameConflict => "That agent name is already active in this channel.",
             Self::NameRetired => "That agent name was retired and stays reserved in this channel.",
@@ -326,6 +353,13 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(AuthError::OperationConflict.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::StaleGeneration.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            AuthError::InvalidRecipient.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(AuthError::InvalidParent.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(AuthError::MessageTooLarge.status(), StatusCode::BAD_REQUEST);
         assert_eq!(AuthError::SessionClosed.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::AgentNameConflict.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::NameRetired.status(), StatusCode::CONFLICT);
@@ -406,6 +440,10 @@ mod tests {
             AuthError::InviteConsumed,
             AuthError::InviteWrongAccount,
             AuthError::OperationConflict,
+            AuthError::StaleGeneration,
+            AuthError::InvalidRecipient,
+            AuthError::InvalidParent,
+            AuthError::MessageTooLarge,
             AuthError::SessionClosed,
             AuthError::AgentNameConflict,
             AuthError::NameRetired,

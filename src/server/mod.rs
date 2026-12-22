@@ -19,6 +19,7 @@ pub mod fs;
 pub mod http;
 pub mod invitations;
 pub mod membership;
+pub mod messages;
 pub mod migrate;
 pub mod roster;
 pub mod routes;

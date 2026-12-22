@@ -154,6 +154,242 @@ pub fn reply(
     )
 }
 
+/// One validated remote message staged in the outbox. The service hands this to
+/// the profile worker; only the worker talks to the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteMessage {
+    pub channel_id: String,
+    pub remote_channel_id: String,
+    pub message_id: String,
+    pub operation_id: String,
+    pub generation: i64,
+    pub kind: String,
+    pub recipient: Option<String>,
+    pub reply_to: Option<String>,
+    pub subject: String,
+    pub body: String,
+}
+
+/// Validate and stage a remote question. The outbox row commits with
+/// `state='queued'` and no message row: the message exists only once the server
+/// commits it. A repeated operation ID with the same digest returns the same
+/// client `message_id` without a second row.
+pub fn send_remote(
+    connection: &mut Connection,
+    context: &Context,
+    fields: &Map<String, Value>,
+) -> Result<RemoteMessage, ErrorBody> {
+    reject_unknown(fields, SEND_FIELDS)?;
+    let operation_id = operation_id(fields)?;
+    let recipient = string(fields, "to")?;
+    let kind = string(fields, "kind")?;
+    if kind != "question" {
+        return Err(invalid_payload());
+    }
+    let subject = optional_string(fields, "subject")?.unwrap_or_default();
+    let body = string(fields, "body")?;
+    bound_text(subject, MAX_SUBJECT)?;
+    bound_text(body, MAX_BODY)?;
+    // The server derives `requires_response` from the kind; the field is
+    // accepted for a uniform request shape and validated, then ignored.
+    optional_bool(fields, "requires_response")?;
+    if !crate::names::is_valid_short_name(recipient) || recipient == context.agent {
+        return Err(unknown_recipient());
+    }
+    stage_remote(
+        connection,
+        context,
+        &operation_id,
+        "question",
+        Some(recipient.to_owned()),
+        None,
+        subject.to_owned(),
+        body.to_owned(),
+    )
+}
+
+/// Validate and stage a remote answer. The server derives the thread and
+/// recipient from the parent, so no local message row is required.
+pub fn reply_remote(
+    connection: &mut Connection,
+    context: &Context,
+    fields: &Map<String, Value>,
+) -> Result<RemoteMessage, ErrorBody> {
+    reject_unknown(fields, REPLY_FIELDS)?;
+    let operation_id = operation_id(fields)?;
+    let parent_id = operation_id_from(fields, "parent_id")?;
+    let kind = string(fields, "kind")?;
+    if kind != "answer" {
+        return Err(invalid_payload());
+    }
+    let body = string(fields, "body")?;
+    bound_text(body, MAX_BODY)?;
+    optional_bool(fields, "requires_response")?;
+    stage_remote(
+        connection,
+        context,
+        &operation_id,
+        "answer",
+        None,
+        Some(parent_id),
+        String::new(),
+        body.to_owned(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // The staged fields mirror the route body exactly.
+fn stage_remote(
+    connection: &mut Connection,
+    context: &Context,
+    operation_id: &str,
+    kind: &str,
+    recipient: Option<String>,
+    reply_to: Option<String>,
+    subject: String,
+    body: String,
+) -> Result<RemoteMessage, ErrorBody> {
+    let remote_channel_id = context
+        .remote_channel_id
+        .clone()
+        .ok_or_else(ErrorBody::unsupported_remote)?;
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    let existing: Option<(String, String)> = transaction
+        .query_row(
+            "SELECT message_id, digest FROM outbox
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![&context.channel_id, &context.agent_id, operation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    if let Some((message_id, stored_digest)) = existing {
+        let digest = remote_digest(
+            &message_id,
+            kind,
+            recipient.as_deref(),
+            reply_to.as_deref(),
+            &subject,
+            &body,
+        );
+        if stored_digest != digest {
+            return Err(operation_conflict());
+        }
+        transaction.commit().map_err(|_| journal_error())?;
+        return Ok(RemoteMessage {
+            channel_id: context.channel_id.clone(),
+            remote_channel_id,
+            message_id,
+            operation_id: operation_id.to_owned(),
+            generation: context.generation,
+            kind: kind.to_owned(),
+            recipient,
+            reply_to,
+            subject,
+            body,
+        });
+    }
+
+    let message_id = Uuid::new_v4().to_string();
+    let digest = remote_digest(
+        &message_id,
+        kind,
+        recipient.as_deref(),
+        reply_to.as_deref(),
+        &subject,
+        &body,
+    );
+    transaction
+        .execute(
+            "INSERT INTO outbox
+             (channel_id, sender_agent_id, operation_id, message_id, generation,
+              digest, staged_files, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'queued',
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            params![
+                &context.channel_id,
+                &context.agent_id,
+                operation_id,
+                &message_id,
+                context.generation,
+                digest,
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(RemoteMessage {
+        channel_id: context.channel_id.clone(),
+        remote_channel_id,
+        message_id,
+        operation_id: operation_id.to_owned(),
+        generation: context.generation,
+        kind: kind.to_owned(),
+        recipient,
+        reply_to,
+        subject,
+        body,
+    })
+}
+
+/// Record the server sequence after an accepted remote send.
+pub fn mark_accepted(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+    remote_seq: i64,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE outbox
+             SET state = 'accepted', remote_seq = ?4, result = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![channel_id, agent_id, operation_id, remote_seq],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Record a non-accepted outbox state. `uncertain` keeps `remote_seq` NULL;
+/// `failed` stores the server error code without any message content.
+pub fn mark_state(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+    state: &str,
+    detail: Option<&str>,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE outbox
+             SET state = ?4, result = ?5,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![channel_id, agent_id, operation_id, state, detail],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// The current outbox state for one operation, or `None` when unknown.
+pub fn outbox_state(
+    connection: &Connection,
+    context: &Context,
+    operation_id: &str,
+) -> Result<Option<String>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT state FROM outbox
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![&context.channel_id, &context.agent_id, operation_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
 pub fn inbox(connection: &Connection, context: &Context) -> Result<Value, ErrorBody> {
     let mut statement = connection
         .prepare(
@@ -331,12 +567,9 @@ fn publish(
         )
         .optional()
         .map_err(|_| journal_error())?;
-    if let Some((_, digest, generation)) = existing {
+    if let Some((_, digest, _)) = existing {
         if digest != message.digest {
             return Err(operation_conflict());
-        }
-        if generation != context.generation {
-            return Err(stale_generation());
         }
         transaction.commit().map_err(|_| journal_error())?;
         return receipt_for_operation(connection, context, message.operation_id);
@@ -437,46 +670,62 @@ fn receipt_for_operation(
     context: &Context,
     operation_id: &str,
 ) -> Result<Value, ErrorBody> {
+    receipt_for_owner(
+        connection,
+        &context.channel_id,
+        &context.agent_id,
+        operation_id,
+    )
+}
+
+/// The receipt for one (channel, sender agent, operation). A remote row whose
+/// message has not arrived yet still reports its outbox state; message fields
+/// are null until the event is joined.
+pub fn receipt_for_owner(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+) -> Result<Value, ErrorBody> {
     let row = connection
         .query_row(
-            "SELECT o.operation_id, o.message_id, o.state, o.generation,
+            "SELECT o.operation_id, o.message_id, o.state, o.generation, o.remote_seq,
                     m.thread_id, m.parent_id, m.kind, m.recipient_agent_id, m.created_at
              FROM outbox o
-             JOIN messages m ON m.channel_id = o.channel_id
-                            AND m.message_id = o.message_id
+             LEFT JOIN messages m ON m.channel_id = o.channel_id
+                                AND m.message_id = o.message_id
              WHERE o.channel_id = ?1 AND o.sender_agent_id = ?2
                AND o.operation_id = ?3",
-            params![&context.channel_id, &context.agent_id, operation_id],
+            params![channel_id, agent_id, operation_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<i64>>(4)?,
                     row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
-                    row.get::<_, String>(8)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             },
         )
         .optional()
         .map_err(|_| journal_error())?
         .ok_or_else(unknown_receipt)?;
-    if row.3 != context.generation {
-        return Err(stale_generation());
-    }
     Ok(json!({
         "operation_id": row.0,
         "message_id": row.1,
         "state": row.2,
         "generation": row.3,
-        "thread_id": row.4,
-        "parent_id": row.5,
-        "kind": row.6,
-        "recipient_id": row.7,
-        "created_at": row.8,
+        "remote_seq": row.4,
+        "thread_id": row.5,
+        "parent_id": row.6,
+        "kind": row.7,
+        "recipient_id": row.8,
+        "created_at": row.9,
     }))
 }
 
@@ -555,6 +804,28 @@ fn sha256(canonical: String) -> String {
     format!("{:x}", Sha256::digest(canonical.as_bytes()))
 }
 
+/// The remote outbox digest shares the server definition, so a changed field is
+/// detected on both sides and a byte-identical replay reuses the stored
+/// `message_id`. The client `message_id` is part of the definition, matching the
+/// server receipt digest.
+fn remote_digest(
+    message_id: &str,
+    kind: &str,
+    recipient: Option<&str>,
+    reply_to: Option<&str>,
+    subject: &str,
+    body: &str,
+) -> String {
+    crate::server::messages::digest_fields(
+        message_id,
+        kind,
+        recipient.unwrap_or(""),
+        reply_to.unwrap_or(""),
+        subject,
+        body,
+    )
+}
+
 fn journal_error() -> ErrorBody {
     ErrorBody::new("journal_error", false, "The journal operation failed.")
 }
@@ -600,14 +871,6 @@ fn operation_conflict() -> ErrorBody {
         "operation_conflict",
         false,
         "The operation ID was already used with different content.",
-    )
-}
-
-fn stale_generation() -> ErrorBody {
-    ErrorBody::new(
-        "stale_generation",
-        true,
-        "The channel generation changed; refresh the context before retrying.",
     )
 }
 
