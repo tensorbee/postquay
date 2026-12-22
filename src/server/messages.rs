@@ -20,6 +20,7 @@ use crate::server::membership::{
     ChannelState, append_error, require_active_member, resolve_channel,
 };
 use crate::server::sessions;
+use crate::server::stream::StreamHub;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
@@ -53,6 +54,7 @@ pub struct PublishInput {
 pub struct PublishResult {
     pub message_id: String,
     pub seq: i64,
+    pub generation: i64,
     pub replayed: bool,
 }
 
@@ -114,11 +116,26 @@ pub fn validate_input(input: &PublishInput) -> Result<(), AuthError> {
 }
 
 /// Commit one message, its event and its receipt in one writer transaction.
+/// This wrapper carries no hint sink; the writer uses `publish_with_hints`.
+#[allow(dead_code)] // Unit tests call it directly; the writer uses the hint-aware form.
 pub fn publish(
     connection: &mut Connection,
     context: &AuthContext,
     input: &PublishInput,
     now: SystemTime,
+) -> Result<PublishResult, AuthError> {
+    publish_with_hints(connection, context, input, now, None)
+}
+
+/// Commit one message and, only after the transaction commits, publish one
+/// content-free hint. A rolled-back transaction or a replay publishes nothing:
+/// the hint is a wake-up signal for a new head, never a durable record.
+pub fn publish_with_hints(
+    connection: &mut Connection,
+    context: &AuthContext,
+    input: &PublishInput,
+    now: SystemTime,
+    hints: Option<&StreamHub>,
 ) -> Result<PublishResult, AuthError> {
     validate_input(input)?;
     let now_text = rfc3339_utc(now);
@@ -194,6 +211,7 @@ pub fn publish(
         return Ok(PublishResult {
             message_id,
             seq,
+            generation: channel.generation,
             replayed: true,
         });
     }
@@ -330,9 +348,22 @@ pub fn publish(
         .map_err(|_| AuthError::Internal)?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
 
+    // The durable rows are committed. Only now is a hint published, and it
+    // carries no content: the client fetches the committed page from its own
+    // cursor. A rolled-back transaction never reaches this point.
+    if let Some(hub) = hints {
+        hub.publish_hint(
+            &context.org.org_id,
+            &channel.channel_id,
+            appended.seq,
+            channel.generation,
+        );
+    }
+
     Ok(PublishResult {
         message_id: input.message_id.clone(),
         seq: appended.seq,
+        generation: channel.generation,
         replayed: false,
     })
 }
@@ -681,6 +712,75 @@ mod tests {
         assert_eq!(attribution.1, fixture.admin.device_id);
         assert_eq!(attribution.2, fixture.admin_agent);
         assert_eq!(attribution.3, fixture.admin_session.session_id);
+    }
+
+    #[test]
+    fn a_commit_publishes_one_content_free_hint_and_a_rollback_publishes_none() {
+        let mut connection = migrated_connection();
+        let seeded = fixture(&mut connection);
+        let hub = StreamHub::new();
+        let mut receiver = hub.subscribe();
+        let input = question(&seeded);
+        publish_with_hints(
+            &mut connection,
+            &seeded.admin,
+            &input,
+            FixedClock::at(T0 + 10).now(),
+            Some(&hub),
+        )
+        .expect("publish");
+        let hint = receiver.try_recv().expect("one hint after commit");
+        assert_eq!(hint.channel_id, seeded.channel_id);
+        assert_eq!(hint.head_seq, 4);
+        assert_eq!(hint.generation, 1);
+        assert_eq!(
+            hint.org_id, seeded.admin.org.org_id,
+            "the internal hint routes by organisation"
+        );
+        let frame = crate::server::stream::hint_frame(&hint);
+        assert!(!frame.to_string().contains("Can you deploy?"));
+        assert!(
+            !frame.to_string().contains(&seeded.admin.org.org_id),
+            "the organisation is never serialized into a frame"
+        );
+
+        // A byte-identical replay writes nothing and publishes no hint.
+        publish_with_hints(
+            &mut connection,
+            &seeded.admin,
+            &input,
+            FixedClock::at(T0 + 20).now(),
+            Some(&hub),
+        )
+        .expect("replay");
+        assert!(receiver.try_recv().is_err(), "a replay publishes no hint");
+
+        // A rolled-back append never reaches the hint publish.
+        let mut connection = migrated_connection();
+        let seeded = fixture(&mut connection);
+        connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER test_advance_head AFTER INSERT ON events
+                 BEGIN
+                     UPDATE channels SET head_seq = NEW.seq WHERE channel_id = NEW.channel_id;
+                 END;",
+            )
+            .expect("temp trigger");
+        let hub = StreamHub::new();
+        let mut receiver = hub.subscribe();
+        let error = publish_with_hints(
+            &mut connection,
+            &seeded.admin,
+            &question(&seeded),
+            FixedClock::at(T0 + 10).now(),
+            Some(&hub),
+        )
+        .expect_err("append fails");
+        assert_eq!(error, AuthError::Internal);
+        assert!(
+            receiver.try_recv().is_err(),
+            "a rolled-back transaction publishes no hint"
+        );
     }
 
     #[test]

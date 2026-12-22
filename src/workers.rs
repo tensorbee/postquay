@@ -14,13 +14,14 @@
 
 use crate::client::credential::{CredentialError, CredentialStore};
 use crate::client::http::{AuthHttp, HttpResponse, RemoteApi};
+use crate::client::ws::{self, StreamClient, StreamState, StreamTransport};
 use crate::client::{self, ClientError};
 use crate::profiles::{ProfileRow, RuntimeProfile};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
@@ -154,8 +155,41 @@ pub enum WorkerRequest {
         after_seq: i64,
         generation: Option<i64>,
     },
+    /// Open (or retry) the profile's hint socket. The worker keeps reconnecting
+    /// itself after the first request, so the service sends this once.
+    OpenStream,
     Logout,
 }
+
+/// Process-local stream notifications sent from a profile worker to the
+/// service thread. The service thread, not the worker, schedules the journal
+/// fetch for a hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerEvent {
+    Hint {
+        profile_id: String,
+        hint: ws::Hint,
+    },
+    Ready {
+        profile_id: String,
+        channels: Vec<ws::ReadyChannel>,
+    },
+    Stream {
+        profile_id: String,
+        state: StreamState,
+        backoff_ms: u64,
+    },
+    /// The socket's credential, grant or membership lapsed. The service pauses
+    /// only this profile; the worker does not reconnect until re-login.
+    StreamAuth {
+        profile_id: String,
+        error: String,
+    },
+}
+
+/// How long the worker waits for a job before servicing the socket. It keeps
+/// local commands responsive while the blocking socket is polled.
+pub const WORKER_SOCKET_POLL: Duration = Duration::from_millis(250);
 
 /// The exact validated body of one remote send, staged by the service thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,6 +280,8 @@ pub struct ReconcileOutcome {
 pub struct RemotePage {
     pub status: u16,
     pub body: String,
+    /// The server's `Retry-After` for a 429/503 poll response, in seconds.
+    pub retry_after: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,6 +437,8 @@ pub struct WorkerRegistry {
     store: Arc<dyn CredentialStore>,
     auth_http: Arc<dyn AuthHttp>,
     remote: Arc<dyn RemoteApi>,
+    stream: Arc<dyn StreamClient>,
+    events: Sender<WorkerEvent>,
     workers: HashMap<String, WorkerHandle>,
 }
 
@@ -409,11 +447,15 @@ impl WorkerRegistry {
         store: Arc<dyn CredentialStore>,
         auth_http: Arc<dyn AuthHttp>,
         remote: Arc<dyn RemoteApi>,
+        stream: Arc<dyn StreamClient>,
+        events: Sender<WorkerEvent>,
     ) -> Self {
         Self {
             store,
             auth_http,
             remote,
+            stream,
+            events,
             workers: HashMap::new(),
         }
     }
@@ -430,6 +472,8 @@ impl WorkerRegistry {
         let store = Arc::clone(&self.store);
         let auth_http = Arc::clone(&self.auth_http);
         let remote = Arc::clone(&self.remote);
+        let stream = Arc::clone(&self.stream);
+        let events = self.events.clone();
         let worker_identity = identity.clone();
         let name = identity.name.clone();
         let spawned = thread::Builder::new()
@@ -440,6 +484,8 @@ impl WorkerRegistry {
                     store,
                     auth_http,
                     remote,
+                    stream,
+                    events,
                     initial_token.map(Zeroizing::new),
                     receiver,
                 );
@@ -479,6 +525,23 @@ impl WorkerRegistry {
         }
     }
 
+    /// Ask one profile's worker to open its hint socket. The worker owns every
+    /// network call and reconnects itself with capped backoff; the service only
+    /// schedules the first attempt.
+    pub fn start_stream(&mut self, profile_id: &str) -> bool {
+        let Some(handle) = self.workers.get(profile_id) else {
+            return false;
+        };
+        let (reply, _receiver) = mpsc::channel();
+        handle
+            .sender
+            .send(WorkerJob {
+                request: WorkerRequest::OpenStream,
+                reply,
+            })
+            .is_ok()
+    }
+
     /// Stop one profile's worker. The current network call, if any, finishes
     /// before the thread exits; the caller never blocks on it.
     pub fn stop(&mut self, profile_id: &str) {
@@ -495,11 +558,14 @@ impl WorkerRegistry {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // The worker state is explicit for testability.
 fn run_worker(
     identity: WorkerIdentity,
     store: Arc<dyn CredentialStore>,
     auth_http: Arc<dyn AuthHttp>,
     remote: Arc<dyn RemoteApi>,
+    stream_client: Arc<dyn StreamClient>,
+    events: Sender<WorkerEvent>,
     initial_token: Option<Zeroizing<String>>,
     receiver: Receiver<WorkerJob>,
 ) {
@@ -507,23 +573,355 @@ fn run_worker(
         access_token: initial_token,
     };
     let mut sessions = SessionCache::default();
-    while let Ok(job) = receiver.recv() {
-        let WorkerJob { request, reply } = job;
-        let report = match catch_unwind(AssertUnwindSafe(|| {
-            run_job(
-                &mut cache,
-                &mut sessions,
-                &identity,
-                store.as_ref(),
-                auth_http.as_ref(),
-                remote.as_ref(),
-                request,
-            )
-        })) {
-            Ok(report) => report,
-            Err(_) => WorkerReport::panicked(),
-        };
-        let _ = reply.send(report);
+    let mut stream: Option<Box<dyn StreamTransport>> = None;
+    let mut backoff = ws::StreamBackoff::new(Instant::now());
+    let mut last_ping = Instant::now();
+    // A lapsed credential pauses only this profile. No reconnect is attempted
+    // until re-login restarts the worker or sends a fresh `OpenStream`.
+    let mut paused = false;
+
+    loop {
+        match receiver.recv_timeout(WORKER_SOCKET_POLL) {
+            Ok(job) => {
+                let WorkerJob { request, reply } = job;
+                if matches!(request, WorkerRequest::OpenStream) {
+                    paused = false;
+                    if stream.is_none() {
+                        let now = Instant::now();
+                        match try_open_stream(
+                            &mut cache,
+                            &identity,
+                            store.as_ref(),
+                            remote.as_ref(),
+                            stream_client.as_ref(),
+                            &events,
+                            &mut backoff,
+                            now,
+                        ) {
+                            StreamOpen::Open(transport) => {
+                                stream = Some(transport);
+                                last_ping = now;
+                            }
+                            StreamOpen::Paused => paused = true,
+                            StreamOpen::Retry => {}
+                        }
+                    }
+                    let _ = reply.send(WorkerReport {
+                        outcome: WorkerOutcome::SessionActive,
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    });
+                    continue;
+                }
+                let report = match catch_unwind(AssertUnwindSafe(|| {
+                    run_job(
+                        &mut cache,
+                        &mut sessions,
+                        &identity,
+                        store.as_ref(),
+                        auth_http.as_ref(),
+                        remote.as_ref(),
+                        request,
+                    )
+                })) {
+                    Ok(report) => report,
+                    Err(_) => WorkerReport::panicked(),
+                };
+                let _ = reply.send(report);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let now = Instant::now();
+                if stream.is_none() && !paused && backoff.ready(now) {
+                    match try_open_stream(
+                        &mut cache,
+                        &identity,
+                        store.as_ref(),
+                        remote.as_ref(),
+                        stream_client.as_ref(),
+                        &events,
+                        &mut backoff,
+                        now,
+                    ) {
+                        StreamOpen::Open(transport) => {
+                            stream = Some(transport);
+                            last_ping = now;
+                        }
+                        StreamOpen::Paused => paused = true,
+                        StreamOpen::Retry => {}
+                    }
+                }
+
+                // A panic in frame handling is contained: drop the socket and
+                // schedule a reconnect instead of killing the worker thread.
+                let polled = match stream.as_mut() {
+                    Some(transport) => match guard(|| transport.poll()) {
+                        Some(Ok(Some(ws::StreamFrame::Ready(channels)))) => {
+                            PollOutcome::Ready(channels)
+                        }
+                        Some(Ok(Some(ws::StreamFrame::Hint(hint)))) => PollOutcome::Hint(hint),
+                        Some(Ok(None)) => PollOutcome::Idle,
+                        Some(Err(error)) => PollOutcome::Failed(error),
+                        None => PollOutcome::Panicked,
+                    },
+                    None => PollOutcome::Idle,
+                };
+                match polled {
+                    PollOutcome::Ready(channels) => {
+                        let _ = events.send(WorkerEvent::Ready {
+                            profile_id: identity.profile_id.clone(),
+                            channels,
+                        });
+                    }
+                    PollOutcome::Hint(hint) => {
+                        let _ = events.send(WorkerEvent::Hint {
+                            profile_id: identity.profile_id.clone(),
+                            hint,
+                        });
+                    }
+                    PollOutcome::Idle => {}
+                    PollOutcome::Failed(error) => {
+                        drop_stream(&mut stream);
+                        match error.failure {
+                            ws::StreamFailure::Auth { code } => {
+                                paused = true;
+                                note_stream_auth(&events, &identity.profile_id, code);
+                            }
+                            ws::StreamFailure::TokenExpired => {
+                                // The server closed because the access token
+                                // reached its own expiry. This is not a lapse:
+                                // clear the cached token so the next open
+                                // refreshes it, retry at the first rung and keep
+                                // the profile running. A failed refresh pauses
+                                // through the Auth path on the next attempt.
+                                cache.access_token = None;
+                                backoff.reconnect_now(now);
+                                let _ = events.send(WorkerEvent::Stream {
+                                    profile_id: identity.profile_id.clone(),
+                                    state: StreamState::Reconnecting,
+                                    backoff_ms: 0,
+                                });
+                            }
+                            ws::StreamFailure::Transport => {
+                                note_stream_retry(
+                                    &events,
+                                    &identity.profile_id,
+                                    &mut backoff,
+                                    now,
+                                    error.retry_after,
+                                );
+                            }
+                        }
+                    }
+                    PollOutcome::Panicked => {
+                        drop_stream(&mut stream);
+                        note_stream_retry(&events, &identity.profile_id, &mut backoff, now, None);
+                    }
+                }
+
+                let mut lost = false;
+                if let Some(transport) = stream.as_mut() {
+                    if now.saturating_duration_since(last_ping) >= ws::PING_INTERVAL {
+                        let pong = guard(|| transport.ping());
+                        last_ping = now;
+                        if !matches!(pong, Some(Ok(()))) {
+                            lost = true;
+                        }
+                    }
+                    if !lost
+                        && now.saturating_duration_since(transport.last_activity())
+                            >= ws::DEAD_AFTER
+                    {
+                        lost = true;
+                    }
+                }
+                if lost {
+                    drop_stream(&mut stream);
+                    note_stream_retry(&events, &identity.profile_id, &mut backoff, now, None);
+                } else if stream.is_some() {
+                    backoff.note_healthy(now);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// The outcome of one attempt to open the profile's hint socket.
+enum StreamOpen {
+    Open(Box<dyn StreamTransport>),
+    /// The credential, grant or membership lapsed; stop reconnecting.
+    Paused,
+    /// A transient failure; the backoff already holds the next attempt.
+    Retry,
+}
+
+/// The outcome of one non-blocking socket read.
+enum PollOutcome {
+    Ready(Vec<ws::ReadyChannel>),
+    Hint(ws::Hint),
+    Idle,
+    Failed(ws::StreamError),
+    Panicked,
+}
+
+/// Contain a panic in socket work so it cannot kill the worker thread.
+fn guard<T>(action: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(action)).ok()
+}
+
+/// Drop a socket after a best-effort close, containing a panic in `close`.
+fn drop_stream(stream: &mut Option<Box<dyn StreamTransport>>) {
+    if let Some(mut transport) = stream.take() {
+        let _ = guard(|| transport.close());
+    }
+}
+
+/// One bounded connect attempt with its process-local stream event. A panic is
+/// contained and treated as a transient failure.
+#[allow(clippy::too_many_arguments)] // The worker state is explicit for testability.
+fn try_open_stream(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    stream_client: &dyn StreamClient,
+    events: &Sender<WorkerEvent>,
+    backoff: &mut ws::StreamBackoff,
+    now: Instant,
+) -> StreamOpen {
+    match guard(|| open_stream(cache, identity, store, remote, stream_client)) {
+        Some(Ok(transport)) => {
+            backoff.connected(now);
+            let _ = events.send(WorkerEvent::Stream {
+                profile_id: identity.profile_id.clone(),
+                state: StreamState::Connected,
+                backoff_ms: 0,
+            });
+            StreamOpen::Open(transport)
+        }
+        Some(Err(error)) => match error.failure {
+            ws::StreamFailure::Auth { code } => {
+                note_stream_auth(events, &identity.profile_id, code);
+                StreamOpen::Paused
+            }
+            ws::StreamFailure::TokenExpired => {
+                // A 4001 seen at the upgrade still means the cached token
+                // expired: refresh on the next attempt at the first rung.
+                cache.access_token = None;
+                backoff.reconnect_now(now);
+                let _ = events.send(WorkerEvent::Stream {
+                    profile_id: identity.profile_id.clone(),
+                    state: StreamState::Reconnecting,
+                    backoff_ms: 0,
+                });
+                StreamOpen::Retry
+            }
+            ws::StreamFailure::Transport => {
+                note_stream_retry(
+                    events,
+                    &identity.profile_id,
+                    backoff,
+                    now,
+                    error.retry_after,
+                );
+                StreamOpen::Retry
+            }
+        },
+        None => {
+            note_stream_retry(events, &identity.profile_id, backoff, now, None);
+            StreamOpen::Retry
+        }
+    }
+}
+
+fn note_stream_auth(events: &Sender<WorkerEvent>, profile_id: &str, code: &'static str) {
+    let _ = events.send(WorkerEvent::StreamAuth {
+        profile_id: profile_id.to_owned(),
+        error: code.to_owned(),
+    });
+    // The socket is down; the polling fallback and the profile pause follow.
+    let _ = events.send(WorkerEvent::Stream {
+        profile_id: profile_id.to_owned(),
+        state: StreamState::Polling,
+        backoff_ms: 0,
+    });
+}
+
+fn note_stream_retry(
+    events: &Sender<WorkerEvent>,
+    profile_id: &str,
+    backoff: &mut ws::StreamBackoff,
+    now: Instant,
+    retry_after: Option<u64>,
+) {
+    let delay = reconnect_delay(backoff, now, retry_after);
+    let _ = events.send(WorkerEvent::Stream {
+        profile_id: profile_id.to_owned(),
+        state: StreamState::Reconnecting,
+        backoff_ms: delay.as_millis() as u64,
+    });
+}
+
+fn reconnect_delay(
+    backoff: &mut ws::StreamBackoff,
+    now: Instant,
+    retry_after: Option<u64>,
+) -> Duration {
+    match retry_after {
+        Some(seconds) => backoff.retry_after(now, seconds),
+        None => backoff.disconnected(now, rand::random::<f64>()),
+    }
+}
+
+/// Acquire a token and open the profile's hint socket. The token stays in
+/// worker memory; the error carries only a bounded `Retry-After`. A 401/403 at
+/// the upgrade may mean the cached access token expired, so the worker forces
+/// exactly one refresh before it treats the credential as lapsed.
+fn open_stream(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    stream_client: &dyn StreamClient,
+) -> Result<Box<dyn StreamTransport>, ws::StreamError> {
+    let token = acquire_token(cache, identity, store, remote).map_err(stream_error)?;
+    match stream_client.connect(&identity.origin, &token) {
+        Ok(transport) => Ok(transport),
+        // Only a 401/403 at the upgrade may mean the cached access token
+        // expired; a 1008 close means the grant or membership lapsed and a
+        // refresh cannot help.
+        Err(error)
+            if matches!(
+                error.failure,
+                ws::StreamFailure::Auth {
+                    code: "invalid_token"
+                }
+            ) =>
+        {
+            cache.access_token = None;
+            let token = acquire_token(cache, identity, store, remote).map_err(stream_error)?;
+            stream_client.connect(&identity.origin, &token)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Map a token-acquisition failure onto the stream pause/retry split.
+fn stream_error(failure: WorkerFailure) -> ws::StreamError {
+    match failure {
+        WorkerFailure::Unavailable | WorkerFailure::InvalidResponse => {
+            ws::StreamError::transport(ClientError::ServiceUnavailable)
+        }
+        WorkerFailure::Locked => ws::StreamError::auth(
+            ClientError::CredentialStoreUnavailable,
+            "credential_store_unavailable",
+        ),
+        WorkerFailure::ReauthRequired | WorkerFailure::MissingSecret => {
+            ws::StreamError::auth(ClientError::InvalidToken, "invalid_token")
+        }
+        WorkerFailure::Remote(_) | WorkerFailure::OrgMismatch | WorkerFailure::Uncertain => {
+            ws::StreamError::transport(ClientError::ServiceUnavailable)
+        }
     }
 }
 
@@ -770,6 +1168,12 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        // `OpenStream` is handled by the worker loop, which owns the socket.
+        WorkerRequest::OpenStream => WorkerReport {
+            outcome: WorkerOutcome::SessionActive,
+            status: WorkerStatus::Connected,
+            last_sync: None,
+        },
         WorkerRequest::Logout => match logout(identity, store, auth_http) {
             Ok(()) => WorkerReport {
                 outcome: WorkerOutcome::LoggedOut,
@@ -795,9 +1199,10 @@ fn fetch_events(
         remote.fetch_events(&identity.origin, token, channel_id, after_seq)
     })?;
     match response.status {
-        200 | 400 | 404 | 409 | 410 | 503 => Ok(RemotePage {
+        200 | 400 | 404 | 409 | 410 | 429 | 503 => Ok(RemotePage {
             status: response.status,
             body: response.body.to_string(),
+            retry_after: response.retry_after,
         }),
         _ => Err(remote_failure(&response)),
     }
@@ -825,9 +1230,10 @@ fn fetch_snapshot(
         )
     })?;
     match response.status {
-        200 | 400 | 404 | 409 | 410 | 503 => Ok(RemotePage {
+        200 | 400 | 404 | 409 | 410 | 429 | 503 => Ok(RemotePage {
             status: response.status,
             body: response.body.to_string(),
+            retry_after: response.retry_after,
         }),
         _ => Err(remote_failure(&response)),
     }
@@ -1630,6 +2036,8 @@ fn body_i64(body: &Value, key: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct NeverRemote;
@@ -1680,12 +2088,468 @@ mod tests {
         }
     }
 
+    fn identity_without_secret() -> WorkerIdentity {
+        WorkerIdentity {
+            credential_ref: None,
+            ..identity()
+        }
+    }
+
+    struct SlowThenFail {
+        connects: AtomicUsize,
+    }
+
+    impl StreamClient for SlowThenFail {
+        fn connect(
+            &self,
+            _origin: &str,
+            _access_token: &str,
+        ) -> Result<Box<dyn StreamTransport>, ws::StreamError> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(200));
+            Err(ws::StreamError::transport(ClientError::ServiceUnavailable))
+        }
+    }
+
+    struct AuthFailingStream {
+        connects: AtomicUsize,
+    }
+
+    impl StreamClient for AuthFailingStream {
+        fn connect(
+            &self,
+            _origin: &str,
+            _access_token: &str,
+        ) -> Result<Box<dyn StreamTransport>, ws::StreamError> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            Err(ws::StreamError::auth(
+                ClientError::InvalidToken,
+                "membership_lapsed",
+            ))
+        }
+    }
+
+    struct PanickingTransport;
+
+    impl StreamTransport for PanickingTransport {
+        fn poll(&mut self) -> Result<Option<ws::StreamFrame>, ws::StreamError> {
+            panic!("frame handling panic")
+        }
+        fn ping(&mut self) -> Result<(), ws::StreamError> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn last_activity(&self) -> Instant {
+            Instant::now()
+        }
+    }
+
+    struct PanickingStream {
+        connects: AtomicUsize,
+    }
+
+    impl StreamClient for PanickingStream {
+        fn connect(
+            &self,
+            _origin: &str,
+            _access_token: &str,
+        ) -> Result<Box<dyn StreamTransport>, ws::StreamError> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(PanickingTransport))
+        }
+    }
+
+    type ScriptedPoll = Result<Option<ws::StreamFrame>, ws::StreamError>;
+
+    /// One scripted poll outcome per call. A connection with no script left
+    /// reports Idle, so a test stops cleanly instead of spinning.
+    struct ScriptedTransport {
+        polls: Vec<ScriptedPoll>,
+        next: usize,
+    }
+
+    impl ScriptedTransport {
+        fn new(polls: Vec<ScriptedPoll>) -> Self {
+            Self { polls, next: 0 }
+        }
+    }
+
+    impl StreamTransport for ScriptedTransport {
+        fn poll(&mut self) -> Result<Option<ws::StreamFrame>, ws::StreamError> {
+            let outcome = self.polls.get(self.next).cloned().unwrap_or(Ok(None));
+            self.next += 1;
+            outcome
+        }
+        fn ping(&mut self) -> Result<(), ws::StreamError> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn last_activity(&self) -> Instant {
+            Instant::now()
+        }
+    }
+
+    /// A connector that hands out one scripted transport per connection, in
+    /// order. It counts connects so a test can prove exactly how many attempts
+    /// the worker made.
+    struct SequencedStreamClient {
+        connects: AtomicUsize,
+        scripts: Mutex<VecDeque<Vec<ScriptedPoll>>>,
+    }
+
+    impl SequencedStreamClient {
+        fn new(scripts: Vec<Vec<ScriptedPoll>>) -> Self {
+            Self {
+                connects: AtomicUsize::new(0),
+                scripts: Mutex::new(scripts.into()),
+            }
+        }
+
+        fn connects(&self) -> usize {
+            self.connects.load(Ordering::SeqCst)
+        }
+    }
+
+    impl StreamClient for SequencedStreamClient {
+        fn connect(
+            &self,
+            _origin: &str,
+            _access_token: &str,
+        ) -> Result<Box<dyn StreamTransport>, ws::StreamError> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            let polls = self
+                .scripts
+                .lock()
+                .expect("scripts")
+                .pop_front()
+                .unwrap_or_default();
+            Ok(Box::new(ScriptedTransport::new(polls)))
+        }
+    }
+
+    fn collect_stream_events(
+        events: &Receiver<WorkerEvent>,
+        wanted: usize,
+        timeout: Duration,
+    ) -> Vec<WorkerEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        while seen.len() < wanted {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match events.recv_timeout(remaining) {
+                Ok(event) => seen.push(event),
+                Err(_) => break,
+            }
+        }
+        seen
+    }
+
+    fn spawn_stream_worker(
+        client: Arc<dyn StreamClient>,
+    ) -> (
+        Sender<WorkerJob>,
+        Receiver<WorkerEvent>,
+        thread::JoinHandle<()>,
+    ) {
+        spawn_stream_worker_with(
+            identity_without_secret(),
+            Arc::new(crate::client::credential::MemoryStore::new()),
+            Arc::new(NoAuth),
+            Arc::new(NeverRemote),
+            client,
+            Some("pqa_SYNTHETIC".to_owned()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // Mirrors the worker's explicit state.
+    fn spawn_stream_worker_with(
+        identity: WorkerIdentity,
+        store: Arc<dyn CredentialStore>,
+        auth: Arc<dyn AuthHttp>,
+        remote: Arc<dyn RemoteApi>,
+        client: Arc<dyn StreamClient>,
+        initial_token: Option<String>,
+    ) -> (
+        Sender<WorkerJob>,
+        Receiver<WorkerEvent>,
+        thread::JoinHandle<()>,
+    ) {
+        let (job_tx, job_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            run_worker(
+                identity,
+                store,
+                auth,
+                remote,
+                client,
+                events_tx,
+                initial_token.map(Zeroizing::new),
+                job_rx,
+            );
+        });
+        (job_tx, events_rx, handle)
+    }
+
+    fn submit_stream_open(jobs: &Sender<WorkerJob>) {
+        let (reply, reply_rx) = mpsc::channel();
+        jobs.send(WorkerJob {
+            request: WorkerRequest::OpenStream,
+            reply,
+        })
+        .expect("open stream job");
+        assert!(
+            reply_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the worker did not answer OpenStream"
+        );
+    }
+
+    fn submit_logout(jobs: &Sender<WorkerJob>) {
+        let (reply, reply_rx) = mpsc::channel();
+        jobs.send(WorkerJob {
+            request: WorkerRequest::Logout,
+            reply,
+        })
+        .expect("logout job");
+        assert!(
+            reply_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the worker stopped serving jobs"
+        );
+    }
+
+    #[test]
+    fn a_bounded_stream_connect_still_lets_the_worker_answer_jobs() {
+        // The connect blocks for a bounded time; the worker must still answer
+        // its job channel afterwards. Production bounds the connect and
+        // handshake at 10 s each (see client::ws).
+        let client = Arc::new(SlowThenFail {
+            connects: AtomicUsize::new(0),
+        });
+        let (jobs, _events, handle) = spawn_stream_worker(client.clone());
+        submit_stream_open(&jobs);
+        submit_logout(&jobs);
+        drop(jobs);
+        handle.join().expect("worker exits");
+        assert_eq!(client.connects.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_authorisation_failure_pauses_the_stream_without_reconnecting() {
+        let client = Arc::new(AuthFailingStream {
+            connects: AtomicUsize::new(0),
+        });
+        let (jobs, events, handle) = spawn_stream_worker(client.clone());
+        submit_stream_open(&jobs);
+        let auth = events
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a stream event");
+        let mut auth = auth;
+        for _ in 0..4 {
+            if matches!(auth, WorkerEvent::StreamAuth { .. }) {
+                break;
+            }
+            auth = events.recv_timeout(Duration::from_secs(2)).expect("event");
+        }
+        match auth {
+            WorkerEvent::StreamAuth { error, .. } => assert_eq!(error, "membership_lapsed"),
+            other => panic!("expected a lapsed stream, got {other:?}"),
+        }
+        // No reconnect on the ordinary backoff.
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            client.connects.load(Ordering::SeqCst),
+            1,
+            "a lapsed stream must not reconnect"
+        );
+        submit_logout(&jobs);
+        drop(jobs);
+        handle.join().expect("worker exits");
+    }
+
+    #[test]
+    fn a_token_expiry_close_refreshes_and_reconnects_without_pausing() {
+        let store: Arc<dyn CredentialStore> =
+            Arc::new(crate::client::credential::MemoryStore::new());
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let remote = Arc::new(ScriptedRemote {
+            refresh: Some(|| Ok(refresh_response())),
+            ..ScriptedRemote::default()
+        });
+        let client = Arc::new(SequencedStreamClient::new(vec![
+            vec![Err(ws::StreamError::token_expired(
+                ClientError::ServiceUnavailable,
+            ))],
+            vec![Err(ws::StreamError::transport(
+                ClientError::ServiceUnavailable,
+            ))],
+        ]));
+        let (jobs, events, handle) = spawn_stream_worker_with(
+            identity(),
+            Arc::clone(&store),
+            Arc::new(NoAuth),
+            remote.clone(),
+            client.clone(),
+            Some("pqa_OLD".to_owned()),
+        );
+        submit_stream_open(&jobs);
+        let seen = collect_stream_events(&events, 4, Duration::from_secs(3));
+
+        let mut connected = 0;
+        let mut retries = Vec::new();
+        for event in &seen {
+            match event {
+                WorkerEvent::StreamAuth { .. } => {
+                    panic!("a token expiry must not emit StreamAuth: {event:?}")
+                }
+                WorkerEvent::Stream {
+                    state: StreamState::Connected,
+                    ..
+                } => connected += 1,
+                WorkerEvent::Stream {
+                    state: StreamState::Reconnecting,
+                    backoff_ms,
+                    ..
+                } => retries.push(*backoff_ms),
+                _ => {}
+            }
+        }
+        assert_eq!(connected, 2, "the worker reconnected once: {seen:?}");
+        assert_eq!(
+            retries.first(),
+            Some(&0),
+            "the expiry reconnect is immediate: {seen:?}"
+        );
+        assert!(
+            retries.len() >= 2,
+            "the second drop must report a delay: {seen:?}"
+        );
+        assert!(
+            (800..=1200).contains(&retries[1]),
+            "backoff did not stay at the first rung: {retries:?}"
+        );
+        assert_eq!(
+            remote.refreshes.load(Ordering::SeqCst),
+            1,
+            "exactly one token refresh"
+        );
+        assert_eq!(client.connects(), 2);
+        assert_eq!(
+            store
+                .load("postquay/profile")
+                .expect("rotated secret")
+                .as_str(),
+            "pqr_ROTATED"
+        );
+
+        drop(jobs);
+        handle.join().expect("worker exits");
+    }
+
+    #[test]
+    fn a_token_expiry_that_cannot_refresh_pauses_the_profile() {
+        let store: Arc<dyn CredentialStore> =
+            Arc::new(crate::client::credential::MemoryStore::new());
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let remote = Arc::new(ScriptedRemote {
+            refresh: Some(refresh_unauthorized),
+            ..ScriptedRemote::default()
+        });
+        let client = Arc::new(SequencedStreamClient::new(vec![vec![Err(
+            ws::StreamError::token_expired(ClientError::ServiceUnavailable),
+        )]]));
+        let (jobs, events, handle) = spawn_stream_worker_with(
+            identity(),
+            Arc::clone(&store),
+            Arc::new(NoAuth),
+            remote.clone(),
+            client.clone(),
+            Some("pqa_OLD".to_owned()),
+        );
+        submit_stream_open(&jobs);
+        let seen = collect_stream_events(&events, 4, Duration::from_secs(3));
+
+        let auth = seen.iter().find_map(|event| match event {
+            WorkerEvent::StreamAuth { error, .. } => Some(error.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            auth,
+            Some("invalid_token"),
+            "a refresh that fails auth pauses: {seen:?}"
+        );
+        assert_eq!(remote.refreshes.load(Ordering::SeqCst), 1);
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(client.connects(), 1, "a paused profile must not reconnect");
+
+        drop(jobs);
+        handle.join().expect("worker exits");
+    }
+
+    #[test]
+    fn a_policy_close_still_pauses_the_profile() {
+        let client = Arc::new(SequencedStreamClient::new(vec![vec![Err(
+            ws::StreamError::auth(ClientError::InvalidToken, "membership_lapsed"),
+        )]]));
+        let (jobs, events, handle) = spawn_stream_worker(client.clone());
+        submit_stream_open(&jobs);
+        let seen = collect_stream_events(&events, 3, Duration::from_secs(2));
+        assert!(
+            seen.iter().any(|event| matches!(
+                event,
+                WorkerEvent::StreamAuth { error, .. } if error == "membership_lapsed"
+            )),
+            "a 1008 close pauses: {seen:?}"
+        );
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(client.connects(), 1);
+
+        drop(jobs);
+        handle.join().expect("worker exits");
+    }
+
+    #[test]
+    fn a_stream_panic_is_contained_and_the_worker_keeps_serving() {
+        let client = Arc::new(PanickingStream {
+            connects: AtomicUsize::new(0),
+        });
+        let (jobs, events, handle) = spawn_stream_worker(client);
+        submit_stream_open(&jobs);
+        let mut saw_retry = false;
+        for _ in 0..4 {
+            let event = events.recv_timeout(Duration::from_secs(2)).expect("event");
+            if matches!(
+                event,
+                WorkerEvent::Stream {
+                    state: StreamState::Reconnecting,
+                    ..
+                }
+            ) {
+                saw_retry = true;
+                break;
+            }
+        }
+        assert!(saw_retry, "a panicking frame handler schedules a reconnect");
+        submit_logout(&jobs);
+        drop(jobs);
+        handle.join().expect("worker survives a stream panic");
+    }
+
     #[test]
     fn a_missing_worker_never_pretends_to_submit() {
+        let (events, _receiver) = mpsc::channel();
         let mut workers = WorkerRegistry::new(
             Arc::new(crate::client::credential::MemoryStore::new()),
             Arc::new(NoAuth),
             Arc::new(NeverRemote),
+            Arc::new(crate::client::ws::TungsteniteStreamClient::new()),
+            events,
         );
         assert!(workers.submit("profile", WorkerRequest::Logout).is_none());
         assert!(!workers.is_running("profile"));
@@ -1696,6 +2560,7 @@ mod tests {
 
     fn refresh_response() -> HttpResponse {
         HttpResponse {
+            retry_after: None,
             status: 200,
             body: serde_json::json!({
                 "account": {
@@ -1737,11 +2602,13 @@ mod tests {
             let call = self.creates.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 401,
                     body: serde_json::json!({"error": {"code": "token_expired"}}),
                 })
             } else {
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 201,
                     body: serde_json::json!({
                         "channel_id": "00000000-0000-4000-8000-0000000000c1",
@@ -1781,6 +2648,7 @@ mod tests {
         }
         fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
             Ok(HttpResponse {
+                retry_after: None,
                 status: 401,
                 body: serde_json::json!({"error": {"code": "invalid_token"}}),
             })
@@ -1867,6 +2735,7 @@ mod tests {
 
     fn session_response() -> HttpResponse {
         HttpResponse {
+            retry_after: None,
             status: 201,
             body: serde_json::json!({"session_id": "00000000-0000-4000-8000-0000000000b1"}),
         }
@@ -1874,6 +2743,7 @@ mod tests {
 
     fn published_response() -> HttpResponse {
         HttpResponse {
+            retry_after: None,
             status: 201,
             body: serde_json::json!({
                 "message_id": "00000000-0000-4000-8000-0000000000e1",
@@ -1885,6 +2755,7 @@ mod tests {
 
     fn receipt_response() -> HttpResponse {
         HttpResponse {
+            retry_after: None,
             status: 200,
             body: serde_json::json!({
                 "operation_id": "00000000-0000-4000-8000-0000000000f1",
@@ -1897,6 +2768,7 @@ mod tests {
 
     fn not_found() -> HttpResponse {
         HttpResponse {
+            retry_after: None,
             status: 404,
             body: serde_json::json!({"error": {"code": "not_found"}}),
         }
@@ -2082,6 +2954,7 @@ mod tests {
 
     fn lookup_unauthorized() -> Result<HttpResponse, ClientError> {
         Ok(HttpResponse {
+            retry_after: None,
             status: 401,
             body: serde_json::json!({"error": {"code": "invalid_token"}}),
         })
@@ -2089,6 +2962,7 @@ mod tests {
 
     fn lookup_server_error() -> Result<HttpResponse, ClientError> {
         Ok(HttpResponse {
+            retry_after: None,
             status: 500,
             body: serde_json::json!({"error": {"code": "internal_error"}}),
         })
@@ -2103,6 +2977,7 @@ mod tests {
             Err(ClientError::ServiceUnavailable)
         } else {
             Ok(HttpResponse {
+                retry_after: None,
                 status: 502,
                 body: serde_json::json!({}),
             })
@@ -2114,6 +2989,7 @@ mod tests {
             Err(ClientError::ServiceUnavailable)
         } else {
             Ok(HttpResponse {
+                retry_after: None,
                 status: 500,
                 body: serde_json::json!({"error": {"code": "internal_error"}}),
             })
@@ -2125,6 +3001,7 @@ mod tests {
             Err(ClientError::ServiceUnavailable)
         } else {
             Ok(HttpResponse {
+                retry_after: None,
                 status: 401,
                 body: serde_json::json!({"error": {"code": "invalid_token"}}),
             })
@@ -2133,6 +3010,7 @@ mod tests {
 
     fn refresh_unauthorized() -> Result<HttpResponse, ClientError> {
         Ok(HttpResponse {
+            retry_after: None,
             status: 401,
             body: serde_json::json!({"error": {"code": "invalid_token"}}),
         })
@@ -2141,6 +3019,7 @@ mod tests {
     fn publish_session_closed_then_ok(call: usize) -> Result<HttpResponse, ClientError> {
         if call == 0 {
             Ok(HttpResponse {
+                retry_after: None,
                 status: 409,
                 body: serde_json::json!({"error": {"code": "session_closed"}}),
             })
@@ -2151,6 +3030,7 @@ mod tests {
 
     fn two_sessions(call: usize) -> HttpResponse {
         HttpResponse {
+            retry_after: None,
             status: 201,
             body: serde_json::json!({
                 "session_id": if call == 0 {
@@ -2214,6 +3094,7 @@ mod tests {
         fn end_session(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
             self.ends.fetch_add(1, Ordering::SeqCst);
             Ok(HttpResponse {
+                retry_after: None,
                 status: 204,
                 body: Value::Null,
             })

@@ -25,6 +25,7 @@ pub mod roster;
 pub mod routes;
 pub mod sessions;
 pub mod shutdown;
+pub mod stream;
 pub mod sync;
 pub mod tenancy;
 
@@ -102,6 +103,9 @@ struct StateInner {
     schema_version: i64,
     clock: Arc<dyn Clock>,
     auth: RwLock<Option<Arc<AuthRuntime>>>,
+    /// Bounded, content-free change hints shared by the writer and every
+    /// WebSocket subscriber. It is process state and is never persisted.
+    stream: Arc<stream::StreamHub>,
 }
 
 impl AppState {
@@ -114,6 +118,7 @@ impl AppState {
                 schema_version,
                 clock,
                 auth: RwLock::new(None),
+                stream: Arc::new(stream::StreamHub::new()),
             }),
         }
     }
@@ -163,6 +168,11 @@ impl AppState {
 
     pub fn clock(&self) -> Arc<dyn Clock> {
         Arc::clone(&self.inner.clock)
+    }
+
+    /// The process-wide bounded hint broadcaster.
+    pub fn stream(&self) -> Arc<stream::StreamHub> {
+        Arc::clone(&self.inner.stream)
     }
 
     pub fn listen(&self) -> SocketAddr {
@@ -301,6 +311,7 @@ async fn serve_async(
         db::WRITER_QUEUE_CAPACITY,
         state.writer_up(),
         state.clock(),
+        Some(state.stream()),
     )
     .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
     let jwks = Arc::new(JwksCache::new(

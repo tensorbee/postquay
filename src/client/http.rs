@@ -22,6 +22,14 @@ pub const MAX_PAGE_RESPONSE_BYTES: usize = 1024 * 1024;
 pub struct HttpResponse {
     pub status: u16,
     pub body: Value,
+    /// A parsed `Retry-After` header, in seconds, when the server supplied one.
+    pub retry_after: Option<u64>,
+}
+
+fn read_retry_after(response: &ureq::Response) -> Option<u64> {
+    response
+        .header("retry-after")
+        .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
 fn agent() -> ureq::Agent {
@@ -73,11 +81,13 @@ fn request(method: &str, url: &str, body: Option<&Value>) -> Result<HttpResponse
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body(response)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
             body: read_body(response)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
@@ -100,11 +110,13 @@ pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<HttpResponse, Cli
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body(response)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
             body: read_body(response)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
@@ -183,11 +195,13 @@ pub fn session(origin: &str, access_token: &str) -> Result<HttpResponse, ClientE
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body(response)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
             body: read_body(response)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
@@ -462,11 +476,13 @@ fn bearer_get_with_limit(
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body_with_limit(response, maximum)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
             body: read_body_with_limit(response, maximum)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
@@ -483,11 +499,13 @@ fn bearer_patch(url: &str, access_token: &str, body: &Value) -> Result<HttpRespo
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body(response)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
             body: read_body(response)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
@@ -504,11 +522,13 @@ fn bearer_post(url: &str, access_token: &str, body: &Value) -> Result<HttpRespon
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body(response)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
             body: read_body(response)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
@@ -525,11 +545,13 @@ fn bearer_delete(url: &str, access_token: &str) -> Result<HttpResponse, ClientEr
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body(response)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
             body: read_body(response)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),

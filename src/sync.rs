@@ -130,6 +130,10 @@ pub struct SyncTarget {
     pub profile_id: String,
     pub device_id: String,
     pub remote_channel_id: String,
+    /// A binding makes a channel active (30 s poll); otherwise it is idle
+    /// (120 s poll) unless it observed a change within ten minutes. Both
+    /// intervals carry ±20% jitter.
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,11 +142,34 @@ pub struct HeadInfo {
     pub last_sync: String,
 }
 
+/// Process-local stream state for one profile. It is never persisted; S4-R8
+/// forbids a schema change for F-025.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamInfo {
+    /// `connected`, `reconnecting` or `polling`.
+    pub state: String,
+    pub backoff_ms: u64,
+    pub last_hint_at: Option<String>,
+}
+
+impl StreamInfo {
+    pub fn new(state: &str, backoff_ms: u64) -> Self {
+        Self {
+            state: state.to_owned(),
+            backoff_ms,
+            last_hint_at: None,
+        }
+    }
+}
+
 /// The daemon's in-memory sync state. It is never persisted: `head_seq`, `lag`
 /// and `last_sync` describe the last fetched page and are `null` until the
 /// first fetch after a restart.
-#[derive(Default)]
 pub struct SyncRuntime {
+    /// A test-only scheduler scale. Production leaves it at 1.0; an injected
+    /// daemon test can shorten the 30 s/120 s intervals without an environment
+    /// variable. It is process state, never persisted.
+    pub poll_scale: f64,
     pub inflight: std::collections::HashSet<String>,
     pub heads: HashMap<String, HeadInfo>,
     pub more: std::collections::HashSet<String>,
@@ -158,11 +185,59 @@ pub struct SyncRuntime {
     pub refusals: HashMap<String, u32>,
     /// The earliest time a refused channel may be retried.
     pub retry_at: HashMap<String, std::time::Instant>,
+    /// Per-profile stream state, process-local only.
+    pub streams: HashMap<String, StreamInfo>,
+    /// Profiles whose worker has been asked to open a stream.
+    pub stream_started: std::collections::HashSet<String>,
+    /// Profiles whose stream paused on a lapsed credential, grant or
+    /// membership. Process-local; re-login clears it.
+    pub paused_streams: std::collections::HashSet<String>,
+    /// The highest hinted head per channel, coalescing repeated hints.
+    pub hint_heads: HashMap<String, i64>,
+    pub hint_generations: HashMap<String, i64>,
+    /// The earliest time a polling fallback fetch may run for a channel.
+    pub poll_due: HashMap<String, std::time::Instant>,
+    /// The last hint time per profile, as RFC 3339 text.
+    pub last_hint_at: HashMap<String, String>,
+    /// The last observed change per channel (a hint or `ready`), used to treat
+    /// a channel without a binding as active for ten minutes.
+    pub last_activity: HashMap<String, std::time::Instant>,
+    /// Channels named by a `ready` frame that still owe one fetch.
+    pub ready_due: std::collections::HashSet<String>,
+}
+
+impl Default for SyncRuntime {
+    fn default() -> Self {
+        Self {
+            poll_scale: 1.0,
+            inflight: std::collections::HashSet::new(),
+            heads: HashMap::new(),
+            more: std::collections::HashSet::new(),
+            gap_attempts: HashMap::new(),
+            epochs: HashMap::new(),
+            rotation: 0,
+            refusals: HashMap::new(),
+            retry_at: HashMap::new(),
+            streams: HashMap::new(),
+            stream_started: std::collections::HashSet::new(),
+            paused_streams: std::collections::HashSet::new(),
+            hint_heads: HashMap::new(),
+            hint_generations: HashMap::new(),
+            poll_due: HashMap::new(),
+            last_hint_at: HashMap::new(),
+            last_activity: HashMap::new(),
+            ready_due: std::collections::HashSet::new(),
+        }
+    }
 }
 
 /// After this many consecutive refusals the channel is marked blocked and only
 /// the baseline tick retries it, instead of an immediate follow-up.
 pub const MAX_CONSECUTIVE_REFUSALS: u32 = 3;
+
+/// A channel without a binding stays active for ten minutes after a hint or
+/// `ready` frame, then polls at the idle cadence.
+pub const ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl SyncRuntime {
     pub fn is_inflight(&self, channel_id: &str) -> bool {
@@ -247,6 +322,131 @@ impl SyncRuntime {
     pub fn stop_follow_up(&mut self, channel_id: &str) {
         self.more.remove(channel_id);
         self.retry_at.remove(channel_id);
+    }
+
+    /// Record a stream state change for one profile. The last hint time is
+    /// carried forward so `sync status` keeps it across reconnects.
+    pub fn note_stream(&mut self, profile_id: &str, state: &str, backoff_ms: u64) {
+        let last_hint_at = self.last_hint_at.get(profile_id).cloned();
+        let mut info = StreamInfo::new(state, backoff_ms);
+        info.last_hint_at = last_hint_at;
+        self.streams.insert(profile_id.to_owned(), info);
+    }
+
+    /// Coalesce one hint to the highest head for its channel and schedule an
+    /// immediate fetch. A hint for a stopped channel is harmless: it is only
+    /// scheduled when the channel is a running target.
+    pub fn note_hint(
+        &mut self,
+        profile_id: &str,
+        channel_id: &str,
+        head_seq: i64,
+        generation: i64,
+    ) {
+        let entry = self
+            .hint_heads
+            .entry(channel_id.to_owned())
+            .or_insert(head_seq);
+        *entry = (*entry).max(head_seq);
+        self.hint_generations
+            .insert(channel_id.to_owned(), generation);
+        self.poll_due
+            .insert(channel_id.to_owned(), std::time::Instant::now());
+        self.last_activity
+            .insert(channel_id.to_owned(), std::time::Instant::now());
+        let now = now_text();
+        self.last_hint_at.insert(profile_id.to_owned(), now);
+        if let Some(info) = self.streams.get_mut(profile_id) {
+            info.last_hint_at = self.last_hint_at.get(profile_id).cloned();
+        }
+    }
+
+    /// A reconnecting client fetches every running channel immediately.
+    pub fn note_ready(&mut self, _profile_id: &str, channels: &[(String, i64)]) {
+        let now = std::time::Instant::now();
+        for (channel_id, _head) in channels {
+            self.poll_due.insert(channel_id.clone(), now);
+            self.last_activity.insert(channel_id.clone(), now);
+            self.ready_due.insert(channel_id.clone());
+        }
+    }
+
+    pub fn has_ready(&self, channel_id: &str) -> bool {
+        self.ready_due.contains(channel_id)
+    }
+
+    /// A `ready`-driven fetch is consumed only when the job was submitted, so a
+    /// failure retries it on the next tick.
+    pub fn take_ready(&mut self, channel_id: &str) -> bool {
+        self.ready_due.remove(channel_id)
+    }
+
+    /// Whether the profile's hint socket is currently up. Polling is a fallback
+    /// and runs only while the socket is down or a hint/`ready` needs a fetch.
+    pub fn stream_connected(&self, profile_id: &str) -> bool {
+        self.streams
+            .get(profile_id)
+            .is_some_and(|info| info.state == crate::client::ws::StreamState::Connected.as_str())
+    }
+
+    /// A lapsed credential, grant or membership pauses only this profile's
+    /// stream. Re-login clears the pause; no reconnect is attempted until then.
+    pub fn note_stream_paused(&mut self, profile_id: &str) {
+        self.paused_streams.insert(profile_id.to_owned());
+    }
+
+    pub fn clear_stream_paused(&mut self, profile_id: &str) {
+        self.paused_streams.remove(profile_id);
+    }
+
+    pub fn stream_paused(&self, profile_id: &str) -> bool {
+        self.paused_streams.contains(profile_id)
+    }
+
+    /// A channel is active if it has a binding or observed a change within the
+    /// last ten minutes; otherwise it is idle and polls less often.
+    pub fn recently_active(&self, channel_id: &str, now: std::time::Instant) -> bool {
+        self.last_activity
+            .get(channel_id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < ACTIVE_WINDOW)
+    }
+
+    /// Remove the pending hint for a channel after a fetch completed. A hint
+    /// that arrived while the fetch was in flight schedules one more page.
+    pub fn take_hint(&mut self, channel_id: &str) -> Option<i64> {
+        self.hint_generations.remove(channel_id);
+        self.hint_heads.remove(channel_id)
+    }
+
+    pub fn has_hint(&self, channel_id: &str) -> bool {
+        self.hint_heads.contains_key(channel_id)
+    }
+
+    pub fn poll_ready(&self, channel_id: &str, now: std::time::Instant) -> bool {
+        self.has_hint(channel_id) || self.poll_due.get(channel_id).is_none_or(|at| now >= *at)
+    }
+
+    pub fn schedule_poll(&mut self, channel_id: &str, at: std::time::Instant) {
+        self.poll_due.insert(channel_id.to_owned(), at);
+    }
+
+    /// The polling fallback is active once a fetch succeeds without a socket.
+    /// The reconnect backoff is preserved so the status still shows how long
+    /// until the next socket attempt.
+    pub fn note_polling(&mut self, profile_id: &str) {
+        if self.stream_connected(profile_id) {
+            return;
+        }
+        let backoff_ms = self
+            .streams
+            .get(profile_id)
+            .map(|info| info.backoff_ms)
+            .unwrap_or(0);
+        self.note_stream(
+            profile_id,
+            crate::client::ws::StreamState::Polling.as_str(),
+            backoff_ms,
+        );
     }
 }
 
@@ -893,7 +1093,9 @@ pub fn require_snapshot(
 pub fn running_targets(connection: &Connection) -> Result<Vec<SyncTarget>, ErrorBody> {
     let mut statement = connection
         .prepare(
-            "SELECT c.channel_id, c.profile_id, p.device_id, c.remote_channel_id
+            "SELECT c.channel_id, c.profile_id, p.device_id, c.remote_channel_id,
+                    EXISTS(SELECT 1 FROM bindings b
+                           WHERE b.channel_id = c.channel_id AND b.enabled = 1)
              FROM channels c
              JOIN profiles p ON p.profile_id = c.profile_id
              WHERE c.desired_state = 'running'
@@ -911,6 +1113,7 @@ pub fn running_targets(connection: &Connection) -> Result<Vec<SyncTarget>, Error
                 profile_id: row.get(1)?,
                 device_id: row.get(2)?,
                 remote_channel_id: row.get(3)?,
+                active: row.get(4)?,
             })
         })
         .map_err(|_| journal_error())?;
@@ -922,7 +1125,9 @@ pub fn running_targets(connection: &Connection) -> Result<Vec<SyncTarget>, Error
 pub fn target(connection: &Connection, channel_id: &str) -> Result<Option<SyncTarget>, ErrorBody> {
     connection
         .query_row(
-            "SELECT c.channel_id, c.profile_id, p.device_id, c.remote_channel_id
+            "SELECT c.channel_id, c.profile_id, p.device_id, c.remote_channel_id,
+                    EXISTS(SELECT 1 FROM bindings b
+                           WHERE b.channel_id = c.channel_id AND b.enabled = 1)
              FROM channels c
              JOIN profiles p ON p.profile_id = c.profile_id
              WHERE c.channel_id = ?1
@@ -937,6 +1142,7 @@ pub fn target(connection: &Connection, channel_id: &str) -> Result<Option<SyncTa
                     profile_id: row.get(1)?,
                     device_id: row.get(2)?,
                     remote_channel_id: row.get(3)?,
+                    active: row.get(4)?,
                 })
             },
         )
@@ -987,7 +1193,7 @@ pub fn status(
     connection: &Connection,
     profile: Option<&str>,
     channel: Option<&str>,
-    heads: &HashMap<String, HeadInfo>,
+    runtime: &SyncRuntime,
 ) -> Result<Value, ErrorBody> {
     if let Some(profile) = profile
         && !crate::client::validate_profile_name(profile)
@@ -1000,7 +1206,7 @@ pub fn status(
     }
     let mut statement = connection
         .prepare(
-            "SELECT c.channel_id, c.name, p.name, p.device_id,
+            "SELECT c.channel_id, c.name, p.name, p.device_id, p.profile_id,
                     COALESCE(s.state, 'idle'), COALESCE(s.last_seq, 0),
                     s.snapshot_head, s.last_error
              FROM channels c
@@ -1020,22 +1226,38 @@ pub fn status(
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-                row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })
         .map_err(|_| journal_error())?;
     let mut channels = Vec::new();
     for row in rows {
-        let (channel_id, name, profile, device_id, state, last_seq, snapshot_head, last_error) =
-            row.map_err(|_| journal_error())?;
-        let head = heads.get(&channel_id);
+        let (
+            channel_id,
+            name,
+            profile,
+            device_id,
+            profile_id,
+            state,
+            last_seq,
+            snapshot_head,
+            last_error,
+        ) = row.map_err(|_| journal_error())?;
+        let head = runtime.heads.get(&channel_id);
         let lag = head.map(|info| (info.head_seq - last_seq).max(0));
+        let stream = runtime.streams.get(&profile_id);
+        let next_poll = runtime.poll_due.get(&channel_id).map(|at| {
+            let remaining = at.saturating_duration_since(std::time::Instant::now());
+            crate::server::events::rfc3339_utc(SystemTime::now() + remaining)
+        });
         channels.push(json!({
             "channel_id": channel_id,
             "name": name,
             "profile": profile,
+            "profile_id": profile_id,
             "device_id": device_id,
             "state": state,
             "last_seq": last_seq,
@@ -1044,6 +1266,12 @@ pub fn status(
             "snapshot_head": snapshot_head,
             "last_error": last_error,
             "last_sync": head.map(|info| info.last_sync.clone()),
+            "stream": stream
+                .map(|info| info.state.clone())
+                .unwrap_or_else(|| crate::client::ws::StreamState::Polling.as_str().to_owned()),
+            "backoff_ms": stream.map(|info| info.backoff_ms).unwrap_or(0),
+            "next_poll": next_poll,
+            "last_hint_at": stream.and_then(|info| info.last_hint_at.clone()),
         }));
     }
     if channels.is_empty() && channel.is_some() {
@@ -1254,6 +1482,81 @@ mod tests {
             visible_from_seq: 1,
             has_more,
         }
+    }
+
+    #[test]
+    fn hints_coalesce_to_the_highest_head_and_single_flight() {
+        let mut runtime = SyncRuntime::default();
+        let now = std::time::Instant::now();
+        runtime.begin("channel");
+        runtime.note_hint("profile", "channel", 3, 1);
+        runtime.note_hint("profile", "channel", 5, 2);
+        runtime.note_hint("profile", "channel", 4, 1);
+        assert_eq!(runtime.hint_heads.get("channel"), Some(&5));
+        assert_eq!(runtime.hint_generations.get("channel"), Some(&1));
+        assert!(runtime.poll_ready("channel", now));
+        assert!(runtime.is_inflight("channel"));
+        assert_eq!(runtime.take_hint("channel"), Some(5));
+        assert!(!runtime.has_hint("channel"));
+        runtime.finish("channel");
+        assert!(!runtime.is_inflight("channel"));
+        assert_eq!(
+            runtime
+                .streams
+                .get("profile")
+                .map(|info| info.state.as_str()),
+            None
+        );
+        runtime.note_stream("profile", "connected", 0);
+        runtime.note_hint("profile", "channel", 6, 1);
+        assert_eq!(
+            runtime
+                .streams
+                .get("profile")
+                .and_then(|info| info.last_hint_at.as_deref())
+                .map(|text| !text.is_empty()),
+            Some(true)
+        );
+        runtime.note_stream("profile", "reconnecting", 1_000);
+        runtime.note_polling("profile");
+        assert_eq!(
+            runtime
+                .streams
+                .get("profile")
+                .map(|info| info.state.as_str()),
+            Some("polling")
+        );
+        assert_eq!(
+            runtime.streams.get("profile").map(|info| info.backoff_ms),
+            Some(1_000)
+        );
+    }
+
+    #[test]
+    fn a_channel_without_a_binding_is_active_for_ten_minutes_after_a_change() {
+        let mut runtime = SyncRuntime::default();
+        let now = std::time::Instant::now();
+        assert!(!runtime.recently_active("channel", now));
+        runtime.note_hint("profile", "channel", 2, 1);
+        assert!(runtime.recently_active("channel", now));
+        assert!(runtime.recently_active("channel", now + std::time::Duration::from_secs(599)));
+        assert!(!runtime.recently_active("channel", now + std::time::Duration::from_secs(601)));
+        runtime.note_ready("profile", &[("other".to_owned(), 4)]);
+        assert!(runtime.recently_active("other", now));
+        assert!(runtime.has_ready("other"));
+        assert!(runtime.take_ready("other"));
+        assert!(!runtime.has_ready("other"));
+
+        assert!(!runtime.stream_connected("profile"));
+        runtime.note_stream("profile", "connected", 0);
+        assert!(runtime.stream_connected("profile"));
+        runtime.note_stream("profile", "polling", 0);
+        assert!(!runtime.stream_connected("profile"));
+        assert!(!runtime.stream_paused("profile"));
+        runtime.note_stream_paused("profile");
+        assert!(runtime.stream_paused("profile"));
+        runtime.clear_stream_paused("profile");
+        assert!(!runtime.stream_paused("profile"));
     }
 
     #[test]

@@ -3058,6 +3058,7 @@ mod tests {
             WRITER_QUEUE_CAPACITY,
             Arc::new(AtomicBool::new(false)),
             Arc::new(FixedClock::at(1_000)),
+            None,
         )
         .expect("writer");
         let client = writer.client();
@@ -3198,6 +3199,7 @@ mod tests {
             WRITER_QUEUE_CAPACITY,
             Arc::new(AtomicBool::new(false)),
             Arc::new(FixedClock::at(1_000)),
+            None,
         )
         .expect("writer");
         let client = writer.client();

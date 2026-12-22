@@ -55,6 +55,9 @@ pub struct ChannelView {
     pub profile_id: Option<String>,
     pub remote_channel_id: Option<String>,
     pub connection: String,
+    /// `connected`, `reconnecting` or `polling`, kept distinct from the
+    /// profile connection and the agent roster status.
+    pub stream: String,
     pub visible_from_seq: i64,
     pub generation: i64,
     pub desired: String,
@@ -420,6 +423,13 @@ impl ChannelView {
                     .get("connection")
                     .and_then(Value::as_str)
                     .unwrap_or("local"),
+                MAX_FIELD,
+            ),
+            stream: sanitize(
+                value
+                    .get("stream")
+                    .and_then(Value::as_str)
+                    .unwrap_or("polling"),
                 MAX_FIELD,
             ),
             visible_from_seq: value
@@ -794,7 +804,10 @@ impl LiveState {
     pub fn profile_bar(&self) -> String {
         match self.selected_channel() {
             Some(channel) => match &channel.profile {
-                Some(name) => format!("profile: {name} · {}", channel.connection),
+                Some(name) => format!(
+                    "profile: {name} · {} · stream: {}",
+                    channel.connection, channel.stream
+                ),
                 None => "profile: local".to_owned(),
             },
             None => "profile: local".to_owned(),
@@ -1491,6 +1504,7 @@ mod tests {
             profile_id: None,
             remote_channel_id: None,
             connection: "local".into(),
+            stream: "polling".into(),
             visible_from_seq: 1,
             generation: 1,
             desired: "running".into(),
@@ -1808,11 +1822,52 @@ mod tests {
         let screen = text(&render(&state, 100, 30, true));
         assert!(screen.contains("LOCAL"), "{screen}");
         assert!(screen.contains("PROFILE  eng"), "{screen}");
-        assert!(screen.contains("profile: eng · online"), "{screen}");
-        assert_eq!(state.profile_bar(), "profile: eng · online");
+        assert!(
+            screen.contains("profile: eng · online · stream: polling"),
+            "{screen}"
+        );
+        assert_eq!(
+            state.profile_bar(),
+            "profile: eng · online · stream: polling"
+        );
 
         state.selected_channel = Some("c1".into());
         assert_eq!(state.profile_bar(), "profile: local");
+    }
+
+    #[test]
+    fn the_stream_label_is_distinct_from_the_profile_and_roster_status() {
+        let mut remote = channel("c1", "pilot", vec![]);
+        remote.profile = Some("eng".into());
+        remote.profile_id = Some("p1".into());
+        remote.connection = "online".into();
+        remote.stream = "reconnecting".into();
+        let mut state = LiveState::default();
+        state.apply(Snapshot {
+            channel_count: 1,
+            channels_truncated: false,
+            profiles: vec![ProfileView {
+                id: "p1".into(),
+                name: "eng".into(),
+                connection: "online".into(),
+                organisation: Some("Engineering".into()),
+                observed: "connected".into(),
+                last_error: None,
+            }],
+            channels: vec![remote],
+            paused: false,
+            manual_stop: false,
+        });
+        state.selected_channel = Some("c1".into());
+        let screen = text(&render(&state, 100, 24, true));
+        assert!(
+            screen.contains("profile: eng · online · stream: reconnecting"),
+            "{screen}"
+        );
+        assert!(
+            !screen.contains("stream: online"),
+            "the stream label is never conflated with the connection"
+        );
     }
 
     #[test]

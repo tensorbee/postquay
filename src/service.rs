@@ -10,6 +10,7 @@ use crate::client::credential::{
     CredentialError, CredentialStore, KeyringStore, StoreStatus, credential_ref,
 };
 use crate::client::http::{AuthHttp, RemoteApi, UreqAuthHttp, UreqRemoteApi};
+use crate::client::ws::{MAX_FETCHES_PER_TICK, StreamClient, TungsteniteStreamClient};
 use crate::client::{self, ClientError};
 use crate::domain::{self, Envelope, ErrorBody};
 use crate::ipc::{self, Connection, JOURNAL_FILE, PROTOCOL_VERSION, REQUEST_LIMIT, RESPONSE_LIMIT};
@@ -23,8 +24,8 @@ use crate::supervisor::{self, SupervisorError};
 use crate::sync::{self, SyncRuntime};
 use crate::workers::{
     PublishRequest, ReconcileOutcome, ReplayOutcome, SESSION_HEARTBEAT, WORKER_POLL,
-    WORKER_RESULT_TIMEOUT, WorkerFailure, WorkerIdentity, WorkerOutcome, WorkerRegistry,
-    WorkerReport, WorkerRequest, WorkerStatus,
+    WORKER_RESULT_TIMEOUT, WorkerEvent, WorkerFailure, WorkerIdentity, WorkerOutcome,
+    WorkerRegistry, WorkerReport, WorkerRequest, WorkerStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -37,9 +38,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
-
-/// The honest catch-up fallback until F-025 hints and adaptive polling land.
-const SYNC_TICK: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -243,6 +241,7 @@ fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
     let store: Arc<dyn CredentialStore> = Arc::new(KeyringStore);
     let auth_http: Arc<dyn AuthHttp> = Arc::new(UreqAuthHttp);
     let remote: Arc<dyn RemoteApi> = Arc::new(UreqRemoteApi);
+    let stream: Arc<dyn StreamClient> = Arc::new(TungsteniteStreamClient::new());
     run_daemon(
         state,
         lifecycle,
@@ -250,14 +249,30 @@ fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
         store,
         auth_http,
         remote,
+        stream,
+        DaemonTuning::default(),
         true,
     )
 }
 
+/// Process-local daemon tuning. Production uses the documented intervals;
+/// tests inject a smaller poll scale instead of an environment variable.
+#[derive(Debug, Clone, Copy)]
+struct DaemonTuning {
+    poll_scale: f64,
+}
+
+impl Default for DaemonTuning {
+    fn default() -> Self {
+        Self { poll_scale: 1.0 }
+    }
+}
+
 /// The foreground daemon. Remote network I/O runs on one worker thread per
 /// signed-in profile; this thread only reads requests, writes the journal and
-/// persists the observed profile state. Tests inject the credential store and
-/// the remote API and run the same loop.
+/// persists the observed profile state. Tests inject the credential store, the
+/// remote API, the stream client and the poll scale and run the same loop.
+#[allow(clippy::too_many_arguments)] // The injected dependencies are explicit.
 fn run_daemon(
     state: PathBuf,
     mut lifecycle: Lifecycle,
@@ -265,6 +280,8 @@ fn run_daemon(
     store: Arc<dyn CredentialStore>,
     auth_http: Arc<dyn AuthHttp>,
     remote: Arc<dyn RemoteApi>,
+    stream: Arc<dyn StreamClient>,
+    tuning: DaemonTuning,
     announce: bool,
 ) -> Result<(), ServiceError> {
     let journal_path = state.join(JOURNAL_FILE);
@@ -276,7 +293,8 @@ fn run_daemon(
             .map_err(|error| {
                 ServiceError::Protocol(format!("profile restore failed: {}", error.code()))
             })?;
-    let mut workers = WorkerRegistry::new(store.clone(), auth_http, remote);
+    let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
+    let mut workers = WorkerRegistry::new(store.clone(), auth_http, remote, stream, event_tx);
     // Start one worker per signed-in profile. A paused profile keeps its
     // channels paused and gets no worker until it signs in again.
     for profile in profiles.profiles() {
@@ -327,7 +345,10 @@ fn run_daemon(
         }
     }
 
-    let mut sync_runtime = SyncRuntime::default();
+    let mut sync_runtime = SyncRuntime {
+        poll_scale: tuning.poll_scale,
+        ..SyncRuntime::default()
+    };
     // A running remote channel catches up as soon as the daemon is ready; the
     // same helper runs on the 30 s tick and after a reconnect.
     for deferred in background_sync(
@@ -356,6 +377,7 @@ fn run_daemon(
         &connection_rx,
         &mut pending,
         &mut sync_runtime,
+        &event_rx,
     );
     accept.stop(&state);
     workers.stop_all();
@@ -388,10 +410,13 @@ fn daemon_loop(
     connection_rx: &Receiver<Connection>,
     pending: &mut Vec<PendingRemote>,
     sync_runtime: &mut SyncRuntime,
+    events: &Receiver<WorkerEvent>,
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
-    let mut last_sync_tick = Instant::now();
     loop {
+        // Hints and stream state changes are process-local; the service thread
+        // remains the only journal writer and schedules the fetch here.
+        drain_worker_events(journal, profiles, workers, events, sync_runtime);
         // The accepting thread is the only place that can fail to accept. If
         // it died, stop instead of serving forever without new clients.
         if let Some(error) = accept.take_failure() {
@@ -460,21 +485,20 @@ fn daemon_loop(
             }
         }
 
-        if last_sync_tick.elapsed() >= SYNC_TICK {
-            last_sync_tick = Instant::now();
-            for deferred in background_sync(
-                journal,
-                profiles,
-                workers,
-                sync_runtime,
-                MAX_PENDING_REMOTE.saturating_sub(pending.len()),
-            ) {
-                pending.push(PendingRemote {
-                    deferred,
-                    connection: None,
-                    deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
-                });
-            }
+        // Ask each profile with running channels to open its hint socket once.
+        start_streams(journal, workers, sync_runtime);
+        for deferred in poll_sync(
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
+            MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+        ) {
+            pending.push(PendingRemote {
+                deferred,
+                connection: None,
+                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+            });
         }
 
         match connection_rx.recv_timeout(WORKER_POLL) {
@@ -1671,16 +1695,41 @@ fn dispatch_async(
                 let mut snapshot = snapshot::snapshot(journal.connection(), profiles, &state)?;
                 if let Some(channels) = snapshot.get_mut("channels").and_then(Value::as_array_mut) {
                     for channel in channels {
-                        let Some(channel_id) = channel.get("channel_id").and_then(Value::as_str)
+                        let Some(channel_id) = channel
+                            .get("channel_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
                         else {
                             continue;
                         };
-                        if let Some(head) = sync_runtime.heads.get(channel_id) {
+                        if let Some(head) = sync_runtime.heads.get(&channel_id) {
                             let last_seq =
                                 channel.get("last_seq").and_then(Value::as_i64).unwrap_or(0);
                             channel["head_seq"] = json!(head.head_seq);
                             channel["lag"] = json!((head.head_seq - last_seq).max(0));
                             channel["last_sync"] = json!(head.last_sync);
+                        }
+                        if let Some(profile_id) = channel
+                            .get("profile_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                        {
+                            let info = sync_runtime.streams.get(&profile_id);
+                            channel["stream"] =
+                                json!(info.map(|info| info.state.clone()).unwrap_or_else(|| {
+                                    crate::client::ws::StreamState::Polling.as_str().to_owned()
+                                }));
+                            channel["backoff_ms"] =
+                                json!(info.map(|info| info.backoff_ms).unwrap_or(0));
+                            channel["last_hint_at"] =
+                                json!(info.and_then(|info| info.last_hint_at.clone()));
+                            channel["next_poll"] =
+                                json!(sync_runtime.poll_due.get(&channel_id).map(|at| {
+                                    let remaining = at.saturating_duration_since(Instant::now());
+                                    crate::server::events::rfc3339_utc(
+                                        SystemTime::now() + remaining,
+                                    )
+                                }));
                         }
                     }
                 }
@@ -1838,7 +1887,7 @@ fn dispatch_async(
                     journal.connection(),
                     profile.as_deref(),
                     channel.as_deref(),
-                    &sync_runtime.heads,
+                    sync_runtime,
                 )
             })();
             (command_result(request_id, result), false)
@@ -2072,6 +2121,8 @@ fn dispatch_async(
                 // Restart the profile worker with the fresh access token. The
                 // worker owns all network I/O and the token stays in its memory.
                 workers.stop(&row.profile_id);
+                sync_runtime.stream_started.remove(&row.profile_id);
+                sync_runtime.clear_stream_paused(&row.profile_id);
                 workers.ensure(
                     WorkerIdentity::from_row(&row),
                     Some(access_token.to_owned()),
@@ -3073,6 +3124,25 @@ fn apply_worker_status(
     }
 }
 
+/// Apply one worker report without letting a stale `Connected` report clear a
+/// stream pause. A socket that closed with 1008 or a refused upgrade keeps only
+/// its own profile `reauth_required` until re-login clears the pause.
+fn apply_worker_status_guarded(
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    sync_runtime: &SyncRuntime,
+    profile_id: &str,
+    status: &WorkerStatus,
+    last_sync: Option<&str>,
+) -> Result<(), ErrorBody> {
+    if matches!(status, WorkerStatus::Connected) && sync_runtime.stream_paused(profile_id) {
+        // Keep the pause and its original error (a 1008 close or a refused
+        // upgrade) rather than letting a late `Connected` report clear it.
+        return Ok(());
+    }
+    apply_worker_status(journal, profiles, profile_id, status, last_sync)
+}
+
 #[derive(Clone, Copy)]
 enum RemoteFailureClass {
     /// A user-issued remote command: an unreachable origin is retryable
@@ -3209,9 +3279,10 @@ fn resolve_deferred(
             channel,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
-            if let Err(error) = apply_worker_status(
+            if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                sync_runtime,
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
@@ -3267,9 +3338,10 @@ fn resolve_deferred(
         }
         DeferredKind::JoinPreview => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
-            if let Err(error) = apply_worker_status(
+            if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                sync_runtime,
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
@@ -3302,9 +3374,10 @@ fn resolve_deferred(
         }
         DeferredKind::Join { row } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
-            if let Err(error) = apply_worker_status(
+            if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                sync_runtime,
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
@@ -3345,9 +3418,10 @@ fn resolve_deferred(
         DeferredKind::ChannelList => {
             let mut ambiguous = false;
             for (profile_id, report) in reports {
-                let _ = apply_worker_status(
+                let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
+                    sync_runtime,
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
@@ -3383,9 +3457,10 @@ fn resolve_deferred(
             channel,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
-            if let Err(error) = apply_worker_status(
+            if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                sync_runtime,
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
@@ -3433,9 +3508,10 @@ fn resolve_deferred(
         }
         DeferredKind::Rename => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
-            if let Err(error) = apply_worker_status(
+            if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                sync_runtime,
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
@@ -3454,9 +3530,10 @@ fn resolve_deferred(
         }
         DeferredKind::Assign => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
-            if let Err(error) = apply_worker_status(
+            if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                sync_runtime,
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
@@ -3475,9 +3552,10 @@ fn resolve_deferred(
         }
         DeferredKind::DeviceLabel { row } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
-            if let Err(error) = apply_worker_status(
+            if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                sync_runtime,
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
@@ -3508,9 +3586,10 @@ fn resolve_deferred(
             // observed status still records a pause, authentication or
             // transport failure for this profile only.
             if !matches!(report.outcome, WorkerOutcome::LoggedOut) {
-                let _ = apply_worker_status(
+                let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
+                    sync_runtime,
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
@@ -3549,6 +3628,8 @@ fn resolve_deferred(
                         return failure(request_id, error);
                     }
                     workers.stop(&row.profile_id);
+                    sync_runtime.stream_started.remove(&row.profile_id);
+                    sync_runtime.clear_stream_paused(&row.profile_id);
                     profiles.remove_by_name(&row.name);
                     success(
                         request_id,
@@ -3592,9 +3673,10 @@ fn resolve_deferred(
             operation_id,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
-            if let Err(error) = apply_worker_status(
+            if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                sync_runtime,
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
@@ -3677,9 +3759,10 @@ fn resolve_deferred(
             operation_id,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
-            if let Err(error) = apply_worker_status(
+            if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                sync_runtime,
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
@@ -3729,9 +3812,10 @@ fn resolve_deferred(
         }
         DeferredKind::Session => {
             for (profile_id, report) in reports {
-                let _ = apply_worker_status(
+                let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
+                    sync_runtime,
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
@@ -3746,9 +3830,10 @@ fn resolve_deferred(
             epoch,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
-            if let Err(error) = apply_worker_status(
+            if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                sync_runtime,
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
@@ -3811,16 +3896,27 @@ fn resolve_deferred(
             };
             match result {
                 // A background sync has no client waiting; a failure is
-                // recorded on the cursor and retried on the next tick.
-                Ok(()) => success(request_id, json!({"sync": "fetched"})),
+                // recorded on the cursor and retried on the next poll.
+                Ok(()) => {
+                    // A hint that arrived while the fetch was in flight asks for
+                    // one more page from the advanced cursor.
+                    if sync_runtime.take_hint(&channel_id).is_some() {
+                        sync_runtime.continue_with(&channel_id);
+                    }
+                    // A successful fetch without a socket is the polling
+                    // fallback in action.
+                    sync_runtime.note_polling(&profile_id);
+                    success(request_id, json!({"sync": "fetched"}))
+                }
                 Err(error) => failure(request_id, error),
             }
         }
         DeferredKind::ReconcileBackground => {
             for (profile_id, report) in reports {
-                let _ = apply_worker_status(
+                let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
+                    sync_runtime,
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
@@ -4347,6 +4443,12 @@ fn apply_events_page(
                 .and_then(Value::as_str)
                 .unwrap_or("invalid_response");
             let _ = status;
+            if let Some(seconds) = page.retry_after {
+                // A 429/503 poll response honours `Retry-After` instead of the
+                // baseline interval.
+                sync_runtime
+                    .schedule_retry(channel_id, crate::client::ws::retry_after_delay(seconds));
+            }
             mark_sync_blocked(journal, channel_id, device_id, code);
             Ok(())
         }
@@ -4403,6 +4505,10 @@ fn apply_snapshot_page(
                 .and_then(|error| error.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("invalid_response");
+            if let Some(seconds) = page.retry_after {
+                sync_runtime
+                    .schedule_retry(channel_id, crate::client::ws::retry_after_delay(seconds));
+            }
             mark_sync_blocked(journal, channel_id, device_id, code);
             Ok(())
         }
@@ -4442,6 +4548,145 @@ fn mark_sync_blocked(journal: &Journal, channel_id: &str, device_id: &str, error
             cursor.last_seq,
         );
     }
+}
+
+/// Drain hints and stream-state changes from profile workers. This is the only
+/// place a hint turns into a scheduled journal fetch.
+fn drain_worker_events(
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    events: &Receiver<WorkerEvent>,
+    sync_runtime: &mut SyncRuntime,
+) {
+    while let Ok(event) = events.try_recv() {
+        match event {
+            WorkerEvent::Hint { profile_id, hint } => sync_runtime.note_hint(
+                &profile_id,
+                &hint.channel_id,
+                hint.head_seq,
+                hint.generation,
+            ),
+            WorkerEvent::Ready {
+                profile_id,
+                channels,
+            } => {
+                let channels: Vec<(String, i64)> = channels
+                    .into_iter()
+                    .map(|channel| (channel.channel_id, channel.head_seq))
+                    .collect();
+                sync_runtime.note_ready(&profile_id, &channels);
+            }
+            WorkerEvent::Stream {
+                profile_id,
+                state,
+                backoff_ms,
+            } => sync_runtime.note_stream(&profile_id, state.as_str(), backoff_ms),
+            WorkerEvent::StreamAuth { profile_id, error } => {
+                // A 1008 close or a 401/403 at the upgrade pauses only this
+                // profile through the existing observed-state path. The worker
+                // is stopped so no in-flight report can clear the pause; the
+                // polling fallback follows the existing reauth rules and
+                // re-login restarts the worker and its socket.
+                let _ = apply_worker_status(
+                    journal,
+                    profiles,
+                    &profile_id,
+                    &WorkerStatus::ReauthRequired { error },
+                    None,
+                );
+                sync_runtime.note_stream(
+                    &profile_id,
+                    crate::client::ws::StreamState::Polling.as_str(),
+                    0,
+                );
+                sync_runtime.note_stream_paused(&profile_id);
+                workers.stop(&profile_id);
+            }
+        }
+    }
+}
+
+/// Ask each profile with a running channel to open its hint socket once. The
+/// worker reconnects itself afterwards with capped backoff.
+fn start_streams(journal: &Journal, workers: &mut WorkerRegistry, sync_runtime: &mut SyncRuntime) {
+    let Ok(targets) = sync::running_targets(journal.connection()) else {
+        return;
+    };
+    let mut profiles: HashSet<String> = HashSet::new();
+    for target in &targets {
+        profiles.insert(target.profile_id.clone());
+    }
+    for profile_id in profiles {
+        if sync_runtime.stream_started.contains(&profile_id)
+            || sync_runtime.stream_paused(&profile_id)
+        {
+            continue;
+        }
+        if workers.start_stream(&profile_id) {
+            sync_runtime.stream_started.insert(profile_id);
+        }
+    }
+}
+
+/// The polling fallback scheduler. At most eight fetches per tick, round-robin
+/// across channels, one outstanding fetch per channel. Active channels poll
+/// every 30 s and idle channels every 120 s, both ±20% jitter. A pending hint
+/// makes its channel due immediately and coalesces to the highest head.
+fn poll_sync(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+    limit: usize,
+) -> Vec<DeferredRemote> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(targets) = sync::running_targets(journal.connection()) else {
+        return Vec::new();
+    };
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let now = Instant::now();
+    let start = sync_runtime.rotation % targets.len();
+    let mut jobs = Vec::new();
+    for offset in 0..targets.len() {
+        if jobs.len() >= limit.min(MAX_FETCHES_PER_TICK) {
+            break;
+        }
+        let target = &targets[(start + offset) % targets.len()];
+        let hinted = sync_runtime.has_hint(&target.channel_id);
+        let ready = sync_runtime.has_ready(&target.channel_id);
+        if sync_runtime.stream_connected(&target.profile_id) && !hinted && !ready {
+            // The socket is up and no hint or `ready` owes a fetch; polling is
+            // a fallback, not a second schedule.
+            continue;
+        }
+        if !sync_runtime.poll_ready(&target.channel_id, now) {
+            continue;
+        }
+        let jitter = rand::random::<f64>();
+        let active = target.active || sync_runtime.recently_active(&target.channel_id, now);
+        let interval = crate::client::ws::poll_interval(active, jitter)
+            .mul_f64(sync_runtime.poll_scale.max(0.001));
+        // Schedule the baseline poll whether or not this tick can submit, so a
+        // page continued by `follow_up_sync` does not trigger an immediate
+        // second baseline fetch when it finishes.
+        sync_runtime.schedule_poll(&target.channel_id, now + interval);
+        if sync_runtime.is_inflight(&target.channel_id) {
+            continue;
+        }
+        if let Some(deferred) = submit_sync(journal, profiles, workers, sync_runtime, target) {
+            // The fetch plans from the cursor; the hint only made it due.
+            sync_runtime.take_hint(&target.channel_id);
+            sync_runtime.take_ready(&target.channel_id);
+            jobs.push(deferred);
+        }
+    }
+    sync_runtime.rotation = (start + 1) % targets.len();
+    jobs
 }
 
 /// Submit one catch-up job for a target if its profile is signed in and its
@@ -4876,6 +5121,23 @@ mod tests {
         }
     }
 
+    /// A stream connector that always fails, for daemon tests that do not
+    /// exercise hints. The polling fallback remains the only schedule.
+    struct NoStream;
+
+    impl crate::client::ws::StreamClient for NoStream {
+        fn connect(
+            &self,
+            _origin: &str,
+            _access_token: &str,
+        ) -> Result<Box<dyn crate::client::ws::StreamTransport>, crate::client::ws::StreamError>
+        {
+            Err(crate::client::ws::StreamError::transport(
+                ClientError::ServiceUnavailable,
+            ))
+        }
+    }
+
     impl RecordingAuthHttp {
         fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
@@ -4910,7 +5172,14 @@ mod tests {
         let store = Arc::new(MemoryStore::new());
         let auth_http = Arc::new(RecordingAuthHttp::default());
         let remote: Arc<dyn RemoteApi> = Arc::new(UnusedRemote);
-        let mut workers = WorkerRegistry::new(store.clone(), auth_http.clone(), remote.clone());
+        let (events, _receiver) = mpsc::channel();
+        let mut workers = WorkerRegistry::new(
+            store.clone(),
+            auth_http.clone(),
+            remote.clone(),
+            Arc::new(NoStream),
+            events,
+        );
         let mut runtime = ProfileRuntime::empty();
         let mut preflight = HashMap::new();
 
@@ -5292,7 +5561,14 @@ mod tests {
         let store = Arc::new(MemoryStore::new());
         let auth_http = Arc::new(RecordingAuthHttp::default());
         let remote: Arc<dyn RemoteApi> = Arc::new(UnusedRemote);
-        let mut workers = WorkerRegistry::new(store.clone(), auth_http.clone(), remote.clone());
+        let (events, _receiver) = mpsc::channel();
+        let mut workers = WorkerRegistry::new(
+            store.clone(),
+            auth_http.clone(),
+            remote.clone(),
+            Arc::new(NoStream),
+            events,
+        );
         let mut runtime = ProfileRuntime::empty();
         let mut preflight = HashMap::new();
 
@@ -5871,7 +6147,11 @@ mod tests {
                     );
                     sync_page(Vec::new(), after_seq, after_seq, false)
                 });
-                Ok(HttpResponse { status: 200, body })
+                Ok(HttpResponse {
+                    status: 200,
+                    retry_after: None,
+                    body,
+                })
             }
             fn fetch_snapshot(
                 &self,
@@ -5911,7 +6191,11 @@ mod tests {
                             false,
                         )
                     });
-                Ok(HttpResponse { status: 200, body })
+                Ok(HttpResponse {
+                    status: 200,
+                    retry_after: None,
+                    body,
+                })
             }
         }
 
@@ -6210,6 +6494,7 @@ mod tests {
 
             fn conflict() -> HttpResponse {
                 HttpResponse {
+                    retry_after: None,
                     status: 409,
                     body: json!({
                         "error": {
@@ -6275,6 +6560,7 @@ mod tests {
                     return Ok(Self::conflict());
                 }
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 200,
                     body: sync_page(Vec::new(), after_seq, after_seq, false),
                 })
@@ -6293,6 +6579,7 @@ mod tests {
                     return Ok(Self::conflict());
                 }
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 200,
                     body: sync_snapshot_page(
                         snapshot_head.unwrap_or(after_seq),
@@ -6419,6 +6706,7 @@ mod tests {
 
         fn refresh_response() -> HttpResponse {
             HttpResponse {
+                retry_after: None,
                 status: 200,
                 body: json!({
                     "account": {
@@ -6443,6 +6731,7 @@ mod tests {
 
         fn created_response() -> HttpResponse {
             HttpResponse {
+                retry_after: None,
                 status: 201,
                 body: json!({
                     "channel_id": Uuid::new_v4().to_string(),
@@ -6760,6 +7049,53 @@ mod tests {
             auth_http: Arc<dyn AuthHttp>,
             remote: Arc<dyn RemoteApi>,
         ) -> RunningDaemon {
+            start_daemon_with(state, store, auth_http, remote, Arc::new(NoStream))
+        }
+
+        fn start_daemon_with(
+            state: PathBuf,
+            store: Arc<MemoryStore>,
+            auth_http: Arc<dyn AuthHttp>,
+            remote: Arc<dyn RemoteApi>,
+            stream: Arc<dyn StreamClient>,
+        ) -> RunningDaemon {
+            start_daemon_tuned(
+                state,
+                store,
+                auth_http,
+                remote,
+                stream,
+                DaemonTuning::default(),
+            )
+        }
+
+        /// A short poll scale for the F-025 recovery test, so the fallback runs
+        /// within the test's deadline. Production uses the documented intervals.
+        fn start_daemon_fast(
+            state: PathBuf,
+            store: Arc<MemoryStore>,
+            auth_http: Arc<dyn AuthHttp>,
+            remote: Arc<dyn RemoteApi>,
+            stream: Arc<dyn StreamClient>,
+        ) -> RunningDaemon {
+            start_daemon_tuned(
+                state,
+                store,
+                auth_http,
+                remote,
+                stream,
+                DaemonTuning { poll_scale: 0.01 },
+            )
+        }
+
+        fn start_daemon_tuned(
+            state: PathBuf,
+            store: Arc<MemoryStore>,
+            auth_http: Arc<dyn AuthHttp>,
+            remote: Arc<dyn RemoteApi>,
+            stream: Arc<dyn StreamClient>,
+            tuning: DaemonTuning,
+        ) -> RunningDaemon {
             let lifecycle = Lifecycle::load(&state).expect("lifecycle");
             let store: Arc<dyn CredentialStore> = store;
             let daemon_state = state.clone();
@@ -6771,6 +7107,8 @@ mod tests {
                     store,
                     auth_http,
                     remote,
+                    stream,
+                    tuning,
                     false,
                 )
             });
@@ -7223,6 +7561,7 @@ mod tests {
             ) -> Result<HttpResponse, ClientError> {
                 self.sessions.fetch_add(1, Ordering::SeqCst);
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 201,
                     body: json!({"session_id": Uuid::new_v4().to_string()}),
                 })
@@ -7236,6 +7575,7 @@ mod tests {
             ) -> Result<HttpResponse, ClientError> {
                 self.publishes.fetch_add(1, Ordering::SeqCst);
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 201,
                     body: json!({
                         "message_id": body["message_id"],
@@ -7310,6 +7650,7 @@ mod tests {
                 _: &Value,
             ) -> Result<HttpResponse, ClientError> {
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 201,
                     body: json!({"session_id": Uuid::new_v4().to_string()}),
                 })
@@ -7332,6 +7673,7 @@ mod tests {
             ) -> Result<HttpResponse, ClientError> {
                 self.fetches.fetch_add(1, Ordering::SeqCst);
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 404,
                     body: json!({"error": {"code": "not_found"}}),
                 })
@@ -7493,6 +7835,7 @@ mod tests {
                 _: &Value,
             ) -> Result<HttpResponse, ClientError> {
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 201,
                     body: json!({"session_id": Uuid::new_v4().to_string()}),
                 })
@@ -7513,6 +7856,7 @@ mod tests {
                         Err(ClientError::ServiceUnavailable)
                     }
                     PublishFault::RepostBadGateway => Ok(HttpResponse {
+                        retry_after: None,
                         status: 502,
                         body: json!({}),
                     }),
@@ -7527,14 +7871,17 @@ mod tests {
                 self.fetches.fetch_add(1, Ordering::SeqCst);
                 match self.fault {
                     PublishFault::LookupUnauthorized => Ok(HttpResponse {
+                        retry_after: None,
                         status: 401,
                         body: json!({"error": {"code": "invalid_token"}}),
                     }),
                     PublishFault::LookupServerError => Ok(HttpResponse {
+                        retry_after: None,
                         status: 500,
                         body: json!({"error": {"code": "internal_error"}}),
                     }),
                     PublishFault::RepostBadGateway => Ok(HttpResponse {
+                        retry_after: None,
                         status: 404,
                         body: json!({"error": {"code": "not_found"}}),
                     }),
@@ -7594,6 +7941,7 @@ mod tests {
                 _: &Value,
             ) -> Result<HttpResponse, ClientError> {
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 201,
                     body: json!({"session_id": Uuid::new_v4().to_string()}),
                 })
@@ -7737,6 +8085,416 @@ mod tests {
                 .find(|value| value["name"] == "beta")
                 .expect("beta profile");
             assert_eq!(beta["observed_state"], "connected");
+
+            stop_daemon(daemon);
+        }
+
+        /// Two remote channels for one profile, both running with a binding.
+        fn seed_two_remote_channels(
+            state: &Path,
+            workspace: &Path,
+            profile_id: &str,
+            remote_ids: &[String; 2],
+        ) -> Vec<String> {
+            let mut journal = Journal::open(state.join(JOURNAL_FILE)).expect("journal");
+            let mut local_ids = Vec::new();
+            for (index, (name, remote_id)) in
+                ["alpha", "beta"].iter().zip(remote_ids.iter()).enumerate()
+            {
+                let agent_id = Uuid::new_v4().to_string();
+                let channel_id = bindings::adopt_remote_channel(
+                    journal.connection_mut(),
+                    profile_id,
+                    remote_id,
+                    name,
+                    1,
+                    1,
+                    Some((&agent_id, name)),
+                )
+                .expect("remote channel");
+                local_ids.push(channel_id);
+                bindings::set_channel_state(
+                    journal.connection(),
+                    name,
+                    Some("engineering"),
+                    "running",
+                )
+                .expect("running");
+                let root = workspace.join(format!("root-{index}"));
+                std::fs::create_dir_all(&root).expect("workspace root");
+                bindings::bind_path(
+                    journal.connection_mut(),
+                    root.to_str().expect("utf8 root"),
+                    name,
+                    name,
+                    Some("engineering"),
+                )
+                .expect("binding");
+            }
+            local_ids
+        }
+
+        /// A remote that serves one `status` event per committed head. The
+        /// test raises the heads after the first fetch to model a commit whose
+        /// hint was dropped.
+        struct PollingRemote {
+            heads: Arc<Mutex<HashMap<String, i64>>>,
+            fetches: Arc<AtomicUsize>,
+        }
+
+        fn page_json(head: i64, after_seq: i64) -> Value {
+            let mut events = Vec::new();
+            let mut seq = after_seq + 1;
+            while seq <= head {
+                events.push(json!({
+                    "seq": seq,
+                    "event_id": Uuid::new_v4().to_string(),
+                    "kind": "status",
+                    "payload": "{}",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "attribution": {
+                        "account_id": "account-synthetic",
+                        "device_id": "device-synthetic",
+                        "agent_id": "00000000-0000-4000-8000-0000000000a1",
+                        "agent": "alpha",
+                        "username": "synthetic",
+                        "hostname": "host",
+                        "session_id": "session-synthetic",
+                    },
+                }));
+                seq += 1;
+            }
+            json!({
+                "events": events,
+                "next_after_seq": head.max(after_seq),
+                "head_seq": head,
+                "generation": 1,
+                "visible_from_seq": 1,
+                "has_more": false,
+            })
+        }
+
+        impl RemoteApi for PollingRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(refresh_response())
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn fetch_events(
+                &self,
+                _origin: &str,
+                _token: &str,
+                channel_id: &str,
+                after_seq: i64,
+            ) -> Result<HttpResponse, ClientError> {
+                self.fetches.fetch_add(1, Ordering::SeqCst);
+                let head = self
+                    .heads
+                    .lock()
+                    .expect("heads lock")
+                    .get(channel_id)
+                    .copied()
+                    .unwrap_or(0);
+                Ok(HttpResponse {
+                    status: 200,
+                    retry_after: None,
+                    body: page_json(head, after_seq),
+                })
+            }
+            fn fetch_snapshot(
+                &self,
+                _origin: &str,
+                _token: &str,
+                channel_id: &str,
+                _snapshot_head: Option<i64>,
+                after_seq: i64,
+                _generation: Option<i64>,
+            ) -> Result<HttpResponse, ClientError> {
+                let head = self
+                    .heads
+                    .lock()
+                    .expect("heads lock")
+                    .get(channel_id)
+                    .copied()
+                    .unwrap_or(0);
+                Ok(HttpResponse {
+                    status: 200,
+                    retry_after: None,
+                    body: json!({
+                        "channel_id": channel_id,
+                        "generation": 1,
+                        "snapshot_head": head,
+                        "visible_from_seq": 1,
+                        "messages": [],
+                        "next_after_seq": head.max(after_seq),
+                        "has_more": false,
+                    }),
+                })
+            }
+        }
+
+        /// A transport that sends `ready`, then closes without ever delivering
+        /// the hint for the committed event. The polling fallback must recover
+        /// it.
+        struct DroppingTransport {
+            ready: Vec<(String, i64)>,
+            polls: usize,
+        }
+
+        impl crate::client::ws::StreamTransport for DroppingTransport {
+            fn poll(
+                &mut self,
+            ) -> Result<Option<crate::client::ws::StreamFrame>, crate::client::ws::StreamError>
+            {
+                self.polls += 1;
+                if self.polls == 1 {
+                    let channels = self
+                        .ready
+                        .iter()
+                        .map(|(channel_id, head_seq)| crate::client::ws::ReadyChannel {
+                            channel_id: channel_id.clone(),
+                            head_seq: *head_seq,
+                        })
+                        .collect();
+                    return Ok(Some(crate::client::ws::StreamFrame::Ready(channels)));
+                }
+                Err(crate::client::ws::StreamError::transport(
+                    ClientError::ServiceUnavailable,
+                ))
+            }
+            fn ping(&mut self) -> Result<(), crate::client::ws::StreamError> {
+                Ok(())
+            }
+            fn close(&mut self) {}
+            fn last_activity(&self) -> Instant {
+                Instant::now()
+            }
+        }
+
+        struct DroppingStream {
+            ready: Vec<(String, i64)>,
+        }
+
+        impl crate::client::ws::StreamClient for DroppingStream {
+            fn connect(
+                &self,
+                _origin: &str,
+                _access_token: &str,
+            ) -> Result<Box<dyn crate::client::ws::StreamTransport>, crate::client::ws::StreamError>
+            {
+                Ok(Box::new(DroppingTransport {
+                    ready: self.ready.clone(),
+                    polls: 0,
+                }))
+            }
+        }
+
+        #[test]
+        fn a_dropped_hint_and_closed_socket_are_recovered_by_the_next_poll() {
+            use std::sync::atomic::AtomicUsize;
+
+            let directory = tempfile::tempdir().expect("state dir");
+            let workspace = tempfile::tempdir().expect("workspace");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_ALPHA",
+            );
+            let remote_ids = [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()];
+            let local_ids =
+                seed_two_remote_channels(&state, workspace.path(), PROFILE_A, &remote_ids);
+            let heads = Arc::new(Mutex::new(HashMap::from([
+                (remote_ids[0].clone(), 0),
+                (remote_ids[1].clone(), 0),
+            ])));
+            let fetches = Arc::new(AtomicUsize::new(0));
+            let remote: Arc<dyn RemoteApi> = Arc::new(PollingRemote {
+                heads: Arc::clone(&heads),
+                fetches: Arc::clone(&fetches),
+            });
+            let stream: Arc<dyn StreamClient> = Arc::new(DroppingStream {
+                ready: vec![(remote_ids[0].clone(), 0), (remote_ids[1].clone(), 0)],
+            });
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon_fast(state.clone(), store, auth_http, remote, stream);
+            wait_ready(&state, Duration::from_secs(3));
+
+            // The initial catch-up and the ready-driven fetch both see head 0.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while fetches.load(Ordering::SeqCst) < 4 {
+                assert!(Instant::now() < deadline, "the initial fetches did not run");
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // Two commits happen, but the socket closes without a hint. Only
+            // the polling fallback can recover them.
+            {
+                let mut heads = heads.lock().expect("heads lock");
+                heads.insert(remote_ids[0].clone(), 1);
+                heads.insert(remote_ids[1].clone(), 1);
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let response = send_request(&state, &request("sync_status")).expect("status");
+                let channels = response["data"]["channels"]
+                    .as_array()
+                    .expect("channel array");
+                let recovered = channels.iter().all(|channel| {
+                    channel["last_seq"].as_i64() == Some(1)
+                        && channel["lag"].as_i64() == Some(0)
+                        && matches!(
+                            channel["stream"].as_str(),
+                            Some("polling" | "reconnecting" | "connected")
+                        )
+                });
+                if recovered && channels.len() == 2 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the polling fallback did not recover both channels: {response}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+
+            // Both channels progressed; no channel starved another.
+            let response = send_request(&state, &request("sync_status")).expect("status");
+            let channels = response["data"]["channels"].as_array().expect("channels");
+            let ids: Vec<&str> = channels
+                .iter()
+                .filter_map(|channel| channel["channel_id"].as_str())
+                .collect();
+            assert_eq!(ids.len(), 2);
+            for id in &local_ids {
+                assert!(ids.contains(&id.as_str()), "missing channel {id}");
+            }
+
+            stop_daemon(daemon);
+        }
+
+        /// A stream connector that reports a lapsed credential, grant or
+        /// membership at the upgrade.
+        #[cfg(target_os = "linux")]
+        struct AuthFailingStream {
+            connects: AtomicUsize,
+        }
+
+        #[cfg(target_os = "linux")]
+        impl crate::client::ws::StreamClient for AuthFailingStream {
+            fn connect(
+                &self,
+                _origin: &str,
+                _access_token: &str,
+            ) -> Result<Box<dyn crate::client::ws::StreamTransport>, crate::client::ws::StreamError>
+            {
+                self.connects.fetch_add(1, Ordering::SeqCst);
+                Err(crate::client::ws::StreamError::auth(
+                    ClientError::InvalidToken,
+                    "membership_lapsed",
+                ))
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_lapsed_stream_pauses_only_its_profile_and_does_not_reconnect() {
+            use std::sync::atomic::AtomicUsize;
+
+            let directory = tempfile::tempdir().expect("state dir");
+            let workspace = tempfile::tempdir().expect("workspace");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_ALPHA",
+            );
+            seed_remote_channel(&state, workspace.path(), PROFILE_A);
+            let remote: Arc<dyn RemoteApi> = Arc::new(PollingRemote {
+                heads: Arc::new(Mutex::new(HashMap::new())),
+                fetches: Arc::new(AtomicUsize::new(0)),
+            });
+            let stream = Arc::new(AuthFailingStream {
+                connects: AtomicUsize::new(0),
+            });
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon_with(state.clone(), store, auth_http, remote, stream.clone());
+            wait_ready(&state, Duration::from_secs(3));
+
+            // The lapsed socket marks only this profile reauth_required through
+            // the existing observed-state path, with no hint involved.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let response = send_request(&state, &request("profile_list")).expect("profiles");
+                let profiles = response["data"]["profiles"].as_array().expect("profiles");
+                let alpha = profiles
+                    .iter()
+                    .find(|value| value["name"] == "engineering")
+                    .expect("engineering profile");
+                if alpha["observed_state"].as_str() == Some("reauth_required") {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the lapsed stream did not pause its profile: {response}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+
+            let response = send_request(&state, &request("sync_status")).expect("status");
+            let channels = response["data"]["channels"].as_array().expect("channels");
+            assert_eq!(channels.len(), 1);
+            assert_eq!(channels[0]["stream"].as_str(), Some("polling"));
+
+            // No reconnect on the ordinary backoff while the profile is paused.
+            thread::sleep(Duration::from_millis(400));
+            assert_eq!(
+                stream.connects.load(Ordering::SeqCst),
+                1,
+                "a lapsed stream must not reconnect"
+            );
 
             stop_daemon(daemon);
         }

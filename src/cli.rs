@@ -1572,7 +1572,8 @@ Usage:
                                 channel roster and merge local binding counts.
   postquay sync status [--profile NAME] [--channel NAME] --json
                                 Show each remote channel's cursor, state and
-                                lag from the last fetched page.
+                                lag, plus its stream state, backoff, next poll
+                                and last hint from the running daemon.
   postquay sync repair --channel NAME [--profile NAME] --json
                                 Force a snapshot rebuild on the next connection;
                                 receipts and read state are preserved.
@@ -1625,8 +1626,25 @@ ordered catch-up. Messages are plaintext; a remote send stages an outbox row,
 publishes through the profile worker and records the server sequence, or stays
 `uncertain` after an exhausted receipt lookup and two identical re-posts.
 `sync status` reads each remote channel's cursor, state and lag from the last
-fetched page; `sync repair` rewinds the cursor, preserves receipts and
-schedules a fixed-head snapshot rebuild in the background. An ingested peer is
+fetched page plus this daemon's process-local stream state (`connected`,
+`reconnecting` or `polling`), the current reconnect `backoff_ms`, the next
+`next_poll` time and `last_hint_at`; none of it is persisted, so it reads
+`polling` until the first hint after a restart. Each signed-in profile opens
+one authenticated `GET /v1/events` WebSocket that carries only content-free
+`{channel_id, head_seq, generation}` hints, and the daemon fetches the durable
+events page from the cursor; a hint never carries a body, subject or token.
+When the socket fails the daemon reconnects with capped exponential backoff
+(1 s to 300 s, jitter, `Retry-After` honoured) and polls active channels every
+30 s and idle channels every 120 s, both with jitter, at most eight fetches per
+tick and one in flight per channel. The connect and TLS/WebSocket handshake are
+bounded at 10 s per attempt, frames and messages at 256 KiB; a `ready` frame of
+any channel count is accepted because the server chunks it at 100. A 4001 close
+at the access token's own expiry clears the cached token and reconnects at the
+first rung so the worker refreshes it; only a refresh that fails auth pauses. A
+1008 close or a 401/403 at the upgrade after one forced refresh marks only that
+profile `reauth_required` and stops its socket until re-login. `sync repair` rewinds the cursor, preserves
+receipts and schedules a fixed-head snapshot rebuild in the background. An
+ingested peer is
 stored as `remote_peer`, carries its own account, device and hostname, is never
 bindable (`unknown_agent`) and is never attributed to the local account.
 Roster rows are one per open agent session: agent, account, username, hostname,
@@ -1662,10 +1680,15 @@ authenticated GET /v1/session, and organisation-scoped channel, invitation and
 membership routes. Sign-in uses the configured OIDC issuer with browser PKCE or
 the device code flow; tokens are opaque and only hashes are stored server-side.
 Refresh secrets live in the OS credential store, never in a plaintext file.
-TLS termination, remote inbox/thread reads and files remain future stories.
-Native server
+TLS termination and files remain future stories.
+The profile hint client uses blocking `tungstenite` over rustls and the server
+enables Axum's `ws` feature; the daemon keeps one standard-library thread per
+profile and adds no async runtime. F-025 adds no migration: the server schema
+stays 6 and the local journal stays at schema 6, and message bodies stay
+unencrypted (S4-R7). Native server
 acceptance is Linux-only for now; macOS and Windows are cross-checked with
-Clippy and their native acceptance is deferred.
+Clippy and their native acceptance, including WebSocket sockets, is deferred to
+F-065.
 `postquay tui` reads bounded
 operator snapshots from the running local daemon and applies explicit keyboard
 actions: create a channel, bind a workspace, start or stop a channel, and pause
