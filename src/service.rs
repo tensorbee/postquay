@@ -25,7 +25,7 @@ use crate::workers::{
     WorkerIdentity, WorkerOutcome, WorkerRegistry, WorkerReport, WorkerRequest, WorkerStatus,
 };
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -2707,17 +2707,20 @@ fn apply_reconcile(
         }
     }
 
+    // Count distinct remote channels per name. The server lists one row per
+    // membership, so one remote channel can appear several times; that is not an
+    // ambiguity and both memberships are adopted into the same local row.
     let mut names: HashMap<&str, usize> = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for channel in &outcome.channels {
-        *names.entry(channel.name.as_str()).or_default() += 1;
+        if seen.insert(channel.remote_channel_id.as_str()) {
+            *names.entry(channel.name.as_str()).or_default() += 1;
+        }
     }
     let mut ambiguous = false;
     for channel in &outcome.channels {
-        if channel.known {
-            continue;
-        }
-        if names.get(channel.name.as_str()).copied().unwrap_or(0) > 1 {
-            // Several remote channels share a name; never auto-select.
+        if !channel.known && names.get(channel.name.as_str()).copied().unwrap_or(0) > 1 {
+            // Several different remote channels share a name; never auto-select.
             ambiguous = true;
             if let Some(entry) = profiles.by_id_mut(profile_id) {
                 entry.last_error = Some("ambiguous_remote_channel".to_owned());
@@ -3912,6 +3915,157 @@ mod tests {
                 .expect("stored secret"),
             "pqr_STORED"
         );
+    }
+
+    #[test]
+    fn a_second_join_adds_the_agent_to_the_existing_local_channel() {
+        use crate::workers::{RemoteChannelSummary, RemoteMembership};
+
+        let mut journal = Journal::open_in_memory().expect("journal");
+        let row = crate::profiles::upsert_signed_in(
+            journal.connection_mut(),
+            &NewProfile {
+                profile_id: "00000000-0000-4000-8000-000000000021",
+                name: "engineering",
+                origin: "https://comms.example.test",
+                organisation_id: Some("00000000-0000-4000-8000-0000000000a1"),
+                organisation_name: Some("Synthetic"),
+                subject: Some("subject-1"),
+                account_id: "00000000-0000-4000-8000-000000000001",
+                device_id: "00000000-0000-4000-8000-000000000002",
+                credential_ref: "postquay/00000000-0000-4000-8000-000000000021",
+                now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
+            },
+        )
+        .expect("profile");
+        let remote_channel_id = "00000000-0000-4000-8000-0000000000c1";
+
+        let first = RemoteMembership {
+            channel_id: remote_channel_id.to_owned(),
+            name: "pilot".to_owned(),
+            agent_id: "00000000-0000-4000-8000-0000000000d1".to_owned(),
+            agent_name: "infra".to_owned(),
+            generation: 1,
+            visible_from_seq: 1,
+            history_policy: Some("from_join".to_owned()),
+        };
+        complete_join(&mut journal, &row, &first).expect("first join");
+
+        // A second invitation for the same account in the same remote channel
+        // adds its agent membership to the existing local channel.
+        let second = RemoteMembership {
+            channel_id: remote_channel_id.to_owned(),
+            name: "pilot".to_owned(),
+            agent_id: "00000000-0000-4000-8000-0000000000d2".to_owned(),
+            agent_name: "builder".to_owned(),
+            generation: 1,
+            visible_from_seq: 4,
+            history_policy: Some("from_join".to_owned()),
+        };
+        complete_join(&mut journal, &row, &second).expect("second join");
+        complete_join(&mut journal, &row, &second).expect("idempotent replay");
+
+        let channels: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM channels
+                 WHERE profile_id = ?1 AND remote_channel_id = ?2",
+                rusqlite::params![row.profile_id, remote_channel_id],
+                |row| row.get(0),
+            )
+            .expect("channel count");
+        assert_eq!(channels, 1, "one local channel per remote channel");
+        let channel_id: String = journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels
+                 WHERE profile_id = ?1 AND remote_channel_id = ?2",
+                rusqlite::params![row.profile_id, remote_channel_id],
+                |row| row.get(0),
+            )
+            .expect("channel id");
+        let memberships: Vec<(String, String, i64)> = {
+            let mut statement = journal
+                .connection()
+                .prepare(
+                    "SELECT agent_id, display_name, visible_from_seq FROM memberships
+                     WHERE channel_id = ?1 ORDER BY agent_id",
+                )
+                .expect("prepare");
+            statement
+                .query_map(rusqlite::params![channel_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("collect")
+        };
+        assert_eq!(
+            memberships,
+            vec![
+                (first.agent_id.clone(), "infra".to_owned(), 1),
+                (second.agent_id.clone(), "builder".to_owned(), 4),
+            ],
+            "both agents are members of the one local channel"
+        );
+
+        // Reconciliation dedupes rows for the same remote channel instead of
+        // reporting `ambiguous_remote_channel`.
+        let mut other_journal = Journal::open_in_memory().expect("journal");
+        let other_row = crate::profiles::upsert_signed_in(
+            other_journal.connection_mut(),
+            &NewProfile {
+                profile_id: "00000000-0000-4000-8000-000000000022",
+                name: "operations",
+                origin: "https://comms.example.test",
+                organisation_id: Some("00000000-0000-4000-8000-0000000000a1"),
+                organisation_name: Some("Synthetic"),
+                subject: Some("subject-2"),
+                account_id: "00000000-0000-4000-8000-000000000003",
+                device_id: "00000000-0000-4000-8000-000000000004",
+                credential_ref: "postquay/00000000-0000-4000-8000-000000000022",
+                now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
+            },
+        )
+        .expect("profile");
+        let summary = |agent_id: &str, agent_name: &str| RemoteChannelSummary {
+            remote_channel_id: remote_channel_id.to_owned(),
+            name: "pilot".to_owned(),
+            generation: 1,
+            visible_from_seq: 1,
+            known: false,
+            agent: Some((agent_id.to_owned(), agent_name.to_owned())),
+        };
+        let outcome = ReconcileOutcome {
+            replay: Vec::new(),
+            channels: vec![
+                summary("00000000-0000-4000-8000-0000000000e1", "infra"),
+                summary("00000000-0000-4000-8000-0000000000e2", "builder"),
+            ],
+        };
+        let mut runtime = ProfileRuntime::empty();
+        let ambiguous = apply_reconcile(
+            &mut other_journal,
+            &mut runtime,
+            &other_row.profile_id,
+            &outcome,
+        )
+        .expect("reconcile");
+        assert!(
+            !ambiguous,
+            "one remote channel listed twice is not ambiguous"
+        );
+        let adopted: i64 = other_journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM memberships m
+                 JOIN channels c ON c.channel_id = m.channel_id
+                 WHERE c.profile_id = ?1 AND c.remote_channel_id = ?2",
+                rusqlite::params![other_row.profile_id, remote_channel_id],
+                |row| row.get(0),
+            )
+            .expect("membership count");
+        assert_eq!(adopted, 2, "both memberships were adopted");
     }
 
     #[test]

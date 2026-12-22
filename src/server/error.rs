@@ -83,6 +83,8 @@ pub enum AuthError {
     /// Reassignment found no unrevoked device with an active organisation grant
     /// for the target account.
     NoEligibleDevice,
+    /// Reassignment was asked to move a channel membership that is not active.
+    MembershipRevoked,
     /// A required server capability (for example `public_origin`) is unset.
     Unavailable,
     Internal,
@@ -127,6 +129,7 @@ impl AuthError {
             Self::AgentNameConflict => "agent_name_conflict",
             Self::NameRetired => "name_retired",
             Self::NoEligibleDevice => "no_eligible_device",
+            Self::MembershipRevoked => "membership_revoked",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal_error",
         }
@@ -163,7 +166,8 @@ impl AuthError {
             | Self::SessionClosed
             | Self::AgentNameConflict
             | Self::NameRetired
-            | Self::NoEligibleDevice => StatusCode::CONFLICT,
+            | Self::NoEligibleDevice
+            | Self::MembershipRevoked => StatusCode::CONFLICT,
             Self::InviteExpired | Self::InviteConsumed => StatusCode::GONE,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::JwksUnavailable | Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -236,6 +240,9 @@ impl AuthError {
             Self::NameRetired => "That agent name was retired and stays reserved in this channel.",
             Self::NoEligibleDevice => {
                 "The target account has no unrevoked device with an active grant in this organisation."
+            }
+            Self::MembershipRevoked => {
+                "The channel membership is not active; reassignment requires an active membership."
             }
             Self::Unavailable => "A required server capability is not configured.",
             Self::Internal => "The server could not complete the request.",
@@ -323,6 +330,7 @@ mod tests {
         assert_eq!(AuthError::AgentNameConflict.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::NameRetired.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::NoEligibleDevice.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::MembershipRevoked.status(), StatusCode::CONFLICT);
         assert_eq!(
             AuthError::Unavailable.status(),
             StatusCode::SERVICE_UNAVAILABLE
@@ -402,6 +410,7 @@ mod tests {
             AuthError::AgentNameConflict,
             AuthError::NameRetired,
             AuthError::NoEligibleDevice,
+            AuthError::MembershipRevoked,
             AuthError::Unavailable,
             AuthError::Internal,
         ] {

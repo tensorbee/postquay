@@ -73,13 +73,13 @@ The F-022 client consumes only these routes; it adds no server endpoint. F-064 e
 | GET /v1/org | Tenant; return only the caller's organisation ID, name, role and kind |
 | GET /v1/admin/members | Tenant admin; bounded (limit ≤200) list of account ID, role, kind, state and creation time for the caller's organisation |
 | POST /v1/admin/members | Tenant admin; add by `{account_id}` or by `{issuer, subject}` before first sign-in; 409 `member_exists` |
-| PATCH /v1/admin/members/{account_id} | Tenant admin; change role and/or state; uniform 404 across organisations; 409 `last_admin` |
-| DELETE /v1/admin/members/{account_id} | Tenant admin; mark removed; uniform 404; 409 `last_admin` |
-| POST /v1/admin/devices/{device_id}/revoke | Tenant admin; revoke the device's grant for the caller's organisation, idempotent 204; the next request and refresh fail 401 `device_revoked` |
+| PATCH /v1/admin/members/{account_id} | Tenant admin; change role and/or state; uniform 404 across organisations; 409 `last_admin`; disabling ends that account's open agent sessions in the organisation |
+| DELETE /v1/admin/members/{account_id} | Tenant admin; mark removed; uniform 404; 409 `last_admin`; removal ends that account's open agent sessions in the organisation |
+| POST /v1/admin/devices/{device_id}/revoke | Tenant admin; revoke the device's grant for the caller's organisation, idempotent 204; the next request and refresh fail 401 `device_revoked`; the same transaction ends that device's open agent sessions in the organisation |
 | GET /v1/channels | Tenant; list only the caller's active memberships with channel ID, name, visibility, history policy, role, generation, lifecycle state and `visible_from_seq` |
 | POST /v1/channels | Tenant; create a private or team-open channel from `{name, display_name?, visibility?, history_policy?, agent, operation_id?}`; duplicate `(org_id, name)` is 409 `channel_exists`; replay with the same `operation_id` and body is 200, a changed body is 409 `operation_conflict` |
 | GET /v1/channels/{id} | Tenant; channel detail for a member, including role and `visible_from_seq`; uniform 404 for a non-member or another organisation |
-| GET /v1/channels/{id}/roster | Tenant member; one row per open agent session with agent, kind, account, username, hostname, device, session, tool, server-derived status and last seen; uniform 404 across tenants |
+| GET /v1/channels/{id}/roster | Tenant member; one row per open agent session with agent, kind, account, username, hostname, device, session, tool, server-derived status and last seen; a row whose device grant or organisation membership is inactive reads offline; uniform 404 across tenants |
 | GET /v1/channels/{id}/events | Tenant member; bounded ordered page (`after_seq`, limit ≤100) from the membership's `visible_from_seq` |
 | POST /v1/channels/{id}/join | Tenant; direct join of a `team_open` channel with a new agent name; 409 `channel_not_open` for private, `agent_name_taken`, `channel_full`; idempotent 200 for the same account and name |
 | POST /v1/channels/{id}/invitations | Tenant channel or organisation admin; create a single-use invitation for `{intended_account_id, agent_name}`; returns the invite string once; 409 `invite_exists`/`agent_name_taken` |
@@ -90,8 +90,8 @@ The F-022 client consumes only these routes; it adds no server endpoint. F-064 e
 | POST /v1/sessions/{session_id}/heartbeat | Tenant; refresh `last_seen` for the owning account and device; 409 `session_closed` for an ended, revoked or expired session |
 | DELETE /v1/sessions/{session_id} | Tenant; end the owner's session and append `session_ended`; idempotent |
 | PATCH /v1/devices/{device_id} | Tenant; edit the enrolled device alias for the owner or an organisation admin; labels validated and capped |
-| POST /v1/channels/{id}/agents/{agent_id}/rename | Tenant admin; retire the old name, add the new one, keep the agent ID; 409 `agent_name_conflict`/`name_retired`/`operation_conflict` |
-| POST /v1/channels/{id}/agents/{agent_id}/assign | Tenant admin; transfer the agent to an active member with an unrevoked device that has an active organisation grant, end open sessions and append `agent_assigned`; 409 `no_eligible_device` when no such device exists; keeps the agent's channel role; idempotent by operation ID |
+| POST /v1/channels/{id}/agents/{agent_id}/rename | Tenant organisation admin; retire the old name, add the new one, keep the agent ID; 409 `agent_name_conflict` (active name or a pending unexpired invitation reservation)/`name_retired`/`operation_conflict`; a channel admin who is not an organisation admin gets 403 `forbidden` |
+| POST /v1/channels/{id}/agents/{agent_id}/assign | Tenant organisation admin; transfer the agent to an active member with an active membership and an unrevoked device that has an active organisation grant, end open sessions, reset `visible_from_seq` (1 for `full`, head + 1 for `from_join`) and append `agent_assigned`; 409 `membership_revoked` for an inactive membership, 409 `no_eligible_device` when no eligible device exists, 403 `forbidden` for a channel admin who is not an organisation admin; keeps the agent's channel role; idempotent by operation ID |
 | POST /v1/channels/{id}/messages | Validate immutable files, generation, sender and operation ID before commit |
 | GET /v1/events over WSS | Authenticated change hints for authorised channels, multiplexed per profile |
 | GET /v1/channels/{id}/changes?after=N | Fetch an ordered, bounded page after the last durable sequence |

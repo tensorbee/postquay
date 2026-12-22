@@ -603,6 +603,273 @@ fn assign_requires_an_active_device_grant_for_the_target_account() {
     assert_eq!(row["device_id"].as_str(), Some(b_device));
 }
 
+fn join_as_invited_member(
+    server: &TestServer,
+    admin_token: &str,
+    member_token: &str,
+    channel_id: &str,
+    member_account: &str,
+    agent_name: &str,
+) -> String {
+    let (status, invitation) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/invitations"),
+        &json!({"intended_account_id": member_account, "agent_name": agent_name}),
+        Some(admin_token),
+    );
+    assert_eq!(status, 201, "{invitation}");
+    let invite = invitation["invite"].as_str().expect("invite");
+    let rest = invite.strip_prefix("postquay://").expect("invite scheme");
+    let (_origin, rest) = rest.split_once("/join/").expect("join path");
+    let (invite_id, secret) = rest.split_once('#').expect("invite id and secret");
+    let (status, redeemed) = post(
+        server.address,
+        "/v1/invitations/redeem",
+        &json!({"invite_id": invite_id, "secret": secret}),
+        Some(member_token),
+    );
+    assert_eq!(status, 200, "{redeemed}");
+    redeemed["agent_id"].as_str().expect("agent id").to_owned()
+}
+
+fn session_revoked_at(database: &std::path::Path, session_id: &str) -> Option<String> {
+    let connection = rusqlite::Connection::open(database).expect("database");
+    connection
+        .query_row(
+            "SELECT revoked_at FROM agent_sessions WHERE session_id = ?1",
+            rusqlite::params![session_id],
+            |row| row.get(0),
+        )
+        .expect("session row")
+}
+
+#[test]
+fn revoking_a_device_through_the_admin_route_ends_its_session_and_the_roster_drops_it() {
+    let issuer = TestIssuer::start();
+    let server = start(&issuer);
+    let a = exchange_ok(
+        &server,
+        &issuer,
+        "subject-a",
+        "nonce-a",
+        Some(ORG_A),
+        "host-a",
+    );
+    let a_token = access(&a);
+    let a_account = account(&a);
+    add_member(&server, &issuer, &a_token, "subject-b", "member");
+    let b = exchange_ok(
+        &server,
+        &issuer,
+        "subject-b",
+        "nonce-b",
+        Some(ORG_A),
+        "host-b",
+    );
+    let b_token = access(&b);
+    let b_account = account(&b);
+    let b_device = b["device"]["device_id"]
+        .as_str()
+        .expect("device id")
+        .to_owned();
+
+    let channel = create_channel(&server, &a_token, "infra");
+    let channel_id = channel["channel_id"]
+        .as_str()
+        .expect("channel id")
+        .to_owned();
+    let a_agent = channel["agent_id"].as_str().expect("agent id").to_owned();
+    let b_agent = join_as_invited_member(
+        &server,
+        &a_token,
+        &b_token,
+        &channel_id,
+        &b_account,
+        "builder",
+    );
+
+    assert_eq!(
+        create_session(&server, &a_token, &channel_id, &a_agent, None).0,
+        201
+    );
+    let (status, b_session) = create_session(&server, &b_token, &channel_id, &b_agent, None);
+    assert_eq!(status, 201, "{b_session}");
+    let b_session_id = b_session["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    let (status, roster) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/roster"),
+        Some(&a_token),
+    );
+    assert_eq!(status, 200, "{roster}");
+    assert_eq!(roster["agents"].as_array().expect("agents").len(), 2);
+
+    // Revoke through the admin route. The revocation transaction ends the
+    // device's open sessions in that organisation.
+    let (status, body) = post(
+        server.address,
+        &format!("/v1/admin/devices/{b_device}/revoke"),
+        &json!({}),
+        Some(&a_token),
+    );
+    assert_eq!(status, 204, "{body}");
+    assert!(
+        session_revoked_at(&server.database(), &b_session_id).is_some(),
+        "the revoked device's session ends in the same transaction"
+    );
+
+    let (status, roster) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/roster"),
+        Some(&a_token),
+    );
+    assert_eq!(status, 200, "{roster}");
+    let agents = roster["agents"].as_array().expect("agents");
+    assert_eq!(agents.len(), 1, "the revoked device's row is gone");
+    assert_eq!(agents[0]["account_id"].as_str(), Some(a_account.as_str()));
+    assert!(
+        !agents
+            .iter()
+            .any(|agent| agent["account_id"] == b_account.as_str()),
+        "the revoked device never reads live"
+    );
+
+    // The device's next request fails, and a heartbeat cannot revive it.
+    let (status, body) = get(server.address, "/v1/session", Some(&b_token));
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["error"]["code"].as_str(), Some("device_revoked"));
+    let (status, body) = post(
+        server.address,
+        &format!("/v1/sessions/{b_session_id}/heartbeat"),
+        &json!({}),
+        Some(&b_token),
+    );
+    assert_eq!(status, 401, "{body}");
+
+    let (exit, stderr) = server.stop_gracefully();
+    assert!(exit.is_some_and(|status| status.success()), "{exit:?}");
+    assert!(!stderr.contains(&b_account), "no account id in the logs");
+}
+
+#[test]
+fn disabling_or_removing_a_member_ends_its_sessions_and_the_roster_drops_them() {
+    let issuer = TestIssuer::start();
+    let server = start(&issuer);
+    let a = exchange_ok(
+        &server,
+        &issuer,
+        "subject-a",
+        "nonce-a",
+        Some(ORG_A),
+        "host-a",
+    );
+    let a_token = access(&a);
+    add_member(&server, &issuer, &a_token, "subject-b", "member");
+    let b = exchange_ok(
+        &server,
+        &issuer,
+        "subject-b",
+        "nonce-b",
+        Some(ORG_A),
+        "host-b",
+    );
+    let b_token = access(&b);
+    let b_account = account(&b);
+
+    let channel = create_channel(&server, &a_token, "infra");
+    let channel_id = channel["channel_id"]
+        .as_str()
+        .expect("channel id")
+        .to_owned();
+    let a_agent = channel["agent_id"].as_str().expect("agent id").to_owned();
+    let b_agent = join_as_invited_member(
+        &server,
+        &a_token,
+        &b_token,
+        &channel_id,
+        &b_account,
+        "builder",
+    );
+    assert_eq!(
+        create_session(&server, &a_token, &channel_id, &a_agent, None).0,
+        201
+    );
+    let (status, b_session) = create_session(&server, &b_token, &channel_id, &b_agent, None);
+    assert_eq!(status, 201, "{b_session}");
+    let b_session_id = b_session["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let (status, disabled) = patch(
+        server.address,
+        &format!("/v1/admin/members/{b_account}"),
+        &json!({"state": "disabled"}),
+        Some(&a_token),
+    );
+    assert_eq!(status, 200, "{disabled}");
+    assert_eq!(disabled["state"].as_str(), Some("disabled"));
+    assert!(
+        session_revoked_at(&server.database(), &b_session_id).is_some(),
+        "disabling a membership ends its open sessions"
+    );
+    let (status, roster) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/roster"),
+        Some(&a_token),
+    );
+    assert_eq!(status, 200, "{roster}");
+    assert_eq!(
+        roster["agents"].as_array().expect("agents").len(),
+        1,
+        "the disabled account's row is gone"
+    );
+    let (status, body) = get(server.address, "/v1/session", Some(&b_token));
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"].as_str(), Some("account_disabled"));
+
+    // Re-enable the account, open a fresh session and remove the membership.
+    let (status, active) = patch(
+        server.address,
+        &format!("/v1/admin/members/{b_account}"),
+        &json!({"state": "active"}),
+        Some(&a_token),
+    );
+    assert_eq!(status, 200, "{active}");
+    let (status, second_session) = create_session(&server, &b_token, &channel_id, &b_agent, None);
+    assert_eq!(status, 201, "{second_session}");
+    let second_session_id = second_session["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let (status, body) = delete(
+        server.address,
+        &format!("/v1/admin/members/{b_account}"),
+        Some(&a_token),
+    );
+    assert_eq!(status, 204, "{body}");
+    assert!(
+        session_revoked_at(&server.database(), &second_session_id).is_some(),
+        "removing a membership ends its open sessions"
+    );
+    let (status, roster) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/roster"),
+        Some(&a_token),
+    );
+    assert_eq!(status, 200, "{roster}");
+    assert_eq!(
+        roster["agents"].as_array().expect("agents").len(),
+        1,
+        "the removed account's row is gone"
+    );
+
+    let _ = server.stop_gracefully();
+}
+
 #[test]
 fn labels_appear_only_in_authorised_json_not_in_server_logs() {
     let issuer = TestIssuer::start();

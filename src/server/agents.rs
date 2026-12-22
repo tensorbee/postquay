@@ -1,15 +1,18 @@
 //! Admin-only agent rename and reassignment (F-064).
 //!
-//! Rename keeps the immutable `agent_id`, retires the old name row and inserts
-//! the new one in one transaction. Reassignment transfers the agent to another
-//! active organisation member, ends its open sessions and appends an event. It
-//! selects only an unrevoked device with an active organisation grant for the
-//! target account, so the membership never references another account's device;
-//! when no such device exists the whole operation fails with
-//! `no_eligible_device`. Both are idempotent by an opaque `operation_id` recorded
-//! in the appended event; a replay with the same body returns the committed
-//! result and changed content is `operation_conflict`. Old events keep their
-//! attribution snapshot.
+//! Both actions require an organisation administrator (`AuthContext.role`); a
+//! channel admin who is only an organisation member is `forbidden`. Rename keeps
+//! the immutable `agent_id`, retires the old name row and inserts the new one in
+//! one transaction; a name still reserved by a pending, unexpired invitation is
+//! `agent_name_conflict`. Reassignment transfers the agent to another active
+//! organisation member, ends its open sessions and appends an event. It selects
+//! only an unrevoked device with an active organisation grant for the target
+//! account, so the membership never references another account's device; when no
+//! such device exists the whole operation fails with `no_eligible_device`, and a
+//! membership that is not active is refused with `membership_revoked`. Both are
+//! idempotent by an opaque `operation_id` recorded in the appended event; a
+//! replay with the same body returns the committed result and changed content is
+//! `operation_conflict`. Old events keep their attribution snapshot.
 
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
@@ -74,7 +77,12 @@ pub fn rename(
     require_active_member(&transaction, context)?;
     let channel = membership::resolve_channel(&transaction, &context.org.org_id, channel_id)?
         .ok_or(AuthError::NotFound)?;
-    membership::require_channel_admin(&transaction, context, &channel.channel_id)?;
+    // Rename is an organisation-administrator action (plan F-064). A channel
+    // admin who is only an organisation member cannot rewrite another
+    // account's agent name.
+    if !context.org.role.is_admin() {
+        return Err(AuthError::Forbidden);
+    }
 
     let agent: Option<(String, String)> = transaction
         .query_row(
@@ -131,6 +139,21 @@ pub fn rename(
         None => {}
     }
 
+    // A pending, unexpired invitation reserves its name even before the
+    // membership exists, so an admin rename cannot strand a live invite.
+    let reserved: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM invitations
+             WHERE channel_id = ?1 AND reserved_agent_name = ?2
+               AND state = 'pending' AND expires_at > ?3)",
+            params![channel.channel_id, input.name, now_text],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if reserved {
+        return Err(AuthError::AgentNameConflict);
+    }
+
     transaction
         .execute(
             "UPDATE channel_agent_names SET retired_at = ?1
@@ -181,9 +204,12 @@ pub fn rename(
 
 /// Assign an agent to another active organisation member. The previous account
 /// loses channel access, its open sessions end and the agent ID stays the same.
-/// The membership moves to an unrevoked device of the target account that has
-/// an active grant in this organisation; no such device is `no_eligible_device`
-/// and nothing is written. Reassignment keeps the agent's channel role.
+/// The membership must be active (`membership_revoked` otherwise) and moves to
+/// an unrevoked device of the target account that has an active grant in this
+/// organisation; no such device is `no_eligible_device` and nothing is written.
+/// Reassignment keeps the agent's channel role and resets the membership's
+/// `visible_from_seq` to the channel policy: `1` for `full`, the current head
+/// plus one for `from_join`.
 pub fn assign(
     connection: &mut Connection,
     context: &AuthContext,
@@ -208,7 +234,12 @@ pub fn assign(
     require_active_member(&transaction, context)?;
     let channel = membership::resolve_channel(&transaction, &context.org.org_id, channel_id)?
         .ok_or(AuthError::NotFound)?;
-    membership::require_channel_admin(&transaction, context, &channel.channel_id)?;
+    // Assign is an organisation-administrator action (plan F-064); a channel
+    // admin who is only an organisation member cannot take over another
+    // account's agent.
+    if !context.org.role.is_admin() {
+        return Err(AuthError::Forbidden);
+    }
 
     let agent: Option<String> = transaction
         .query_row(
@@ -234,6 +265,23 @@ pub fn assign(
             account_id: stored_account,
             replayed: true,
         });
+    }
+
+    let membership_state: Option<String> = transaction
+        .query_row(
+            "SELECT state FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
+            params![channel.channel_id, agent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some(membership_state) = membership_state else {
+        // The agent and membership rows are created together; a missing row
+        // means the transfer cannot be completed safely.
+        return Err(AuthError::Internal);
+    };
+    if membership_state != "active" {
+        return Err(AuthError::MembershipRevoked);
     }
 
     let account_exists: bool = transaction
@@ -285,6 +333,15 @@ pub fn assign(
         return Err(AuthError::NoEligibleDevice);
     };
 
+    // The new account's visible history follows the channel policy: the whole
+    // history under `full`, or only events after the current head under
+    // `from_join`. The previous holder's attribution snapshots are never
+    // exposed to the new account under `from_join`.
+    let visible_from_seq = match channel.history_policy {
+        membership::HistoryPolicy::Full => 1,
+        membership::HistoryPolicy::FromJoin => channel.head_seq + 1,
+    };
+
     transaction
         .execute(
             "UPDATE channel_agents SET account_id = ?1 WHERE agent_id = ?2 AND channel_id = ?3",
@@ -294,11 +351,12 @@ pub fn assign(
     let membership_rows = transaction
         .execute(
             "UPDATE channel_memberships
-             SET account_id = ?1, device_id = ?2, state = 'active'
-             WHERE channel_id = ?3 AND agent_id = ?4",
+             SET account_id = ?1, device_id = ?2, visible_from_seq = ?3
+             WHERE channel_id = ?4 AND agent_id = ?5",
             params![
                 input.account_id,
                 target_device,
+                visible_from_seq,
                 channel.channel_id,
                 agent_id
             ],
@@ -403,7 +461,7 @@ mod tests {
     use crate::server::Clock;
     use crate::server::context::{OrgContext, OrgKind, OrgRole};
     use crate::server::membership::{
-        ChannelVisibility, CreateChannelInput, HistoryPolicy, create_channel,
+        ChannelVisibility, CreateChannelInput, CreateInvitationInput, HistoryPolicy, create_channel,
     };
     use crate::server::sessions::MAX_OPERATION_ID;
     use crate::server::test_support::{FixedClock, migrated_connection};
@@ -887,6 +945,239 @@ mod tests {
         )
         .expect_err("changed body");
         assert_eq!(error, AuthError::OperationConflict);
+    }
+
+    #[test]
+    fn a_channel_admin_who_is_not_an_organisation_admin_is_forbidden() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        connection
+            .execute(
+                "UPDATE channel_memberships SET role = 'admin'
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                params![fixture.channel_id, fixture.member_agent],
+            )
+            .expect("channel admin");
+        let error = rename(
+            &mut connection,
+            &fixture.member,
+            &fixture.channel_id,
+            &fixture.member_agent,
+            &rename_input("ops", &Uuid::new_v4().to_string()),
+            FixedClock::at(T0).now(),
+        )
+        .expect_err("a channel admin is not an organisation admin");
+        assert_eq!(error, AuthError::Forbidden);
+        let error = assign(
+            &mut connection,
+            &fixture.member,
+            &fixture.channel_id,
+            &fixture.member_agent,
+            &AssignAgentInput {
+                account_id: fixture.second_account.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+            },
+            FixedClock::at(T0).now(),
+        )
+        .expect_err("a channel admin cannot reassign an agent");
+        assert_eq!(error, AuthError::Forbidden);
+        assert_eq!(
+            sessions::current_agent_name(&connection, &fixture.channel_id, &fixture.member_agent)
+                .expect("current name"),
+            "sam",
+            "nothing was renamed"
+        );
+    }
+
+    #[test]
+    fn rename_refuses_a_name_reserved_by_a_pending_unexpired_invitation() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let invitation = membership::create_invitation(
+            &mut connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            &CreateInvitationInput {
+                intended_account_id: fixture.second_account.clone(),
+                agent_name: "builder".to_owned(),
+            },
+            "https://comms.example.test",
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("invitation");
+
+        let error = rename(
+            &mut connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            &fixture.member_agent,
+            &rename_input("builder", &Uuid::new_v4().to_string()),
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect_err("the pending invitation reserves the name");
+        assert_eq!(error, AuthError::AgentNameConflict);
+        assert_eq!(
+            sessions::current_agent_name(&connection, &fixture.channel_id, &fixture.member_agent)
+                .expect("current name"),
+            "sam",
+            "the refused rename wrote nothing"
+        );
+
+        // An expired pending invitation no longer reserves its name.
+        connection
+            .execute(
+                "UPDATE invitations SET expires_at = '1970-01-01T00:00:00Z' WHERE invite_id = ?1",
+                params![invitation.invite_id],
+            )
+            .expect("expire invitation");
+        let result = rename(
+            &mut connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            &fixture.member_agent,
+            &rename_input("builder", &Uuid::new_v4().to_string()),
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("expired reservation is free");
+        assert_eq!(result.agent, "builder");
+    }
+
+    #[test]
+    fn assign_resets_visible_from_seq_and_refuses_an_inactive_membership() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let session = crate::server::sessions::create_session(
+            &mut connection,
+            &fixture.member,
+            &crate::server::sessions::CreateSessionInput {
+                channel_id: fixture.channel_id.clone(),
+                agent_id: fixture.member_agent.clone(),
+                tool_label: None,
+            },
+            FixedClock::at(T0).now(),
+        )
+        .expect("session");
+        assert!(!session.session_id.is_empty());
+        let head: i64 = connection
+            .query_row(
+                "SELECT head_seq FROM channels WHERE channel_id = ?1",
+                params![fixture.channel_id],
+                |row| row.get(0),
+            )
+            .expect("head");
+        assert_eq!(head, 2, "channel_created and session_started");
+
+        // A revoked channel membership is refused with a conflict and nothing
+        // changes.
+        connection
+            .execute(
+                "UPDATE channel_memberships SET state = 'revoked'
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                params![fixture.channel_id, fixture.member_agent],
+            )
+            .expect("revoke membership");
+        let error = assign(
+            &mut connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            &fixture.member_agent,
+            &AssignAgentInput {
+                account_id: fixture.second_account.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+            },
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect_err("inactive membership");
+        assert_eq!(error, AuthError::MembershipRevoked);
+        let unchanged: (String, i64) = connection
+            .query_row(
+                "SELECT account_id, visible_from_seq FROM channel_memberships
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                params![fixture.channel_id, fixture.member_agent],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("membership");
+        assert_eq!(unchanged.0, fixture.member_account);
+        assert_eq!(unchanged.1, 1);
+
+        // With an active membership the reassignment starts the new account at
+        // the next sequence under `from_join`.
+        connection
+            .execute(
+                "UPDATE channel_memberships SET state = 'active'
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                params![fixture.channel_id, fixture.member_agent],
+            )
+            .expect("reactivate membership");
+        assign(
+            &mut connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            &fixture.member_agent,
+            &AssignAgentInput {
+                account_id: fixture.second_account.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+            },
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("assign");
+        let visible_from_seq: i64 = connection
+            .query_row(
+                "SELECT visible_from_seq FROM channel_memberships
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                params![fixture.channel_id, fixture.member_agent],
+                |row| row.get(0),
+            )
+            .expect("visible_from_seq");
+        assert_eq!(
+            visible_from_seq,
+            head + 1,
+            "from_join hides earlier history from the new account"
+        );
+
+        // A `full` history channel keeps the whole history.
+        let full = create_channel(
+            &mut connection,
+            &fixture.admin,
+            &CreateChannelInput {
+                name: "ops".to_owned(),
+                display_name: None,
+                visibility: ChannelVisibility::Private,
+                history_policy: HistoryPolicy::Full,
+                agent_name: "ops".to_owned(),
+                operation_id: None,
+            },
+            FixedClock::at(T0 + 30).now(),
+        )
+        .expect("full channel");
+        let runner = add_agent(
+            &connection,
+            &full.channel.channel_id,
+            &fixture.member_account,
+            &fixture.member.device_id,
+            "runner",
+        );
+        assign(
+            &mut connection,
+            &fixture.admin,
+            &full.channel.channel_id,
+            &runner,
+            &AssignAgentInput {
+                account_id: fixture.second_account.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+            },
+            FixedClock::at(T0 + 40).now(),
+        )
+        .expect("assign under full history");
+        let full_visible: i64 = connection
+            .query_row(
+                "SELECT visible_from_seq FROM channel_memberships
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                params![full.channel.channel_id, runner],
+                |row| row.get(0),
+            )
+            .expect("full visible_from_seq");
+        assert_eq!(full_visible, 1);
     }
 
     #[test]

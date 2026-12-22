@@ -54,6 +54,8 @@ struct RawRow {
     revoked_at: Option<String>,
     device_revoked_at: Option<String>,
     kind: Option<String>,
+    grant_active: bool,
+    membership_active: bool,
 }
 
 /// One row per open session in a channel the caller can read. Ended and revoked
@@ -79,7 +81,12 @@ pub fn roster(
             "SELECT s.agent_id, n.name, a.state, s.account_id, ac.username,
                     s.hostname_label, s.device_id, s.session_id, s.tool_label,
                     s.last_seen, s.ended_at, s.revoked_at, d.revoked_at,
-                    om.kind
+                    om.kind,
+                    EXISTS(SELECT 1 FROM device_org_grants g
+                           WHERE g.device_id = s.device_id AND g.org_id = s.org_id
+                             AND g.account_id = s.account_id AND g.state = 'active')
+                        AS grant_active,
+                    COALESCE(om.state = 'active', 0) AS membership_active
              FROM agent_sessions s
              JOIN channel_agents a ON a.agent_id = s.agent_id
              JOIN channel_agent_names n
@@ -111,6 +118,8 @@ pub fn roster(
                 revoked_at: row.get(11)?,
                 device_revoked_at: row.get(12)?,
                 kind: row.get(13)?,
+                grant_active: row.get(14)?,
+                membership_active: row.get(15)?,
             })
         })
         .map_err(|_| AuthError::Internal)?
@@ -132,13 +141,19 @@ pub fn roster(
         } else {
             name.clone()
         };
-        let status = sessions::status_at(
-            now,
-            &row.last_seen,
-            row.ended_at.as_deref(),
-            row.revoked_at.as_deref(),
-            row.device_revoked_at.as_deref(),
-        );
+        let status = if row.grant_active && row.membership_active {
+            sessions::status_at(
+                now,
+                &row.last_seen,
+                row.ended_at.as_deref(),
+                row.revoked_at.as_deref(),
+                row.device_revoked_at.as_deref(),
+            )
+        } else {
+            // A revoked device grant or a disabled/removed organisation
+            // membership is never live, whatever the last heartbeat said.
+            SessionStatus::Offline
+        };
         roster.push(RosterRow {
             agent_id: row.agent_id,
             name,
@@ -598,6 +613,74 @@ mod tests {
             .find(|row| row.account_id == fixture.member.account_id)
             .expect("member row");
         assert_eq!(member_row.status, SessionStatus::Offline);
+    }
+
+    #[test]
+    fn an_inactive_grant_or_membership_reads_offline() {
+        let mut connection = crate::server::test_support::migrated_connection();
+        let fixture = fixture(&mut connection);
+
+        // Revoke the member's device grant without ending its session row. The
+        // row stays in the roster but never reads active.
+        connection
+            .execute(
+                "UPDATE device_org_grants SET state = 'revoked',
+                        revoked_at = '2026-01-01T00:00:00Z'
+                 WHERE device_id = ?1 AND org_id = ?2",
+                params![fixture.member.device_id, fixture.org_id],
+            )
+            .expect("revoke grant");
+        let rows = roster(
+            &connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            FixedClock::at(T0).now(),
+        )
+        .expect("roster");
+        let member_row = rows
+            .iter()
+            .find(|row| row.session_id == fixture.member_session)
+            .expect("member row");
+        assert_eq!(member_row.status, SessionStatus::Offline);
+        let admin_row = rows
+            .iter()
+            .find(|row| row.session_id == fixture.admin_session)
+            .expect("admin row");
+        assert_eq!(admin_row.status, SessionStatus::Active);
+
+        // Re-grant the device but disable the organisation membership. The
+        // session row is still open and must read offline.
+        connection
+            .execute(
+                "UPDATE device_org_grants SET state = 'active', revoked_at = NULL
+                 WHERE device_id = ?1 AND org_id = ?2",
+                params![fixture.member.device_id, fixture.org_id],
+            )
+            .expect("re-grant");
+        connection
+            .execute(
+                "UPDATE org_memberships SET state = 'disabled'
+                 WHERE org_id = ?1 AND account_id = ?2",
+                params![fixture.org_id, fixture.member.account_id],
+            )
+            .expect("disable membership");
+        let rows = roster(
+            &connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            FixedClock::at(T0).now(),
+        )
+        .expect("roster");
+        let member_row = rows
+            .iter()
+            .find(|row| row.session_id == fixture.member_session)
+            .expect("member row");
+        assert_eq!(member_row.status, SessionStatus::Offline);
+        let admin_row = rows
+            .iter()
+            .find(|row| row.session_id == fixture.admin_session)
+            .expect("admin row");
+        assert_eq!(admin_row.status, SessionStatus::Active);
     }
 
     #[test]

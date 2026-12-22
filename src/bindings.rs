@@ -697,6 +697,7 @@ pub fn delete_pending_channel(connection: &Connection, channel_id: &str) -> Resu
     Ok(())
 }
 
+/// The local channel for one remote channel ID, when it already exists.
 pub fn channel_by_remote(
     connection: &Connection,
     profile_id: &str,
@@ -731,7 +732,10 @@ pub fn remote_ids(connection: &Connection, profile_id: &str) -> Result<Vec<Strin
 }
 
 /// Adopt a remote membership with no local row. The channel starts stopped and
-/// offline until the operator starts it; no invitation is consumed again.
+/// offline until the operator starts it; no invitation is consumed again. When
+/// the remote channel already has a local row (for example a second invitation
+/// redeemed by the same account), the agent membership is added to that channel
+/// idempotently instead of reporting success without a usable agent.
 #[allow(clippy::too_many_arguments)]
 pub fn adopt_remote_channel(
     connection: &mut Connection,
@@ -742,30 +746,49 @@ pub fn adopt_remote_channel(
     visible_from_seq: i64,
     agent: Option<(&str, &str)>,
 ) -> Result<String, ErrorBody> {
-    if let Some(channel_id) = channel_by_remote(connection, profile_id, remote_channel_id)? {
+    // A known channel with no new agent needs no write; reconciliation calls
+    // this for every listed channel.
+    if agent.is_none()
+        && let Some(channel_id) = channel_by_remote(connection, profile_id, remote_channel_id)?
+    {
         return Ok(channel_id);
     }
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| journal_error())?;
-    let channel_id = Uuid::new_v4().to_string();
-    transaction
-        .execute(
-            "INSERT INTO channels
-             (channel_id, generation, name, desired_state, observed_state,
-              policy_revision, profile_id, remote_channel_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'stopped', 'offline', 0, ?4, ?5,
-                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-            params![&channel_id, generation, name, profile_id, remote_channel_id],
+    let existing: Option<String> = transaction
+        .query_row(
+            "SELECT channel_id FROM channels
+             WHERE profile_id = ?1 AND remote_channel_id = ?2",
+            params![profile_id, remote_channel_id],
+            |row| row.get(0),
         )
-        .map_err(|error| {
-            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
-                channel_exists()
-            } else {
-                journal_error()
-            }
-        })?;
+        .optional()
+        .map_err(|_| journal_error())?;
+    let channel_id = match existing {
+        Some(channel_id) => channel_id,
+        None => {
+            let channel_id = Uuid::new_v4().to_string();
+            transaction
+                .execute(
+                    "INSERT INTO channels
+                     (channel_id, generation, name, desired_state, observed_state,
+                      policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'stopped', 'offline', 0, ?4, ?5,
+                             strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                             strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                    params![&channel_id, generation, name, profile_id, remote_channel_id],
+                )
+                .map_err(|error| {
+                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+                        channel_exists()
+                    } else {
+                        journal_error()
+                    }
+                })?;
+            channel_id
+        }
+    };
     if let Some((agent_id, agent_name)) = agent {
         transaction
             .execute(

@@ -448,6 +448,14 @@ pub fn patch_member(
             ],
         )
         .map_err(|_| AuthError::Internal)?;
+    if new_state != MembershipState::Active {
+        end_account_sessions(
+            &transaction,
+            &context.org.org_id,
+            target_account_id,
+            &now_text,
+        )?;
+    }
 
     let action = if new_state != current_state {
         match new_state {
@@ -532,6 +540,12 @@ pub fn delete_member(
             params![now_text, context.org.org_id, target_account_id],
         )
         .map_err(|_| AuthError::Internal)?;
+    end_account_sessions(
+        &transaction,
+        &context.org.org_id,
+        target_account_id,
+        &now_text,
+    )?;
     write_audit(
         &transaction,
         &context.org.org_id,
@@ -542,6 +556,44 @@ pub fn delete_member(
         &now_text,
     )?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
+/// End every open agent session of one device in one organisation. The rows stay
+/// as history and are omitted by the roster; a revoked grant or membership never
+/// leaves a live-looking row behind.
+fn end_device_sessions(
+    transaction: &rusqlite::Transaction<'_>,
+    org_id: &str,
+    device_id: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    transaction
+        .execute(
+            "UPDATE agent_sessions SET revoked_at = ?1
+             WHERE org_id = ?2 AND device_id = ?3
+               AND ended_at IS NULL AND revoked_at IS NULL",
+            params![now_text, org_id, device_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
+/// End every open agent session of one account in one organisation.
+fn end_account_sessions(
+    transaction: &rusqlite::Transaction<'_>,
+    org_id: &str,
+    account_id: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    transaction
+        .execute(
+            "UPDATE agent_sessions SET revoked_at = ?1
+             WHERE org_id = ?2 AND account_id = ?3
+               AND ended_at IS NULL AND revoked_at IS NULL",
+            params![now_text, org_id, account_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
     Ok(())
 }
 
@@ -601,6 +653,7 @@ pub fn revoke_device(
             params![now_text, device_id, context.org.org_id],
         )
         .map_err(|_| AuthError::Internal)?;
+    end_device_sessions(&transaction, &context.org.org_id, device_id, &now_text)?;
     write_audit(
         &transaction,
         &context.org.org_id,
@@ -811,6 +864,186 @@ mod tests {
         let account_id = account(connection, "subject-1");
         membership(connection, &org_id, &account_id, "admin", "human", "active");
         (org_id, account_id)
+    }
+
+    fn device(connection: &Connection, account_id: &str, label: &str) -> String {
+        let device_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO devices
+                 (device_id, account_id, hostname_label, created_at, updated_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z')",
+                params![device_id, account_id, label],
+            )
+            .expect("device");
+        device_id
+    }
+
+    fn grant(connection: &Connection, device_id: &str, org_id: &str, account_id: &str) {
+        connection
+            .execute(
+                "INSERT INTO device_org_grants
+                 (grant_id, device_id, org_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'active', '2026-01-01T00:00:00Z')",
+                params![Uuid::new_v4().to_string(), device_id, org_id, account_id],
+            )
+            .expect("grant");
+    }
+
+    /// One channel, agent and open session for a synthetic account and device.
+    fn open_session(
+        connection: &Connection,
+        org_id: &str,
+        account_id: &str,
+        device_id: &str,
+    ) -> (String, String) {
+        let channel_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, org_id, created_at)
+                 VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                params![channel_id, org_id],
+            )
+            .expect("channel");
+        let agent_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', '2026-01-01T00:00:00Z')",
+                params![agent_id, channel_id, account_id],
+            )
+            .expect("agent");
+        let session_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO agent_sessions
+                 (session_id, org_id, channel_id, agent_id, account_id, device_id,
+                  hostname_label, started_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'synthetic-host',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![
+                    session_id, org_id, channel_id, agent_id, account_id, device_id
+                ],
+            )
+            .expect("session");
+        (channel_id, session_id)
+    }
+
+    fn session_revoked_at(connection: &Connection, session_id: &str) -> Option<String> {
+        connection
+            .query_row(
+                "SELECT revoked_at FROM agent_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .expect("session row")
+    }
+
+    #[test]
+    fn revoking_a_device_grant_ends_its_open_sessions_in_that_organisation() {
+        let mut connection = migrated_connection();
+        let (org_id, admin_account) = seed(&connection);
+        let target = account(&connection, "subject-2");
+        membership(&connection, &org_id, &target, "member", "human", "active");
+        let device_id = device(&connection, &target, "host-2");
+        grant(&connection, &device_id, &org_id, &target);
+        let (_channel_id, session_id) = open_session(&connection, &org_id, &target, &device_id);
+
+        // Another device of the same account and a device in another
+        // organisation keep their sessions.
+        let other_device = device(&connection, &target, "host-3");
+        grant(&connection, &other_device, &org_id, &target);
+        let (_other_channel, other_session) =
+            open_session(&connection, &org_id, &target, &other_device);
+        let other_org = organisation(&connection, "Synthetic B");
+        let other_org_account = account(&connection, "subject-3");
+        membership(
+            &connection,
+            &other_org,
+            &other_org_account,
+            "member",
+            "human",
+            "active",
+        );
+        let other_org_device = device(&connection, &other_org_account, "host-b");
+        grant(
+            &connection,
+            &other_org_device,
+            &other_org,
+            &other_org_account,
+        );
+        let (_other_org_channel, other_org_session) = open_session(
+            &connection,
+            &other_org,
+            &other_org_account,
+            &other_org_device,
+        );
+
+        let admin_ctx = admin(&org_id, &admin_account);
+        revoke_device(&mut connection, &admin_ctx, &device_id, now(1_200)).expect("revoke");
+
+        assert_eq!(
+            session_revoked_at(&connection, &session_id).as_deref(),
+            Some("1970-01-01T00:20:00Z"),
+            "the revoked device's session ends in the same transaction"
+        );
+        assert_eq!(
+            session_revoked_at(&connection, &other_session),
+            None,
+            "another device of the same account keeps its session"
+        );
+        assert_eq!(
+            session_revoked_at(&connection, &other_org_session),
+            None,
+            "another organisation keeps its session"
+        );
+    }
+
+    #[test]
+    fn disabling_or_removing_a_member_ends_its_open_sessions_in_that_organisation() {
+        let mut connection = migrated_connection();
+        let (org_id, admin_account) = seed(&connection);
+        let target = account(&connection, "subject-2");
+        membership(&connection, &org_id, &target, "member", "human", "active");
+        let device_id = device(&connection, &target, "host-2");
+        grant(&connection, &device_id, &org_id, &target);
+        let (_channel_id, session_id) = open_session(&connection, &org_id, &target, &device_id);
+
+        let admin_ctx = admin(&org_id, &admin_account);
+        patch_member(
+            &mut connection,
+            &admin_ctx,
+            &target,
+            None,
+            Some(MembershipState::Disabled),
+            now(1_200),
+        )
+        .expect("disable");
+        assert_eq!(
+            session_revoked_at(&connection, &session_id).as_deref(),
+            Some("1970-01-01T00:20:00Z"),
+            "disabling a membership ends its open sessions"
+        );
+
+        // Re-enable and open a fresh session; removal ends it as well.
+        patch_member(
+            &mut connection,
+            &admin_ctx,
+            &target,
+            None,
+            Some(MembershipState::Active),
+            now(1_300),
+        )
+        .expect("re-enable");
+        let (_second_channel, second_session) =
+            open_session(&connection, &org_id, &target, &device_id);
+        delete_member(&mut connection, &admin_ctx, &target, now(1_400)).expect("remove");
+        assert_eq!(
+            session_revoked_at(&connection, &second_session).as_deref(),
+            Some("1970-01-01T00:23:20Z"),
+            "removing a membership ends its open sessions"
+        );
     }
 
     #[test]

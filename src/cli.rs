@@ -1302,7 +1302,6 @@ fn service_exit_code(code: &str) -> u8 {
         | "binding_disabled"
         | "service_paused"
         | "session_limit"
-        | "credential_store_unavailable"
         | "jwks_unavailable"
         | "remote_unavailable"
         | "profile_offline" => 4,
@@ -1327,6 +1326,7 @@ fn service_exit_code(code: &str) -> u8 {
         | "invite_wrong_account"
         | "org_membership_required"
         | "account_disabled"
+        | "credential_store_unavailable"
         | "device_revoked"
         | "grant_revoked"
         | "session_closed"
@@ -1623,6 +1623,7 @@ mod tests {
         assert_eq!(service_exit_code("service_unavailable"), 4);
         assert_eq!(service_exit_code("service_paused"), 4);
         assert_eq!(service_exit_code("session_limit"), 4);
+        assert_eq!(service_exit_code("credential_store_unavailable"), 5);
         assert_eq!(service_exit_code("session_required"), 5);
         assert_eq!(service_exit_code("session_invalid"), 5);
         assert_eq!(service_exit_code("session_expired"), 5);

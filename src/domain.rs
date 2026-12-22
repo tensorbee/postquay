@@ -411,6 +411,10 @@ impl ErrorBody {
                 false,
                 "The target account has no unrevoked device with an active grant in this organisation.",
             ),
+            "membership_revoked" => (
+                false,
+                "The channel membership is not active; reassignment requires an active membership.",
+            ),
             "invalid_payload" | "invalid_request" => {
                 (false, "The remote service rejected the request payload.")
             }
@@ -443,6 +447,7 @@ impl ErrorBody {
             "agent_name_conflict" => "agent_name_conflict",
             "name_retired" => "name_retired",
             "no_eligible_device" => "no_eligible_device",
+            "membership_revoked" => "membership_revoked",
             "invalid_payload" => "invalid_payload",
             "invalid_request" => "invalid_request",
             "unavailable" => "unavailable",
@@ -462,7 +467,6 @@ impl ErrorBody {
             | "binding_disabled"
             | "service_paused"
             | "session_limit"
-            | "credential_store_unavailable"
             | "jwks_unavailable"
             | "remote_unavailable"
             | "profile_offline" => 4,
@@ -487,6 +491,7 @@ impl ErrorBody {
             | "invite_wrong_account"
             | "org_membership_required"
             | "account_disabled"
+            | "credential_store_unavailable"
             | "device_revoked"
             | "grant_revoked"
             | "session_closed"
@@ -586,6 +591,11 @@ mod tests {
     fn identity_and_operation_errors_keep_documented_exit_codes() {
         assert_eq!(ErrorBody::new("session_closed", false, "").exit_code(), 5);
         assert_eq!(
+            ErrorBody::new("credential_store_unavailable", false, "").exit_code(),
+            5,
+            "a locked or missing credential store is an authentication/storage failure"
+        );
+        assert_eq!(
             ErrorBody::new("agent_name_conflict", false, "").exit_code(),
             2
         );
@@ -603,6 +613,7 @@ mod tests {
         // `remote_error`, so the documented exit status survives.
         for (code, exit) in [
             ("session_closed", 5),
+            ("membership_revoked", 5),
             ("agent_name_conflict", 2),
             ("name_retired", 2),
             ("no_eligible_device", 2),
