@@ -141,6 +141,11 @@ pub enum WorkerRequest {
     PublishMessage {
         request: PublishRequest,
     },
+    /// Reconcile queued and uncertain rows against the server receipt, replaying
+    /// only consented rows that the server reports as never committed.
+    QueueReconcile {
+        entries: Vec<QueueReconcileEntry>,
+    },
     FetchOperation {
         channel_id: String,
         operation_id: String,
@@ -204,6 +209,53 @@ pub struct PublishRequest {
     pub reply_to: Option<String>,
     pub subject: String,
     pub body: String,
+}
+
+/// One queued or uncertain row handed to the worker for receipt reconciliation
+/// and, only when consent and a complete stored payload allow it, one identical
+/// replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueReconcileEntry {
+    /// The server channel and operation to look up. A receipt lookup never
+    /// publishes.
+    pub channel_id: String,
+    pub operation_id: String,
+    /// The consent recorded on the row. A missing receipt fails a row without
+    /// it instead of replaying (S4-R4).
+    pub allow_queue: bool,
+    /// The validated request to replay. `None` keeps the row receipt-only, so a
+    /// missing or damaged payload, or a recorded S4-R3 barrier, can never
+    /// publish default content.
+    pub replay: Option<PublishRequest>,
+}
+
+/// The per-row result of a queue reconciliation. The service applies these on
+/// the journal thread; the worker never writes the journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueOutcome {
+    Accepted {
+        operation_id: String,
+        message_id: String,
+        seq: i64,
+        replayed: bool,
+    },
+    /// The receipt lookup returned 404 for a row without consent. It is failed
+    /// `not_committed` and never replayed (S4-R4).
+    NotCommitted { operation_id: String },
+    /// The server refusal or the recorded server-observed state holds the row
+    /// as a draft (S4-R3).
+    Held {
+        operation_id: String,
+        channel_id: String,
+        reason: String,
+    },
+    /// A documented rejection that is not one of the four barrier reasons.
+    Failed { operation_id: String, code: String },
+    /// The outcome could not be settled; the row keeps its state for a later
+    /// pass.
+    Retry { operation_id: String },
+    /// A replay request may have committed without a receipt.
+    Uncertain { operation_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +353,9 @@ pub enum WorkerOutcome {
         seq: i64,
         replayed: bool,
     },
+    QueueReconciled {
+        outcomes: Vec<QueueOutcome>,
+    },
     OperationFound {
         channel_id: String,
         message_id: String,
@@ -338,6 +393,9 @@ pub enum WorkerFailure {
     OrgMismatch,
     /// The send may have committed but no receipt or replay confirmed it.
     Uncertain,
+    /// The server revoked the device grant. A queued write is held rather than
+    /// retried (S4-R3).
+    GrantRevoked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +444,9 @@ fn status_for(failure: &WorkerFailure) -> WorkerStatus {
         },
         WorkerFailure::MissingSecret => WorkerStatus::ReauthRequired {
             error: "credential_not_found".to_owned(),
+        },
+        WorkerFailure::GrantRevoked => WorkerStatus::ReauthRequired {
+            error: "device_revoked".to_owned(),
         },
         WorkerFailure::Locked => WorkerStatus::Locked,
         WorkerFailure::Uncertain => WorkerStatus::Offline {
@@ -919,6 +980,9 @@ fn stream_error(failure: WorkerFailure) -> ws::StreamError {
         WorkerFailure::ReauthRequired | WorkerFailure::MissingSecret => {
             ws::StreamError::auth(ClientError::InvalidToken, "invalid_token")
         }
+        WorkerFailure::GrantRevoked => {
+            ws::StreamError::auth(ClientError::InvalidToken, "grant_revoked")
+        }
         WorkerFailure::Remote(_) | WorkerFailure::OrgMismatch | WorkerFailure::Uncertain => {
             ws::StreamError::transport(ClientError::ServiceUnavailable)
         }
@@ -1113,6 +1177,15 @@ fn run_job(
                     last_sync: None,
                 },
                 Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::QueueReconcile { entries } => {
+            let (outcomes, status) =
+                queue_reconcile(cache, sessions, identity, store, remote, &entries);
+            WorkerReport {
+                outcome: WorkerOutcome::QueueReconciled { outcomes },
+                status,
+                last_sync: Some(now_text()),
             }
         }
         WorkerRequest::FetchOperation {
@@ -1321,7 +1394,12 @@ where
     let response = call(&token).map_err(|_| WorkerFailure::Unavailable)?;
     if response.status == 401 {
         cache.access_token = None;
-        return Err(WorkerFailure::ReauthRequired);
+        // Preserve the server's refusal code so a revoked grant is held rather
+        // than mistaken for a plain re-login pause.
+        return match remote_failure(&response) {
+            WorkerFailure::GrantRevoked => Err(WorkerFailure::GrantRevoked),
+            _ => Err(WorkerFailure::ReauthRequired),
+        };
     }
     Ok(response)
 }
@@ -1335,8 +1413,8 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
         .unwrap_or_default();
     match code {
         "" => WorkerFailure::InvalidResponse,
-        "invalid_token" | "token_expired" | "device_revoked" | "grant_revoked"
-        | "refresh_reuse" => WorkerFailure::ReauthRequired,
+        "device_revoked" | "grant_revoked" | "refresh_reuse" => WorkerFailure::GrantRevoked,
+        "invalid_token" | "token_expired" => WorkerFailure::ReauthRequired,
         other => WorkerFailure::Remote(other.to_owned()),
     }
 }
@@ -1974,6 +2052,211 @@ fn fetch_operation(
     }
 }
 
+/// The S4-R3 refusal mapping: which documented server answer holds a row and
+/// whether the refusal applies to the whole profile or one channel.
+pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool)> {
+    match failure {
+        WorkerFailure::GrantRevoked => Some(("grant_revoked", true)),
+        WorkerFailure::Remote(code)
+            if matches!(code.as_str(), "membership_revoked" | "not_found") =>
+        {
+            Some(("membership_revoked", false))
+        }
+        WorkerFailure::Remote(code) if code == "stale_generation" => {
+            Some(("stale_generation", false))
+        }
+        _ => None,
+    }
+}
+
+fn status_rank(status: &WorkerStatus) -> u8 {
+    match status {
+        WorkerStatus::Connected => 0,
+        WorkerStatus::Offline { .. } => 1,
+        WorkerStatus::ReauthRequired { .. } => 2,
+        WorkerStatus::Locked => 3,
+    }
+}
+
+fn merge_status(current: &mut WorkerStatus, failure: &WorkerFailure) {
+    let next = status_for(failure);
+    if status_rank(&next) > status_rank(current) {
+        *current = next;
+    }
+}
+
+/// Reconcile queued and uncertain rows in one worker job. Each row first reads
+/// `GET /v1/operations/{id}`; a found receipt wins. A missing receipt fails a
+/// non-consented row, fails a consented row whose stored payload cannot be
+/// replayed exactly, and replays only a consented, payload-complete row once
+/// with the same IDs. A refusal holds the row instead of retrying it, and a
+/// profile-wide grant refusal stops the rest of the pass (S4-R3/S4-R4).
+fn queue_reconcile(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    entries: &[QueueReconcileEntry],
+) -> (Vec<QueueOutcome>, WorkerStatus) {
+    let mut outcomes = Vec::with_capacity(entries.len());
+    let mut status = WorkerStatus::Connected;
+    let mut blocked_all: Option<&'static str> = None;
+    let mut blocked_channels: HashMap<String, &'static str> = HashMap::new();
+
+    for entry in entries {
+        let channel_id = entry.channel_id.clone();
+        let operation_id = entry.operation_id.clone();
+        if let Some(reason) = blocked_all {
+            outcomes.push(if entry.allow_queue {
+                QueueOutcome::Held {
+                    operation_id,
+                    channel_id,
+                    reason: reason.to_owned(),
+                }
+            } else {
+                QueueOutcome::Retry { operation_id }
+            });
+            continue;
+        }
+        if let Some(reason) = blocked_channels.get(&channel_id).copied() {
+            outcomes.push(if entry.allow_queue {
+                QueueOutcome::Held {
+                    operation_id,
+                    channel_id,
+                    reason: reason.to_owned(),
+                }
+            } else {
+                QueueOutcome::Retry { operation_id }
+            });
+            continue;
+        }
+
+        match fetch_operation(cache, identity, store, remote, &channel_id, &operation_id) {
+            Ok(Some((message_id, seq))) => outcomes.push(QueueOutcome::Accepted {
+                operation_id,
+                message_id,
+                seq,
+                replayed: true,
+            }),
+            Ok(None) => {
+                if !entry.allow_queue {
+                    outcomes.push(QueueOutcome::NotCommitted { operation_id });
+                    continue;
+                }
+                let Some(request) = entry.replay.as_ref() else {
+                    // A consented row without a complete stored payload must
+                    // never publish defaults; the receipt proved it did not
+                    // commit, so it is failed with a local result instead.
+                    outcomes.push(QueueOutcome::Failed {
+                        operation_id,
+                        code: "payload_unavailable".to_owned(),
+                    });
+                    continue;
+                };
+                let session_id = match ensure_session(
+                    cache,
+                    sessions,
+                    identity,
+                    store,
+                    remote,
+                    &request.channel_id,
+                    &request.agent_id,
+                ) {
+                    Ok(session_id) => session_id,
+                    Err(failure) => {
+                        merge_status(&mut status, &failure);
+                        if let Some((reason, wide)) = held_reason(&failure) {
+                            if wide {
+                                blocked_all = Some(reason);
+                            } else {
+                                blocked_channels.insert(channel_id.clone(), reason);
+                            }
+                            outcomes.push(QueueOutcome::Held {
+                                operation_id,
+                                channel_id,
+                                reason: reason.to_owned(),
+                            });
+                        } else {
+                            outcomes.push(QueueOutcome::Retry { operation_id });
+                        }
+                        continue;
+                    }
+                };
+                match attempt_publish(
+                    cache,
+                    identity,
+                    store,
+                    remote,
+                    &channel_id,
+                    &publish_body(request, &session_id),
+                ) {
+                    PublishAttempt::Published(response) => match parse_published(&response) {
+                        Ok((message_id, seq, replayed)) => outcomes.push(QueueOutcome::Accepted {
+                            operation_id,
+                            message_id,
+                            seq,
+                            replayed,
+                        }),
+                        Err(failure) => {
+                            merge_status(&mut status, &failure);
+                            outcomes.push(QueueOutcome::Retry { operation_id });
+                        }
+                    },
+                    PublishAttempt::Refused(failure) => {
+                        merge_status(&mut status, &failure);
+                        if let Some((reason, wide)) = held_reason(&failure) {
+                            if wide {
+                                blocked_all = Some(reason);
+                            } else {
+                                blocked_channels.insert(channel_id.clone(), reason);
+                            }
+                            outcomes.push(QueueOutcome::Held {
+                                operation_id,
+                                channel_id,
+                                reason: reason.to_owned(),
+                            });
+                        } else if let WorkerFailure::Remote(code) = &failure {
+                            outcomes.push(QueueOutcome::Failed {
+                                operation_id,
+                                code: code.clone(),
+                            });
+                        } else {
+                            outcomes.push(QueueOutcome::Retry { operation_id });
+                        }
+                    }
+                    PublishAttempt::Ambiguous => {
+                        outcomes.push(QueueOutcome::Uncertain { operation_id })
+                    }
+                }
+            }
+            Err(failure) => {
+                merge_status(&mut status, &failure);
+                if let Some((reason, wide)) = held_reason(&failure) {
+                    if wide {
+                        blocked_all = Some(reason);
+                    } else {
+                        blocked_channels.insert(channel_id.clone(), reason);
+                    }
+                    outcomes.push(QueueOutcome::Held {
+                        operation_id,
+                        channel_id,
+                        reason: reason.to_owned(),
+                    });
+                } else if let WorkerFailure::Remote(code) = &failure {
+                    outcomes.push(QueueOutcome::Failed {
+                        operation_id,
+                        code: code.clone(),
+                    });
+                } else {
+                    outcomes.push(QueueOutcome::Retry { operation_id });
+                }
+            }
+        }
+    }
+    (outcomes, status)
+}
+
 fn logout(
     identity: &WorkerIdentity,
     store: &dyn CredentialStore,
@@ -2003,6 +2286,7 @@ fn failure_code(failure: &WorkerFailure) -> String {
         WorkerFailure::InvalidResponse => "invalid_response".to_owned(),
         WorkerFailure::OrgMismatch => "profile_org_mismatch".to_owned(),
         WorkerFailure::Uncertain => "uncertain_outcome".to_owned(),
+        WorkerFailure::GrantRevoked => "grant_revoked".to_owned(),
     }
 }
 
@@ -2718,6 +3002,35 @@ mod tests {
         assert!(cache.access_token.is_none());
     }
 
+    #[test]
+    fn a_revoked_grant_is_distinct_from_a_plain_reauthentication() {
+        let revoked = remote_failure(&HttpResponse {
+            retry_after: None,
+            status: 401,
+            body: serde_json::json!({"error": {"code": "device_revoked"}}),
+        });
+        assert_eq!(revoked, WorkerFailure::GrantRevoked);
+        assert_eq!(
+            status_for(&revoked),
+            WorkerStatus::ReauthRequired {
+                error: "device_revoked".to_owned(),
+            }
+        );
+
+        let plain = remote_failure(&HttpResponse {
+            retry_after: None,
+            status: 401,
+            body: serde_json::json!({"error": {"code": "invalid_token"}}),
+        });
+        assert_eq!(plain, WorkerFailure::ReauthRequired);
+        assert_eq!(
+            status_for(&plain),
+            WorkerStatus::ReauthRequired {
+                error: "invalid_token".to_owned(),
+            }
+        );
+    }
+
     fn publish_request() -> PublishRequest {
         PublishRequest {
             channel_id: "00000000-0000-4000-8000-0000000000c1".to_owned(),
@@ -3389,5 +3702,275 @@ mod tests {
             failure_code(&WorkerFailure::Unavailable),
             "remote_unavailable"
         );
+    }
+
+    fn queue_entry(
+        operation_id: &str,
+        allow_queue: bool,
+        replay: Option<PublishRequest>,
+    ) -> QueueReconcileEntry {
+        QueueReconcileEntry {
+            channel_id: publish_request().channel_id,
+            operation_id: operation_id.to_owned(),
+            allow_queue,
+            replay,
+        }
+    }
+
+    fn replay_request(operation_id: &str) -> PublishRequest {
+        PublishRequest {
+            operation_id: operation_id.to_owned(),
+            ..publish_request()
+        }
+    }
+
+    fn refused_response(status: u16, code: &str) -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status,
+            body: serde_json::json!({"error": {"code": code}}),
+        }
+    }
+
+    fn refresh_credentials() -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 200,
+            body: serde_json::json!({
+                "account": {
+                    "account_id": "account-synthetic",
+                    "subject": "subject-synthetic",
+                    "issuer": "https://issuer.example.test",
+                },
+                "device": {
+                    "device_id": "00000000-0000-4000-8000-0000000000d1",
+                    "hostname_label": "synthetic-host",
+                },
+                "access_token": "pqa_SYNTHETIC",
+                "refresh_secret": "pqr_SYNTHETIC",
+                "access_expires_at": "2026-01-01T00:05:00Z",
+                "refresh_expires_at": "2026-02-01T00:00:00Z",
+            }),
+        }
+    }
+
+    fn refresh_ok() -> Result<HttpResponse, ClientError> {
+        Ok(refresh_credentials())
+    }
+
+    fn publish_refused_device_revoked(_: usize) -> Result<HttpResponse, ClientError> {
+        Ok(refused_response(401, "device_revoked"))
+    }
+
+    fn publish_refused_membership(_: usize) -> Result<HttpResponse, ClientError> {
+        Ok(refused_response(404, "not_found"))
+    }
+
+    fn publish_refused_generation(_: usize) -> Result<HttpResponse, ClientError> {
+        Ok(refused_response(409, "stale_generation"))
+    }
+
+    #[test]
+    fn a_server_refusal_during_replay_holds_every_row_without_a_retry() {
+        let channel = publish_request().channel_id;
+        let other_channel = "00000000-0000-4000-8000-0000000000c2".to_owned();
+        for (publish, refresh, reason, second_channel, publishes) in [
+            (
+                publish_refused_device_revoked as fn(usize) -> Result<HttpResponse, ClientError>,
+                Some(refresh_ok as fn() -> Result<HttpResponse, ClientError>),
+                "grant_revoked",
+                other_channel.clone(),
+                // The 401 forces exactly one token refresh and one identical
+                // retry; the second 401 is the grant refusal.
+                2,
+            ),
+            (
+                publish_refused_membership as fn(usize) -> Result<HttpResponse, ClientError>,
+                None,
+                "membership_revoked",
+                channel.clone(),
+                1,
+            ),
+            (
+                publish_refused_generation as fn(usize) -> Result<HttpResponse, ClientError>,
+                None,
+                "stale_generation",
+                channel.clone(),
+                1,
+            ),
+        ] {
+            let expected_second_channel = second_channel.clone();
+            let remote = ScriptedRemote {
+                fetch: Some(lookup_missing),
+                refresh,
+                session: scripted_session(),
+                publish: Some(publish),
+                ..ScriptedRemote::default()
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let store = crate::client::credential::MemoryStore::new();
+            store
+                .store("postquay/profile", "pqr_SYNTHETIC")
+                .expect("store synthetic secret");
+            let first = "00000000-0000-4000-8000-0000000000f1";
+            let second = "00000000-0000-4000-8000-0000000000f2";
+            let entries = vec![
+                QueueReconcileEntry {
+                    channel_id: channel.clone(),
+                    operation_id: first.to_owned(),
+                    allow_queue: true,
+                    replay: Some(replay_request(first)),
+                },
+                QueueReconcileEntry {
+                    channel_id: second_channel,
+                    operation_id: second.to_owned(),
+                    allow_queue: true,
+                    replay: Some(replay_request(second)),
+                },
+            ];
+            let (outcomes, _status) = queue_reconcile(
+                &mut cache,
+                &mut sessions,
+                &identity(),
+                &store,
+                &remote,
+                &entries,
+            );
+            assert_eq!(
+                outcomes,
+                vec![
+                    QueueOutcome::Held {
+                        operation_id: first.to_owned(),
+                        channel_id: channel.clone(),
+                        reason: reason.to_owned(),
+                    },
+                    QueueOutcome::Held {
+                        operation_id: second.to_owned(),
+                        channel_id: expected_second_channel,
+                        reason: reason.to_owned(),
+                    },
+                ],
+                "{reason}"
+            );
+            assert_eq!(
+                remote.publishes.load(Ordering::SeqCst),
+                publishes,
+                "a refused row is held and nothing further is retried ({reason})"
+            );
+            assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn a_receipt_only_row_never_publishes_default_content() {
+        let remote = ScriptedRemote {
+            fetch: Some(lookup_missing),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        let entries = vec![
+            queue_entry("operation-payload-missing", true, None),
+            queue_entry("operation-without-consent", false, None),
+        ];
+        let (outcomes, status) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &entries,
+        );
+        assert_eq!(
+            outcomes,
+            vec![
+                QueueOutcome::Failed {
+                    operation_id: "operation-payload-missing".to_owned(),
+                    code: "payload_unavailable".to_owned(),
+                },
+                QueueOutcome::NotCommitted {
+                    operation_id: "operation-without-consent".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            remote.publishes.load(Ordering::SeqCst),
+            0,
+            "a row without a complete payload must never be published"
+        );
+        assert_eq!(remote.sessions.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            remote.fetches.load(Ordering::SeqCst),
+            2,
+            "both rows are reconciled by receipt"
+        );
+        assert_eq!(status, WorkerStatus::Connected);
+    }
+
+    #[test]
+    fn a_receipt_only_row_still_settles_from_a_found_receipt() {
+        let remote = ScriptedRemote {
+            fetch: Some(|| Ok(receipt_response())),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        let entries = vec![queue_entry("operation-receipt-only", true, None)];
+        let (outcomes, status) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &entries,
+        );
+        assert_eq!(
+            outcomes,
+            vec![QueueOutcome::Accepted {
+                operation_id: "operation-receipt-only".to_owned(),
+                message_id: "00000000-0000-4000-8000-0000000000e1".to_owned(),
+                seq: 7,
+                replayed: true,
+            }]
+        );
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 0);
+        assert_eq!(status, WorkerStatus::Connected);
+    }
+
+    #[test]
+    fn a_consented_complete_row_replays_the_same_ids_once() {
+        let remote = ScriptedRemote {
+            fetch: Some(lookup_missing),
+            session: scripted_session(),
+            publish: Some(|_| Ok(published_response())),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        let entries = vec![queue_entry(
+            "00000000-0000-4000-8000-0000000000f1",
+            true,
+            Some(replay_request("00000000-0000-4000-8000-0000000000f1")),
+        )];
+        let (outcomes, status) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &entries,
+        );
+        assert_eq!(
+            outcomes,
+            vec![QueueOutcome::Accepted {
+                operation_id: "00000000-0000-4000-8000-0000000000f1".to_owned(),
+                message_id: "00000000-0000-4000-8000-0000000000e1".to_owned(),
+                seq: 7,
+                replayed: false,
+            }]
+        );
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(status, WorkerStatus::Connected);
     }
 }

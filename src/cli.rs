@@ -128,6 +128,12 @@ enum Route {
         account_id: String,
         operation_id: String,
     },
+    QueueList {
+        channel: Option<String>,
+        profile: Option<String>,
+    },
+    QueueDiscard(String),
+    QueueResubmit(String),
     Failure(ErrorBody),
 }
 
@@ -206,6 +212,13 @@ pub fn run(args: Vec<String>) -> ExitCode {
             &account_id,
             &operation_id,
         )),
+        Route::QueueList { channel, profile } => {
+            service_result(service::queue_list(channel.as_deref(), profile.as_deref()))
+        }
+        Route::QueueDiscard(operation_id) => service_result(service::queue_discard(&operation_id)),
+        Route::QueueResubmit(operation_id) => {
+            service_result(service::queue_resubmit(&operation_id))
+        }
         Route::Failure(error) => failure(error),
     }
 }
@@ -229,6 +242,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "session"
                         | "login"
                         | "profile"
+                        | "queue"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -246,7 +260,66 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "login" => route_login(rest),
         [first, rest @ ..] if first == "profile" => route_profile(rest),
         [first, rest @ ..] if first == "device" => route_device(rest),
+        [first, rest @ ..] if first == "queue" => route_queue(rest),
         [_, ..] => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn route_queue(args: &[String]) -> Route {
+    match args {
+        [operation, rest @ ..] if operation == "list" => {
+            let mut channel: Option<String> = None;
+            let mut profile: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            Route::QueueList { channel, profile }
+        }
+        [operation, operation_id, flag]
+            if flag == "--json" && matches!(operation.as_str(), "discard" | "resubmit") =>
+        {
+            if Uuid::parse_str(operation_id).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            if operation == "discard" {
+                Route::QueueDiscard(operation_id.clone())
+            } else {
+                Route::QueueResubmit(operation_id.clone())
+            }
+        }
+        [] => Route::Failure(ErrorBody::missing_command()),
+        _ => Route::Failure(ErrorBody::unsupported()),
     }
 }
 
@@ -1350,7 +1423,8 @@ fn service_exit_code(code: &str) -> u8 {
         | "session_limit"
         | "jwks_unavailable"
         | "remote_unavailable"
-        | "profile_offline" => 4,
+        | "profile_offline"
+        | "queue_expired" => 4,
         "missing_context"
         | "ambiguous_binding"
         | "unknown_binding"
@@ -1376,6 +1450,7 @@ fn service_exit_code(code: &str) -> u8 {
         | "device_revoked"
         | "grant_revoked"
         | "session_closed"
+        | "profile_logged_out"
         | "forbidden" => 5,
         "stale_generation" | "operation_conflict" => 6,
         "uncertain_outcome" => 7,
@@ -1577,6 +1652,15 @@ Usage:
   postquay sync repair --channel NAME [--profile NAME] --json
                                 Force a snapshot rebuild on the next connection;
                                 receipts and read state are preserved.
+  postquay queue list [--channel NAME] [--profile NAME] --json
+                                List queued, uncertain, held and expired writes
+                                without bodies, subjects or replay payloads.
+  postquay queue discard OPERATION_ID --json
+                                Discard a held draft or queued row locally; no
+                                remote call is made.
+  postquay queue resubmit OPERATION_ID --json
+                                Reconcile a held draft or queued row, then
+                                queue it again with a fresh operation ID.
   postquay device set-label --profile NAME --label LABEL --json
                                 Edit the enrolled device alias (owner or admin).
   postquay agent rename --profile NAME --channel NAME --agent-id UUID
@@ -1625,6 +1709,15 @@ inbox and thread read the local journal, including remote rows ingested by
 ordered catch-up. Messages are plaintext; a remote send stages an outbox row,
 publishes through the profile worker and records the server sequence, or stays
 `uncertain` after an exhausted receipt lookup and two identical re-posts.
+`allow_queue` is explicit per send and defaults to false; with it, a
+disconnected profile commits an expiring `queued` row instead of failing.
+`queue list` shows queued, uncertain, held and recently expired drafts without
+bodies, subjects or payloads; `queue discard` removes a held draft or queued row locally;
+`queue resubmit` reconciles first, rechecks server-observed barriers and queues
+the stored payload under a fresh operation ID. A revoked grant, revoked
+membership, logged-out profile or stale generation holds a replay as a draft
+with `grant_revoked`, `membership_revoked`, `profile_logged_out` or
+`stale_generation`; it is never retried automatically.
 `sync status` reads each remote channel's cursor, state and lag from the last
 fetched page plus this daemon's process-local stream state (`connected`,
 `reconnecting` or `polling`), the current reconnect `backoff_ms`, the next
@@ -1729,6 +1822,8 @@ mod tests {
         assert_eq!(service_exit_code("stale_generation"), 6);
         assert_eq!(service_exit_code("operation_conflict"), 6);
         assert_eq!(service_exit_code("uncertain_outcome"), 7);
+        assert_eq!(service_exit_code("queue_expired"), 4);
+        assert_eq!(service_exit_code("profile_logged_out"), 5);
         assert_eq!(service_exit_code("channel_not_open"), 2);
         assert_eq!(service_exit_code("invalid_recipient"), 2);
         assert_eq!(service_exit_code("invalid_parent"), 2);
@@ -1769,6 +1864,69 @@ mod tests {
     #[test]
     fn serve_is_forbidden_inside_an_agent_session() {
         match route(&args(&["serve", "--config", "/tmp/server.toml"]), true) {
+            Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
+            _ => panic!("expected operator_forbidden"),
+        }
+    }
+
+    #[test]
+    fn routes_queue_commands_and_requires_full_ids() {
+        match route(
+            &args(&[
+                "queue",
+                "list",
+                "--channel",
+                "cleanroom",
+                "--profile",
+                "engineering",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::QueueList { channel, profile } => {
+                assert_eq!(channel.as_deref(), Some("cleanroom"));
+                assert_eq!(profile.as_deref(), Some("engineering"));
+            }
+            _ => panic!("expected queue list"),
+        }
+        match route(&args(&["queue", "list", "--json"]), false) {
+            Route::QueueList { channel, profile } => {
+                assert!(channel.is_none());
+                assert!(profile.is_none());
+            }
+            _ => panic!("expected an unfiltered queue list"),
+        }
+        match route(&args(&["queue", "list"]), false) {
+            Route::Failure(error) => assert_eq!(error.code, "json_required"),
+            _ => panic!("expected json_required"),
+        }
+        let operation_id = Uuid::new_v4().to_string();
+        match route(&args(&["queue", "discard", &operation_id, "--json"]), false) {
+            Route::QueueDiscard(id) => assert_eq!(id, operation_id),
+            _ => panic!("expected queue discard"),
+        }
+        match route(
+            &args(&["queue", "resubmit", &operation_id, "--json"]),
+            false,
+        ) {
+            Route::QueueResubmit(id) => assert_eq!(id, operation_id),
+            _ => panic!("expected queue resubmit"),
+        }
+        for command in ["discard", "resubmit"] {
+            match route(&args(&["queue", command, "not-a-uuid", "--json"]), false) {
+                Route::Failure(error) => assert_eq!(error.code, "invalid_payload"),
+                _ => panic!("expected invalid_payload for {command}"),
+            }
+            match route(&args(&["queue", command, &operation_id]), false) {
+                Route::Failure(error) => assert_eq!(error.code, "unsupported_command"),
+                _ => panic!("expected unsupported_command for {command}"),
+            }
+        }
+    }
+
+    #[test]
+    fn queue_is_forbidden_inside_an_agent_session() {
+        match route(&args(&["queue", "list", "--json"]), true) {
             Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
             _ => panic!("expected operator_forbidden"),
         }

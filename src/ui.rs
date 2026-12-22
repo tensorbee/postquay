@@ -452,11 +452,18 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         rows.push(line);
         rows.push(Line::from(
             format!(
-                "  {} · g{} · {}/{} binds",
+                "  {} · g{} · {}/{} binds · q{} u{} h{} · {}",
                 fit(&channel.desired, 8),
                 channel.generation,
                 channel.bindings.len(),
-                channel.binding_count
+                channel.binding_count,
+                channel.queued,
+                channel.uncertain,
+                channel.held,
+                channel
+                    .oldest_age
+                    .map(age_text)
+                    .unwrap_or_else(|| "—".to_owned()),
             )
             .fg(MUTED),
         ));
@@ -487,8 +494,13 @@ fn live_detail(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         );
         return;
     };
+    let summary_height = if channel.held_drafts.is_empty() {
+        7
+    } else {
+        7 + channel.held_drafts.len().min(2) as u16
+    };
     let [summary, threads_area, messages_area] = Layout::vertical([
-        Constraint::Length(6),
+        Constraint::Length(summary_height),
         Constraint::Min(3),
         Constraint::Min(3),
     ])
@@ -516,6 +528,24 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
             fit(&channel.observed, 10).fg(TEXT),
         ]),
     ];
+    lines.push(Line::from(vec![
+        "Queue  ".fg(MUTED),
+        format!(
+            "{} queued · {} uncertain · {} held",
+            channel.queued, channel.uncertain, channel.held
+        )
+        .fg(if channel.queued + channel.uncertain + channel.held > 0 {
+            GOLD
+        } else {
+            TEXT
+        }),
+        "   Oldest  ".fg(MUTED),
+        channel
+            .oldest_age
+            .map(age_text)
+            .unwrap_or_else(|| "—".to_owned())
+            .fg(TEXT),
+    ]));
     if let Some(profile) = &channel.profile {
         lines.push(Line::from(vec![
             "Profile  ".fg(MUTED),
@@ -561,6 +591,28 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
         if extra > 0 {
             lines.push(Line::from(format!("  +{extra} more bindings").fg(MUTED)));
         }
+    }
+    for draft in channel.held_drafts.iter().take(2) {
+        lines.push(Line::from(vec![
+            "Held  ".fg(GOLD),
+            format!(
+                "{} · {} · op {} · msg {}",
+                fit(&draft.reason, 32),
+                draft.age.map(age_text).unwrap_or_else(|| "—".to_owned()),
+                draft.operation_id,
+                draft.message_id
+            )
+            .fg(GOLD),
+        ]));
+    }
+    if channel.held > channel.held_drafts.len().min(2) {
+        lines.push(Line::from(
+            format!(
+                "  +{} more held drafts · queue list shows every ID",
+                channel.held - channel.held_drafts.len().min(2)
+            )
+            .fg(MUTED),
+        ));
     }
     let truncation = match (channel.truncated, channel.bindings_truncated) {
         (true, true) => Some("Bindings and history truncated"),
@@ -710,6 +762,16 @@ fn fit(text: &str, limit: usize) -> String {
     let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// A short age label for queued, uncertain and held items.
+fn age_text(seconds: i64) -> String {
+    match seconds.max(0) {
+        0..=59 => format!("{}s", seconds.max(0)),
+        60..=3599 => format!("{}m", seconds.max(0) / 60),
+        3600..=86399 => format!("{}h", seconds.max(0) / 3600),
+        _ => format!("{}d", seconds.max(0) / 86400),
+    }
 }
 
 fn sidebar_view(f: &mut Frame, app: &App, area: Rect) {

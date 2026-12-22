@@ -23,9 +23,9 @@ use crate::snapshot;
 use crate::supervisor::{self, SupervisorError};
 use crate::sync::{self, SyncRuntime};
 use crate::workers::{
-    PublishRequest, ReconcileOutcome, ReplayOutcome, SESSION_HEARTBEAT, WORKER_POLL,
-    WORKER_RESULT_TIMEOUT, WorkerEvent, WorkerFailure, WorkerIdentity, WorkerOutcome,
-    WorkerRegistry, WorkerReport, WorkerRequest, WorkerStatus,
+    PublishRequest, QueueOutcome, QueueReconcileEntry, ReconcileOutcome, ReplayOutcome,
+    SESSION_HEARTBEAT, WORKER_POLL, WORKER_RESULT_TIMEOUT, WorkerEvent, WorkerFailure,
+    WorkerIdentity, WorkerOutcome, WorkerRegistry, WorkerReport, WorkerRequest, WorkerStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -349,6 +349,26 @@ fn run_daemon(
         poll_scale: tuning.poll_scale,
         ..SyncRuntime::default()
     };
+    // Expire consented rows that passed their deadline before any replay, then
+    // reconcile queued and uncertain rows once the ready line is out. This is
+    // bounded per profile and never delays startup.
+    let _ = messages::expire_queued(journal.connection());
+    if let Ok(profiles_with_queue) = messages::profiles_with_queue(journal.connection()) {
+        sync_runtime.reconcile_due.extend(profiles_with_queue);
+    }
+    for deferred in background_queue_reconcile(
+        &mut journal,
+        &profiles,
+        &mut workers,
+        &mut sync_runtime,
+        MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+    ) {
+        pending.push(PendingRemote {
+            deferred,
+            connection: None,
+            deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+        });
+    }
     // A running remote channel catches up as soon as the daemon is ready; the
     // same helper runs on the 30 s tick and after a reconnect.
     for deferred in background_sync(
@@ -459,6 +479,22 @@ fn daemon_loop(
         // Continue a channel that has another page or whose refusal backoff
         // has expired, without waiting for the 30 s baseline tick.
         for deferred in follow_up_sync(
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
+            MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+        ) {
+            pending.push(PendingRemote {
+                deferred,
+                connection: None,
+                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+            });
+        }
+
+        // Reconcile queued and uncertain rows for profiles due a pass. It runs
+        // on the worker so the accept loop keeps serving.
+        for deferred in background_queue_reconcile(
             journal,
             profiles,
             workers,
@@ -793,6 +829,33 @@ pub fn roster(profile: Option<&str>, channel: Option<&str>) -> Result<Value, Ser
         return request_with("roster_remote", Value::Object(fields), false);
     }
     request_with("roster", Value::Object(fields), false)
+}
+
+pub fn queue_list(channel: Option<&str>, profile: Option<&str>) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    if let Some(channel) = channel {
+        fields.insert("channel".into(), json!(channel));
+    }
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    request_with("queue_list", Value::Object(fields), false)
+}
+
+pub fn queue_discard(operation_id: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "queue_discard",
+        json!({"operation_id": operation_id}),
+        false,
+    )
+}
+
+pub fn queue_resubmit(operation_id: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "queue_resubmit",
+        json!({"operation_id": operation_id}),
+        false,
+    )
 }
 
 pub fn device_set_label(profile: &str, label: &str) -> Result<Value, ServiceError> {
@@ -1147,7 +1210,8 @@ fn client_read_timeout(command: &str) -> Duration {
         | "device_set_label"
         | "send"
         | "reply"
-        | "receipt" => ipc::DEFERRED_READ_TIMEOUT,
+        | "receipt"
+        | "queue_resubmit" => ipc::DEFERRED_READ_TIMEOUT,
         _ => ipc::IO_TIMEOUT,
     }
 }
@@ -1372,11 +1436,21 @@ enum DeferredKind {
         agent_id: String,
         message_id: String,
         operation_id: String,
+        allow_queue: bool,
     },
     Receipt {
         channel_id: String,
         agent_id: String,
         operation_id: String,
+    },
+    /// One receipt reconciliation pass for a profile's queued and uncertain
+    /// rows. It never blocks a client; the service applies the outcomes.
+    QueueReconcile {
+        profile_id: String,
+    },
+    /// Reconcile one held draft or queued row before resubmitting it.
+    Resubmit {
+        source: Box<messages::ResubmitSource>,
     },
     Session,
     Sync {
@@ -1531,6 +1605,37 @@ fn dispatch_async(
 
     let mut pending_result: Option<DispatchResult> = None;
     let (envelope, stop) = match command {
+        "queue_list" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "channel", "profile"],
+                )?;
+                let channel = optional_text(value, "channel", 32)?;
+                if let Some(channel) = &channel
+                    && !crate::names::is_valid_short_name(channel)
+                {
+                    return Err(invalid_name());
+                }
+                let profile = optional_text(value, "profile", 32)?;
+                if let Some(profile) = &profile
+                    && !client::validate_profile_name(profile)
+                {
+                    return Err(profile_invalid());
+                }
+                let _ = messages::expire_queued(journal.connection());
+                messages::queue_values(journal.connection(), channel.as_deref(), profile.as_deref())
+            })();
+            (command_result(request_id, result), false)
+        }
+        "queue_discard" => {
+            let result = (|| {
+                reject_fields(value, &["version", "request_id", "command", "operation_id"])?;
+                let operation_id = field(value, "operation_id")?;
+                messages::discard(journal.connection_mut(), operation_id)
+            })();
+            (command_result(request_id, result), false)
+        }
         "status" => match journal.schema_version() {
             Ok(schema_version) => {
                 let preferences = lifecycle.preferences();
@@ -2127,6 +2232,10 @@ fn dispatch_async(
                     WorkerIdentity::from_row(&row),
                     Some(access_token.to_owned()),
                 );
+                // Re-login resumes the worker and reconciles queued or
+                // uncertain rows after expiring overdue consented work.
+                let _ = messages::expire_queued(journal.connection());
+                sync_runtime.reconcile_due.insert(row.profile_id.clone());
                 preflight.remove(profile);
                 Ok(json!({
                     "profile": row.name,
@@ -2176,6 +2285,7 @@ fn dispatch_async(
                         "subject",
                         "body",
                         "requires_response",
+                        "allow_queue",
                     ],
                 )?;
                 let (context, grant) =
@@ -2213,29 +2323,59 @@ fn dispatch_async(
                         }
                     }
                 }
-                Ok((context, _grant, fields, Some(profile_id))) => {
-                    match messages::send_remote(journal.connection_mut(), &context, &fields)
-                        .and_then(|staged| {
-                            submit_publish(
-                                journal,
-                                profiles,
-                                workers,
-                                request_id.clone(),
-                                &profile_id,
-                                &context,
-                                &staged,
-                            )
-                        }) {
-                        Ok(deferred) => {
-                            pending_result = Some(DispatchResult::Deferred(Box::new(deferred)));
-                            (success(domain::request_id(), Value::Null), false)
-                        }
-                        Err(error) => {
-                            pending_result =
-                                Some(DispatchResult::Reply(failure(request_id, error), false));
-                            (success(domain::request_id(), Value::Null), false)
+                Ok((context, grant, fields, Some(profile_id))) => {
+                    let allow_queue = fields
+                        .get("allow_queue")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let sendable = profile_sendable(journal.connection(), profiles, &profile_id);
+                    if !allow_queue && !sendable {
+                        pending_result = Some(DispatchResult::Reply(
+                            failure(request_id, send_unavailable_without_consent()),
+                            false,
+                        ));
+                    } else {
+                        match messages::send_remote(journal.connection_mut(), &context, &fields) {
+                            Ok(staged) => {
+                                if !sendable {
+                                    // Consent is explicit and the row is
+                                    // queued before any network call.
+                                    pending_result = Some(DispatchResult::Reply(
+                                        queued_envelope(
+                                            request_id, journal, &context, &grant, &staged,
+                                        ),
+                                        false,
+                                    ));
+                                } else {
+                                    match submit_publish(
+                                        journal,
+                                        profiles,
+                                        workers,
+                                        request_id.clone(),
+                                        &profile_id,
+                                        &context,
+                                        &staged,
+                                    ) {
+                                        Ok(deferred) => {
+                                            pending_result =
+                                                Some(DispatchResult::Deferred(Box::new(deferred)));
+                                        }
+                                        Err(error) => {
+                                            pending_result = Some(DispatchResult::Reply(
+                                                failure(request_id, error),
+                                                false,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                pending_result =
+                                    Some(DispatchResult::Reply(failure(request_id, error), false));
+                            }
                         }
                     }
+                    (success(domain::request_id(), Value::Null), false)
                 }
             }
         }
@@ -2253,6 +2393,7 @@ fn dispatch_async(
                         "kind",
                         "body",
                         "requires_response",
+                        "allow_queue",
                     ],
                 )?;
                 let (context, grant) =
@@ -2290,29 +2431,57 @@ fn dispatch_async(
                         }
                     }
                 }
-                Ok((context, _grant, fields, Some(profile_id))) => {
-                    match messages::reply_remote(journal.connection_mut(), &context, &fields)
-                        .and_then(|staged| {
-                            submit_publish(
-                                journal,
-                                profiles,
-                                workers,
-                                request_id.clone(),
-                                &profile_id,
-                                &context,
-                                &staged,
-                            )
-                        }) {
-                        Ok(deferred) => {
-                            pending_result = Some(DispatchResult::Deferred(Box::new(deferred)));
-                            (success(domain::request_id(), Value::Null), false)
-                        }
-                        Err(error) => {
-                            pending_result =
-                                Some(DispatchResult::Reply(failure(request_id, error), false));
-                            (success(domain::request_id(), Value::Null), false)
+                Ok((context, grant, fields, Some(profile_id))) => {
+                    let allow_queue = fields
+                        .get("allow_queue")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let sendable = profile_sendable(journal.connection(), profiles, &profile_id);
+                    if !allow_queue && !sendable {
+                        pending_result = Some(DispatchResult::Reply(
+                            failure(request_id, send_unavailable_without_consent()),
+                            false,
+                        ));
+                    } else {
+                        match messages::reply_remote(journal.connection_mut(), &context, &fields) {
+                            Ok(staged) => {
+                                if !sendable {
+                                    pending_result = Some(DispatchResult::Reply(
+                                        queued_envelope(
+                                            request_id, journal, &context, &grant, &staged,
+                                        ),
+                                        false,
+                                    ));
+                                } else {
+                                    match submit_publish(
+                                        journal,
+                                        profiles,
+                                        workers,
+                                        request_id.clone(),
+                                        &profile_id,
+                                        &context,
+                                        &staged,
+                                    ) {
+                                        Ok(deferred) => {
+                                            pending_result =
+                                                Some(DispatchResult::Deferred(Box::new(deferred)));
+                                        }
+                                        Err(error) => {
+                                            pending_result = Some(DispatchResult::Reply(
+                                                failure(request_id, error),
+                                                false,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                pending_result =
+                                    Some(DispatchResult::Reply(failure(request_id, error), false));
+                            }
                         }
                     }
+                    (success(domain::request_id(), Value::Null), false)
                 }
             }
         }
@@ -2467,6 +2636,9 @@ fn remote_command(
             value, request_id, journal, profiles, workers,
         )),
         "roster_remote" => Some(roster_remote_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "queue_resubmit" => Some(queue_resubmit_command(
             value, request_id, journal, profiles, workers,
         )),
         _ => None,
@@ -2814,6 +2986,65 @@ fn profile_logout_command(
     }
 }
 
+fn queue_resubmit_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DispatchResult, ErrorBody> {
+        reject_fields(value, &["version", "request_id", "command", "operation_id"])?;
+        let operation_id = field(value, "operation_id")?;
+        // Expiry and barriers are evaluated before the receipt lookup; a row
+        // that can no longer be sent is never replayed late.
+        let _ = messages::expire_queued(journal.connection());
+        let source = messages::resubmit_source(journal.connection(), operation_id)?;
+        if messages::source_expired(journal.connection(), &source)? {
+            return Err(ErrorBody::queue_expired());
+        }
+        if let Some(reason) = messages::barrier_for(
+            journal.connection(),
+            &source.profile_id,
+            &source.channel_id,
+            source.generation,
+        )? {
+            if !source.held
+                && let Some(entry) = messages::queue_entry(journal.connection(), operation_id)?
+            {
+                messages::hold_draft(journal.connection_mut(), &entry, reason)?;
+            }
+            return Err(barrier_body(reason));
+        }
+        worker_profile(journal, profiles, workers, &source.profile_id)?;
+        let profile_id = source.profile_id.clone();
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::FetchOperation {
+                    channel_id: source.remote_channel_id.clone(),
+                    operation_id: source.operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::remote_unavailable)?;
+        Ok(DispatchResult::Deferred(Box::new(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Resubmit {
+                source: Box::new(source),
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })))
+    })();
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
 fn device_set_label_command(
     value: &Value,
     request_id: &str,
@@ -3097,6 +3328,7 @@ fn replay_requests(
 fn apply_worker_status(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
+    sync_runtime: &mut SyncRuntime,
     profile_id: &str,
     status: &WorkerStatus,
     last_sync: Option<&str>,
@@ -3111,7 +3343,7 @@ fn apply_worker_status(
     }
     match status {
         WorkerStatus::Connected => {
-            set_profile_connected(journal, profiles, profile_id, last_sync)?;
+            set_profile_connected(journal, profiles, sync_runtime, profile_id, last_sync)?;
             Ok(())
         }
         WorkerStatus::Offline { error } => {
@@ -3130,7 +3362,7 @@ fn apply_worker_status(
 fn apply_worker_status_guarded(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
-    sync_runtime: &SyncRuntime,
+    sync_runtime: &mut SyncRuntime,
     profile_id: &str,
     status: &WorkerStatus,
     last_sync: Option<&str>,
@@ -3140,7 +3372,14 @@ fn apply_worker_status_guarded(
         // upgrade) rather than letting a late `Connected` report clear it.
         return Ok(());
     }
-    apply_worker_status(journal, profiles, profile_id, status, last_sync)
+    apply_worker_status(
+        journal,
+        profiles,
+        sync_runtime,
+        profile_id,
+        status,
+        last_sync,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -3166,6 +3405,7 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
         WorkerFailure::ReauthRequired | WorkerFailure::MissingSecret => {
             ErrorBody::reauth_required()
         }
+        WorkerFailure::GrantRevoked => ErrorBody::grant_revoked(),
         WorkerFailure::Locked => credential_store_unavailable(),
         WorkerFailure::Remote(code) => ErrorBody::invite_error(code),
         WorkerFailure::InvalidResponse => invalid_remote_response(),
@@ -3671,6 +3911,7 @@ fn resolve_deferred(
             agent_id,
             message_id,
             operation_id,
+            allow_queue,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
@@ -3723,7 +3964,48 @@ fn resolve_deferred(
                         "uncertain",
                         Some("uncertain_outcome"),
                     );
+                    sync_runtime.reconcile_due.insert(profile_id.clone());
                     failure(request_id, ErrorBody::uncertain_outcome())
+                }
+                WorkerOutcome::Failed(WorkerFailure::Unavailable) if allow_queue => {
+                    // The request never reached the server. The consented row
+                    // stays queued and expires on its own deadline.
+                    sync_runtime.reconcile_due.insert(profile_id.clone());
+                    match messages::receipt_for_owner(
+                        journal.connection(),
+                        &channel_id,
+                        &agent_id,
+                        &operation_id,
+                    ) {
+                        Ok(data) => success(request_id, data),
+                        Err(error) => failure(request_id, error),
+                    }
+                }
+                WorkerOutcome::Failed(worker_failure) if allow_queue => {
+                    if let Some((reason, _)) = crate::workers::held_reason(&worker_failure) {
+                        match messages::queue_entry(journal.connection(), &operation_id) {
+                            Ok(Some(entry)) => {
+                                if let Err(error) =
+                                    messages::hold_draft(journal.connection_mut(), &entry, reason)
+                                {
+                                    return failure(request_id, error);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => return failure(request_id, error),
+                        }
+                        return failure(request_id, barrier_body(reason));
+                    }
+                    let body = remote_failure_body(&worker_failure, RemoteFailureClass::Command);
+                    let _ = messages::mark_state(
+                        journal.connection(),
+                        &channel_id,
+                        &agent_id,
+                        &operation_id,
+                        "failed",
+                        Some(body.code),
+                    );
+                    failure(request_id, body)
                 }
                 WorkerOutcome::Failed(worker_failure) => {
                     let body = remote_failure_body(&worker_failure, RemoteFailureClass::Command);
@@ -3748,6 +4030,7 @@ fn resolve_deferred(
                         "uncertain",
                         Some("uncertain_outcome"),
                     );
+                    sync_runtime.reconcile_due.insert(profile_id.clone());
                     failure(request_id, ErrorBody::uncertain_outcome())
                 }
                 _ => failure(request_id, invalid_remote_response()),
@@ -3808,6 +4091,154 @@ fn resolve_deferred(
             ) {
                 Ok(data) => success(request_id, data),
                 Err(error) => failure(request_id, error),
+            }
+        }
+        DeferredKind::QueueReconcile { profile_id } => {
+            let (returned_profile, report) = reports.pop().expect("one worker reply");
+            if returned_profile != profile_id {
+                return failure(request_id, invalid_remote_response());
+            }
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::QueueReconciled { outcomes } => {
+                    if let Err(error) = apply_queue_outcomes(journal, &outcomes) {
+                        return failure(request_id, error);
+                    }
+                }
+                // A failed or panicked pass changed nothing; the rows keep
+                // their state and wait for the next reconnect or re-login.
+                WorkerOutcome::Failed(_) | WorkerOutcome::Panicked => {}
+                _ => return failure(request_id, invalid_remote_response()),
+            }
+            success(request_id, json!({"reconciled": true}))
+        }
+        DeferredKind::Resubmit { source } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if profile_id != source.profile_id {
+                return failure(request_id, invalid_remote_response());
+            }
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::OperationFound {
+                    channel_id: returned,
+                    seq,
+                    ..
+                } => {
+                    if returned != source.remote_channel_id {
+                        return failure(request_id, invalid_remote_response());
+                    }
+                    if let Err(error) =
+                        messages::accept_held(journal.connection_mut(), &source, seq)
+                    {
+                        return failure(request_id, error);
+                    }
+                    match messages::receipt_for_owner(
+                        journal.connection(),
+                        &source.channel_id,
+                        &source.sender_agent_id,
+                        &source.operation_id,
+                    ) {
+                        Ok(data) => success(request_id, data),
+                        Err(error) => failure(request_id, error),
+                    }
+                }
+                WorkerOutcome::OperationMissing => {
+                    // Re-read the server-observed barriers after the lookup;
+                    // a refusal or revocation recorded meanwhile wins.
+                    match messages::barrier_for(
+                        journal.connection(),
+                        &source.profile_id,
+                        &source.channel_id,
+                        source.generation,
+                    ) {
+                        Ok(Some(reason)) => {
+                            if !source.held {
+                                match messages::queue_entry(
+                                    journal.connection(),
+                                    &source.operation_id,
+                                ) {
+                                    Ok(Some(entry)) => {
+                                        if let Err(error) = messages::hold_draft(
+                                            journal.connection_mut(),
+                                            &entry,
+                                            reason,
+                                        ) {
+                                            return failure(request_id, error);
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => return failure(request_id, error),
+                                }
+                            }
+                            return failure(request_id, barrier_body(reason));
+                        }
+                        Err(error) => return failure(request_id, error),
+                        Ok(None) => {}
+                    }
+                    let new_operation_id = Uuid::new_v4().to_string();
+                    if let Err(error) = messages::resubmit_commit(
+                        journal.connection_mut(),
+                        &source,
+                        &new_operation_id,
+                    ) {
+                        return failure(request_id, error);
+                    }
+                    sync_runtime.reconcile_due.insert(source.profile_id.clone());
+                    success(
+                        request_id,
+                        json!({
+                            "operation_id": new_operation_id,
+                            "message_id": source.message_id,
+                            "state": "queued",
+                            "replayed": false,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(worker_failure) => {
+                    if let Some((reason, _)) = crate::workers::held_reason(&worker_failure) {
+                        if !source.held {
+                            match messages::queue_entry(journal.connection(), &source.operation_id)
+                            {
+                                Ok(Some(entry)) => {
+                                    if let Err(error) = messages::hold_draft(
+                                        journal.connection_mut(),
+                                        &entry,
+                                        reason,
+                                    ) {
+                                        return failure(request_id, error);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(error) => return failure(request_id, error),
+                            }
+                        }
+                        return failure(request_id, barrier_body(reason));
+                    }
+                    failure(
+                        request_id,
+                        remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                    )
+                }
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::uncertain_outcome()),
+                _ => failure(request_id, invalid_remote_response()),
             }
         }
         DeferredKind::Session => {
@@ -4071,9 +4502,14 @@ fn set_profile_offline(
 fn set_profile_connected(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
+    sync_runtime: &mut SyncRuntime,
     profile_id: &str,
     last_sync: Option<&str>,
 ) -> Result<(), ErrorBody> {
+    let reconnected = profiles
+        .by_id(profile_id)
+        .map(|entry| entry.status != profiles::CONNECTED)
+        .unwrap_or(false);
     let now = last_sync.map(str::to_owned).unwrap_or_else(now_text);
     profiles::set_observed(
         journal.connection(),
@@ -4088,6 +4524,12 @@ fn set_profile_connected(
         entry.status = profiles::CONNECTED.to_owned();
         entry.last_error = None;
         entry.last_sync = Some(now);
+    }
+    if reconnected {
+        // Reconcile queued and uncertain rows on reconnect, after expiring
+        // consented rows whose deadline passed while the profile was away.
+        let _ = messages::expire_queued(journal.connection());
+        sync_runtime.reconcile_due.insert(profile_id.to_owned());
     }
     Ok(())
 }
@@ -4206,6 +4648,61 @@ fn worker_profile(
     Ok(row)
 }
 
+/// Whether a remote send may be attempted now. A profile known `offline`,
+/// `reauth_required` or `locked` is not sendable; the caller either refuses a
+/// non-consented send or commits a consented one as queued without a network
+/// call.
+fn profile_sendable(
+    connection: &rusqlite::Connection,
+    profiles: &ProfileRuntime,
+    profile_id: &str,
+) -> bool {
+    let Some(row) = profiles::find_by_id(connection, profile_id).ok().flatten() else {
+        return false;
+    };
+    if row.desired_state != profiles::SIGNED_IN {
+        return false;
+    }
+    let (status, last_error) = profiles
+        .by_id(profile_id)
+        .map(|entry| (entry.status.clone(), entry.last_error.clone()))
+        .unwrap_or_else(|| (row.observed_state.clone(), row.last_error.clone()));
+    // A profile restored at startup is `offline` with no recorded error: the
+    // first job may still connect, so a plain send is attempted. A profile
+    // whose last connection failed is known offline and must use consent.
+    status == profiles::CONNECTED || (status == profiles::OFFLINE && last_error.is_none())
+}
+
+/// The retryable refusal for a send without consent while the profile is not
+/// connected. It names the explicit per-send flag.
+fn send_unavailable_without_consent() -> ErrorBody {
+    ErrorBody::new(
+        "remote_unavailable",
+        true,
+        "The profile is not connected; retry when it is available or send with allow_queue: true to queue explicitly.",
+    )
+}
+
+/// The receipt-shaped answer for a consented row committed as queued without a
+/// network call.
+fn queued_envelope(
+    request_id: String,
+    journal: &Journal,
+    context: &bindings::Context,
+    grant: &session::Grant,
+    staged: &messages::RemoteMessage,
+) -> Envelope {
+    match messages::receipt_for_owner(
+        journal.connection(),
+        &context.channel_id,
+        &context.agent_id,
+        &staged.operation_id,
+    ) {
+        Ok(data) => Envelope::success(request_id, context_with_session(context, grant), data),
+        Err(error) => failure(request_id, error),
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // The journal, registry and staged message are explicit.
 fn submit_publish(
     journal: &Journal,
@@ -4241,6 +4738,7 @@ fn submit_publish(
             agent_id: context.agent_id.clone(),
             message_id: staged.message_id.clone(),
             operation_id: staged.operation_id.clone(),
+            allow_queue: staged.allow_queue,
         },
         replies: vec![PendingReply {
             profile_id: profile_id.to_owned(),
@@ -4591,6 +5089,7 @@ fn drain_worker_events(
                 let _ = apply_worker_status(
                     journal,
                     profiles,
+                    sync_runtime,
                     &profile_id,
                     &WorkerStatus::ReauthRequired { error },
                     None,
@@ -4823,6 +5322,232 @@ fn follow_up_sync(
         }
     }
     jobs
+}
+
+/// Build the worker's reconciliation entry for one row. A row keeps its consent
+/// and gets a replay request only when its stored payload can be reproduced
+/// exactly; a row with a missing, damaged or digest-mismatched payload is
+/// receipt-only and can never publish default content.
+fn queue_request(entry: messages::QueueEntry) -> QueueReconcileEntry {
+    let replay = messages::replay_fields(&entry).map(|fields| PublishRequest {
+        channel_id: entry.remote_channel_id.clone(),
+        agent_id: entry.sender_agent_id.clone(),
+        message_id: entry.message_id.clone(),
+        operation_id: entry.operation_id.clone(),
+        generation: entry.generation,
+        kind: fields.kind,
+        recipient: fields.recipient,
+        reply_to: fields.reply_to,
+        subject: fields.subject,
+        body: fields.body,
+    });
+    QueueReconcileEntry {
+        channel_id: entry.remote_channel_id,
+        operation_id: entry.operation_id,
+        allow_queue: entry.allow_queue,
+        replay,
+    }
+}
+
+/// Evaluate the S4-R3 pause barriers on the service thread before any row is
+/// handed to a worker. A consented row with a recorded server-observed barrier
+/// moves to `held_drafts` in one transaction and is never sent. A row without
+/// consent is reconciled by receipt only and is never replayed. A journal error
+/// keeps the row in the outbox for the next pass.
+fn prepare_queue_entries(
+    journal: &mut Journal,
+    entries: Vec<messages::QueueEntry>,
+) -> Vec<QueueReconcileEntry> {
+    let mut prepared = Vec::new();
+    for entry in entries {
+        match messages::barrier_for(
+            journal.connection(),
+            &entry.profile_id,
+            &entry.channel_id,
+            entry.generation,
+        ) {
+            Ok(Some(reason)) => {
+                if entry.allow_queue {
+                    // Hold before submission: a barred consented row must never
+                    // reach a replay, even though its receipt is unknown.
+                    if messages::hold_draft(journal.connection_mut(), &entry, reason).is_err() {
+                        // Leave it queued; the next pass retries the hold.
+                        continue;
+                    }
+                    continue;
+                }
+                // A barred row without consent is reconciled by receipt only.
+                let mut prepared_entry = queue_request(entry);
+                prepared_entry.replay = None;
+                prepared.push(prepared_entry);
+            }
+            Ok(None) => prepared.push(queue_request(entry)),
+            Err(_) => continue,
+        }
+    }
+    prepared
+}
+
+/// Submit one reconciliation pass per profile in `reconcile_due`. The due flag
+/// is cleared before submission so a failed submit waits for the next trigger
+/// instead of spinning. A paused profile is skipped until re-login. Barriers are
+/// applied before any worker sees a row.
+fn background_queue_reconcile(
+    journal: &mut Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+    limit: usize,
+) -> Vec<DeferredRemote> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let due: Vec<String> = sync_runtime.reconcile_due.iter().cloned().collect();
+    let mut jobs = Vec::new();
+    for profile_id in due {
+        if jobs.len() >= limit {
+            break;
+        }
+        sync_runtime.reconcile_due.remove(&profile_id);
+        let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
+            continue;
+        };
+        if row.desired_state != profiles::SIGNED_IN {
+            continue;
+        }
+        if let Some(entry) = profiles.by_id(&profile_id)
+            && matches!(
+                entry.status.as_str(),
+                profiles::REAUTH_REQUIRED | profiles::LOCKED | profiles::OFFLINE
+            )
+        {
+            // A reconnect or re-login sets the due flag again.
+            continue;
+        }
+        let _ = messages::expire_queued(journal.connection());
+        let Ok(entries) = messages::reconciliation_entries(journal.connection(), &profile_id)
+        else {
+            continue;
+        };
+        if entries.is_empty() {
+            continue;
+        }
+        let prepared = prepare_queue_entries(journal, entries);
+        if prepared.is_empty() {
+            continue;
+        }
+        if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+            continue;
+        }
+        let Some(receiver) = workers.submit(
+            &profile_id,
+            WorkerRequest::QueueReconcile { entries: prepared },
+        ) else {
+            continue;
+        };
+        jobs.push(DeferredRemote {
+            request_id: domain::request_id(),
+            kind: DeferredKind::QueueReconcile {
+                profile_id: profile_id.clone(),
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        });
+    }
+    jobs
+}
+
+/// Apply one reconciliation pass to the journal. Every change is a single row
+/// update or the atomic held-draft move; a refusal never appends an event and
+/// nothing is retried from here.
+fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Result<(), ErrorBody> {
+    for outcome in outcomes {
+        match outcome {
+            QueueOutcome::Accepted {
+                operation_id, seq, ..
+            } => {
+                let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
+                    continue;
+                };
+                messages::mark_accepted(
+                    journal.connection(),
+                    &entry.channel_id,
+                    &entry.sender_agent_id,
+                    operation_id,
+                    *seq,
+                )?;
+            }
+            QueueOutcome::NotCommitted { operation_id } => {
+                let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
+                    continue;
+                };
+                messages::mark_state(
+                    journal.connection(),
+                    &entry.channel_id,
+                    &entry.sender_agent_id,
+                    operation_id,
+                    "failed",
+                    Some("not_committed"),
+                )?;
+            }
+            QueueOutcome::Held {
+                operation_id,
+                reason,
+                ..
+            } => {
+                let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
+                    continue;
+                };
+                messages::hold_draft(journal.connection_mut(), &entry, reason)?;
+            }
+            QueueOutcome::Failed { operation_id, code } => {
+                let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
+                    continue;
+                };
+                messages::mark_state(
+                    journal.connection(),
+                    &entry.channel_id,
+                    &entry.sender_agent_id,
+                    operation_id,
+                    "failed",
+                    Some(code),
+                )?;
+            }
+            QueueOutcome::Uncertain { operation_id } => {
+                let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
+                    continue;
+                };
+                messages::mark_state(
+                    journal.connection(),
+                    &entry.channel_id,
+                    &entry.sender_agent_id,
+                    operation_id,
+                    "uncertain",
+                    Some("uncertain_outcome"),
+                )?;
+            }
+            QueueOutcome::Retry { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// The error body for one S4-R3 barrier reason.
+fn barrier_body(reason: &str) -> ErrorBody {
+    match reason {
+        "grant_revoked" => ErrorBody::grant_revoked(),
+        "membership_revoked" => ErrorBody::membership_revoked(),
+        "profile_logged_out" => ErrorBody::profile_logged_out(),
+        "stale_generation" => ErrorBody::stale_generation(),
+        _ => ErrorBody::new(
+            "not_resubmittable",
+            false,
+            "The queued write is held for review.",
+        ),
+    }
 }
 
 fn profile_invalid() -> ErrorBody {
@@ -5799,6 +6524,644 @@ mod tests {
             validate_response(&value, &id),
             Err(ServiceError::Protocol(_))
         ));
+    }
+
+    fn queue_environment() -> (Journal, String, String, String) {
+        let journal = Journal::open_in_memory().unwrap();
+        let profile_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let remote_channel_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO profiles
+                 (profile_id, name, origin, account_id, device_id, desired_state,
+                  observed_state, created_at, updated_at)
+                 VALUES (?1, 'engineering', 'https://comms.example.test',
+                         'account-synthetic', '00000000-0000-4000-8000-0000000000d1',
+                         'signed_in', 'connected',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![&profile_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+                 VALUES (?1, 1, 'cleanroom', 'running', 'connected', 0, ?2, ?3,
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![&channel_id, &profile_id, &remote_channel_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'infra', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![&agent_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO memberships
+                 (channel_id, agent_id, display_name, joined_at, origin)
+                 VALUES (?1, ?2, 'infra',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 'remote_self')",
+                rusqlite::params![&channel_id, &agent_id],
+            )
+            .unwrap();
+        (journal, profile_id, channel_id, agent_id)
+    }
+
+    fn queue_row(
+        journal: &Journal,
+        channel_id: &str,
+        agent_id: &str,
+        allow_queue: bool,
+        state: &str,
+    ) -> String {
+        let operation_id = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, allow_queue, queued_at, expires_at,
+                  uncertain_since, payload, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', ?5, ?6,
+                         CASE WHEN ?6 = 1
+                              THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now') ELSE NULL END,
+                         CASE WHEN ?6 = 1
+                              THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+24 hours')
+                              ELSE NULL END,
+                         CASE WHEN ?5 = 'uncertain'
+                              THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now') ELSE NULL END,
+                         ?7,
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![
+                    channel_id,
+                    agent_id,
+                    &operation_id,
+                    Uuid::new_v4().to_string(),
+                    state,
+                    allow_queue as i64,
+                    json!({
+                        "kind": "question",
+                        "recipient": "owner",
+                        "subject": "synthetic subject",
+                        "body": "synthetic body"
+                    })
+                    .to_string(),
+                ],
+            )
+            .unwrap();
+        operation_id
+    }
+
+    #[test]
+    fn reconciliation_outcomes_settle_rows_and_a_second_pass_changes_nothing() {
+        let (mut journal, _profile_id, channel_id, agent_id) = queue_environment();
+
+        let accepted = queue_row(&journal, &channel_id, &agent_id, true, "queued");
+        let not_committed = queue_row(&journal, &channel_id, &agent_id, false, "queued");
+        let held = queue_row(&journal, &channel_id, &agent_id, true, "queued");
+        let failed = queue_row(&journal, &channel_id, &agent_id, false, "queued");
+        let uncertain = queue_row(&journal, &channel_id, &agent_id, false, "uncertain");
+        let retry = queue_row(&journal, &channel_id, &agent_id, true, "queued");
+
+        let outcomes = vec![
+            QueueOutcome::Accepted {
+                operation_id: accepted.clone(),
+                message_id: Uuid::new_v4().to_string(),
+                seq: 9,
+                replayed: true,
+            },
+            QueueOutcome::NotCommitted {
+                operation_id: not_committed.clone(),
+            },
+            QueueOutcome::Held {
+                operation_id: held.clone(),
+                channel_id: channel_id.clone(),
+                reason: "membership_revoked".to_owned(),
+            },
+            QueueOutcome::Failed {
+                operation_id: failed.clone(),
+                code: "forbidden".to_owned(),
+            },
+            QueueOutcome::Uncertain {
+                operation_id: uncertain.clone(),
+            },
+            QueueOutcome::Retry {
+                operation_id: retry.clone(),
+            },
+        ];
+        apply_queue_outcomes(&mut journal, &outcomes).unwrap();
+
+        let row = |journal: &Journal, id: &str| -> (String, Option<i64>, Option<String>) {
+            journal
+                .connection()
+                .query_row(
+                    "SELECT state, remote_seq, result FROM outbox WHERE operation_id = ?1",
+                    rusqlite::params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            row(&journal, &accepted),
+            ("accepted".to_owned(), Some(9), None)
+        );
+        assert_eq!(
+            row(&journal, &not_committed),
+            ("failed".to_owned(), None, Some("not_committed".to_owned()))
+        );
+        assert_eq!(
+            row(&journal, &failed),
+            ("failed".to_owned(), None, Some("forbidden".to_owned()))
+        );
+        assert_eq!(
+            row(&journal, &uncertain),
+            (
+                "uncertain".to_owned(),
+                None,
+                Some("uncertain_outcome".to_owned())
+            )
+        );
+        assert_eq!(row(&journal, &retry), ("queued".to_owned(), None, None));
+        let held_outbox: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE operation_id = ?1",
+                rusqlite::params![&held],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(held_outbox, 0);
+        let reason: String = journal
+            .connection()
+            .query_row(
+                "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                rusqlite::params![&held],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "membership_revoked");
+        let observed: String = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(observed, "membership_revoked");
+
+        // A second pass finds the accepted receipt or nothing to change.
+        apply_queue_outcomes(&mut journal, &outcomes).unwrap();
+        assert_eq!(
+            row(&journal, &accepted),
+            ("accepted".to_owned(), Some(9), None)
+        );
+        assert_eq!(row(&journal, &retry), ("queued".to_owned(), None, None));
+        let held_count: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM held_drafts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(held_count, 1);
+    }
+
+    #[test]
+    fn a_revoked_grant_is_recorded_as_server_observed_state() {
+        let (mut journal, profile_id, channel_id, agent_id) = queue_environment();
+        let mut profiles = ProfileRuntime::empty();
+        profiles.insert(RuntimeProfile {
+            profile_id: profile_id.clone(),
+            name: "engineering".into(),
+            origin: "https://comms.example.test".into(),
+            organisation_id: Some("org-synthetic".into()),
+            organisation_name: Some("Synthetic".into()),
+            subject: Some("subject-synthetic".into()),
+            account_id: Some("account-synthetic".into()),
+            device_id: Some("00000000-0000-4000-8000-0000000000d1".into()),
+            credential_ref: Some(format!("postquay/{profile_id}")),
+            status: profiles::CONNECTED.into(),
+            last_sync: None,
+            last_error: None,
+        });
+        let mut sync_runtime = SyncRuntime::default();
+        apply_worker_status(
+            &mut journal,
+            &mut profiles,
+            &mut sync_runtime,
+            &profile_id,
+            &WorkerStatus::ReauthRequired {
+                error: "device_revoked".to_owned(),
+            },
+            None,
+        )
+        .unwrap();
+        let (observed, last_error): (String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state, last_error FROM profiles WHERE profile_id = ?1",
+                rusqlite::params![&profile_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(observed, profiles::REAUTH_REQUIRED);
+        assert_eq!(last_error.as_deref(), Some("device_revoked"));
+        let channel_observed: String = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(channel_observed, profiles::REAUTH_REQUIRED);
+        let operation_id = queue_row(&journal, &channel_id, &agent_id, true, "queued");
+        let entry = messages::queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        assert_eq!(
+            messages::barrier_reason(journal.connection(), &entry).unwrap(),
+            Some("grant_revoked")
+        );
+    }
+
+    /// A remote that proves a barred pass makes no publish call while receipt
+    /// lookups stay allowed. The synthetic credentials are disposable.
+    #[derive(Default)]
+    struct BarrierRemote {
+        publishes: AtomicUsize,
+        fetches: AtomicUsize,
+        sessions: AtomicUsize,
+    }
+
+    fn synthetic_credentials() -> Value {
+        json!({
+            "account": {
+                "account_id": "account-synthetic",
+                "username": "synthetic",
+                "subject": "subject-synthetic",
+                "issuer": "https://issuer.example.test",
+            },
+            "device": {
+                "device_id": "00000000-0000-4000-8000-0000000000d1",
+                "hostname_label": "synthetic-host",
+            },
+            "access_token": "pqa_SYNTHETIC",
+            "refresh_secret": "pqr_SYNTHETIC",
+            "access_expires_at": "2026-01-01T00:05:00Z",
+            "refresh_expires_at": "2026-02-01T00:00:00Z",
+            "organisation_id": "org-synthetic",
+            "organisation": {"org_id": "org-synthetic", "name": "Synthetic"},
+        })
+    }
+
+    fn synthetic_session() -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 201,
+            body: json!({"session_id": "00000000-0000-4000-8000-0000000000b1"}),
+        }
+    }
+
+    impl RemoteApi for BarrierRemote {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: synthetic_credentials(),
+            })
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn create_session(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            self.sessions.fetch_add(1, Ordering::SeqCst);
+            Ok(synthetic_session())
+        }
+        fn publish_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            self.publishes.fetch_add(1, Ordering::SeqCst);
+            Err(ClientError::ServiceUnavailable)
+        }
+        fn fetch_operation(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 404,
+                body: json!({"error": {"code": "not_found"}}),
+            })
+        }
+    }
+
+    /// Run one background reconciliation pass with a recorded barrier and prove
+    /// that the consented row is held without any publish call, while the
+    /// non-consented row is still reconciled by receipt.
+    fn run_barrier_case(apply_barrier: impl Fn(&Journal, &str, &str), expected_reason: &str) {
+        let (mut journal, profile_id, channel_id, agent_id) = queue_environment();
+        journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET credential_ref = ?2 WHERE profile_id = ?1",
+                rusqlite::params![&profile_id, format!("postquay/{profile_id}")],
+            )
+            .unwrap();
+        let consented = queue_row(&journal, &channel_id, &agent_id, true, "queued");
+        let non_consented = queue_row(&journal, &channel_id, &agent_id, false, "queued");
+        apply_barrier(&journal, &profile_id, &channel_id);
+
+        let mut profiles = ProfileRuntime::empty();
+        profiles.insert(RuntimeProfile {
+            profile_id: profile_id.clone(),
+            name: "engineering".into(),
+            origin: "https://comms.example.test".into(),
+            organisation_id: Some("org-synthetic".into()),
+            organisation_name: Some("Synthetic".into()),
+            subject: Some("subject-synthetic".into()),
+            account_id: Some("account-synthetic".into()),
+            device_id: Some("00000000-0000-4000-8000-0000000000d1".into()),
+            credential_ref: Some(format!("postquay/{profile_id}")),
+            status: profiles::CONNECTED.into(),
+            last_sync: None,
+            last_error: None,
+        });
+        let mut sync_runtime = SyncRuntime::default();
+        sync_runtime.reconcile_due.insert(profile_id.clone());
+        let store = Arc::new(MemoryStore::new());
+        store
+            .store(&format!("postquay/{profile_id}"), "pqr_SYNTHETIC")
+            .expect("store synthetic secret");
+        let remote = Arc::new(BarrierRemote::default());
+        let (events, _receiver) = mpsc::channel();
+        let mut workers = WorkerRegistry::new(
+            store.clone(),
+            Arc::new(RecordingAuthHttp::default()),
+            remote.clone(),
+            Arc::new(NoStream),
+            events,
+        );
+
+        let mut jobs =
+            background_queue_reconcile(&mut journal, &profiles, &mut workers, &mut sync_runtime, 8);
+        assert_eq!(jobs.len(), 1, "the non-consented row still reconciles");
+        for mut job in jobs.drain(..) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !job.poll() {
+                assert!(Instant::now() < deadline, "the worker did not answer");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = resolve_deferred(
+                job,
+                &mut journal,
+                &mut profiles,
+                &mut workers,
+                store.as_ref(),
+                &mut sync_runtime,
+            );
+        }
+        workers.stop_all();
+
+        assert_eq!(
+            remote.publishes.load(Ordering::SeqCst),
+            0,
+            "a barred consented row is never published"
+        );
+        assert_eq!(
+            remote.sessions.load(Ordering::SeqCst),
+            0,
+            "no session is opened for a barred row"
+        );
+        assert_eq!(
+            remote.fetches.load(Ordering::SeqCst),
+            1,
+            "the non-consented row is reconciled by receipt"
+        );
+
+        let reason: String = journal
+            .connection()
+            .query_row(
+                "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                rusqlite::params![&consented],
+                |row| row.get(0),
+            )
+            .expect("the consented row is held");
+        assert_eq!(reason, expected_reason);
+        let outbox_consented: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE operation_id = ?1",
+                rusqlite::params![&consented],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outbox_consented, 0, "the held row leaves the sync queue");
+
+        let (state, result): (String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT state, result FROM outbox WHERE operation_id = ?1",
+                rusqlite::params![&non_consented],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "failed");
+        assert_eq!(result.as_deref(), Some("not_committed"));
+        let payload: Option<String> = journal
+            .connection()
+            .query_row(
+                "SELECT payload FROM outbox WHERE operation_id = ?1",
+                rusqlite::params![&non_consented],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(payload, None, "a failed row keeps no replay payload");
+    }
+
+    #[test]
+    fn a_logged_out_profile_holds_a_consented_row_before_any_publish() {
+        run_barrier_case(
+            |journal, profile_id, _| {
+                // A server-observed logout recorded while the profile is still
+                // marked signed in locally: the barrier is the observed state.
+                journal
+                    .connection()
+                    .execute(
+                        "UPDATE profiles SET observed_state = 'logged_out'
+                         WHERE profile_id = ?1",
+                        rusqlite::params![profile_id],
+                    )
+                    .unwrap();
+            },
+            "profile_logged_out",
+        );
+    }
+
+    #[test]
+    fn a_revoked_grant_holds_a_consented_row_before_any_publish() {
+        run_barrier_case(
+            |journal, profile_id, _| {
+                journal
+                    .connection()
+                    .execute(
+                        "UPDATE profiles SET last_error = 'device_revoked',
+                         observed_state = 'reauth_required' WHERE profile_id = ?1",
+                        rusqlite::params![profile_id],
+                    )
+                    .unwrap();
+            },
+            "grant_revoked",
+        );
+    }
+
+    #[test]
+    fn a_revoked_membership_holds_a_consented_row_before_any_publish() {
+        run_barrier_case(
+            |journal, _, channel_id| {
+                journal
+                    .connection()
+                    .execute(
+                        "UPDATE channels SET observed_state = 'membership_revoked',
+                         last_error = 'membership_revoked' WHERE channel_id = ?1",
+                        rusqlite::params![channel_id],
+                    )
+                    .unwrap();
+            },
+            "membership_revoked",
+        );
+    }
+
+    #[test]
+    fn a_stale_generation_holds_a_consented_row_before_any_publish() {
+        run_barrier_case(
+            |journal, _, channel_id| {
+                journal
+                    .connection()
+                    .execute(
+                        "UPDATE channels SET generation = 2 WHERE channel_id = ?1",
+                        rusqlite::params![channel_id],
+                    )
+                    .unwrap();
+            },
+            "stale_generation",
+        );
+    }
+
+    #[test]
+    fn a_consented_row_without_a_stored_payload_is_failed_not_replayed() {
+        let (mut journal, profile_id, channel_id, agent_id) = queue_environment();
+        journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET credential_ref = ?2 WHERE profile_id = ?1",
+                rusqlite::params![&profile_id, format!("postquay/{profile_id}")],
+            )
+            .unwrap();
+        let operation_id = queue_row(&journal, &channel_id, &agent_id, true, "queued");
+        journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET payload = NULL WHERE operation_id = ?1",
+                rusqlite::params![&operation_id],
+            )
+            .unwrap();
+        let mut profiles = ProfileRuntime::empty();
+        profiles.insert(RuntimeProfile {
+            profile_id: profile_id.clone(),
+            name: "engineering".into(),
+            origin: "https://comms.example.test".into(),
+            organisation_id: Some("org-synthetic".into()),
+            organisation_name: Some("Synthetic".into()),
+            subject: Some("subject-synthetic".into()),
+            account_id: Some("account-synthetic".into()),
+            device_id: Some("00000000-0000-4000-8000-0000000000d1".into()),
+            credential_ref: Some(format!("postquay/{profile_id}")),
+            status: profiles::CONNECTED.into(),
+            last_sync: None,
+            last_error: None,
+        });
+        let mut sync_runtime = SyncRuntime::default();
+        sync_runtime.reconcile_due.insert(profile_id.clone());
+        let store = Arc::new(MemoryStore::new());
+        store
+            .store(&format!("postquay/{profile_id}"), "pqr_SYNTHETIC")
+            .expect("store synthetic secret");
+        let remote = Arc::new(BarrierRemote::default());
+        let (events, _receiver) = mpsc::channel();
+        let mut workers = WorkerRegistry::new(
+            store.clone(),
+            Arc::new(RecordingAuthHttp::default()),
+            remote.clone(),
+            Arc::new(NoStream),
+            events,
+        );
+        let mut jobs =
+            background_queue_reconcile(&mut journal, &profiles, &mut workers, &mut sync_runtime, 8);
+        assert_eq!(jobs.len(), 1);
+        for mut job in jobs.drain(..) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !job.poll() {
+                assert!(Instant::now() < deadline, "the worker did not answer");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = resolve_deferred(
+                job,
+                &mut journal,
+                &mut profiles,
+                &mut workers,
+                store.as_ref(),
+                &mut sync_runtime,
+            );
+        }
+        workers.stop_all();
+
+        assert_eq!(
+            remote.publishes.load(Ordering::SeqCst),
+            0,
+            "a row without a stored payload must never publish defaults"
+        );
+        assert_eq!(remote.sessions.load(Ordering::SeqCst), 0);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+        let (state, result, payload): (String, Option<String>, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT state, result, payload FROM outbox WHERE operation_id = ?1",
+                rusqlite::params![&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "failed");
+        assert_eq!(result.as_deref(), Some("payload_unavailable"));
+        assert_eq!(payload, None);
     }
 
     /// End-to-end daemon tests over the real local IPC endpoint. They use a
@@ -7347,6 +8710,8 @@ mod tests {
             assert_eq!(client_read_timeout("status"), ipc::IO_TIMEOUT);
             assert_eq!(client_read_timeout("channel_create"), ipc::IO_TIMEOUT);
             assert_eq!(client_read_timeout("profile_list"), ipc::IO_TIMEOUT);
+            assert_eq!(client_read_timeout("queue_list"), ipc::IO_TIMEOUT);
+            assert_eq!(client_read_timeout("queue_discard"), ipc::IO_TIMEOUT);
             for command in [
                 "channel_create_remote",
                 "channel_join_preview",
@@ -7356,6 +8721,7 @@ mod tests {
                 "send",
                 "reply",
                 "receipt",
+                "queue_resubmit",
             ] {
                 let budget = client_read_timeout(command);
                 assert_eq!(budget, ipc::DEFERRED_READ_TIMEOUT, "{command}");
@@ -7592,6 +8958,19 @@ mod tests {
             ) -> Result<HttpResponse, ClientError> {
                 panic!("a successful publish needs no receipt lookup")
             }
+            fn fetch_events(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                after_seq: i64,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    retry_after: None,
+                    status: 200,
+                    body: sync_page(Vec::new(), after_seq, after_seq, false),
+                })
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -7676,6 +9055,19 @@ mod tests {
                     retry_after: None,
                     status: 404,
                     body: json!({"error": {"code": "not_found"}}),
+                })
+            }
+            fn fetch_events(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                after_seq: i64,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    retry_after: None,
+                    status: 200,
+                    body: sync_page(Vec::new(), after_seq, after_seq, false),
                 })
             }
         }
@@ -7887,6 +9279,19 @@ mod tests {
                     }),
                 }
             }
+            fn fetch_events(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                after_seq: i64,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    retry_after: None,
+                    status: 200,
+                    body: sync_page(Vec::new(), after_seq, after_seq, false),
+                })
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -7962,6 +9367,19 @@ mod tests {
                 _: &str,
             ) -> Result<HttpResponse, ClientError> {
                 panic!("a panic needs no receipt lookup")
+            }
+            fn fetch_events(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                after_seq: i64,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    retry_after: None,
+                    status: 200,
+                    body: sync_page(Vec::new(), after_seq, after_seq, false),
+                })
             }
         }
 

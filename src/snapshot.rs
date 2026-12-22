@@ -17,6 +17,7 @@ const MAX_CHANNELS: usize = 100;
 const MAX_BINDINGS_PER_CHANNEL: usize = 10;
 const MAX_ROOT_CHARS: usize = 256;
 const MAX_MESSAGES_PER_CHANNEL: usize = 100;
+const MAX_HELD_DRAFTS: usize = 20;
 const MAX_MESSAGE_BYTES: usize = 192 * 1024;
 const MIN_CHANNEL_BUDGET: usize = 1024;
 const MAX_CHANNEL_BUDGET: usize = 128 * 1024;
@@ -129,6 +130,8 @@ pub fn snapshot(
             connection_label,
             &identity,
         )?;
+        let queue = queue_summary(connection, &channel_id)?;
+        let held_drafts = held_drafts(connection, &channel_id)?;
         channels.push(json!({
             "channel_id": channel_id,
             "name": name,
@@ -148,6 +151,8 @@ pub fn snapshot(
             "truncated": threads.truncated,
             "threads": threads.threads,
             "roster": roster,
+            "queue": queue,
+            "held_drafts": held_drafts,
             "sync_state": sync_state,
             "last_seq": last_seq,
             "snapshot_head": snapshot_head,
@@ -173,6 +178,79 @@ pub fn snapshot(
 /// `unknown` display labels. The server roster is fetched by `postquay roster`;
 /// the TUI shows the honest local view and never claims a disconnected profile
 /// is live.
+/// Counts and the oldest waiting age for one channel. Ages are computed by
+/// SQLite's clock so the snapshot never races a send; only identifiers and
+/// timestamps are returned, never a body, subject or replay payload.
+fn queue_summary(connection: &Connection, channel_id: &str) -> Result<Value, ErrorBody> {
+    let (queued, uncertain, held, oldest_age): (i64, i64, i64, Option<i64>) = connection
+        .query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM outbox
+                 WHERE channel_id = ?1 AND state = 'queued'),
+               (SELECT COUNT(*) FROM outbox
+                 WHERE channel_id = ?1 AND state = 'uncertain'),
+               (SELECT COUNT(*) FROM held_drafts
+                 WHERE channel_id = ?1),
+               (SELECT CAST(strftime('%s','now') AS INTEGER)
+                       - CAST(strftime('%s', MIN(ts)) AS INTEGER)
+                  FROM (SELECT queued_at AS ts FROM outbox
+                         WHERE channel_id = ?1 AND state = 'queued'
+                        UNION ALL
+                        SELECT uncertain_since AS ts FROM outbox
+                         WHERE channel_id = ?1 AND state = 'uncertain'
+                        UNION ALL
+                        SELECT held_at AS ts FROM held_drafts
+                         WHERE channel_id = ?1))",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|_| journal_error())?;
+    Ok(json!({
+        "queued": queued,
+        "uncertain": uncertain,
+        "held": held,
+        "oldest_age": oldest_age,
+    }))
+}
+
+/// The held drafts for one channel: reason and full IDs, bounded per channel.
+fn held_drafts(connection: &Connection, channel_id: &str) -> Result<Value, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT operation_id, message_id, reason, held_at,
+                    CAST(strftime('%s','now') AS INTEGER)
+                    - CAST(strftime('%s', held_at) AS INTEGER)
+             FROM held_drafts
+             WHERE channel_id = ?1
+             ORDER BY held_at, operation_id
+             LIMIT ?2",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id, MAX_HELD_DRAFTS as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    let mut drafts = Vec::new();
+    for row in rows {
+        let (operation_id, message_id, reason, held_at, age) = row.map_err(|_| journal_error())?;
+        drafts.push(json!({
+            "operation_id": operation_id,
+            "message_id": message_id,
+            "reason": reason,
+            "held_at": held_at,
+            "age": age,
+        }));
+    }
+    Ok(Value::Array(drafts))
+}
+
 fn roster(
     connection: &Connection,
     channel_id: &str,
@@ -761,6 +839,112 @@ mod tests {
     use crate::bindings;
     use crate::journal::Journal;
     use uuid::Uuid;
+
+    #[test]
+    fn channel_snapshot_shows_queue_counts_and_held_drafts_without_content() {
+        let journal = Journal::open_in_memory().unwrap();
+        let (channel_id, agent_id) = insert_channel(journal.connection(), "remote");
+        let profile_id = insert_profile(
+            journal.connection(),
+            "ops",
+            "00000000-0000-4000-8000-0000000000a1",
+            "00000000-0000-4000-8000-0000000000d1",
+        );
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET profile_id = ?1,
+                 remote_channel_id = '00000000-0000-4000-8000-0000000000c1'
+                 WHERE channel_id = ?2",
+                params![&profile_id, &channel_id],
+            )
+            .unwrap();
+        let payload = serde_json::json!({
+            "kind": "question",
+            "recipient": "owner",
+            "subject": "secret subject",
+            "body": "secret body",
+        })
+        .to_string();
+        for (state, allow_queue, queued_at, uncertain_since) in [
+            ("queued", 1, Some("now"), None),
+            ("uncertain", 0, None, Some("now")),
+        ] {
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, allow_queue, queued_at,
+                      uncertain_since, payload, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', ?5, ?6,
+                             CASE WHEN ?7 IS NULL THEN NULL
+                                  ELSE strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour') END,
+                             CASE WHEN ?8 IS NULL THEN NULL
+                                  ELSE strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour') END,
+                             ?9,
+                             strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                             strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                    params![
+                        &channel_id,
+                        &agent_id,
+                        Uuid::new_v4().to_string(),
+                        Uuid::new_v4().to_string(),
+                        state,
+                        allow_queue,
+                        queued_at,
+                        uncertain_since,
+                        &payload,
+                    ],
+                )
+                .unwrap();
+        }
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO held_drafts
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, reason, held_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'digest', ?5, 'stale_generation',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 hours'))",
+                params![
+                    &channel_id,
+                    &agent_id,
+                    Uuid::new_v4().to_string(),
+                    Uuid::new_v4().to_string(),
+                    &payload,
+                ],
+            )
+            .unwrap();
+
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+        )
+        .unwrap();
+        let channel = &value["channels"][0];
+        assert_eq!(channel["queue"]["queued"].as_u64(), Some(1));
+        assert_eq!(channel["queue"]["uncertain"].as_u64(), Some(1));
+        assert_eq!(channel["queue"]["held"].as_u64(), Some(1));
+        assert!(
+            channel["queue"]["oldest_age"]
+                .as_i64()
+                .is_some_and(|age| age >= 7_000),
+            "{channel}"
+        );
+        let draft = &channel["held_drafts"][0];
+        assert_eq!(draft["reason"].as_str(), Some("stale_generation"));
+        assert!(
+            draft["operation_id"]
+                .as_str()
+                .is_some_and(|id| Uuid::parse_str(id).is_ok())
+        );
+        let text = value.to_string();
+        assert!(!text.contains("secret subject"), "{text}");
+        assert!(!text.contains("secret body"), "{text}");
+        assert!(!text.contains("payload"), "{text}");
+    }
 
     #[test]
     fn reports_channels_without_inventing_threads() {

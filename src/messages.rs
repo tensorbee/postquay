@@ -23,6 +23,7 @@ const SEND_FIELDS: &[&str] = &[
     "subject",
     "body",
     "requires_response",
+    "allow_queue",
 ];
 
 const REPLY_FIELDS: &[&str] = &[
@@ -31,7 +32,13 @@ const REPLY_FIELDS: &[&str] = &[
     "kind",
     "body",
     "requires_response",
+    "allow_queue",
 ];
+
+/// A consented queued send expires after 24 hours (resolved decision 3). Expiry
+/// is evaluated on start, reconnect and the queue commands, never by a timer
+/// that could race an in-flight send.
+pub const QUEUE_EXPIRY_HOURS: i64 = 24;
 
 /// The verified send-time snapshot copied from an approved session grant. It is
 /// written in the same transaction as the message, event and outbox rows and is
@@ -168,6 +175,10 @@ pub struct RemoteMessage {
     pub reply_to: Option<String>,
     pub subject: String,
     pub body: String,
+    pub allow_queue: bool,
+    /// The validated JSON used to replay this send after a crash. It carries no
+    /// secret and is never returned by a queue listing.
+    pub payload: String,
 }
 
 /// Validate and stage a remote question. The outbox row commits with
@@ -193,6 +204,7 @@ pub fn send_remote(
     // The server derives `requires_response` from the kind; the field is
     // accepted for a uniform request shape and validated, then ignored.
     optional_bool(fields, "requires_response")?;
+    let allow_queue = optional_bool(fields, "allow_queue")?.unwrap_or(false);
     if !crate::names::is_valid_short_name(recipient) || recipient == context.agent {
         return Err(unknown_recipient());
     }
@@ -205,6 +217,7 @@ pub fn send_remote(
         None,
         subject.to_owned(),
         body.to_owned(),
+        allow_queue,
     )
 }
 
@@ -225,6 +238,7 @@ pub fn reply_remote(
     let body = string(fields, "body")?;
     bound_text(body, MAX_BODY)?;
     optional_bool(fields, "requires_response")?;
+    let allow_queue = optional_bool(fields, "allow_queue")?.unwrap_or(false);
     stage_remote(
         connection,
         context,
@@ -234,6 +248,7 @@ pub fn reply_remote(
         Some(parent_id),
         String::new(),
         body.to_owned(),
+        allow_queue,
     )
 }
 
@@ -247,22 +262,31 @@ fn stage_remote(
     reply_to: Option<String>,
     subject: String,
     body: String,
+    allow_queue: bool,
 ) -> Result<RemoteMessage, ErrorBody> {
     let remote_channel_id = context
         .remote_channel_id
         .clone()
         .ok_or_else(ErrorBody::unsupported_remote)?;
+    let payload = json!({
+        "kind": kind,
+        "recipient": recipient,
+        "reply_to": reply_to,
+        "subject": subject,
+        "body": body,
+    })
+    .to_string();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
-    let existing: Option<(String, String)> = transaction
+    let existing: Option<(String, String, bool, Option<String>)> = transaction
         .query_row(
-            "SELECT message_id, digest FROM outbox
+            "SELECT message_id, digest, allow_queue, payload FROM outbox
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
             params![&context.channel_id, &context.agent_id, operation_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(|_| journal_error())?;
-    if let Some((message_id, stored_digest)) = existing {
+    if let Some((message_id, stored_digest, stored_allow_queue, stored_payload)) = existing {
         let digest = remote_digest(
             &message_id,
             kind,
@@ -286,6 +310,11 @@ fn stage_remote(
             reply_to,
             subject,
             body,
+            // A repeated operation keeps the consent recorded on the first
+            // send; a later retry cannot silently turn a plain send into a
+            // queued one.
+            allow_queue: stored_allow_queue,
+            payload: stored_payload.unwrap_or(payload),
         });
     }
 
@@ -302,10 +331,18 @@ fn stage_remote(
         .execute(
             "INSERT INTO outbox
              (channel_id, sender_agent_id, operation_id, message_id, generation,
-              digest, staged_files, state, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'queued',
-                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+              digest, staged_files, state, allow_queue, queued_at, expires_at,
+              payload, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'queued', ?7,
+                     CASE WHEN ?7 = 1
+                          THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                          ELSE NULL END,
+                     CASE WHEN ?7 = 1
+                          THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?8)
+                          ELSE NULL END,
+                     ?9,
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
             params![
                 &context.channel_id,
                 &context.agent_id,
@@ -313,6 +350,9 @@ fn stage_remote(
                 &message_id,
                 context.generation,
                 digest,
+                allow_queue as i64,
+                format!("+{QUEUE_EXPIRY_HOURS} hours"),
+                &payload,
             ],
         )
         .map_err(|_| journal_error())?;
@@ -328,10 +368,14 @@ fn stage_remote(
         reply_to,
         subject,
         body,
+        allow_queue,
+        payload,
     })
 }
 
-/// Record the server sequence after an accepted remote send.
+/// Record the server sequence after an accepted remote send. The stored replay
+/// payload is cleared: delivery has settled the row, so a second plaintext copy
+/// of the subject and body is no longer needed.
 pub fn mark_accepted(
     connection: &Connection,
     channel_id: &str,
@@ -343,6 +387,7 @@ pub fn mark_accepted(
         .execute(
             "UPDATE outbox
              SET state = 'accepted', remote_seq = ?4, result = NULL,
+                 uncertain_since = NULL, payload = NULL,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
             params![channel_id, agent_id, operation_id, remote_seq],
@@ -351,8 +396,10 @@ pub fn mark_accepted(
     Ok(())
 }
 
-/// Record a non-accepted outbox state. `uncertain` keeps `remote_seq` NULL;
-/// `failed` stores the server error code without any message content.
+/// Record a non-accepted outbox state. `uncertain` records when the outcome
+/// became unknown; `failed` stores the server error code without any message
+/// content and clears the replay payload, because a failed row is never
+/// replayed or resubmitted. A queued row keeps its consent, expiry and payload.
 pub fn mark_state(
     connection: &Connection,
     channel_id: &str,
@@ -365,6 +412,10 @@ pub fn mark_state(
         .execute(
             "UPDATE outbox
              SET state = ?4, result = ?5,
+                 payload = CASE WHEN ?4 = 'failed' THEN NULL ELSE payload END,
+                 uncertain_since = CASE WHEN ?4 = 'uncertain'
+                     THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     ELSE NULL END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
             params![channel_id, agent_id, operation_id, state, detail],
@@ -388,6 +439,905 @@ pub fn outbox_state(
         )
         .optional()
         .map_err(|_| journal_error())
+}
+
+/// One queued or uncertain row, joined with the channel and profile it belongs
+/// to. `payload` is kept private for replay and never returned by a listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueEntry {
+    pub channel_id: String,
+    pub remote_channel_id: String,
+    pub profile_id: String,
+    pub sender_agent_id: String,
+    pub operation_id: String,
+    pub message_id: String,
+    pub generation: i64,
+    pub digest: String,
+    pub payload: Option<String>,
+    pub allow_queue: bool,
+    pub state: String,
+    pub queued_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub uncertain_since: Option<String>,
+    pub remote_seq: Option<i64>,
+}
+
+/// Every queued or uncertain row for one profile. Reconciliation reads this on
+/// the service thread; the worker only receives the validated payload.
+pub fn reconciliation_entries(
+    connection: &Connection,
+    profile_id: &str,
+) -> Result<Vec<QueueEntry>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT o.channel_id, c.remote_channel_id, c.profile_id,
+                    o.sender_agent_id, o.operation_id, o.message_id, o.generation,
+                    o.digest, o.payload, o.allow_queue, o.state, o.queued_at,
+                    o.expires_at, o.uncertain_since, o.remote_seq
+             FROM outbox o
+             JOIN channels c ON c.channel_id = o.channel_id
+             WHERE c.profile_id = ?1 AND o.state IN ('queued','uncertain')
+             ORDER BY o.created_at, o.operation_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![profile_id], |row| {
+            Ok(QueueEntry {
+                channel_id: row.get(0)?,
+                remote_channel_id: row.get(1)?,
+                profile_id: row.get(2)?,
+                sender_agent_id: row.get(3)?,
+                operation_id: row.get(4)?,
+                message_id: row.get(5)?,
+                generation: row.get(6)?,
+                digest: row.get(7)?,
+                payload: row.get(8)?,
+                allow_queue: row.get::<_, i64>(9)? != 0,
+                state: row.get(10)?,
+                queued_at: row.get(11)?,
+                expires_at: row.get(12)?,
+                uncertain_since: row.get(13)?,
+                remote_seq: row.get(14)?,
+            })
+        })
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
+/// Profiles that have at least one queued or uncertain row, used to schedule
+/// the first reconciliation pass after readiness.
+pub fn profiles_with_queue(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT DISTINCT c.profile_id
+             FROM outbox o
+             JOIN channels c ON c.channel_id = o.channel_id
+             WHERE o.state IN ('queued','uncertain')
+               AND c.profile_id IS NOT NULL
+             ORDER BY c.profile_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
+/// One stored queued or uncertain row by operation ID, or `None`.
+pub fn queue_entry(
+    connection: &Connection,
+    operation_id: &str,
+) -> Result<Option<QueueEntry>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT o.channel_id, c.remote_channel_id, c.profile_id,
+                    o.sender_agent_id, o.operation_id, o.message_id, o.generation,
+                    o.digest, o.payload, o.allow_queue, o.state, o.queued_at,
+                    o.expires_at, o.uncertain_since, o.remote_seq
+             FROM outbox o
+             JOIN channels c ON c.channel_id = o.channel_id
+             WHERE o.operation_id = ?1",
+            params![operation_id],
+            |row| {
+                Ok(QueueEntry {
+                    channel_id: row.get(0)?,
+                    remote_channel_id: row.get(1)?,
+                    profile_id: row.get(2)?,
+                    sender_agent_id: row.get(3)?,
+                    operation_id: row.get(4)?,
+                    message_id: row.get(5)?,
+                    generation: row.get(6)?,
+                    digest: row.get(7)?,
+                    payload: row.get(8)?,
+                    allow_queue: row.get::<_, i64>(9)? != 0,
+                    state: row.get(10)?,
+                    queued_at: row.get(11)?,
+                    expires_at: row.get(12)?,
+                    uncertain_since: row.get(13)?,
+                    remote_seq: row.get(14)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+/// The validated send fields kept for a replay. They are recovered from the
+/// stored payload, never rebuilt from defaults.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayFields {
+    pub kind: String,
+    pub recipient: Option<String>,
+    pub reply_to: Option<String>,
+    pub subject: String,
+    pub body: String,
+}
+
+/// Recover the exact send fields of a queued row for a replay. Returns `None`
+/// when the payload is missing, unparseable, lacks the fields required by its
+/// kind, or no longer matches the recorded digest. A row without replay fields
+/// is reconciled by receipt only and is never published with default content.
+pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
+    let value: Value = serde_json::from_str(entry.payload.as_deref()?).ok()?;
+    let object = value.as_object()?;
+    let kind = object.get("kind")?.as_str()?;
+    let (recipient, reply_to) = match kind {
+        "question" => {
+            let recipient = object.get("recipient")?.as_str()?;
+            if !crate::names::is_valid_short_name(recipient)
+                || object.get("reply_to").is_some_and(|value| !value.is_null())
+            {
+                return None;
+            }
+            (Some(recipient.to_owned()), None)
+        }
+        "answer" => {
+            let reply_to = object.get("reply_to")?.as_str()?;
+            Uuid::parse_str(reply_to).ok()?;
+            if object
+                .get("recipient")
+                .is_some_and(|value| !value.is_null())
+            {
+                return None;
+            }
+            (None, Some(reply_to.to_owned()))
+        }
+        _ => return None,
+    };
+    let subject = match object.get("subject") {
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return None,
+        None => String::new(),
+    };
+    let body = object.get("body")?.as_str()?.to_owned();
+    let digest = remote_digest(
+        &entry.message_id,
+        kind,
+        recipient.as_deref(),
+        reply_to.as_deref(),
+        &subject,
+        &body,
+    );
+    if digest != entry.digest {
+        return None;
+    }
+    Some(ReplayFields {
+        kind: kind.to_owned(),
+        recipient,
+        reply_to,
+        subject,
+        body,
+    })
+}
+
+/// Fail every consented queued row whose expiry has passed. Expiry is never
+/// applied to an uncertain row, which stays visible until reconciled. The
+/// stored replay payload is cleared because an expired row is never replayed.
+/// Returns the number of rows that expired.
+pub fn expire_queued(connection: &Connection) -> Result<usize, ErrorBody> {
+    connection
+        .execute(
+            "UPDATE outbox
+             SET state = 'failed', result = 'queue_expired', uncertain_since = NULL,
+                 payload = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE state = 'queued'
+               AND expires_at IS NOT NULL
+               AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+            [],
+        )
+        .map_err(|_| journal_error())
+}
+
+/// The S4-R3 pause barrier for one row, read only from server-observed state
+/// recorded in the journal. A `reauth_required` or `locked` profile is not a
+/// barrier: replay waits for re-login instead. Test-only convenience wrapper.
+#[cfg(test)]
+pub fn barrier_reason(
+    connection: &Connection,
+    entry: &QueueEntry,
+) -> Result<Option<&'static str>, ErrorBody> {
+    barrier_for(
+        connection,
+        &entry.profile_id,
+        &entry.channel_id,
+        entry.generation,
+    )
+}
+
+/// The same barrier evaluated for a resubmit source or a stored row. It reads
+/// only the profile and channel state the server last reported.
+pub fn barrier_for(
+    connection: &Connection,
+    profile_id: &str,
+    channel_id: &str,
+    generation: i64,
+) -> Result<Option<&'static str>, ErrorBody> {
+    let profile: Option<(String, String, Option<String>)> = connection
+        .query_row(
+            "SELECT desired_state, observed_state, last_error
+             FROM profiles WHERE profile_id = ?1",
+            params![profile_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let channel: (String, Option<String>, i64) = connection
+        .query_row(
+            "SELECT observed_state, last_error, generation
+             FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| journal_error())?
+        .ok_or_else(journal_error)?;
+
+    if let Some((desired, observed, last_error)) = profile {
+        if desired == "signed_out" || observed == "logged_out" {
+            return Ok(Some("profile_logged_out"));
+        }
+        if last_error.as_deref() == Some("device_revoked")
+            || last_error.as_deref() == Some("grant_revoked")
+        {
+            return Ok(Some("grant_revoked"));
+        }
+    }
+    if channel.0 == "membership_revoked" || channel.1.as_deref() == Some("membership_revoked") {
+        return Ok(Some("membership_revoked"));
+    }
+    if channel.2 != generation {
+        return Ok(Some("stale_generation"));
+    }
+    Ok(None)
+}
+
+/// Move one queued row to `held_drafts` in one transaction. The outbox row
+/// leaves the queue, no event is appended and nothing is retried. A membership
+/// refusal also records the server-observed channel state so later queued rows
+/// are held by the barrier instead of replaying.
+pub fn hold_draft(
+    connection: &mut Connection,
+    entry: &QueueEntry,
+    reason: &str,
+) -> Result<(), ErrorBody> {
+    let payload = entry.payload.clone().unwrap_or_default();
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "INSERT INTO held_drafts
+             (channel_id, sender_agent_id, operation_id, message_id, generation,
+              digest, payload, reason, held_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            params![
+                &entry.channel_id,
+                &entry.sender_agent_id,
+                &entry.operation_id,
+                &entry.message_id,
+                entry.generation,
+                &entry.digest,
+                payload,
+                reason,
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "DELETE FROM outbox
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![
+                &entry.channel_id,
+                &entry.sender_agent_id,
+                &entry.operation_id
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    if reason == "membership_revoked" {
+        transaction
+            .execute(
+                "UPDATE channels
+                 SET observed_state = 'membership_revoked',
+                     last_error = 'membership_revoked',
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 WHERE channel_id = ?1",
+                params![&entry.channel_id],
+            )
+            .map_err(|_| journal_error())?;
+    }
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
+}
+
+fn age_seconds(timestamp: Option<&str>) -> Option<i64> {
+    let seconds = crate::server::sessions::parse_rfc3339_seconds(timestamp?)?;
+    let now = crate::server::events::rfc3339_utc(std::time::SystemTime::now());
+    let now = crate::server::sessions::parse_rfc3339_seconds(&now)?;
+    Some((now - seconds).max(0))
+}
+
+/// The operator queue listing. It returns identifiers, states, timestamps and
+/// ages only; bodies, subjects and replay payloads never appear.
+pub fn queue_values(
+    connection: &Connection,
+    channel: Option<&str>,
+    profile: Option<&str>,
+) -> Result<Value, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT o.channel_id, c.name, p.name, o.operation_id, o.message_id,
+                    o.state, o.queued_at, o.expires_at, o.uncertain_since,
+                    o.remote_seq
+             FROM outbox o
+             JOIN channels c ON c.channel_id = o.channel_id
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
+             WHERE o.state IN ('queued','uncertain')
+               AND (?1 IS NULL OR c.name = ?1)
+               AND (?2 IS NULL OR p.name = ?2)
+             ORDER BY o.created_at, o.operation_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel, profile], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    let mut queued = Vec::new();
+    let mut uncertain = Vec::new();
+    for row in rows {
+        let (
+            channel_id,
+            channel_name,
+            profile_name,
+            operation_id,
+            message_id,
+            state,
+            queued_at,
+            expires_at,
+            uncertain_since,
+            remote_seq,
+        ) = row.map_err(|_| journal_error())?;
+        let age = age_seconds(if state == "uncertain" {
+            uncertain_since.as_deref().or(queued_at.as_deref())
+        } else {
+            queued_at.as_deref()
+        });
+        let value = json!({
+            "operation_id": operation_id,
+            "message_id": message_id,
+            "channel_id": channel_id,
+            "channel": channel_name,
+            "profile": profile_name,
+            "state": state,
+            "queued_at": queued_at,
+            "expires_at": expires_at,
+            "uncertain_since": uncertain_since,
+            "remote_seq": remote_seq,
+            "reason": Value::Null,
+            "result": Value::Null,
+            "age": age,
+        });
+        if state == "uncertain" {
+            uncertain.push(value);
+        } else {
+            queued.push(value);
+        }
+    }
+
+    let mut statement = connection
+        .prepare(
+            "SELECT h.channel_id, c.name, p.name, h.operation_id, h.message_id,
+                    h.reason, h.held_at
+             FROM held_drafts h
+             JOIN channels c ON c.channel_id = h.channel_id
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
+             WHERE (?1 IS NULL OR c.name = ?1)
+               AND (?2 IS NULL OR p.name = ?2)
+             ORDER BY h.held_at, h.operation_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel, profile], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    let mut held = Vec::new();
+    for row in rows {
+        let (channel_id, channel_name, profile_name, operation_id, message_id, reason, held_at) =
+            row.map_err(|_| journal_error())?;
+        held.push(json!({
+            "operation_id": operation_id,
+            "message_id": message_id,
+            "channel_id": channel_id,
+            "channel": channel_name,
+            "profile": profile_name,
+            "state": "held",
+            "queued_at": Value::Null,
+            "expires_at": Value::Null,
+            "uncertain_since": Value::Null,
+            "remote_seq": Value::Null,
+            "reason": reason,
+            "result": Value::Null,
+            "age": age_seconds(Some(&held_at)),
+        }));
+    }
+
+    // Expired rows are visible to the operator through the queue surface even
+    // though they are no longer in the sync queue. The list is bounded so a
+    // long-lived journal cannot grow one response without limit.
+    let mut statement = connection
+        .prepare(
+            "SELECT o.channel_id, c.name, p.name, o.operation_id, o.message_id,
+                    o.expires_at, o.updated_at
+             FROM outbox o
+             JOIN channels c ON c.channel_id = o.channel_id
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
+             WHERE o.state = 'failed' AND o.result = 'queue_expired'
+               AND (?1 IS NULL OR c.name = ?1)
+               AND (?2 IS NULL OR p.name = ?2)
+             ORDER BY o.updated_at DESC, o.operation_id
+             LIMIT 50",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel, profile], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    let mut expired = Vec::new();
+    for row in rows {
+        let (
+            channel_id,
+            channel_name,
+            profile_name,
+            operation_id,
+            message_id,
+            expires_at,
+            updated_at,
+        ) = row.map_err(|_| journal_error())?;
+        expired.push(json!({
+            "operation_id": operation_id,
+            "message_id": message_id,
+            "channel_id": channel_id,
+            "channel": channel_name,
+            "profile": profile_name,
+            "state": "failed",
+            "queued_at": Value::Null,
+            "expires_at": expires_at,
+            "uncertain_since": Value::Null,
+            "remote_seq": Value::Null,
+            "reason": Value::Null,
+            "result": "queue_expired",
+            "age": age_seconds(Some(&updated_at)),
+        }));
+    }
+    Ok(json!({
+        "queued": queued,
+        "uncertain": uncertain,
+        "held": held,
+        "expired": expired,
+    }))
+}
+
+fn validate_full_id(operation_id: &str) -> Result<(), ErrorBody> {
+    Uuid::parse_str(operation_id)
+        .map(|_| ())
+        .map_err(|_| invalid_payload())
+}
+
+/// Discard one held draft or queued row. Operator-only and local: no remote
+/// call is made and no message is sent.
+pub fn discard(connection: &mut Connection, operation_id: &str) -> Result<Value, ErrorBody> {
+    validate_full_id(operation_id)?;
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    let held = transaction
+        .execute(
+            "DELETE FROM held_drafts WHERE operation_id = ?1",
+            params![operation_id],
+        )
+        .map_err(|_| journal_error())?;
+    if held > 0 {
+        transaction.commit().map_err(|_| journal_error())?;
+        return Ok(json!({
+            "operation_id": operation_id,
+            "discarded": true,
+            "state": "held",
+        }));
+    }
+    let state: Option<String> = transaction
+        .query_row(
+            "SELECT state FROM outbox WHERE operation_id = ?1",
+            params![operation_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    match state.as_deref() {
+        Some("queued") => {
+            transaction
+                .execute(
+                    "DELETE FROM outbox WHERE operation_id = ?1 AND state = 'queued'",
+                    params![operation_id],
+                )
+                .map_err(|_| journal_error())?;
+            transaction.commit().map_err(|_| journal_error())?;
+            Ok(json!({
+                "operation_id": operation_id,
+                "discarded": true,
+                "state": "queued",
+            }))
+        }
+        Some("uncertain") => Err(ErrorBody::new(
+            "not_discardable",
+            false,
+            "An uncertain operation must be reconciled with agent receipt before it can be discarded.",
+        )),
+        Some(_) => Err(ErrorBody::new(
+            "not_discardable",
+            false,
+            "Only a held draft or a queued row can be discarded.",
+        )),
+        None => Err(unknown_receipt()),
+    }
+}
+
+/// The stored row an operator can resubmit. A held draft or a queued row keeps
+/// the validated payload; an uncertain row must be reconciled first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResubmitSource {
+    pub channel_id: String,
+    pub remote_channel_id: String,
+    pub profile_id: String,
+    pub sender_agent_id: String,
+    pub operation_id: String,
+    pub message_id: String,
+    pub generation: i64,
+    pub digest: String,
+    pub payload: String,
+    pub allow_queue: bool,
+    pub state: String,
+    pub expires_at: Option<String>,
+    pub held: bool,
+}
+
+#[allow(clippy::type_complexity)] // One row of the resubmit source columns.
+pub fn resubmit_source(
+    connection: &Connection,
+    operation_id: &str,
+) -> Result<ResubmitSource, ErrorBody> {
+    validate_full_id(operation_id)?;
+    let held: Option<ResubmitSource> = connection
+        .query_row(
+            "SELECT h.channel_id, c.remote_channel_id, c.profile_id,
+                    h.sender_agent_id, h.operation_id, h.message_id, h.generation,
+                    h.digest, h.payload
+             FROM held_drafts h
+             JOIN channels c ON c.channel_id = h.channel_id
+             WHERE h.operation_id = ?1",
+            params![operation_id],
+            |row| {
+                Ok(ResubmitSource {
+                    channel_id: row.get(0)?,
+                    remote_channel_id: row.get(1)?,
+                    profile_id: row.get(2)?,
+                    sender_agent_id: row.get(3)?,
+                    operation_id: row.get(4)?,
+                    message_id: row.get(5)?,
+                    generation: row.get(6)?,
+                    digest: row.get(7)?,
+                    payload: row.get(8)?,
+                    allow_queue: true,
+                    state: "held".to_owned(),
+                    expires_at: None,
+                    held: true,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    if let Some(source) = held {
+        if source.payload.is_empty() {
+            return Err(ErrorBody::new(
+                "not_resubmittable",
+                false,
+                "This held draft has no stored payload to resubmit.",
+            ));
+        }
+        return Ok(source);
+    }
+    let row: Option<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        Option<String>,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+    )> = connection
+        .query_row(
+            "SELECT o.channel_id, c.remote_channel_id, c.profile_id,
+                    o.sender_agent_id, o.operation_id, o.message_id, o.generation,
+                    o.digest, o.payload, o.allow_queue, o.state, o.expires_at, o.result
+             FROM outbox o
+             JOIN channels c ON c.channel_id = o.channel_id
+             WHERE o.operation_id = ?1",
+            params![operation_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let Some((
+        channel_id,
+        remote_channel_id,
+        profile_id,
+        sender_agent_id,
+        operation_id,
+        message_id,
+        generation,
+        digest,
+        payload,
+        allow_queue,
+        state,
+        expires_at,
+        result,
+    )) = row
+    else {
+        return Err(unknown_receipt());
+    };
+    if state == "uncertain" {
+        return Err(ErrorBody::new(
+            "not_resubmittable",
+            false,
+            "An uncertain operation must be reconciled with agent receipt before it can be resubmitted.",
+        ));
+    }
+    if state == "failed" {
+        return Err(if result.as_deref() == Some("queue_expired") {
+            ErrorBody::queue_expired()
+        } else {
+            ErrorBody::new(
+                "not_resubmittable",
+                false,
+                "This operation already failed and cannot be resubmitted.",
+            )
+        });
+    }
+    let payload = payload.ok_or_else(|| {
+        ErrorBody::new(
+            "not_resubmittable",
+            false,
+            "This queued operation has no stored payload to resubmit.",
+        )
+    })?;
+    Ok(ResubmitSource {
+        channel_id,
+        remote_channel_id,
+        profile_id,
+        sender_agent_id,
+        operation_id,
+        message_id,
+        generation,
+        digest,
+        payload,
+        allow_queue: allow_queue != 0,
+        state,
+        expires_at,
+        held: false,
+    })
+}
+
+/// True when a queued row is already past its expiry. Evaluated through SQLite's
+/// clock so a queue command never races a send.
+pub fn source_expired(connection: &Connection, source: &ResubmitSource) -> Result<bool, ErrorBody> {
+    if source.held {
+        return Ok(false);
+    }
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM outbox
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+                   AND state = 'queued' AND expires_at IS NOT NULL
+                   AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             )",
+            params![
+                &source.channel_id,
+                &source.sender_agent_id,
+                &source.operation_id
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .map_err(|_| journal_error())
+}
+
+/// Commit a fresh consented outbox row with a new operation ID and the stored
+/// payload, replacing the held draft or old queued row in one transaction. The
+/// message ID is reused because the original receipt lookup proved it never
+/// committed.
+pub fn resubmit_commit(
+    connection: &mut Connection,
+    source: &ResubmitSource,
+    new_operation_id: &str,
+) -> Result<(), ErrorBody> {
+    validate_full_id(new_operation_id)?;
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    if source.held {
+        transaction
+            .execute(
+                "DELETE FROM held_drafts
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+                params![
+                    &source.channel_id,
+                    &source.sender_agent_id,
+                    &source.operation_id
+                ],
+            )
+            .map_err(|_| journal_error())?;
+    } else {
+        transaction
+            .execute(
+                "DELETE FROM outbox
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+                params![
+                    &source.channel_id,
+                    &source.sender_agent_id,
+                    &source.operation_id
+                ],
+            )
+            .map_err(|_| journal_error())?;
+    }
+    transaction
+        .execute(
+            "INSERT INTO outbox
+             (channel_id, sender_agent_id, operation_id, message_id, generation,
+              digest, staged_files, state, allow_queue, queued_at, expires_at,
+              payload, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'queued', 1,
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?7),
+                     ?8,
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            params![
+                &source.channel_id,
+                &source.sender_agent_id,
+                new_operation_id,
+                &source.message_id,
+                source.generation,
+                &source.digest,
+                format!("+{QUEUE_EXPIRY_HOURS} hours"),
+                &source.payload,
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Record a receipt found during resubmit for a held draft. The message did
+/// commit on the server, so an accepted outbox row is restored and the held
+/// draft leaves in the same transaction. The payload is not copied back: the
+/// accepted row no longer needs a replay copy.
+pub fn accept_held(
+    connection: &mut Connection,
+    source: &ResubmitSource,
+    remote_seq: i64,
+) -> Result<(), ErrorBody> {
+    if !source.held {
+        return mark_accepted(
+            connection,
+            &source.channel_id,
+            &source.sender_agent_id,
+            &source.operation_id,
+            remote_seq,
+        );
+    }
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "DELETE FROM held_drafts
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![
+                &source.channel_id,
+                &source.sender_agent_id,
+                &source.operation_id
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "INSERT INTO outbox
+             (channel_id, sender_agent_id, operation_id, message_id, generation,
+              digest, staged_files, state, allow_queue, remote_seq, result,
+              created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'accepted', 1, ?7, NULL,
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            params![
+                &source.channel_id,
+                &source.sender_agent_id,
+                &source.operation_id,
+                &source.message_id,
+                source.generation,
+                &source.digest,
+                remote_seq,
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
 }
 
 pub fn inbox(connection: &Connection, context: &Context) -> Result<Value, ErrorBody> {
@@ -690,7 +1640,8 @@ pub fn receipt_for_owner(
     let row = connection
         .query_row(
             "SELECT o.operation_id, o.message_id, o.state, o.generation, o.remote_seq,
-                    m.thread_id, m.parent_id, m.kind, m.recipient_agent_id, m.created_at
+                    m.thread_id, m.parent_id, m.kind, m.recipient_agent_id, m.created_at,
+                    o.queued_at, o.expires_at, o.uncertain_since, o.allow_queue, o.result
              FROM outbox o
              LEFT JOIN messages m ON m.channel_id = o.channel_id
                                 AND m.message_id = o.message_id
@@ -709,6 +1660,11 @@ pub fn receipt_for_owner(
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
+                    row.get::<_, i64>(13)?,
+                    row.get::<_, Option<String>>(14)?,
                 ))
             },
         )
@@ -726,6 +1682,11 @@ pub fn receipt_for_owner(
         "kind": row.7,
         "recipient_id": row.8,
         "created_at": row.9,
+        "queued_at": row.10,
+        "expires_at": row.11,
+        "uncertain_since": row.12,
+        "allow_queue": row.13 != 0,
+        "result": row.14,
     }))
 }
 
@@ -1034,5 +1995,695 @@ mod tests {
         let thread = thread(journal.connection(), &context, question).unwrap();
         assert_eq!(thread["messages"][0]["message_id"].as_str(), Some(question));
         assert_eq!(thread["messages"][1]["message_id"].as_str(), Some(answer));
+    }
+
+    fn remote_fixture(journal: &mut crate::journal::Journal) -> (Context, String) {
+        let profile_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let remote_channel_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO profiles
+                 (profile_id, name, origin, account_id, device_id, desired_state,
+                  observed_state, created_at, updated_at)
+                 VALUES (?1, 'engineering', 'https://comms.example.test',
+                         'account-synthetic', '00000000-0000-4000-8000-0000000000d1',
+                         'signed_in', 'connected',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                params![&profile_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+                 VALUES (?1, 1, 'cleanroom', 'running', 'connected', 0, ?2, ?3,
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                params![&channel_id, &profile_id, &remote_channel_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'infra', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                params![&agent_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO memberships
+                 (channel_id, agent_id, display_name, joined_at, origin)
+                 VALUES (?1, ?2, 'infra',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 'remote_self')",
+                params![&channel_id, &agent_id],
+            )
+            .unwrap();
+        let context = Context {
+            channel_id: channel_id.clone(),
+            channel: "cleanroom".into(),
+            generation: 1,
+            agent_id: agent_id.clone(),
+            agent: "infra".into(),
+            binding: "cleanroom-infra".into(),
+            desired: "running".into(),
+            root: "/workspace".into(),
+            profile: Some("engineering".into()),
+            profile_id: Some(profile_id.clone()),
+            remote_channel_id: Some(remote_channel_id),
+            organisation_id: Some("org-synthetic".into()),
+            connection: Some("connected".into()),
+        };
+        (context, profile_id)
+    }
+
+    fn send_fields(operation_id: &str, allow_queue: bool, body: &str) -> Map<String, Value> {
+        fields(json!({
+            "operation_id": operation_id,
+            "to": "owner",
+            "kind": "question",
+            "subject": "synthetic subject",
+            "body": body,
+            "allow_queue": allow_queue,
+        }))
+    }
+
+    #[test]
+    fn consent_is_stored_per_send_and_a_repeat_keeps_the_first_flag() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        let staged = send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&operation_id, true, "one"),
+        )
+        .unwrap();
+        assert!(staged.allow_queue);
+        let (state, allow_queue, queued_at, expires_at, payload): (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = journal
+            .connection()
+            .query_row(
+                "SELECT state, allow_queue, queued_at, expires_at, payload
+                 FROM outbox WHERE operation_id = ?1",
+                params![&operation_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(state, "queued");
+        assert_eq!(allow_queue, 1);
+        assert!(queued_at.is_some());
+        assert!(expires_at.is_some());
+        assert!(payload.unwrap().contains("one"));
+
+        // A retry with a different flag does not silently change consent.
+        let repeated = send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&operation_id, false, "one"),
+        )
+        .unwrap();
+        assert!(repeated.allow_queue);
+        let allow_queue: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT allow_queue FROM outbox WHERE operation_id = ?1",
+                params![&operation_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(allow_queue, 1);
+    }
+
+    #[test]
+    fn a_plain_send_records_no_expiry_but_keeps_a_replay_payload() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&operation_id, false, "plain"),
+        )
+        .unwrap();
+        let (allow_queue, queued_at, expires_at, payload): (
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = journal
+            .connection()
+            .query_row(
+                "SELECT allow_queue, queued_at, expires_at, payload FROM outbox
+                 WHERE operation_id = ?1",
+                params![&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(allow_queue, 0);
+        assert!(queued_at.is_none());
+        assert!(expires_at.is_none());
+        assert!(payload.is_some());
+    }
+
+    #[test]
+    fn barriers_use_only_server_observed_state() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, profile_id) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&operation_id, true, "held"),
+        )
+        .unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        assert_eq!(barrier_reason(journal.connection(), &entry).unwrap(), None);
+
+        journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET desired_state = 'signed_out', observed_state = 'logged_out'
+                 WHERE profile_id = ?1",
+                params![&profile_id],
+            )
+            .unwrap();
+        assert_eq!(
+            barrier_reason(journal.connection(), &entry).unwrap(),
+            Some("profile_logged_out")
+        );
+
+        journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET desired_state = 'signed_in', observed_state = 'offline',
+                 last_error = 'device_revoked' WHERE profile_id = ?1",
+                params![&profile_id],
+            )
+            .unwrap();
+        assert_eq!(
+            barrier_reason(journal.connection(), &entry).unwrap(),
+            Some("grant_revoked")
+        );
+
+        journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET last_error = NULL WHERE profile_id = ?1",
+                params![&profile_id],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET observed_state = 'membership_revoked',
+                 last_error = 'membership_revoked' WHERE channel_id = ?1",
+                params![&context.channel_id],
+            )
+            .unwrap();
+        assert_eq!(
+            barrier_reason(journal.connection(), &entry).unwrap(),
+            Some("membership_revoked")
+        );
+
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET observed_state = 'connected', last_error = NULL,
+                 generation = 2 WHERE channel_id = ?1",
+                params![&context.channel_id],
+            )
+            .unwrap();
+        assert_eq!(
+            barrier_reason(journal.connection(), &entry).unwrap(),
+            Some("stale_generation")
+        );
+    }
+
+    #[test]
+    fn hold_draft_moves_the_row_in_one_transaction_and_listings_never_show_content() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&operation_id, true, "secret synthetic body"),
+        )
+        .unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        hold_draft(journal.connection_mut(), &entry, "grant_revoked").unwrap();
+
+        let outbox: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(outbox, 0, "the held row left the sync queue");
+        let (reason, message_id, payload): (String, String, String) = journal
+            .connection()
+            .query_row(
+                "SELECT reason, message_id, payload FROM held_drafts
+                 WHERE operation_id = ?1",
+                params![&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(reason, "grant_revoked");
+        assert_eq!(message_id, entry.message_id);
+        assert!(payload.contains("secret synthetic body"));
+
+        let listed = queue_values(journal.connection(), None, None).unwrap();
+        let text = listed.to_string();
+        assert_eq!(listed["held"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["held"][0]["reason"].as_str(), Some("grant_revoked"));
+        assert_eq!(
+            listed["held"][0]["operation_id"].as_str(),
+            Some(operation_id.as_str())
+        );
+        assert!(!text.contains("secret synthetic body"), "{text}");
+        assert!(!text.contains("synthetic subject"), "{text}");
+        assert!(!text.contains("payload"), "{text}");
+    }
+
+    #[test]
+    fn expiry_fails_only_past_due_consented_rows() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let due = Uuid::new_v4().to_string();
+        let future = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&due, true, "due"),
+        )
+        .unwrap();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&future, true, "future"),
+        )
+        .unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET expires_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour')
+                 WHERE operation_id = ?1",
+                params![&due],
+            )
+            .unwrap();
+        assert_eq!(expire_queued(journal.connection()).unwrap(), 1);
+        let state = |id: &str| -> String {
+            journal
+                .connection()
+                .query_row(
+                    "SELECT state FROM outbox WHERE operation_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(state(&due), "failed");
+        assert_eq!(state(&future), "queued");
+        let result: Option<String> = journal
+            .connection()
+            .query_row(
+                "SELECT result FROM outbox WHERE operation_id = ?1",
+                params![&due],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(result.as_deref(), Some("queue_expired"));
+        let payload: Option<String> = journal
+            .connection()
+            .query_row(
+                "SELECT payload FROM outbox WHERE operation_id = ?1",
+                params![&due],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(payload, None, "an expired row is never replayed");
+
+        let listed = queue_values(journal.connection(), None, None).unwrap();
+        assert_eq!(listed["expired"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            listed["expired"][0]["operation_id"].as_str(),
+            Some(due.as_str())
+        );
+        assert_eq!(listed["expired"][0]["state"].as_str(), Some("failed"));
+        assert_eq!(
+            listed["expired"][0]["result"].as_str(),
+            Some("queue_expired")
+        );
+        assert!(!listed.to_string().contains("synthetic subject"));
+        assert!(!listed.to_string().contains("payload"));
+        assert_eq!(
+            resubmit_source(journal.connection(), &due)
+                .unwrap_err()
+                .code,
+            "queue_expired"
+        );
+    }
+
+    #[test]
+    fn resubmit_reuses_the_payload_with_a_new_operation_id() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        let staged = send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&operation_id, true, "resubmit me"),
+        )
+        .unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+        let source = resubmit_source(journal.connection(), &operation_id).unwrap();
+        assert!(source.held);
+        assert_eq!(source.message_id, staged.message_id);
+        let new_operation_id = Uuid::new_v4().to_string();
+        resubmit_commit(journal.connection_mut(), &source, &new_operation_id).unwrap();
+
+        let (state, message_id, payload, allow_queue): (String, String, String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT state, message_id, payload, allow_queue FROM outbox
+                 WHERE operation_id = ?1",
+                params![&new_operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "queued");
+        assert_eq!(message_id, staged.message_id);
+        assert!(payload.contains("resubmit me"));
+        assert_eq!(allow_queue, 1);
+        let old: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM held_drafts WHERE operation_id = ?1",
+                params![&operation_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, 0, "the held draft left in the same transaction");
+    }
+
+    #[test]
+    fn replay_fields_requires_an_exact_stored_payload() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        let staged = send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&operation_id, true, "replayable body"),
+        )
+        .unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        let fields = replay_fields(&entry).expect("a complete payload is replayable");
+        assert_eq!(fields.kind, "question");
+        assert_eq!(fields.recipient.as_deref(), Some("owner"));
+        assert_eq!(fields.reply_to, None);
+        assert_eq!(fields.subject, "synthetic subject");
+        assert_eq!(fields.body, "replayable body");
+
+        // A missing payload is never replayable.
+        journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET payload = NULL WHERE operation_id = ?1",
+                params![&operation_id],
+            )
+            .unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        assert_eq!(replay_fields(&entry), None);
+
+        // Unparseable JSON is never replayable.
+        journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET payload = 'not json' WHERE operation_id = ?1",
+                params![&operation_id],
+            )
+            .unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        assert_eq!(replay_fields(&entry), None);
+
+        // A kind that this client never stages is never replayable.
+        journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET payload = ?2 WHERE operation_id = ?1",
+                params![
+                    &operation_id,
+                    json!({
+                        "kind": "resolution",
+                        "recipient": "owner",
+                        "reply_to": null,
+                        "subject": "",
+                        "body": "replayable body",
+                    })
+                    .to_string(),
+                ],
+            )
+            .unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        assert_eq!(replay_fields(&entry), None);
+
+        // A payload that no longer matches the recorded digest is never
+        // replayable: it cannot be published under the original message ID.
+        journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET payload = ?2 WHERE operation_id = ?1",
+                params![
+                    &operation_id,
+                    json!({
+                        "kind": "question",
+                        "recipient": "owner",
+                        "reply_to": null,
+                        "subject": "synthetic subject",
+                        "body": "tampered body",
+                    })
+                    .to_string(),
+                ],
+            )
+            .unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        assert_eq!(replay_fields(&entry), None);
+        assert_eq!(entry.message_id, staged.message_id);
+    }
+
+    #[test]
+    fn accepted_and_failed_rows_do_not_keep_a_replay_payload() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+
+        let accepted_id = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&accepted_id, false, "settled body"),
+        )
+        .unwrap();
+        mark_accepted(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &accepted_id,
+            12,
+        )
+        .unwrap();
+
+        let failed_id = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&failed_id, true, "failed body"),
+        )
+        .unwrap();
+        mark_state(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &failed_id,
+            "failed",
+            Some("not_committed"),
+        )
+        .unwrap();
+
+        let uncertain_id = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&uncertain_id, true, "uncertain body"),
+        )
+        .unwrap();
+        mark_state(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &uncertain_id,
+            "uncertain",
+            Some("uncertain_outcome"),
+        )
+        .unwrap();
+
+        fn stored_payload(journal: &crate::journal::Journal, id: &str) -> Option<String> {
+            journal
+                .connection()
+                .query_row(
+                    "SELECT payload FROM outbox WHERE operation_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+        assert_eq!(
+            stored_payload(&journal, &accepted_id),
+            None,
+            "an accepted row is settled"
+        );
+        assert_eq!(
+            stored_payload(&journal, &failed_id),
+            None,
+            "a failed row is never replayed"
+        );
+        assert!(
+            stored_payload(&journal, &uncertain_id)
+                .is_some_and(|text| text.contains("uncertain body")),
+            "an uncertain row keeps its payload for a consented replay"
+        );
+
+        // A receipt found for a held draft restores an accepted row without a
+        // replay copy.
+        let held_id = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&held_id, true, "held body"),
+        )
+        .unwrap();
+        let entry = queue_entry(journal.connection(), &held_id)
+            .unwrap()
+            .expect("queued row");
+        hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+        let source = resubmit_source(journal.connection(), &held_id).unwrap();
+        accept_held(journal.connection_mut(), &source, 13).unwrap();
+        assert_eq!(stored_payload(&journal, &held_id), None);
+        let state: String = journal
+            .connection()
+            .query_row(
+                "SELECT state FROM outbox WHERE operation_id = ?1",
+                params![&held_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "accepted");
+    }
+
+    #[test]
+    fn discard_accepts_held_and_queued_but_refuses_uncertain() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let queued_id = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&queued_id, true, "discard queued"),
+        )
+        .unwrap();
+        let discarded = discard(journal.connection_mut(), &queued_id).unwrap();
+        assert_eq!(discarded["state"].as_str(), Some("queued"));
+        assert_eq!(discarded["discarded"].as_bool(), Some(true));
+
+        let uncertain_id = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&uncertain_id, false, "uncertain"),
+        )
+        .unwrap();
+        mark_state(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &uncertain_id,
+            "uncertain",
+            Some("uncertain_outcome"),
+        )
+        .unwrap();
+        assert_eq!(
+            discard(journal.connection_mut(), &uncertain_id)
+                .unwrap_err()
+                .code,
+            "not_discardable"
+        );
+        assert_eq!(
+            resubmit_source(journal.connection(), &uncertain_id)
+                .unwrap_err()
+                .code,
+            "not_resubmittable"
+        );
+        let failed_id = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&failed_id, false, "failed"),
+        )
+        .unwrap();
+        mark_state(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &failed_id,
+            "failed",
+            Some("forbidden"),
+        )
+        .unwrap();
+        assert_eq!(
+            resubmit_source(journal.connection(), &failed_id)
+                .unwrap_err()
+                .code,
+            "not_resubmittable"
+        );
+        assert_eq!(
+            discard(journal.connection_mut(), "not-a-uuid")
+                .unwrap_err()
+                .code,
+            "invalid_payload"
+        );
     }
 }

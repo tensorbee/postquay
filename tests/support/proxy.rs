@@ -27,6 +27,7 @@ enum Drop {
     Response = 1,
     Request = 2,
     Snapshot = 3,
+    HoldPublish = 4,
 }
 
 /// A loopback proxy in front of a real server.
@@ -84,6 +85,13 @@ impl DroppingProxy {
     /// `after_seq > 0`) so a test can kill the daemon mid-rebuild.
     pub fn hold_next_snapshot_after_first_page(&self) {
         self.mode.store(Drop::Snapshot as u8, Ordering::SeqCst);
+    }
+
+    /// Forward the next message POST, then hold its response open so a test
+    /// can kill the daemon after the server committed but before the worker
+    /// saw the answer.
+    pub fn hold_next_publish_response(&self) {
+        self.mode.store(Drop::HoldPublish as u8, Ordering::SeqCst);
     }
 
     /// The request lines the proxy has seen, oldest first.
@@ -144,6 +152,14 @@ fn relay(
 
     if is_publish && drop == Drop::Response as u8 {
         mode.store(Drop::None as u8, Ordering::SeqCst);
+        let _ = client.shutdown(Shutdown::Both);
+        return Ok(());
+    }
+    if is_publish && drop == Drop::HoldPublish as u8 {
+        // The server committed. Keep the client waiting so the test can kill
+        // the daemon mid-send; the detached thread never blocks process exit.
+        mode.store(Drop::None as u8, Ordering::SeqCst);
+        thread::sleep(HOLD);
         let _ = client.shutdown(Shutdown::Both);
         return Ok(());
     }
