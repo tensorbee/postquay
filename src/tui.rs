@@ -55,6 +55,9 @@ pub struct ChannelView {
     pub profile_id: Option<String>,
     pub remote_channel_id: Option<String>,
     pub connection: String,
+    /// `connected`, `reconnecting` or `polling`, kept distinct from the
+    /// profile connection and the agent roster status.
+    pub stream: String,
     pub visible_from_seq: i64,
     pub generation: i64,
     pub desired: String,
@@ -67,6 +70,23 @@ pub struct ChannelView {
     pub message_count: usize,
     pub truncated: bool,
     pub threads: Vec<ThreadView>,
+    pub sync_state: String,
+    pub last_seq: i64,
+    pub lag: Option<i64>,
+    pub queued: usize,
+    pub uncertain: usize,
+    pub held: usize,
+    /// Age of the oldest waiting item, in seconds.
+    pub oldest_age: Option<i64>,
+    pub held_drafts: Vec<HeldDraftView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldDraftView {
+    pub operation_id: String,
+    pub message_id: String,
+    pub reason: String,
+    pub age: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +119,10 @@ pub struct ThreadView {
     pub subject: String,
     pub participants: Vec<String>,
     pub message_count: usize,
+    /// Derived from the thread's messages; never a stored column.
+    pub state: String,
+    /// The root question's sender agent, shown as `requester @agent`.
+    pub requester: Option<String>,
     pub messages: Vec<MessageView>,
 }
 
@@ -419,6 +443,13 @@ impl ChannelView {
                     .unwrap_or("local"),
                 MAX_FIELD,
             ),
+            stream: sanitize(
+                value
+                    .get("stream")
+                    .and_then(Value::as_str)
+                    .unwrap_or("polling"),
+                MAX_FIELD,
+            ),
             visible_from_seq: value
                 .get("visible_from_seq")
                 .and_then(Value::as_i64)
@@ -448,7 +479,61 @@ impl ChannelView {
                 .get("truncated")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            sync_state: sanitize(
+                value
+                    .get("sync_state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("idle"),
+                16,
+            ),
+            last_seq: value.get("last_seq").and_then(Value::as_i64).unwrap_or(0),
+            lag: value.get("lag").and_then(Value::as_i64),
+            queued: value
+                .get("queue")
+                .and_then(|queue| queue.get("queued"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            uncertain: value
+                .get("queue")
+                .and_then(|queue| queue.get("uncertain"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            held: value
+                .get("queue")
+                .and_then(|queue| queue.get("held"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            oldest_age: value
+                .get("queue")
+                .and_then(|queue| queue.get("oldest_age"))
+                .and_then(Value::as_i64),
+            held_drafts: value
+                .get("held_drafts")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(HeldDraftView::from_value)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
             threads,
+        })
+    }
+}
+
+impl HeldDraftView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            operation_id: sanitize(value.get("operation_id")?.as_str()?, 64),
+            message_id: sanitize(value.get("message_id")?.as_str()?, 64),
+            reason: sanitize(
+                value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("held"),
+                32,
+            ),
+            age: value.get("age").and_then(Value::as_i64),
         })
     }
 }
@@ -554,6 +639,17 @@ impl ThreadView {
             .iter()
             .map(MessageView::from_value)
             .collect::<Result<Vec<_>, _>>()?;
+        let requester = value
+            .get("requester")
+            .and_then(|requester| requester.get("agent"))
+            .and_then(Value::as_str)
+            .map(|agent| sanitize(agent, MAX_FIELD))
+            .or_else(|| {
+                value
+                    .get("requester_agent_id")
+                    .and_then(Value::as_str)
+                    .map(|agent| sanitize(agent, MAX_FIELD))
+            });
         Ok(Self {
             id: text(value, "thread_id")?,
             subject: sanitize(&text(value, "subject")?, MAX_FIELD),
@@ -562,6 +658,12 @@ impl ThreadView {
                 .get("message_count")
                 .and_then(Value::as_u64)
                 .unwrap_or(messages.len() as u64) as usize,
+            state: value
+                .get("state")
+                .and_then(Value::as_str)
+                .map(|state| sanitize(state, 32))
+                .unwrap_or_else(|| "open".to_owned()),
+            requester,
             messages,
         })
     }
@@ -782,7 +884,10 @@ impl LiveState {
     pub fn profile_bar(&self) -> String {
         match self.selected_channel() {
             Some(channel) => match &channel.profile {
-                Some(name) => format!("profile: {name} · {}", channel.connection),
+                Some(name) => format!(
+                    "profile: {name} · {} · stream: {}",
+                    channel.connection, channel.stream
+                ),
                 None => "profile: local".to_owned(),
             },
             None => "profile: local".to_owned(),
@@ -1479,6 +1584,7 @@ mod tests {
             profile_id: None,
             remote_channel_id: None,
             connection: "local".into(),
+            stream: "polling".into(),
             visible_from_seq: 1,
             generation: 1,
             desired: "running".into(),
@@ -1491,6 +1597,14 @@ mod tests {
             message_count,
             truncated: false,
             threads,
+            sync_state: "idle".into(),
+            last_seq: 0,
+            lag: None,
+            queued: 0,
+            uncertain: 0,
+            held: 0,
+            oldest_age: None,
+            held_drafts: Vec::new(),
         }
     }
 
@@ -1500,6 +1614,8 @@ mod tests {
             subject: subject.to_owned(),
             participants: vec!["infra".into(), "owner".into()],
             message_count: 1,
+            state: "open".into(),
+            requester: Some("infra".into()),
             messages: vec![MessageView {
                 id: format!("m-{id}"),
                 parent_id: None,
@@ -1550,6 +1666,27 @@ mod tests {
         )]));
         let screen = text(&render(&state, 120, 30, true));
         assert!(screen.contains("@infra · alex@synthetic-host"), "{screen}");
+        assert!(screen.contains("question"), "{screen}");
+    }
+
+    #[test]
+    fn the_thread_header_shows_the_derived_state_and_requester() {
+        let mut answered = thread("t1", "one");
+        answered.state = "answered".into();
+        answered.requester = Some("owner".into());
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "cleanroom", vec![answered])]));
+        let screen = text(&render(&state, 120, 30, true));
+        assert!(screen.contains("answered · requester @owner"), "{screen}");
+
+        let mut resolved = thread("t1", "one");
+        resolved.state = "resolved".into();
+        resolved.requester = Some("owner".into());
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "cleanroom", vec![resolved])]));
+        let screen = text(&render(&state, 120, 30, true));
+        assert!(screen.contains("resolved · requester @owner"), "{screen}");
+        assert!(!screen.contains("open ·"), "{screen}");
     }
 
     #[test]
@@ -1793,11 +1930,52 @@ mod tests {
         let screen = text(&render(&state, 100, 30, true));
         assert!(screen.contains("LOCAL"), "{screen}");
         assert!(screen.contains("PROFILE  eng"), "{screen}");
-        assert!(screen.contains("profile: eng · online"), "{screen}");
-        assert_eq!(state.profile_bar(), "profile: eng · online");
+        assert!(
+            screen.contains("profile: eng · online · stream: polling"),
+            "{screen}"
+        );
+        assert_eq!(
+            state.profile_bar(),
+            "profile: eng · online · stream: polling"
+        );
 
         state.selected_channel = Some("c1".into());
         assert_eq!(state.profile_bar(), "profile: local");
+    }
+
+    #[test]
+    fn the_stream_label_is_distinct_from_the_profile_and_roster_status() {
+        let mut remote = channel("c1", "pilot", vec![]);
+        remote.profile = Some("eng".into());
+        remote.profile_id = Some("p1".into());
+        remote.connection = "online".into();
+        remote.stream = "reconnecting".into();
+        let mut state = LiveState::default();
+        state.apply(Snapshot {
+            channel_count: 1,
+            channels_truncated: false,
+            profiles: vec![ProfileView {
+                id: "p1".into(),
+                name: "eng".into(),
+                connection: "online".into(),
+                organisation: Some("Engineering".into()),
+                observed: "connected".into(),
+                last_error: None,
+            }],
+            channels: vec![remote],
+            paused: false,
+            manual_stop: false,
+        });
+        state.selected_channel = Some("c1".into());
+        let screen = text(&render(&state, 100, 24, true));
+        assert!(
+            screen.contains("profile: eng · online · stream: reconnecting"),
+            "{screen}"
+        );
+        assert!(
+            !screen.contains("stream: online"),
+            "the stream label is never conflated with the connection"
+        );
     }
 
     #[test]
@@ -2199,5 +2377,63 @@ mod tests {
         assert!(screen.contains("uncertain"), "{screen}");
         assert!(state.action_uncertain);
         assert!(state.action_error);
+    }
+
+    #[test]
+    fn queue_counts_and_held_drafts_show_full_ids_and_reasons() {
+        let mut channel = channel("c1", "cleanroom", vec![thread("t1", "one")]);
+        channel.queued = 2;
+        channel.uncertain = 1;
+        channel.held = 1;
+        channel.oldest_age = Some(3700);
+        channel.held_drafts = vec![HeldDraftView {
+            operation_id: "00000000-0000-4000-8000-0000000000f1".into(),
+            message_id: "00000000-0000-4000-8000-0000000000e1".into(),
+            reason: "stale_generation".into(),
+            age: Some(3700),
+        }];
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel]));
+        let screen = text(&render(&state, 120, 30, true));
+        assert!(screen.contains("2 queued"), "{screen}");
+        assert!(screen.contains("1 uncertain"), "{screen}");
+        assert!(screen.contains("1 held"), "{screen}");
+        assert!(screen.contains("1h"), "{screen}");
+        assert!(screen.contains("stale_generation"), "{screen}");
+        assert!(
+            screen.contains("00000000-0000-4000-8000-0000000000f1"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("00000000-0000-4000-8000-0000000000e1"),
+            "{screen}"
+        );
+
+        // Untrusted reason text is sanitised before rendering.
+        let dirty = HeldDraftView::from_value(&serde_json::json!({
+            "operation_id": "00000000-0000-4000-8000-0000000000f1",
+            "message_id": "00000000-0000-4000-8000-0000000000e1",
+            "reason": "stale\u{1b}[31mgeneration",
+            "age": 1,
+        }))
+        .expect("draft");
+        assert!(!dirty.reason.contains('\u{1b}'), "{:?}", dirty.reason);
+    }
+
+    #[test]
+    fn an_uncertain_action_keeps_the_mutation_gate_closed_until_reconciled() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "cleanroom", vec![])]));
+        state.set_action_notice("Action outcome uncertain", true, true);
+        state.reconcile_required = true;
+        state.reconcile_after = 2;
+        assert!(state.mutation_block().is_some());
+        state.apply_reconciled(1, snapshot(vec![channel("c1", "cleanroom", vec![])]));
+        assert!(
+            state.mutation_block().is_some(),
+            "an older snapshot cannot clear the gate"
+        );
+        state.apply_reconciled(2, snapshot(vec![channel("c1", "cleanroom", vec![])]));
+        assert!(state.mutation_block().is_none());
     }
 }

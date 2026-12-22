@@ -37,12 +37,26 @@ pub fn config_text(
     issuer: &str,
     organisations: &[OrganisationSeed<'_>],
 ) -> String {
+    config_text_with_access_ttl(data_dir, listen, issuer, organisations, 900)
+}
+
+/// The same configuration with a short access-token lifetime, so a real-binary
+/// test can observe the socket closing at expiry without an environment hook
+/// (ruling R1).
+pub fn config_text_with_access_ttl(
+    data_dir: &Path,
+    listen: &str,
+    issuer: &str,
+    organisations: &[OrganisationSeed<'_>],
+    access_token_ttl_seconds: u64,
+) -> String {
     let mut text = format!(
         "public_origin = \"https://comms.example.test\"\n\
          [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
          [auth]\nissuer = \"{issuer}\"\nclient_id = \"{CLIENT_ID}\"\n\
          allow_loopback_issuer = true\ndevice_code = true\n\
-         access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n",
+         access_token_ttl_seconds = {access_token_ttl_seconds}\n\
+         refresh_token_ttl_seconds = 2592000\n",
         data_dir.display()
     );
     for organisation in organisations {
@@ -169,7 +183,7 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr) {
     let readiness: Value = serde_json::from_str(line.trim())
         .unwrap_or_else(|error| panic!("invalid readiness line {line:?}: {error}"));
     assert_eq!(readiness["ready"].as_bool(), Some(true));
-    assert_eq!(readiness["schema_version"].as_u64(), Some(5));
+    assert_eq!(readiness["schema_version"].as_u64(), Some(6));
     let address: SocketAddr = readiness["listen"]
         .as_str()
         .expect("listen string")

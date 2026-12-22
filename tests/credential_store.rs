@@ -190,6 +190,10 @@ fn run_disposable_flow() {
         .query_row("SELECT count(*) FROM profiles", [], |row| row.get(0))
         .expect("profile count");
     assert_eq!(stored, 0, "a refused login saves no profile");
+    // Close the pre-login reader before the service opens the journal: a
+    // connection held across a daemon restart can keep a stale WAL mapping in
+    // this process and hide the daemon's later writes.
+    drop(refused_journal);
 
     let login = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args([
@@ -295,6 +299,8 @@ fn run_disposable_flow() {
             assert!(!text.contains("pqr_"));
         }
     }
+
+    drop(journal);
 
     // A restart reloads the profile row and reads the secret from the store.
     assert!(

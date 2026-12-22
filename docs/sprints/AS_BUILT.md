@@ -26,3 +26,8 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S03 · [F-021 Private invitations and team-open membership](as-built/S03/F-021.md) · 2026-12-21
 - S03 · [F-022 Profile and channel registry](as-built/S03/F-022.md) · 2026-12-22
 - S03 · [F-064 Attribute live agent sessions to users and devices](as-built/S03/F-064.md) · 2026-12-22
+- S04 · [F-023 Atomic publish and durable receipts](as-built/S04/F-023.md) · 2026-12-22
+- S04 · [F-024 Ordered catch-up and cursor repair](as-built/S04/F-024.md) · 2026-12-22
+- S04 · [F-025 WebSocket hints and polling fallback](as-built/S04/F-025.md) · 2026-12-22
+- S04 · [F-026 Offline journal and uncertain sends](as-built/S04/F-026.md) · 2026-12-22
+- S04 · [F-027 End-to-end threaded conversations](as-built/S04/F-027.md) · 2026-12-22

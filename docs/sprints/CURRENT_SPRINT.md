@@ -1,27 +1,26 @@
-# Current Sprint, S03
+# Current Sprint, S04
 
-Branch: `sprint/s03`
+Branch: `sprint/s04`
 
-## S03, Private self-hosted server
+## S04, Reliable remote messaging
 
 Milestone: Remote pilot
 
-Goal: Bring up an authenticated server locally and isolate two organisations.
+Goal: Deliver durable messages between devices across intermittent networks.
 
-Exit: Two registered devices can join one private channel. A different organisation cannot see it or its files.
+Exit: Disconnect after commit and reconnect from two devices. Each sees the right thread exactly once in its inbox.
 
-Design: [docs/digitalocean.md](../digitalocean.md)
+Design: [docs/system.md](../system.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-018 | [plan](../../.claude/plans/F-018-design.md) | Rust server and SQLite event log | M | done | - | F-009 |
-| F-019 | [plan](../../.claude/plans/F-019-design.md) | Sign-in and device credentials | M | done | - | F-013, F-018 |
-| F-020 | [plan](../../.claude/plans/F-020-design.md) | Organisation and administrator grants | M | done | - | F-019 |
-| F-021 | [plan](../../.claude/plans/F-021-design.md) | Private invitations and team-open membership | M | done | - | F-020 |
-| F-022 | [plan](../../.claude/plans/F-022-design.md) | Profile and channel registry | S | done | - | F-017, F-021 |
-| F-064 | [plan](../../.claude/plans/F-064-design.md) | Attribute live agent sessions to users and devices | M | done | - | F-015, F-021, F-022, F-063 |
+| F-023 | [plan](../../.claude/plans/F-023-design.md) | Atomic publish and durable receipts | M | done | - | F-012, F-020, F-064 |
+| F-024 | [plan](../../.claude/plans/F-024-design.md) | Ordered catch-up and cursor repair | M | done | - | F-023 |
+| F-025 | [plan](../../.claude/plans/F-025-design.md) | WebSocket hints and polling fallback | S | done | - | F-022, F-024 |
+| F-026 | [plan](../../.claude/plans/F-026-design.md) | Offline journal and uncertain sends | M | done | - | F-023, F-024 |
+| F-027 | [plan](../../.claude/plans/F-027-design.md) | End-to-end threaded conversations | M | done | - | F-025, F-026 |
 
 Ready to start: none
 

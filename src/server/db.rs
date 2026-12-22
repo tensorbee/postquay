@@ -14,7 +14,9 @@ use crate::server::membership::{
     self, ChannelMembershipResult, CreateChannelInput, CreateInvitationInput, CreatedInvitation,
     JoinChannelInput,
 };
+use crate::server::messages::{self, PublishInput, PublishResult};
 use crate::server::sessions::{self, CreateSessionInput, SessionRecord};
+use crate::server::stream::StreamHub;
 use crate::server::tenancy::{self, AddMemberInput, MemberRecord};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
@@ -134,6 +136,11 @@ pub enum WriteRequest {
         input: AssignAgentInput,
         reply: oneshot::Sender<Result<AssignResult, AuthError>>,
     },
+    PublishMessage {
+        context: AuthContext,
+        input: PublishInput,
+        reply: oneshot::Sender<Result<PublishResult, AuthError>>,
+    },
     Shutdown,
 }
 
@@ -228,6 +235,7 @@ impl Writer {
         capacity: usize,
         up: Arc<AtomicBool>,
         clock: Arc<dyn crate::server::Clock>,
+        hints: Option<Arc<StreamHub>>,
     ) -> Result<Self, WriterError> {
         let (sender, receiver) = sync_channel::<WriteRequest>(capacity);
         let (done_tx, done) = std::sync::mpsc::channel::<()>();
@@ -484,6 +492,20 @@ impl Writer {
                                 &agent_id,
                                 &input,
                                 clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PublishMessage {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = messages::publish_with_hints(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
                             );
                             let _ = reply.send(result);
                         }
@@ -980,6 +1002,26 @@ impl WriterClient {
         )?;
         Ok(receiver)
     }
+
+    pub fn try_publish_message(
+        &self,
+        context: AuthContext,
+        input: PublishInput,
+    ) -> Result<oneshot::Receiver<Result<PublishResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PublishMessage {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
 }
 
 #[allow(dead_code)] // Append routes arrive in F-020 onward; unit tests exercise this.
@@ -1006,6 +1048,7 @@ mod tests {
             WRITER_QUEUE_CAPACITY,
             Arc::new(AtomicBool::new(false)),
             Arc::new(test_support::FixedClock::at(0)),
+            None,
         )
         .expect("writer")
     }
@@ -1164,6 +1207,7 @@ mod tests {
             WRITER_QUEUE_CAPACITY,
             Arc::clone(&up),
             Arc::new(test_support::FixedClock::at(0)),
+            None,
         )
         .expect("writer");
         for _ in 0..3 {

@@ -9,6 +9,7 @@
 pub mod credential;
 pub mod http;
 pub mod oidc;
+pub mod ws;
 
 use crate::domain::ErrorBody;
 use url::Url;

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
-pub const MAX_REQUEST_BODY: usize = 64 * 1024;
+pub const MAX_REQUEST_BODY: usize = 128 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_HOSTNAME_LABEL: usize = 128;
 pub const MAX_PLATFORM_LENGTH: usize = 64;
@@ -53,6 +53,7 @@ pub enum Handler {
     Refresh,
     Logout,
     Session,
+    Events,
     Org,
     AdminMembersList,
     AdminMembersAdd,
@@ -64,6 +65,7 @@ pub enum Handler {
     ChannelDetail,
     ChannelRoster,
     ChannelEvents,
+    ChannelSnapshot,
     ChannelJoin,
     CreateInvitation,
     ListChannelInvitations,
@@ -75,6 +77,8 @@ pub enum Handler {
     PatchDevice,
     RenameAgent,
     AssignAgent,
+    PublishMessage,
+    MessageReceipt,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +133,12 @@ pub const ROUTES: &[RouteSpec] = &[
         path: "/v1/session",
         auth: AuthClass::Tenant,
         handler: Handler::Session,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/events",
+        auth: AuthClass::Tenant,
+        handler: Handler::Events,
     },
     RouteSpec {
         method: Method::GET,
@@ -197,6 +207,12 @@ pub const ROUTES: &[RouteSpec] = &[
         handler: Handler::ChannelEvents,
     },
     RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/snapshot",
+        auth: AuthClass::Tenant,
+        handler: Handler::ChannelSnapshot,
+    },
+    RouteSpec {
         method: Method::POST,
         path: "/v1/channels/{channel_id}/join",
         auth: AuthClass::Tenant,
@@ -262,6 +278,18 @@ pub const ROUTES: &[RouteSpec] = &[
         auth: AuthClass::Tenant,
         handler: Handler::AssignAgent,
     },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/messages",
+        auth: AuthClass::Tenant,
+        handler: Handler::PublishMessage,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/operations/{operation_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::MessageReceipt,
+    },
 ];
 
 pub fn router(state: AppState) -> Router {
@@ -298,6 +326,7 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::Refresh) => post(refresh),
         (Method::POST, Handler::Logout) => post(logout),
         (Method::GET, Handler::Session) => get(routes::org::session),
+        (Method::GET, Handler::Events) => get(crate::server::stream::events),
         (Method::GET, Handler::Org) => get(routes::org::org),
         (Method::GET, Handler::AdminMembersList) => get(routes::admin::list_members),
         (Method::POST, Handler::AdminMembersAdd) => post(routes::admin::add_member),
@@ -309,6 +338,7 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::GET, Handler::ChannelDetail) => get(routes::channels::channel_detail),
         (Method::GET, Handler::ChannelRoster) => get(routes::channels::roster),
         (Method::GET, Handler::ChannelEvents) => get(routes::channels::events),
+        (Method::GET, Handler::ChannelSnapshot) => get(routes::channels::snapshot),
         (Method::POST, Handler::ChannelJoin) => post(routes::channels::join),
         (Method::POST, Handler::CreateInvitation) => post(routes::invitations::create_invitation),
         (Method::GET, Handler::ListChannelInvitations) => {
@@ -322,6 +352,8 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::PATCH, Handler::PatchDevice) => patch(routes::sessions::patch_device),
         (Method::POST, Handler::RenameAgent) => post(routes::sessions::rename_agent),
         (Method::POST, Handler::AssignAgent) => post(routes::sessions::assign_agent),
+        (Method::POST, Handler::PublishMessage) => post(routes::messages::publish),
+        (Method::GET, Handler::MessageReceipt) => get(routes::messages::receipt),
         _ => MethodRouter::new(),
     }
 }
@@ -896,7 +928,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 29);
+        assert_eq!(ROUTES.len(), 33);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -905,6 +937,7 @@ mod tests {
                     assert_eq!(route.auth, AuthClass::PreAuth, "{}", route.path)
                 }
                 "/v1/session"
+                | "/v1/events"
                 | "/v1/org"
                 | "/v1/admin/members"
                 | "/v1/admin/members/{account_id}"
@@ -913,6 +946,7 @@ mod tests {
                 | "/v1/channels/{channel_id}"
                 | "/v1/channels/{channel_id}/roster"
                 | "/v1/channels/{channel_id}/events"
+                | "/v1/channels/{channel_id}/snapshot"
                 | "/v1/channels/{channel_id}/join"
                 | "/v1/channels/{channel_id}/invitations"
                 | "/v1/join-preview"
@@ -922,7 +956,9 @@ mod tests {
                 | "/v1/sessions/{session_id}"
                 | "/v1/devices/{device_id}"
                 | "/v1/channels/{channel_id}/agents/{agent_id}/rename"
-                | "/v1/channels/{channel_id}/agents/{agent_id}/assign" => {
+                | "/v1/channels/{channel_id}/agents/{agent_id}/assign"
+                | "/v1/channels/{channel_id}/messages"
+                | "/v1/operations/{operation_id}" => {
                     assert_eq!(route.auth, AuthClass::Tenant, "{}", route.path)
                 }
                 other => panic!("unclassified route {other}"),
@@ -1036,16 +1072,13 @@ mod tests {
             assert_eq!(body_json(response).await["error"]["code"], "invalid_token");
         }
 
-        for path in [
-            "/v1/events",
-            "/v1/operations/00000000-0000-4000-8000-000000000001",
-        ] {
-            let response = router(ready_state())
-                .oneshot(Request::get(path).body(Body::empty()).unwrap())
-                .await
-                .expect("response");
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
-        }
+        // `/v1/events` is now Tenant-class; without a token it is a 401, and a
+        // non-upgrade authenticated request is the documented 400.
+        let response = router(ready_state())
+            .oneshot(Request::get("/v1/events").body(Body::empty()).unwrap())
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
         // A channel route now exists and is Tenant-class, so a missing token is
         // a 401 rather than the old 404 for an unimplemented path.
@@ -1054,6 +1087,51 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    struct SomeTokens;
+
+    impl AccessTokenReader for SomeTokens {
+        fn lookup(
+            &self,
+            _token_hash: &[u8; 32],
+            _now: SystemTime,
+        ) -> Result<Option<AuthContext>, AuthError> {
+            use crate::server::context::{OrgContext, OrgKind, OrgRole};
+            Ok(Some(AuthContext {
+                account_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+                device_id: "00000000-0000-4000-8000-000000000002".to_owned(),
+                credential_id: "00000000-0000-4000-8000-000000000003".to_owned(),
+                expires_at: "2026-01-01T00:15:00Z".to_owned(),
+                org: OrgContext {
+                    org_id: "00000000-0000-4000-8000-000000000004".to_owned(),
+                    name: "Synthetic".to_owned(),
+                    role: OrgRole::Member,
+                    kind: OrgKind::Human,
+                },
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_non_upgrade_request_to_the_stream_is_a_400_invalid_request() {
+        let state = state_with_reader(Arc::new(SomeTokens));
+        state.writer_up().store(true, Ordering::SeqCst);
+        state.set_ready();
+        let response = router(state)
+            .oneshot(
+                Request::get("/v1/events")
+                    .header("authorization", "Bearer pqa_SYNTHETIC")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(response).await["error"]["code"],
+            "invalid_request"
+        );
     }
 
     #[tokio::test]

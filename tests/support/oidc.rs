@@ -104,6 +104,7 @@ struct IssuerState {
     key: Arc<TestKey>,
     codes: Arc<Mutex<HashMap<String, PendingCode>>>,
     devices: Arc<Mutex<HashMap<String, PendingDevice>>>,
+    next_subject: Arc<Mutex<Option<String>>>,
 }
 
 fn now_seconds() -> i64 {
@@ -262,12 +263,17 @@ async fn token(State(state): State<IssuerState>, request: Request) -> Response {
 async fn device(State(state): State<IssuerState>) -> Json<Value> {
     let device_code = uuid::Uuid::new_v4().to_string();
     let user_code = "TEST-CODE".to_owned();
-    state.devices.lock().expect("devices").insert(
-        device_code.clone(),
-        PendingDevice {
-            subject: "synthetic-subject".to_owned(),
-        },
-    );
+    let subject = state
+        .next_subject
+        .lock()
+        .expect("next subject")
+        .take()
+        .unwrap_or_else(|| "synthetic-subject".to_owned());
+    state
+        .devices
+        .lock()
+        .expect("devices")
+        .insert(device_code.clone(), PendingDevice { subject });
     Json(json!({
         "device_code": device_code,
         "user_code": user_code,
@@ -293,6 +299,7 @@ fn router(state: IssuerState) -> Router {
 pub struct TestIssuer {
     issuer: String,
     key: Arc<TestKey>,
+    next_subject: Arc<Mutex<Option<String>>>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -305,11 +312,13 @@ impl TestIssuer {
         let address = listener.local_addr().expect("issuer address");
         let issuer = format!("http://{address}");
         let key = Arc::new(TestKey::new());
+        let next_subject = Arc::new(Mutex::new(None));
         let state = IssuerState {
             issuer: issuer.clone(),
             key: Arc::clone(&key),
             codes: Arc::new(Mutex::new(HashMap::new())),
             devices: Arc::new(Mutex::new(HashMap::new())),
+            next_subject: Arc::clone(&next_subject),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -323,12 +332,19 @@ impl TestIssuer {
         Self {
             issuer,
             key,
+            next_subject,
             _runtime: runtime,
         }
     }
 
     pub fn issuer(&self) -> &str {
         &self.issuer
+    }
+
+    /// The subject the next device-flow request enrolls. Tests use this to give
+    /// each synthetic daemon its own account; it never touches a real provider.
+    pub fn set_next_subject(&self, subject: &str) {
+        *self.next_subject.lock().expect("next subject") = Some(subject.to_owned());
     }
 
     pub fn client_id(&self) -> &'static str {

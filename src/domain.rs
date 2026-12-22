@@ -335,6 +335,61 @@ impl ErrorBody {
         )
     }
 
+    #[allow(dead_code)] // Used by the exit-code unit test and future callers.
+    pub fn cursor_expired() -> Self {
+        Self::new(
+            "cursor_expired",
+            true,
+            "The catch-up cursor is below the retained floor; the service rebuilds the channel from a snapshot.",
+        )
+    }
+
+    pub fn uncertain_outcome() -> Self {
+        Self::new(
+            "uncertain_outcome",
+            false,
+            "The remote send may have committed; run agent receipt before retrying.",
+        )
+    }
+
+    /// A consented queued send passed its 24-hour expiry. It is never published
+    /// late; the operator resubmits it as a new operation.
+    pub fn queue_expired() -> Self {
+        Self::new(
+            "queue_expired",
+            true,
+            "The queued operation expired; resubmit with a new operation.",
+        )
+    }
+
+    /// The profile was signed out, so a queued write is held rather than sent.
+    pub fn profile_logged_out() -> Self {
+        Self::new(
+            "profile_logged_out",
+            false,
+            "The profile is signed out; sign in again before replaying queued work.",
+        )
+    }
+
+    /// The server observed a revoked device grant; the queued write is held.
+    pub fn grant_revoked() -> Self {
+        Self::new(
+            "grant_revoked",
+            false,
+            "The device grant was revoked; the queued write is held for review.",
+        )
+    }
+
+    /// The channel generation moved, so a queued write is held rather than
+    /// rebased automatically.
+    pub fn stale_generation() -> Self {
+        Self::new(
+            "stale_generation",
+            false,
+            "The channel generation changed; the queued write is held for review.",
+        )
+    }
+
     pub fn invitation_required() -> Self {
         Self::new(
             "invitation_required",
@@ -443,6 +498,15 @@ impl ErrorBody {
             "account_disabled" => "account_disabled",
             "forbidden" => "forbidden",
             "operation_conflict" => "operation_conflict",
+            "stale_generation" => "stale_generation",
+            "invalid_recipient" => "invalid_recipient",
+            "invalid_parent" => "invalid_parent",
+            "invalid_kind" => "invalid_kind",
+            "not_requester" => "not_requester",
+            "thread_resolved" => "thread_resolved",
+            "thread_not_answered" => "thread_not_answered",
+            "message_too_large" => "message_too_large",
+            "uncertain_outcome" => "uncertain_outcome",
             "session_closed" => "session_closed",
             "agent_name_conflict" => "agent_name_conflict",
             "name_retired" => "name_retired",
@@ -469,7 +533,9 @@ impl ErrorBody {
             | "session_limit"
             | "jwks_unavailable"
             | "remote_unavailable"
-            | "profile_offline" => 4,
+            | "profile_offline"
+            | "queue_expired"
+            | "cursor_expired" => 4,
             "missing_context"
             | "ambiguous_binding"
             | "unknown_binding"
@@ -495,8 +561,18 @@ impl ErrorBody {
             | "device_revoked"
             | "grant_revoked"
             | "session_closed"
-            | "forbidden" => 5,
+            | "profile_logged_out"
+            | "forbidden"
+            | "not_requester" => 5,
             "stale_generation" | "operation_conflict" => 6,
+            "uncertain_outcome" => 7,
+            "channel_not_open"
+            | "invalid_recipient"
+            | "invalid_parent"
+            | "invalid_kind"
+            | "thread_resolved"
+            | "thread_not_answered"
+            | "message_too_large" => 2,
             "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
             _ => 2,
         }
@@ -607,6 +683,33 @@ mod tests {
         assert_eq!(
             ErrorBody::new("operation_conflict", false, "").exit_code(),
             6
+        );
+        assert_eq!(
+            ErrorBody::uncertain_outcome().exit_code(),
+            7,
+            "exit 7 is introduced by F-023 and reused unchanged"
+        );
+        assert_eq!(ErrorBody::queue_expired().exit_code(), 4);
+        assert_eq!(ErrorBody::profile_logged_out().exit_code(), 5);
+        assert_eq!(ErrorBody::grant_revoked().exit_code(), 5);
+        assert_eq!(ErrorBody::membership_revoked().exit_code(), 5);
+        assert_eq!(ErrorBody::stale_generation().exit_code(), 6);
+        assert_eq!(ErrorBody::new("channel_not_open", false, "").exit_code(), 2);
+        assert_eq!(
+            ErrorBody::new("invalid_recipient", false, "").exit_code(),
+            2
+        );
+        assert_eq!(ErrorBody::new("invalid_parent", false, "").exit_code(), 2);
+        assert_eq!(ErrorBody::new("invalid_kind", false, "").exit_code(), 2);
+        assert_eq!(ErrorBody::new("not_requester", false, "").exit_code(), 5);
+        assert_eq!(ErrorBody::new("thread_resolved", false, "").exit_code(), 2);
+        assert_eq!(
+            ErrorBody::new("thread_not_answered", false, "").exit_code(),
+            2
+        );
+        assert_eq!(
+            ErrorBody::new("message_too_large", false, "").exit_code(),
+            2
         );
 
         // A remote failure keeps its own code instead of collapsing to

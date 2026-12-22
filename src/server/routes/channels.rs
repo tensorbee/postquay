@@ -145,31 +145,82 @@ pub async fn events(
     let result = tokio::task::spawn_blocking(move || {
         let connection =
             crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
-        membership::channel_events(&connection, &context, &channel_id, after_seq)
+        crate::server::sync::events_page(
+            &connection,
+            &context,
+            &channel_id,
+            after_seq,
+            crate::server::sync::DEFAULT_RETAINED_FROM_SEQ,
+        )
     })
     .await;
     match result {
-        Ok(Ok(events)) => Json(json!({
-            "events": events
+        Ok(Ok(page)) => Json(json!({
+            "events": page
+                .events
                 .iter()
-                .map(|event| json!({
-                    "seq": event.seq,
-                    "kind": event.kind,
-                    "payload": event.payload,
-                    "attribution": {
-                        "account_id": event.actor_account_id.as_deref().unwrap_or("unknown"),
-                        "username": event.actor_username.as_deref().unwrap_or("unknown"),
-                        "hostname": event.actor_hostname.as_deref().unwrap_or("unknown"),
-                        "device_id": event.actor_device_id.as_deref().unwrap_or("unknown"),
-                        "agent_id": event.actor_agent_id.as_deref().unwrap_or("unknown"),
-                        "agent": event.actor_agent_name.as_deref().unwrap_or("unknown"),
-                        "session_id": event.actor_session_id.as_deref().unwrap_or("unknown"),
-                    },
-                }))
+                .map(crate::server::sync::event_json)
                 .collect::<Vec<_>>(),
+            "next_after_seq": page.next_after_seq,
+            "head_seq": page.head_seq,
+            "generation": page.generation,
+            "visible_from_seq": page.visible_from_seq,
+            "has_more": page.has_more,
             "limit": MAX_EVENT_PAGE,
         }))
         .into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+pub async fn snapshot(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let parsed = parse_snapshot_query(&query);
+    let (snapshot_head, after_seq, generation) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let database = runtime.database.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        crate::server::sync::snapshot_page(
+            &connection,
+            &context,
+            &channel_id,
+            snapshot_head,
+            after_seq,
+            generation,
+            crate::server::sync::DEFAULT_RETAINED_FROM_SEQ,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(page)) => {
+            let messages = page
+                .messages
+                .iter()
+                .map(|message| crate::server::sync::message_json(message, Some(message.seq)))
+                .collect::<Vec<_>>();
+            Json(json!({
+                "channel_id": page.channel_id,
+                "generation": page.generation,
+                "snapshot_head": page.snapshot_head,
+                "visible_from_seq": page.visible_from_seq,
+                "messages": messages,
+                "next_after_seq": page.next_after_seq,
+                "has_more": page.has_more,
+            }))
+            .into_response()
+        }
         Ok(Err(error)) => error.into_response(),
         Err(_) => AuthError::Internal.into_response(),
     }
@@ -323,6 +374,43 @@ fn parse_join(value: &Value) -> Result<JoinChannelInput, AuthError> {
     Ok(JoinChannelInput {
         agent_name: agent_name.to_owned(),
     })
+}
+
+fn parse_snapshot_query(
+    query: &HashMap<String, String>,
+) -> Result<(Option<i64>, i64, Option<i64>), AuthError> {
+    for key in query.keys() {
+        if !matches!(key.as_str(), "snapshot_head" | "after_seq" | "generation") {
+            return Err(AuthError::InvalidRequest);
+        }
+    }
+    let mut snapshot_head = None;
+    if let Some(value) = query.get("snapshot_head") {
+        let parsed: i64 = value.parse().map_err(|_| AuthError::InvalidRequest)?;
+        if parsed < 0 {
+            return Err(AuthError::InvalidRequest);
+        }
+        snapshot_head = Some(parsed);
+    }
+    let after_seq = match query.get("after_seq") {
+        None => 0,
+        Some(value) => {
+            let parsed: i64 = value.parse().map_err(|_| AuthError::InvalidRequest)?;
+            if parsed < 0 {
+                return Err(AuthError::InvalidRequest);
+            }
+            parsed
+        }
+    };
+    let mut generation = None;
+    if let Some(value) = query.get("generation") {
+        let parsed: i64 = value.parse().map_err(|_| AuthError::InvalidRequest)?;
+        if parsed < 1 {
+            return Err(AuthError::InvalidRequest);
+        }
+        generation = Some(parsed);
+    }
+    Ok((snapshot_head, after_seq, generation))
 }
 
 fn parse_after_seq(query: &HashMap<String, String>) -> Result<i64, AuthError> {

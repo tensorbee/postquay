@@ -4,5 +4,6 @@
 pub mod admin;
 pub mod channels;
 pub mod invitations;
+pub mod messages;
 pub mod org;
 pub mod sessions;

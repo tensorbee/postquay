@@ -1,0 +1,1063 @@
+//! F-024 operator sync surface through the real `postquay service start` binary.
+//!
+//! The journal is seeded directly with a synthetic signed-in profile and a
+//! remote channel. No credential, identity provider or remote server is
+//! contacted; the daemon's worker fails closed on the missing secret and the
+//! cursor/repair state is read from the journal.
+
+mod support;
+
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+fn home() -> PathBuf {
+    let id = Uuid::new_v4().to_string();
+    let path = std::env::temp_dir().join(format!("pq-sync-{}-{}", std::process::id(), &id[..8]));
+    fs::create_dir_all(&path).expect("state dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+    path
+}
+
+fn run(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(args)
+        .env("POSTQUAY_HOME", home)
+        .output()
+        .expect("run postquay")
+}
+
+fn envelope(output: &Output) -> Value {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("invalid envelope {stdout:?}: {error}"))
+}
+
+struct ServiceGuard(Child);
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn start(home: &Path) -> ServiceGuard {
+    ServiceGuard(
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["service", "start"])
+            .env("POSTQUAY_HOME", home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn service"),
+    )
+}
+
+fn wait_ready(home: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = run(home, &["service", "status"]);
+        if envelope(&output)["data"]["state"].as_str() == Some("running") {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("service did not become ready");
+        }
+        sleep(Duration::from_millis(25));
+    }
+}
+
+fn stop(home: &Path, mut guard: ServiceGuard) {
+    assert!(run(home, &["service", "stop"]).status.success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if guard.0.try_wait().expect("try_wait").is_some() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = guard.0.kill();
+            panic!("service did not exit");
+        }
+        sleep(Duration::from_millis(25));
+    }
+}
+
+const PROFILE_ID: &str = "00000000-0000-4000-8000-0000000000f1";
+const DEVICE_ID: &str = "00000000-0000-4000-8000-0000000000d1";
+const CHANNEL_ID: &str = "00000000-0000-4000-8000-0000000000c1";
+const AGENT_ID: &str = "00000000-0000-4000-8000-0000000000a1";
+
+fn seed(database: &Path) {
+    let connection = rusqlite::Connection::open(database).expect("open journal");
+    let timestamp = "2026-01-01T00:00:00Z";
+    connection
+        .execute(
+            "INSERT INTO profiles
+             (profile_id, name, origin, account_id, device_id, credential_ref,
+              desired_state, observed_state, created_at, updated_at)
+             VALUES (?1, 'ops', 'https://comms.example.test', ?2, ?3,
+                     'postquay/synthetic', 'signed_in', 'offline', ?4, ?4)",
+            rusqlite::params![
+                PROFILE_ID,
+                "00000000-0000-4000-8000-0000000000e1",
+                DEVICE_ID,
+                timestamp
+            ],
+        )
+        .expect("profile");
+    connection
+        .execute(
+            "INSERT INTO channels
+             (channel_id, generation, name, desired_state, observed_state,
+              policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+             VALUES (?1, 1, 'remote', 'running', 'offline', 0, ?2, ?3, ?4, ?4)",
+            rusqlite::params![CHANNEL_ID, PROFILE_ID, CHANNEL_ID, timestamp],
+        )
+        .expect("channel");
+    connection
+        .execute(
+            "INSERT INTO agents (agent_id, display_name, created_at)
+             VALUES (?1, 'infra', ?2)",
+            rusqlite::params![AGENT_ID, timestamp],
+        )
+        .expect("agent");
+    connection
+        .execute(
+            "INSERT INTO memberships
+             (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+             VALUES (?1, ?2, 'infra', ?3, 1, 'remote_self')",
+            rusqlite::params![CHANNEL_ID, AGENT_ID, timestamp],
+        )
+        .expect("membership");
+    connection
+        .execute(
+            "INSERT INTO sync_cursors
+             (channel_id, device_id, last_seq, snapshot_head, state, last_error, updated_at)
+             VALUES (?1, ?2, 2, 7, 'blocked', 'sequence_gap', ?3)",
+            rusqlite::params![CHANNEL_ID, DEVICE_ID, timestamp],
+        )
+        .expect("cursor");
+    connection
+        .execute(
+            "INSERT INTO outbox
+             (channel_id, sender_agent_id, operation_id, message_id, generation,
+              digest, staged_files, state, remote_seq, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'accepted', 2, ?5, ?5)",
+            rusqlite::params![
+                CHANNEL_ID,
+                AGENT_ID,
+                Uuid::new_v4().to_string(),
+                Uuid::new_v4().to_string(),
+                timestamp
+            ],
+        )
+        .expect("outbox receipt");
+}
+
+fn cursor(database: &Path) -> (String, i64, Option<i64>, Option<String>) {
+    let connection = rusqlite::Connection::open(database).expect("open journal");
+    connection
+        .query_row(
+            "SELECT state, last_seq, snapshot_head, last_error
+             FROM sync_cursors WHERE channel_id = ?1 AND device_id = ?2",
+            rusqlite::params![CHANNEL_ID, DEVICE_ID],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("cursor row")
+}
+
+fn outbox(database: &Path) -> (String, Option<i64>) {
+    let connection = rusqlite::Connection::open(database).expect("open journal");
+    connection
+        .query_row(
+            "SELECT state, remote_seq FROM outbox WHERE channel_id = ?1",
+            rusqlite::params![CHANNEL_ID],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("outbox row")
+}
+
+#[test]
+fn sync_status_and_repair_preserve_receipts_across_a_restart() {
+    let home = home();
+    let database = home.join("journal.sqlite");
+
+    // Create schema 6, then seed the synthetic remote channel while stopped.
+    let guard = start(&home);
+    wait_ready(&home);
+    stop(&home, guard);
+    seed(&database);
+
+    let guard = start(&home);
+    wait_ready(&home);
+
+    let output = run(&home, &["sync", "status", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let status = envelope(&output);
+    assert_eq!(status["ok"].as_bool(), Some(true), "{status}");
+    let channel = &status["data"]["channels"][0];
+    assert_eq!(channel["name"].as_str(), Some("remote"));
+    assert_eq!(channel["profile"].as_str(), Some("ops"));
+    assert_eq!(channel["state"].as_str(), Some("blocked"));
+    assert_eq!(channel["last_seq"].as_i64(), Some(2));
+    assert_eq!(channel["snapshot_head"].as_i64(), Some(7));
+    assert_eq!(channel["last_error"].as_str(), Some("sequence_gap"));
+    assert!(
+        channel["head_seq"].is_null(),
+        "head_seq is null until this daemon fetches a page"
+    );
+    assert!(channel["lag"].is_null());
+
+    let output = run(
+        &home,
+        &[
+            "sync",
+            "repair",
+            "--channel",
+            "remote",
+            "--profile",
+            "ops",
+            "--json",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let repaired = envelope(&output);
+    assert_eq!(repaired["ok"].as_bool(), Some(true), "{repaired}");
+    assert_eq!(repaired["data"]["state"].as_str(), Some("snapshot"));
+    assert_eq!(repaired["data"]["repaired"].as_bool(), Some(true));
+
+    let (state, last_seq, snapshot_head, last_error) = cursor(&database);
+    assert_eq!(state, "snapshot");
+    assert_eq!(
+        last_seq, 0,
+        "repair rebuilds from the first visible sequence"
+    );
+    assert_eq!(snapshot_head, None, "repair clears the pinned head");
+    assert_eq!(last_error, None);
+    assert_eq!(outbox(&database), ("accepted".to_owned(), Some(2)));
+
+    stop(&home, guard);
+
+    // The repair survives a restart and the receipt is still intact.
+    let guard = start(&home);
+    wait_ready(&home);
+    let output = run(&home, &["sync", "status", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let status = envelope(&output);
+    let channel = &status["data"]["channels"][0];
+    assert_eq!(channel["state"].as_str(), Some("snapshot"));
+    assert!(channel["snapshot_head"].is_null());
+    assert_eq!(outbox(&database), ("accepted".to_owned(), Some(2)));
+    stop(&home, guard);
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// The real-server acceptance demonstration for F-024. It runs only inside a
+/// disposable Secret Service, like the F-023 proxy flow, and never touches the
+/// developer keyring. A second synthetic account publishes through the real
+/// `POST /v1/channels/{id}/messages`; the daemon ingests through the real
+/// client, is killed and restarted, and the operator surfaces read the journal.
+#[cfg(target_os = "linux")]
+mod acceptance {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use support::oidc::TestIssuer;
+    use support::proxy::DroppingProxy;
+    use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+
+    const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_SYNC";
+    const ORG: &str = "33333333-3333-4333-8333-333333333333";
+    const TEST_A: &str = "acceptance::three_messages_ingest_once_across_a_restart";
+    const TEST_B: &str = "acceptance::repair_rebuilds_a_multipage_snapshot_across_a_restart";
+
+    fn tools_available() -> bool {
+        let dbus = Command::new("dbus-run-session")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        let keyring = Command::new("gnome-keyring-daemon")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        dbus && keyring
+    }
+
+    /// Re-exec this test inside a disposable dbus session. Returns false in the
+    /// parent when the tools are missing (after printing an explicit skip).
+    fn enter_disposable(test_name: &str) -> bool {
+        if std::env::var_os(ENV_MARKER).is_some() {
+            return true;
+        }
+        if !tools_available() {
+            eprintln!("SKIPPED: no disposable Secret Service");
+            return false;
+        }
+        let temp = tempfile::tempdir().expect("temp dir");
+        let runtime = temp.path().join("run");
+        let data = temp.path().join("data");
+        let config = temp.path().join("config");
+        let cache = temp.path().join("cache");
+        for path in [&runtime, &data, &config, &cache] {
+            private_dir(path);
+        }
+        let status = Command::new("dbus-run-session")
+            .arg("--")
+            .arg(std::env::current_exe().expect("current test binary"))
+            .arg(test_name)
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(ENV_MARKER, "1")
+            .env("HOME", temp.path())
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", &cache)
+            .env_remove("POSTQUAY_HOME")
+            .status()
+            .expect("run dbus-run-session");
+        assert!(
+            status.success(),
+            "the disposable Secret Service sync flow failed"
+        );
+        false
+    }
+
+    fn private_dir(path: &Path) {
+        std::fs::create_dir_all(path).expect("create directory");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+
+    fn free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
+        listener.local_addr().expect("local address").port()
+    }
+
+    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+        let config = directory.join("server.toml");
+        let text = format!(
+            "public_origin = \"{origin}\"\n\
+             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
+             allow_loopback_issuer = true\ndevice_code = true\n\
+             access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
+             [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
+             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+            directory.display(),
+            issuer.issuer(),
+            issuer.issuer()
+        );
+        std::fs::write(&config, text).expect("write server config");
+        config
+    }
+
+    struct DaemonGuard {
+        child: Child,
+    }
+
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    fn command(home: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
+        command.env("POSTQUAY_HOME", home).env("BROWSER", "true");
+        command
+    }
+
+    fn run(home: &Path, args: &[&str]) -> Output {
+        command(home).args(args).output().expect("run postquay")
+    }
+
+    fn envelope(output: &Output) -> Value {
+        let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
+        serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|error| panic!("invalid envelope {stdout:?}: {error}"))
+    }
+
+    fn ok(home: &Path, args: &[&str]) -> Value {
+        let output = run(home, args);
+        let value = envelope(&output);
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {value} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        value
+    }
+
+    fn start_daemon(home: &Path) -> DaemonGuard {
+        let child = command(home)
+            .args(["service", "start"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn service");
+        let guard = DaemonGuard { child };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let output = run(home, &["service", "status"]);
+            let value = envelope(&output);
+            if value["data"]["state"].as_str() == Some("running") {
+                return guard;
+            }
+            if Instant::now() >= deadline {
+                panic!("service did not become ready: {value}");
+            }
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn kill_daemon(mut guard: DaemonGuard) {
+        let _ = guard.child.kill();
+        let _ = guard.child.wait();
+    }
+
+    fn stop_daemon(home: &Path, mut guard: DaemonGuard) {
+        assert!(run(home, &["service", "stop"]).status.success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if guard.child.try_wait().expect("try_wait").is_some() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = guard.child.kill();
+                panic!("service did not exit");
+            }
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn start_gnome_keyring() {
+        let mut keyring = Command::new("gnome-keyring-daemon")
+            .args(["--unlock", "--components=secrets"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start gnome-keyring-daemon");
+        keyring
+            .stdin
+            .take()
+            .expect("keyring stdin")
+            .write_all(b"synthetic-unlock\n")
+            .expect("write keyring password");
+        let status = keyring.wait().expect("wait for gnome-keyring-daemon");
+        assert!(status.success(), "gnome-keyring-daemon failed to start");
+        sleep(Duration::from_millis(500));
+    }
+
+    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
+        let token = issuer.browser_token("synthetic-subject", "nonce-admin");
+        let (status, body) = post(
+            server.address,
+            "/v1/auth/exchange",
+            &json!({
+                "id_token": token,
+                "flow": "browser",
+                "nonce": "nonce-admin",
+                "organisation_id": ORG,
+                "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
+            }),
+            None,
+        );
+        assert_eq!(status, 200, "admin exchange failed: {body}");
+        body["access_token"]
+            .as_str()
+            .expect("admin access token")
+            .to_owned()
+    }
+
+    fn exchange(
+        server: &TestServer,
+        issuer: &TestIssuer,
+        subject: &str,
+        nonce: &str,
+        hostname: &str,
+    ) -> Value {
+        let token = issuer.browser_token(subject, nonce);
+        let (status, body) = post(
+            server.address,
+            "/v1/auth/exchange",
+            &json!({
+                "id_token": token,
+                "flow": "browser",
+                "nonce": nonce,
+                "organisation_id": ORG,
+                "device": {"hostname_label": hostname, "platform": "linux"},
+            }),
+            None,
+        );
+        assert_eq!(status, 200, "exchange {subject} failed: {body}");
+        body
+    }
+
+    fn access(value: &Value) -> String {
+        value["access_token"]
+            .as_str()
+            .expect("access token")
+            .to_owned()
+    }
+
+    fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+        let (status, body) = post(
+            server.address,
+            "/v1/admin/members",
+            &json!({
+                "role": "member",
+                "kind": "human",
+                "issuer": issuer.issuer(),
+                "subject": subject,
+            }),
+            Some(admin_token),
+        );
+        assert_eq!(status, 201, "add member failed: {body}");
+    }
+
+    fn invite_and_redeem(
+        server: &TestServer,
+        admin_token: &str,
+        b_token: &str,
+        b_account: &str,
+        channel_id: &str,
+    ) -> String {
+        let (status, invitation) = post(
+            server.address,
+            &format!("/v1/channels/{channel_id}/invitations"),
+            &json!({"intended_account_id": b_account, "agent_name": "builder"}),
+            Some(admin_token),
+        );
+        assert_eq!(status, 201, "invitation creation failed: {invitation}");
+        let invite = invitation["invite"].as_str().expect("invite");
+        let rest = invite.strip_prefix("postquay://").expect("invite scheme");
+        let (_origin, rest) = rest.split_once("/join/").expect("join path");
+        let (invite_id, secret) = rest.split_once('#').expect("invite id and secret");
+        let (status, redeemed) = post(
+            server.address,
+            "/v1/invitations/redeem",
+            &json!({"invite_id": invite_id, "secret": secret}),
+            Some(b_token),
+        );
+        assert_eq!(status, 200, "redeem failed: {redeemed}");
+        redeemed["agent_id"].as_str().expect("b agent").to_owned()
+    }
+
+    fn create_session(
+        server: &TestServer,
+        token: &str,
+        channel_id: &str,
+        agent_id: &str,
+    ) -> String {
+        let (status, session) = post(
+            server.address,
+            "/v1/sessions",
+            &json!({"channel_id": channel_id, "agent_id": agent_id, "tool_label": "postquay"}),
+            Some(token),
+        );
+        assert_eq!(status, 201, "session creation failed: {session}");
+        session["session_id"]
+            .as_str()
+            .expect("session id")
+            .to_owned()
+    }
+
+    fn channel_generation(server: &TestServer, token: &str, channel_id: &str) -> i64 {
+        let (status, detail) = get(
+            server.address,
+            &format!("/v1/channels/{channel_id}"),
+            Some(token),
+        );
+        assert_eq!(status, 200, "channel detail failed: {detail}");
+        detail["generation"].as_i64().expect("generation")
+    }
+
+    fn publish(
+        server: &TestServer,
+        token: &str,
+        channel_id: &str,
+        session_id: &str,
+        generation: i64,
+        body: &str,
+    ) -> String {
+        let message_id = Uuid::new_v4().to_string();
+        let (status, published) = post(
+            server.address,
+            &format!("/v1/channels/{channel_id}/messages"),
+            &json!({
+                "message_id": message_id,
+                "operation_id": Uuid::new_v4().to_string(),
+                "generation": generation,
+                "session_id": session_id,
+                "kind": "question",
+                "recipient": "infra",
+                "subject": "deploy",
+                "body": body,
+            }),
+            Some(token),
+        );
+        assert_eq!(status, 201, "publish failed: {published}");
+        assert_eq!(published["message_id"].as_str(), Some(message_id.as_str()));
+        message_id
+    }
+
+    fn cursor_detail(home: &Path) -> (i64, Option<i64>, Option<i64>, String, Option<String>) {
+        let connection =
+            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        connection
+            .query_row(
+                "SELECT s.last_seq, s.snapshot_head, s.snapshot_generation, s.state, s.last_error
+                 FROM sync_cursors s JOIN channels c ON c.channel_id = s.channel_id
+                 WHERE c.name = 'remote'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("cursor row")
+    }
+
+    fn inbox_count(home: &Path) -> i64 {
+        let connection =
+            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        connection
+            .query_row(
+                "SELECT count(*) FROM messages m
+                 JOIN channels c ON c.channel_id = m.channel_id
+                 WHERE c.name = 'remote'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("inbox count")
+    }
+
+    fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) {
+        let deadline = Instant::now() + limit;
+        loop {
+            if predicate() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_lag_zero(home: &Path, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        loop {
+            let output = run(home, &["sync", "status", "--json"]);
+            let value = envelope(&output);
+            if output.status.success()
+                && let Some(channel) = value["data"]["channels"].get(0)
+                && channel["lag"].as_i64() == Some(0)
+                && channel["state"].as_str() == Some("idle")
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sync status did not reach lag 0: {value}"
+            );
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn session_args<'a>(binding: &'a str, args: &'a [&'a str]) -> Vec<&'a str> {
+        let mut all = vec![
+            "session",
+            "launch",
+            "--binding",
+            binding,
+            "--",
+            env!("CARGO_BIN_EXE_postquay"),
+        ];
+        all.extend_from_slice(args);
+        all
+    }
+
+    fn session_run(home: &Path, cwd: &Path, binding: &str, args: &[&str]) -> Output {
+        command(home)
+            .current_dir(cwd)
+            .args(session_args(binding, args))
+            .output()
+            .expect("run session")
+    }
+
+    #[test]
+    fn three_messages_ingest_once_across_a_restart() {
+        if !enter_disposable(TEST_A) {
+            return;
+        }
+        start_gnome_keyring();
+        let issuer = TestIssuer::start();
+        let server_dir = private_tempdir();
+        let server_port = free_port();
+        let origin = format!("http://127.0.0.1:{server_port}");
+        let config = write_config(
+            server_dir.path(),
+            &format!("127.0.0.1:{server_port}"),
+            &origin,
+            &issuer,
+        );
+        let server = TestServer::start(&config, server_dir);
+        wait_until_ready(server.address);
+
+        let home = private_tempdir();
+        let daemon = start_daemon(home.path());
+        let login = run(
+            home.path(),
+            &[
+                "login",
+                "--profile",
+                "eng",
+                "--origin",
+                &origin,
+                "--device-code",
+                "--yes",
+            ],
+        );
+        let login_value = envelope(&login);
+        assert!(
+            login.status.success(),
+            "login failed: {login_value} stderr={}",
+            String::from_utf8_lossy(&login.stderr)
+        );
+        let channel = ok(
+            home.path(),
+            &[
+                "channel",
+                "create",
+                "remote",
+                "--profile",
+                "eng",
+                "--agent",
+                "infra",
+            ],
+        );
+        let remote_channel_id = channel["data"]["remote_channel_id"]
+            .as_str()
+            .expect("remote channel id")
+            .to_owned();
+
+        // The second synthetic account publishes three messages through the
+        // real message route. One body is maximal, so its page exceeds 64 KiB.
+        let admin = admin_token(&issuer, &server);
+        add_member(&server, &issuer, &admin, "subject-b");
+        let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+        let b_token = access(&b);
+        let b_account = b["account"]["account_id"]
+            .as_str()
+            .expect("b account")
+            .to_owned();
+        let b_agent = invite_and_redeem(&server, &admin, &b_token, &b_account, &remote_channel_id);
+        let generation = channel_generation(&server, &b_token, &remote_channel_id);
+        let b_session = create_session(&server, &b_token, &remote_channel_id, &b_agent);
+        let bodies = [
+            "x".repeat(65_536),
+            "y".repeat(6_000),
+            "third message".to_owned(),
+        ];
+        let mut message_ids = Vec::new();
+        for body in &bodies {
+            message_ids.push(publish(
+                &server,
+                &b_token,
+                &remote_channel_id,
+                &b_session,
+                generation,
+                body,
+            ));
+        }
+
+        // Starting the channel submits catch-up immediately.
+        ok(
+            home.path(),
+            &["channel", "start", "remote", "--profile", "eng"],
+        );
+        wait_until(Duration::from_secs(20), "three inbox rows", || {
+            inbox_count(home.path()) == 3
+        });
+        wait_lag_zero(home.path(), Duration::from_secs(20));
+
+        // Kill and restart: the persisted cursor resumes and duplicates nothing.
+        kill_daemon(daemon);
+        let daemon = start_daemon(home.path());
+        wait_lag_zero(home.path(), Duration::from_secs(20));
+        assert_eq!(inbox_count(home.path()), 3);
+
+        let workspace = private_tempdir();
+        let bound = ok(
+            home.path(),
+            &[
+                "bind",
+                workspace.path().to_str().expect("workspace"),
+                "--channel",
+                "remote",
+                "--profile",
+                "eng",
+                "--agent",
+                "infra",
+            ],
+        );
+        let binding = bound["data"]["binding"]
+            .as_str()
+            .expect("binding")
+            .to_owned();
+
+        let inbox = envelope(&session_run(
+            home.path(),
+            workspace.path(),
+            &binding,
+            &["agent", "inbox", "--json"],
+        ));
+        assert_eq!(inbox["ok"].as_bool(), Some(true), "{inbox}");
+        let inbox_messages = inbox["data"]["messages"]
+            .as_array()
+            .expect("inbox messages");
+        assert_eq!(inbox_messages.len(), 3, "each message appears once");
+        let mut inbox_ids: Vec<String> = inbox_messages
+            .iter()
+            .map(|message| message["message_id"].as_str().expect("id").to_owned())
+            .collect();
+        inbox_ids.sort();
+        let mut expected = message_ids.clone();
+        expected.sort();
+        assert_eq!(inbox_ids, expected);
+
+        for message_id in &message_ids {
+            let thread = envelope(&session_run(
+                home.path(),
+                workspace.path(),
+                &binding,
+                &["agent", "thread", message_id, "--json"],
+            ));
+            assert_eq!(thread["ok"].as_bool(), Some(true), "{thread}");
+            let messages = thread["data"]["messages"]
+                .as_array()
+                .expect("thread messages");
+            assert_eq!(messages.len(), 1, "one row per thread message");
+            assert_eq!(
+                messages[0]["message_id"].as_str(),
+                Some(message_id.as_str())
+            );
+        }
+
+        stop_daemon(home.path(), daemon);
+        let _ = server.stop_gracefully();
+    }
+
+    #[test]
+    fn repair_rebuilds_a_multipage_snapshot_across_a_restart() {
+        if !enter_disposable(TEST_B) {
+            return;
+        }
+        start_gnome_keyring();
+        let issuer = TestIssuer::start();
+        let server_dir = private_tempdir();
+        let server_port = free_port();
+        let proxy_port = free_port();
+        let proxy_origin = format!("http://127.0.0.1:{proxy_port}");
+        let config = write_config(
+            server_dir.path(),
+            &format!("127.0.0.1:{server_port}"),
+            &proxy_origin,
+            &issuer,
+        );
+        let server = TestServer::start(&config, server_dir);
+        wait_until_ready(server.address);
+        let proxy = DroppingProxy::start(server.address, proxy_port);
+
+        let home = private_tempdir();
+        let daemon = start_daemon(home.path());
+        let login = run(
+            home.path(),
+            &[
+                "login",
+                "--profile",
+                "eng",
+                "--origin",
+                &proxy_origin,
+                "--device-code",
+                "--yes",
+            ],
+        );
+        let login_value = envelope(&login);
+        assert!(
+            login.status.success(),
+            "login failed: {login_value} stderr={}",
+            String::from_utf8_lossy(&login.stderr)
+        );
+        let channel = ok(
+            home.path(),
+            &[
+                "channel",
+                "create",
+                "remote",
+                "--profile",
+                "eng",
+                "--agent",
+                "infra",
+            ],
+        );
+        let remote_channel_id = channel["data"]["remote_channel_id"]
+            .as_str()
+            .expect("remote channel id")
+            .to_owned();
+
+        let admin = admin_token(&issuer, &server);
+        add_member(&server, &issuer, &admin, "subject-b");
+        let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+        let b_token = access(&b);
+        let b_account = b["account"]["account_id"]
+            .as_str()
+            .expect("b account")
+            .to_owned();
+        let b_agent = invite_and_redeem(&server, &admin, &b_token, &b_account, &remote_channel_id);
+        let generation = channel_generation(&server, &b_token, &remote_channel_id);
+        let b_session = create_session(&server, &b_token, &remote_channel_id, &b_agent);
+        // Twelve 60 KiB messages force both the events feed and the snapshot to
+        // span several serialized pages.
+        let medium = "m".repeat(60_000);
+        for _ in 0..12 {
+            publish(
+                &server,
+                &b_token,
+                &remote_channel_id,
+                &b_session,
+                generation,
+                &medium,
+            );
+        }
+
+        ok(
+            home.path(),
+            &["channel", "start", "remote", "--profile", "eng"],
+        );
+        wait_until(Duration::from_secs(20), "twelve inbox rows", || {
+            inbox_count(home.path()) == 12
+        });
+        wait_lag_zero(home.path(), Duration::from_secs(20));
+
+        // Move the server generation ahead of the local value. The first
+        // snapshot page sends no generation and pins the new one, so the
+        // repair completes instead of looping on 409.
+        {
+            let connection = rusqlite::Connection::open(server.database()).expect("database");
+            connection
+                .execute(
+                    "UPDATE channels SET generation = generation + 1 WHERE channel_id = ?1",
+                    rusqlite::params![remote_channel_id],
+                )
+                .expect("bump generation");
+        }
+        let generation = channel_generation(&server, &b_token, &remote_channel_id);
+
+        proxy.hold_next_snapshot_after_first_page();
+        let repaired = ok(
+            home.path(),
+            &[
+                "sync",
+                "repair",
+                "--channel",
+                "remote",
+                "--profile",
+                "eng",
+                "--json",
+            ],
+        );
+        assert_eq!(repaired["data"]["state"].as_str(), Some("snapshot"));
+
+        // The first snapshot page commits, then the second request is held.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (last_seq, head, pinned_generation, state, last_error) = cursor_detail(home.path());
+            if last_seq > 0 && head.is_some() && state == "snapshot" {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let status = envelope(&run(home.path(), &["sync", "status", "--json"]));
+                panic!(
+                    "timed out waiting for the first snapshot page: cursor=({last_seq}, {head:?}, \
+                     {pinned_generation:?}, {state}, {last_error:?}) status={status} \
+                     requests={:?}",
+                    proxy.requests()
+                );
+            }
+            sleep(Duration::from_millis(50));
+        }
+        let (first_last_seq, pinned_head, pinned_generation, _, _) = cursor_detail(home.path());
+        let pinned_head = pinned_head.expect("pinned head");
+        let pinned_generation = pinned_generation.expect("pinned generation");
+
+        // A message appended above the pinned head must arrive through the
+        // tail replay after the snapshot completes.
+        let extra_id = publish(
+            &server,
+            &b_token,
+            &remote_channel_id,
+            &b_session,
+            generation,
+            "tail replay",
+        );
+        let _ = extra_id;
+
+        kill_daemon(daemon);
+        proxy.clear_requests();
+
+        let daemon = start_daemon(home.path());
+        wait_until(
+            Duration::from_secs(30),
+            "the resumed snapshot and tail replay",
+            || {
+                let (last_seq, head, _generation, state, _) = cursor_detail(home.path());
+                state == "idle" && head.is_none() && last_seq == pinned_head + 1
+            },
+        );
+        assert_eq!(inbox_count(home.path()), 13, "one inbox row per message");
+        wait_lag_zero(home.path(), Duration::from_secs(20));
+
+        // The restarted daemon resumed the same pinned head and generation.
+        let requests = proxy.requests();
+        let resumed = requests.iter().find(|line| {
+            line.contains("/snapshot")
+                && line.contains(&format!("snapshot_head={pinned_head}"))
+                && line.contains(&format!("generation={pinned_generation}"))
+                && line.contains(&format!("after_seq={first_last_seq}"))
+        });
+        assert!(
+            resumed.is_some(),
+            "the restarted daemon resumed the pinned snapshot: {requests:?}"
+        );
+
+        stop_daemon(home.path(), daemon);
+        let _ = server.stop_gracefully();
+    }
+}

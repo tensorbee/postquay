@@ -241,8 +241,16 @@ fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                     "stale" | "unknown" => GOLD,
                     _ => ROSE,
                 };
+                let peer = row.kind == "peer";
                 let mut spans = vec![
-                    tag(format!("@{}", fit(&row.agent, 32)), SKY),
+                    tag(
+                        if peer {
+                            format!("peer @{}", fit(&row.agent, 27))
+                        } else {
+                            format!("@{}", fit(&row.agent, 32))
+                        },
+                        if peer { GOLD } else { SKY },
+                    ),
                     format!("  {}@{}", fit(&row.username, 32), fit(&row.hostname, 64)).fg(TEXT),
                     format!("  {} · {}", fit(&row.kind, 12), row.status).fg(status_color),
                 ];
@@ -444,11 +452,18 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         rows.push(line);
         rows.push(Line::from(
             format!(
-                "  {} · g{} · {}/{} binds",
+                "  {} · g{} · {}/{} binds · q{} u{} h{} · {}",
                 fit(&channel.desired, 8),
                 channel.generation,
                 channel.bindings.len(),
-                channel.binding_count
+                channel.binding_count,
+                channel.queued,
+                channel.uncertain,
+                channel.held,
+                channel
+                    .oldest_age
+                    .map(age_text)
+                    .unwrap_or_else(|| "—".to_owned()),
             )
             .fg(MUTED),
         ));
@@ -479,8 +494,13 @@ fn live_detail(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         );
         return;
     };
+    let summary_height = if channel.held_drafts.is_empty() {
+        7
+    } else {
+        7 + channel.held_drafts.len().min(2) as u16
+    };
     let [summary, threads_area, messages_area] = Layout::vertical([
-        Constraint::Length(6),
+        Constraint::Length(summary_height),
         Constraint::Min(3),
         Constraint::Min(3),
     ])
@@ -508,12 +528,45 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
             fit(&channel.observed, 10).fg(TEXT),
         ]),
     ];
+    lines.push(Line::from(vec![
+        "Queue  ".fg(MUTED),
+        format!(
+            "{} queued · {} uncertain · {} held",
+            channel.queued, channel.uncertain, channel.held
+        )
+        .fg(if channel.queued + channel.uncertain + channel.held > 0 {
+            GOLD
+        } else {
+            TEXT
+        }),
+        "   Oldest  ".fg(MUTED),
+        channel
+            .oldest_age
+            .map(age_text)
+            .unwrap_or_else(|| "—".to_owned())
+            .fg(TEXT),
+    ]));
     if let Some(profile) = &channel.profile {
         lines.push(Line::from(vec![
             "Profile  ".fg(MUTED),
             format!("{profile} · {}", channel.connection).fg(TEXT),
             "   Visible from  ".fg(MUTED),
             channel.visible_from_seq.to_string().fg(TEXT),
+        ]));
+        let state_color = match channel.sync_state.as_str() {
+            "idle" => MINT,
+            "catching_up" | "snapshot" => GOLD,
+            _ => ROSE,
+        };
+        let lag = channel
+            .lag
+            .map(|lag| lag.to_string())
+            .unwrap_or_else(|| "unknown".to_owned());
+        lines.push(Line::from(vec![
+            "Sync  ".fg(MUTED),
+            format!("{} · lag {lag}", channel.sync_state).fg(state_color),
+            "   Cursor  ".fg(MUTED),
+            channel.last_seq.to_string().fg(TEXT),
         ]));
     }
     if channel.bindings.is_empty() {
@@ -538,6 +591,28 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
         if extra > 0 {
             lines.push(Line::from(format!("  +{extra} more bindings").fg(MUTED)));
         }
+    }
+    for draft in channel.held_drafts.iter().take(2) {
+        lines.push(Line::from(vec![
+            "Held  ".fg(GOLD),
+            format!(
+                "{} · {} · op {} · msg {}",
+                fit(&draft.reason, 32),
+                draft.age.map(age_text).unwrap_or_else(|| "—".to_owned()),
+                draft.operation_id,
+                draft.message_id
+            )
+            .fg(GOLD),
+        ]));
+    }
+    if channel.held > channel.held_drafts.len().min(2) {
+        lines.push(Line::from(
+            format!(
+                "  +{} more held drafts · queue list shows every ID",
+                channel.held - channel.held_drafts.len().min(2)
+            )
+            .fg(MUTED),
+        ));
     }
     let truncation = match (channel.truncated, channel.bindings_truncated) {
         (true, true) => Some("Bindings and history truncated"),
@@ -659,10 +734,11 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             lines.push(Line::default());
         }
         format!(
-            "MESSAGES  {}/{}  {}",
+            "MESSAGES  {}/{}  {}  · {}",
             thread.messages.len(),
             thread.message_count,
-            fit(&thread.subject, 30)
+            fit(&thread.subject, 30),
+            thread_state_label(thread)
         )
     } else {
         lines.push(Line::from("Select a thread with ← →.".fg(MUTED)));
@@ -680,6 +756,19 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     f.render_widget(paragraph.scroll((scroll, 0)), area);
 }
 
+/// The thread header's derived state and requester. A resolved thread never
+/// renders as open; the state comes from the messages, not a stored column.
+fn thread_state_label(thread: &crate::tui::ThreadView) -> String {
+    match thread.requester.as_deref() {
+        Some(requester) => format!(
+            "{} · requester @{}",
+            fit(&thread.state, 24),
+            fit(requester, 16)
+        ),
+        None => fit(&thread.state, 32),
+    }
+}
+
 fn fit(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();
@@ -687,6 +776,16 @@ fn fit(text: &str, limit: usize) -> String {
     let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// A short age label for queued, uncertain and held items.
+fn age_text(seconds: i64) -> String {
+    match seconds.max(0) {
+        0..=59 => format!("{}s", seconds.max(0)),
+        60..=3599 => format!("{}m", seconds.max(0) / 60),
+        3600..=86399 => format!("{}h", seconds.max(0) / 3600),
+        _ => format!("{}d", seconds.max(0) / 86400),
+    }
 }
 
 fn sidebar_view(f: &mut Frame, app: &App, area: Rect) {

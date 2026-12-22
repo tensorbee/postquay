@@ -1,0 +1,1053 @@
+//! Content-free change hints over an authenticated WebSocket (F-025).
+//!
+//! `GET /v1/events` is a `Tenant` route. The bearer token is read from the
+//! opening handshake headers by the existing `AuthContext` extractor; a query
+//! string is never consulted. A non-upgrade request is a 400 `invalid_request`
+//! before any subscription.
+//!
+//! The socket carries only `{channel_id, head_seq, generation}` hints. It never
+//! carries a body, subject, label, token or another organisation's sequence.
+//! The durable events feed remains the source of truth; a hint is a wake-up
+//! signal and a dropped hint is recovered by the next poll or reconnect.
+//!
+//! Hints are broadcast through a bounded channel. A lagging subscriber is
+//! closed rather than fed stale hints, so a slow consumer cannot grow server
+//! memory or observe an obsolete sequence. An internal hint carries its
+//! organisation so every socket can drop another organisation's hint before
+//! any database work; the organisation is never serialized into a frame.
+//!
+//! Authorisation is not cached. The socket re-runs the same access-token,
+//! device-grant, membership and channel checks as the Tenant extractor on
+//! connect, every 30 s while idle, and on each own-organisation hint. A lapsed
+//! grant, revoked token or disabled membership closes with 1008. The access
+//! token's own expiry closes with 4001 even on a quiet server: that is a quiet
+//! reconnect, and the client refreshes its token before reconnecting.
+
+use crate::server::AppState;
+use crate::server::auth::tokens::{
+    ACCESS_TOKEN_PREFIX, hash_secret, is_well_formed, lookup_context,
+};
+use crate::server::context::AuthContext;
+use crate::server::db::open_reader;
+use crate::server::error::AuthError;
+use crate::server::http::error_response;
+use crate::server::sessions::parse_rfc3339_seconds;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{CloseCode, CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Extension, State};
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use rusqlite::{Connection, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tokio::sync::broadcast;
+
+/// The bounded hint broadcast capacity. A subscriber more than this far behind
+/// is closed instead of being fed stale hints.
+pub const HINT_CAPACITY: usize = 64;
+
+/// How often an open socket re-runs the full Tenant authorisation and refreshes
+/// its visible-channel set. This is the bound on how long a lapsed grant or
+/// membership can keep a quiet socket open.
+pub const REAUTH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The largest number of channels sent in one `ready` frame. A larger account
+/// receives several `ready` frames, so no frame can exceed the client's
+/// 256 KiB message bound and force an endless reconnect loop.
+pub const READY_CHUNK: usize = 100;
+
+/// Close code for a lapsed device grant, access token or organisation
+/// membership. The client pauses the profile: a refresh cannot help.
+pub const CLOSE_POLICY: u16 = 1008;
+/// Close code for the access token's own expiry. This is a quiet reconnect, not
+/// a lapse: the client clears its cached token, refreshes and reconnects, and
+/// pauses only if that refresh fails. It is deliberately distinct from 1008 so
+/// a normal 15-minute token rotation never pauses a healthy profile.
+pub const CLOSE_TOKEN_EXPIRED: u16 = 4001;
+/// Close code for a subscriber that fell behind the bounded broadcast.
+pub const CLOSE_LAGGED: u16 = 1013;
+
+/// One content-free change hint. It is not a durable record and never carries
+/// a message body or subject. `org_id` routes the hint inside the server and is
+/// never serialized into a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hint {
+    pub channel_id: String,
+    pub head_seq: i64,
+    pub generation: i64,
+    pub org_id: String,
+}
+
+/// One channel in a `ready` frame sent on connect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyChannel {
+    pub channel_id: String,
+    pub head_seq: i64,
+}
+
+/// The process-wide hint broadcaster. It is created once per server and shared
+/// by the writer (which publishes after a commit) and every socket.
+pub struct StreamHub {
+    sender: broadcast::Sender<Hint>,
+}
+
+impl StreamHub {
+    pub fn new() -> Self {
+        let (sender, _) = broadcast::channel(HINT_CAPACITY);
+        Self { sender }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Hint> {
+        self.sender.subscribe()
+    }
+
+    /// Publish one hint after a message transaction committed. When no socket
+    /// is subscribed the hint is dropped; the durable feed still advances and a
+    /// client that connects later receives `ready`.
+    pub fn publish_hint(&self, org_id: &str, channel_id: &str, head_seq: i64, generation: i64) {
+        let _ = self.sender.send(Hint {
+            channel_id: channel_id.to_owned(),
+            head_seq,
+            generation,
+            org_id: org_id.to_owned(),
+        });
+    }
+}
+
+impl Default for StreamHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The JSON `ready` frame. It lets a reconnecting client fetch every running
+/// channel immediately instead of waiting for the next hint or poll.
+pub fn ready_frame(channels: &[ReadyChannel]) -> Value {
+    json!({
+        "type": "ready",
+        "channels": channels,
+    })
+}
+
+/// Split the visible channels into bounded `ready` frames. An account with no
+/// channels still receives one empty `ready` frame, so the client knows the
+/// socket is up and does not wait for a frame that never comes.
+pub fn ready_frames(channels: &[ReadyChannel]) -> Vec<Value> {
+    if channels.is_empty() {
+        return vec![ready_frame(&[])];
+    }
+    channels.chunks(READY_CHUNK).map(ready_frame).collect()
+}
+
+/// The JSON hint frame. Content-free by construction: `org_id` is deliberately
+/// omitted.
+pub fn hint_frame(hint: &Hint) -> Value {
+    json!({
+        "type": "hint",
+        "channel_id": hint.channel_id,
+        "head_seq": hint.head_seq,
+        "generation": hint.generation,
+    })
+}
+
+/// The result of the connect-time and periodic Tenant recheck.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SocketState {
+    /// Authorisation is current; these channels are visible to the caller.
+    Active(Vec<ReadyChannel>),
+    /// The access token itself expired. Close with `CLOSE_TOKEN_EXPIRED` so the
+    /// client refreshes and reconnects quietly.
+    TokenExpired,
+    /// The token was revoked, or the device grant, organisation membership or
+    /// caller identity lapsed. Close with `CLOSE_POLICY`.
+    Lapsed,
+}
+
+/// The result of a per-hint membership recheck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recheck {
+    /// The caller and channel are still visible; write the frame.
+    Allowed,
+    /// The channel is no longer visible to this caller; skip it silently.
+    Skipped,
+    /// The access token itself expired; close with `CLOSE_TOKEN_EXPIRED`.
+    Expired,
+    /// The access token was revoked or the organisation membership or device
+    /// grant lapsed; close with `CLOSE_POLICY`.
+    Lapsed,
+}
+
+/// The caller's visible channels and their current heads. Only active channel
+/// memberships in the pinned organisation are returned.
+pub fn visible_channels(
+    connection: &Connection,
+    context: &AuthContext,
+) -> Result<Vec<ReadyChannel>, AuthError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT c.channel_id, c.head_seq
+             FROM channels c
+             JOIN channel_memberships m ON m.channel_id = c.channel_id
+             WHERE c.org_id = ?1 AND m.account_id = ?2 AND m.state = 'active'
+             GROUP BY c.channel_id
+             ORDER BY c.channel_id",
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let rows = statement
+        .query_map(params![context.org.org_id, context.account_id], |row| {
+            Ok(ReadyChannel {
+                channel_id: row.get(0)?,
+                head_seq: row.get(1)?,
+            })
+        })
+        .map_err(|_| AuthError::Internal)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| AuthError::Internal)
+}
+
+/// Re-run the Tenant extractor's checks for an open socket: the access token is
+/// not revoked or expired, the device grant is active, the organisation
+/// membership is active, and the caller is the same account, device and
+/// organisation that opened the socket. An expired access token is reported
+/// separately so the client can refresh quietly; every other lapse is a policy
+/// close.
+pub fn socket_state(
+    connection: &Connection,
+    token_hash: &[u8; 32],
+    now: SystemTime,
+    context: &AuthContext,
+) -> Result<SocketState, AuthError> {
+    match lookup_context(connection, token_hash, now) {
+        Ok(Some(fresh)) => {
+            if fresh.account_id != context.account_id
+                || fresh.device_id != context.device_id
+                || fresh.org.org_id != context.org.org_id
+            {
+                return Ok(SocketState::Lapsed);
+            }
+            visible_channels(connection, &fresh).map(SocketState::Active)
+        }
+        // A revoked token is `None`; a revoked device or grant, or disabled
+        // membership is an auth error. Every one is a lapsed socket.
+        Ok(None) => Ok(SocketState::Lapsed),
+        Err(AuthError::TokenExpired) => Ok(SocketState::TokenExpired),
+        Err(AuthError::Internal) => Err(AuthError::Internal),
+        Err(_) => Ok(SocketState::Lapsed),
+    }
+}
+
+/// Re-read the caller's access token, organisation membership, device grant and
+/// channel membership for one hint. A revoked channel is skipped; an expired
+/// access token is a quiet reconnect; a lapsed credential, grant or membership
+/// closes the socket.
+pub fn recheck(
+    connection: &Connection,
+    token_hash: &[u8; 32],
+    now: SystemTime,
+    context: &AuthContext,
+    channel_id: &str,
+) -> Result<Recheck, AuthError> {
+    match lookup_context(connection, token_hash, now) {
+        Ok(Some(fresh)) => {
+            if fresh.account_id != context.account_id
+                || fresh.device_id != context.device_id
+                || fresh.org.org_id != context.org.org_id
+            {
+                return Ok(Recheck::Lapsed);
+            }
+        }
+        Ok(None) => return Ok(Recheck::Lapsed),
+        Err(AuthError::TokenExpired) => return Ok(Recheck::Expired),
+        Err(AuthError::Internal) => return Err(AuthError::Internal),
+        Err(_) => return Ok(Recheck::Lapsed),
+    }
+    let visible: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM channels c
+                 JOIN channel_memberships m ON m.channel_id = c.channel_id
+                 WHERE c.channel_id = ?1 AND c.org_id = ?2
+                   AND m.account_id = ?3 AND m.state = 'active'
+             )",
+            params![channel_id, context.org.org_id, context.account_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(if visible {
+        Recheck::Allowed
+    } else {
+        Recheck::Skipped
+    })
+}
+
+/// The in-memory pre-filter applied to every hint before any database work. A
+/// hint for another organisation, or for a channel this socket does not
+/// currently see, is dropped here. The socket refreshes its visible set every
+/// `REAUTH_INTERVAL`, so a channel revoked since the last refresh is skipped at
+/// the next refresh and the hint only wakes a fetch the durable feed refuses.
+pub fn admits_hint(hint: &Hint, org_id: &str, visible: &HashSet<String>) -> bool {
+    hint.org_id == org_id && visible.contains(&hint.channel_id)
+}
+
+/// The access token's expiry as a wall-clock instant, or `None` when the
+/// server-produced timestamp cannot be parsed.
+fn token_expiry(expires_at: &str) -> Option<SystemTime> {
+    let seconds = parse_rfc3339_seconds(expires_at)?;
+    if seconds < 0 {
+        return None;
+    }
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds as u64))
+}
+
+/// The bearer token hash from the upgrade headers. The extractor already
+/// validated the token; this repeats the same header-only read so the socket can
+/// re-check that exact access-token row later. The token itself is never kept.
+fn bearer_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let token = value.strip_prefix("Bearer ")?.trim();
+    if !is_well_formed(token, ACCESS_TOKEN_PREFIX) {
+        return None;
+    }
+    Some(hash_secret(token))
+}
+
+/// One reader connection reused for a socket's whole lifetime. Opening SQLite
+/// per hint was the cost that made every hint pay a file open on every socket.
+struct SocketReader {
+    database: PathBuf,
+    connection: Option<Connection>,
+}
+
+impl SocketReader {
+    fn new(database: PathBuf) -> Self {
+        Self {
+            database,
+            connection: None,
+        }
+    }
+
+    fn connection(&mut self) -> Result<&Connection, AuthError> {
+        if self.connection.is_none() {
+            self.connection = Some(open_reader(&self.database).map_err(|_| AuthError::Internal)?);
+        }
+        Ok(self.connection.as_ref().expect("connection"))
+    }
+
+    fn state(
+        &mut self,
+        token_hash: &[u8; 32],
+        now: SystemTime,
+        context: &AuthContext,
+    ) -> Result<SocketState, AuthError> {
+        socket_state(self.connection()?, token_hash, now, context)
+    }
+
+    fn recheck(
+        &mut self,
+        token_hash: &[u8; 32],
+        now: SystemTime,
+        context: &AuthContext,
+        channel_id: &str,
+    ) -> Result<Recheck, AuthError> {
+        recheck(self.connection()?, token_hash, now, context, channel_id)
+    }
+}
+
+/// `GET /v1/events` upgrade handler. A non-upgrade request is a 400
+/// `invalid_request`; a missing or invalid token is the tenant 401 produced by
+/// the extractor and middleware before this handler runs.
+pub async fn events(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let Ok(ws) = ws else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            false,
+            "A WebSocket upgrade is required.",
+        );
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let Some(token_hash) = bearer_hash(&headers) else {
+        return AuthError::InvalidToken.into_response();
+    };
+    let database = runtime.database.clone();
+    let hub = state.stream();
+    ws.on_upgrade(move |socket| handle_socket(socket, database, hub, context, token_hash))
+}
+
+async fn handle_socket(
+    mut socket: WebSocket,
+    database: PathBuf,
+    hub: Arc<StreamHub>,
+    context: AuthContext,
+    token_hash: [u8; 32],
+) {
+    // Subscribe before computing `ready`, so a hint published while the read
+    // runs is queued rather than lost between the snapshot and the stream.
+    let mut receiver = hub.subscribe();
+
+    let mut reader = SocketReader::new(database);
+    let prepared = tokio::task::spawn_blocking({
+        let context = context.clone();
+        move || {
+            let result = reader.state(&token_hash, SystemTime::now(), &context);
+            (reader, result)
+        }
+    })
+    .await;
+
+    let (mut reader, prepared) = match prepared {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = close(&mut socket, CLOSE_POLICY, "stream_unavailable").await;
+            return;
+        }
+    };
+    let channels = match prepared {
+        Ok(SocketState::Active(channels)) => channels,
+        Ok(SocketState::TokenExpired) => {
+            let _ = close(&mut socket, CLOSE_TOKEN_EXPIRED, "token_expired").await;
+            return;
+        }
+        Ok(SocketState::Lapsed) => {
+            let _ = close(&mut socket, CLOSE_POLICY, "membership_lapsed").await;
+            return;
+        }
+        Err(_) => {
+            let _ = close(&mut socket, CLOSE_POLICY, "stream_unavailable").await;
+            return;
+        }
+    };
+    // A large account receives several bounded `ready` frames instead of one
+    // frame that would exceed the client's message limit; an account with no
+    // channels still receives one empty frame.
+    for frame in ready_frames(&channels) {
+        if send_json(&mut socket, &frame).await.is_err() {
+            return;
+        }
+    }
+    let mut visible: HashSet<String> = channels
+        .iter()
+        .map(|channel| channel.channel_id.clone())
+        .collect();
+
+    let Some(expires_at) = token_expiry(&context.expires_at) else {
+        let _ = close(&mut socket, CLOSE_POLICY, "membership_lapsed").await;
+        return;
+    };
+    let until_expiry = expires_at
+        .duration_since(SystemTime::now())
+        .unwrap_or(Duration::ZERO);
+    let expiry_sleep = tokio::time::sleep(until_expiry);
+    tokio::pin!(expiry_sleep);
+
+    let mut reauth = tokio::time::interval(REAUTH_INTERVAL);
+    reauth.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first interval tick is immediate; consume it so the first recheck
+    // happens one interval after connect, not twice at connect.
+    reauth.tick().await;
+
+    loop {
+        tokio::select! {
+            // A revoked or expired access token must not keep the socket open
+            // on a quiet server, with no hint to trigger a recheck. Expiry is a
+            // quiet reconnect; a revocation or lapse is a policy close.
+            _ = &mut expiry_sleep => {
+                let _ = close(&mut socket, CLOSE_TOKEN_EXPIRED, "token_expired").await;
+                break;
+            }
+            _ = reauth.tick() => {
+                let context = context.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let result = reader.state(&token_hash, SystemTime::now(), &context);
+                    (reader, result)
+                })
+                .await
+                {
+                    Ok((returned, Ok(SocketState::Active(channels)))) => {
+                        reader = returned;
+                        visible = channels
+                            .iter()
+                            .map(|channel| channel.channel_id.clone())
+                            .collect();
+                    }
+                    Ok((_, Ok(SocketState::TokenExpired))) => {
+                        let _ = close(&mut socket, CLOSE_TOKEN_EXPIRED, "token_expired").await;
+                        break;
+                    }
+                    Ok((_, Ok(SocketState::Lapsed))) | Ok((_, Err(_))) | Err(_) => {
+                        let _ = close(&mut socket, CLOSE_POLICY, "membership_lapsed").await;
+                        break;
+                    }
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+            hint = receiver.recv() => {
+                match hint {
+                    Ok(hint) => {
+                        // Drop another organisation's hint and any channel this
+                        // socket does not see before opening or querying a
+                        // database connection.
+                        if !admits_hint(&hint, &context.org.org_id, &visible) {
+                            continue;
+                        }
+                        let context = context.clone();
+                        let channel_id = hint.channel_id.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            let result = reader.recheck(
+                                &token_hash,
+                                SystemTime::now(),
+                                &context,
+                                &channel_id,
+                            );
+                            (reader, result)
+                        })
+                        .await
+                        {
+                            Ok((returned, Ok(Recheck::Allowed))) => {
+                                reader = returned;
+                                if send_json(&mut socket, &hint_frame(&hint)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok((returned, Ok(Recheck::Skipped))) => {
+                                reader = returned;
+                            }
+                            Ok((_, Ok(Recheck::Expired))) => {
+                                let _ = close(&mut socket, CLOSE_TOKEN_EXPIRED, "token_expired")
+                                    .await;
+                                break;
+                            }
+                            Ok((_, Ok(Recheck::Lapsed))) | Ok((_, Err(_))) | Err(_) => {
+                                let _ = close(&mut socket, CLOSE_POLICY, "membership_lapsed").await;
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // The subscriber fell behind the bounded broadcast. The
+                        // durable feed is authoritative; close so the client
+                        // reconnects and fetches from its cursor.
+                        let _ = close(&mut socket, CLOSE_LAGGED, "lagged").await;
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn send_json(socket: &mut WebSocket, value: &Value) -> Result<(), ()> {
+    socket
+        .send(Message::Text(value.to_string().into()))
+        .await
+        .map_err(|_| ())
+}
+
+async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) -> Result<(), ()> {
+    socket
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::from(code),
+            reason: reason.into(),
+        })))
+        .await
+        .map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::context::{OrgContext, OrgKind, OrgRole};
+    use crate::server::test_support::migrated_connection;
+    use uuid::Uuid;
+
+    const TOKEN_HASH: [u8; 32] = [7u8; 32];
+
+    struct Fixture {
+        context: AuthContext,
+        channel_id: String,
+        agent_id: String,
+        token_hash: [u8; 32],
+    }
+
+    fn fixture(connection: &Connection) -> Fixture {
+        let org_id = Uuid::new_v4().to_string();
+        let account_id = Uuid::new_v4().to_string();
+        let device_id = Uuid::new_v4().to_string();
+        let grant_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES (?1, 'Synthetic', '2026-01-01T00:00:00Z')",
+                params![org_id],
+            )
+            .expect("organisation");
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'subject-1',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![account_id],
+            )
+            .expect("account");
+        connection
+            .execute(
+                "INSERT INTO devices
+                 (device_id, account_id, hostname_label, created_at, updated_at, last_seen_at)
+                 VALUES (?1, ?2, 'host', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![device_id, account_id],
+            )
+            .expect("device");
+        connection
+            .execute(
+                "INSERT INTO org_memberships
+                 (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'member', 'human', 'active',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![org_id, account_id],
+            )
+            .expect("org membership");
+        connection
+            .execute(
+                "INSERT INTO device_org_grants
+                 (grant_id, device_id, org_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'active', '2026-01-01T00:00:00Z')",
+                params![grant_id, device_id, org_id, account_id],
+            )
+            .expect("grant");
+        connection
+            .execute(
+                "INSERT INTO access_tokens
+                 (token_hash, account_id, device_id, grant_id, org_id, issued_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, '2026-01-01T00:00:00Z', '2030-01-01T00:00:00Z')",
+                params![
+                    TOKEN_HASH.as_slice(),
+                    account_id,
+                    device_id,
+                    grant_id,
+                    org_id
+                ],
+            )
+            .expect("access token");
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, org_id, created_at)
+                 VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                params![channel_id, org_id],
+            )
+            .expect("channel");
+        let agent_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', '2026-01-01T00:00:00Z')",
+                params![agent_id, channel_id, account_id],
+            )
+            .expect("agent");
+        connection
+            .execute(
+                "INSERT INTO channel_memberships
+                 (channel_id, agent_id, account_id, device_id, role, visible_from_seq,
+                  state, joined_at)
+                 VALUES (?1, ?2, ?3, ?4, 'member', 1, 'active', '2026-01-01T00:00:00Z')",
+                params![channel_id, agent_id, account_id, device_id],
+            )
+            .expect("channel membership");
+        let context = AuthContext {
+            account_id,
+            device_id,
+            credential_id: grant_id,
+            expires_at: "2030-01-01T00:00:00Z".to_owned(),
+            org: OrgContext {
+                org_id,
+                name: "Synthetic".to_owned(),
+                role: OrgRole::Member,
+                kind: OrgKind::Human,
+            },
+        };
+        Fixture {
+            context,
+            channel_id,
+            agent_id,
+            token_hash: TOKEN_HASH,
+        }
+    }
+
+    fn now() -> SystemTime {
+        let seconds = parse_rfc3339_seconds("2026-06-01T00:00:00Z").expect("now");
+        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64)
+    }
+
+    #[test]
+    fn a_hint_is_content_free() {
+        let hint = Hint {
+            channel_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            head_seq: 7,
+            generation: 2,
+            org_id: "00000000-0000-4000-8000-0000000000ff".to_owned(),
+        };
+        let frame = hint_frame(&hint);
+        let object = frame.as_object().expect("object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["channel_id", "generation", "head_seq", "type"]);
+        let text = frame.to_string();
+        for forbidden in ["body", "subject", "token", "agent", "account", "org"] {
+            assert!(!text.contains(forbidden), "hint leaked {forbidden}");
+        }
+    }
+
+    #[test]
+    fn a_lagging_subscriber_is_lagged_not_buffered() {
+        let hub = StreamHub::new();
+        let mut receiver = hub.subscribe();
+        for seq in 1..=(HINT_CAPACITY as i64 + 2) {
+            hub.publish_hint("org", "channel", seq, 1);
+        }
+        match receiver.try_recv() {
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                assert!(skipped >= 1, "the oldest hints were dropped");
+            }
+            other => panic!("expected Lagged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ready_lists_only_visible_channels_in_the_pinned_organisation() {
+        let connection = migrated_connection();
+        let fixture = fixture(&connection);
+        let ready = visible_channels(&connection, &fixture.context).expect("ready");
+        assert_eq!(
+            ready,
+            vec![ReadyChannel {
+                channel_id: fixture.channel_id.clone(),
+                head_seq: 0,
+            }]
+        );
+
+        // Another organisation's channel is never listed.
+        let other_org = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES (?1, 'Other', '2026-01-01T00:00:00Z')",
+                params![other_org],
+            )
+            .expect("other organisation");
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, org_id, created_at)
+                 VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                params![Uuid::new_v4().to_string(), other_org],
+            )
+            .expect("other channel");
+        let ready = visible_channels(&connection, &fixture.context).expect("ready");
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].channel_id, fixture.channel_id);
+    }
+
+    #[test]
+    fn a_revoked_channel_is_skipped_and_a_lapsed_grant_closes() {
+        let connection = migrated_connection();
+        let fixture = fixture(&connection);
+        assert_eq!(
+            recheck(
+                &connection,
+                &fixture.token_hash,
+                now(),
+                &fixture.context,
+                &fixture.channel_id
+            )
+            .expect("recheck"),
+            Recheck::Allowed
+        );
+
+        connection
+            .execute(
+                "UPDATE channel_memberships SET state = 'revoked'
+                 WHERE channel_id = ?1 AND account_id = ?2",
+                params![fixture.channel_id, fixture.context.account_id],
+            )
+            .expect("revoke membership");
+        assert_eq!(
+            recheck(
+                &connection,
+                &fixture.token_hash,
+                now(),
+                &fixture.context,
+                &fixture.channel_id
+            )
+            .expect("recheck"),
+            Recheck::Skipped,
+            "a revoked channel is skipped, not closed"
+        );
+
+        connection
+            .execute(
+                "UPDATE device_org_grants SET state = 'revoked'
+                 WHERE org_id = ?1 AND device_id = ?2 AND account_id = ?3",
+                params![
+                    fixture.context.org.org_id,
+                    fixture.context.device_id,
+                    fixture.context.account_id
+                ],
+            )
+            .expect("revoke grant");
+        assert_eq!(
+            recheck(
+                &connection,
+                &fixture.token_hash,
+                now(),
+                &fixture.context,
+                &fixture.channel_id
+            )
+            .expect("recheck"),
+            Recheck::Lapsed,
+            "a lapsed device grant closes the socket"
+        );
+    }
+
+    #[test]
+    fn a_channel_in_another_organisation_is_skipped() {
+        let connection = migrated_connection();
+        let fixture = fixture(&connection);
+        assert_eq!(
+            recheck(
+                &connection,
+                &fixture.token_hash,
+                now(),
+                &fixture.context,
+                &Uuid::new_v4().to_string()
+            )
+            .expect("recheck"),
+            Recheck::Skipped
+        );
+    }
+
+    #[test]
+    fn an_expired_token_is_a_quiet_reconnect_and_a_revoked_one_lapses() {
+        assert_eq!(CLOSE_TOKEN_EXPIRED, 4001);
+        assert_eq!(CLOSE_POLICY, 1008);
+        let connection = migrated_connection();
+        let fixture = fixture(&connection);
+        assert!(
+            matches!(
+                socket_state(&connection, &fixture.token_hash, now(), &fixture.context)
+                    .expect("state"),
+                SocketState::Active(_)
+            ),
+            "an active token is accepted"
+        );
+
+        // An expired access token is reported separately from a lapse, so the
+        // client can refresh and reconnect quietly instead of pausing.
+        connection
+            .execute(
+                "UPDATE access_tokens SET expires_at = '2026-01-01T00:00:00Z'
+                 WHERE token_hash = ?1",
+                params![fixture.token_hash.as_slice()],
+            )
+            .expect("expire token");
+        assert_eq!(
+            socket_state(&connection, &fixture.token_hash, now(), &fixture.context).expect("state"),
+            SocketState::TokenExpired,
+            "an expired token is a 4001 quiet reconnect, not a lapse"
+        );
+        assert_eq!(
+            recheck(
+                &connection,
+                &fixture.token_hash,
+                now(),
+                &fixture.context,
+                &fixture.channel_id
+            )
+            .expect("recheck"),
+            Recheck::Expired
+        );
+
+        // A revoked access token is a policy close, even with a valid grant.
+        connection
+            .execute(
+                "UPDATE access_tokens SET expires_at = '2030-01-01T00:00:00Z',
+                        revoked_at = '2026-05-01T00:00:00Z'
+                 WHERE token_hash = ?1",
+                params![fixture.token_hash.as_slice()],
+            )
+            .expect("revoke token");
+        assert_eq!(
+            socket_state(&connection, &fixture.token_hash, now(), &fixture.context).expect("state"),
+            SocketState::Lapsed,
+            "a revoked access token still closes with 1008"
+        );
+        assert_eq!(
+            recheck(
+                &connection,
+                &fixture.token_hash,
+                now(),
+                &fixture.context,
+                &fixture.channel_id
+            )
+            .expect("recheck"),
+            Recheck::Lapsed
+        );
+    }
+
+    #[test]
+    fn a_lapsed_membership_or_device_lapses_the_socket() {
+        let connection = migrated_connection();
+        let first = fixture(&connection);
+        connection
+            .execute(
+                "UPDATE org_memberships SET state = 'disabled'
+                 WHERE org_id = ?1 AND account_id = ?2",
+                params![first.context.org.org_id, first.context.account_id],
+            )
+            .expect("disable membership");
+        assert_eq!(
+            socket_state(&connection, &first.token_hash, now(), &first.context).expect("state"),
+            SocketState::Lapsed
+        );
+
+        let connection = migrated_connection();
+        let second = fixture(&connection);
+        connection
+            .execute(
+                "UPDATE devices SET revoked_at = '2026-05-01T00:00:00Z' WHERE device_id = ?1",
+                params![second.context.device_id],
+            )
+            .expect("revoke device");
+        assert_eq!(
+            socket_state(&connection, &second.token_hash, now(), &second.context).expect("state"),
+            SocketState::Lapsed
+        );
+    }
+
+    #[test]
+    fn a_foreign_hint_is_dropped_before_any_database_work() {
+        // The socket runs a database recheck only for an own-organisation hint
+        // for a channel in its visible set. The counter stands in for that
+        // database work.
+        let visible: HashSet<String> = ["channel-own".to_owned()].into_iter().collect();
+        let hints = [
+            Hint {
+                channel_id: "channel-own".to_owned(),
+                head_seq: 3,
+                generation: 1,
+                org_id: "org-b".to_owned(),
+            },
+            Hint {
+                channel_id: "channel-other".to_owned(),
+                head_seq: 3,
+                generation: 1,
+                org_id: "org-a".to_owned(),
+            },
+            Hint {
+                channel_id: "channel-own".to_owned(),
+                head_seq: 3,
+                generation: 1,
+                org_id: "org-a".to_owned(),
+            },
+        ];
+        let mut db_checks = 0;
+        for hint in &hints {
+            if admits_hint(hint, "org-a", &visible) {
+                db_checks += 1;
+            }
+        }
+        assert_eq!(
+            db_checks, 1,
+            "only the own-organisation visible hint checks"
+        );
+    }
+
+    #[test]
+    fn ready_is_chunked_for_a_large_account() {
+        let connection = migrated_connection();
+        let fixture = fixture(&connection);
+        // 149 more channels: a large account exceeds one 100-channel frame.
+        for _ in 1..150 {
+            let channel_id = Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO channels (channel_id, org_id, created_at)
+                     VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                    params![channel_id, fixture.context.org.org_id],
+                )
+                .expect("channel");
+            let agent_id = Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO channel_agents
+                     (agent_id, channel_id, account_id, state, created_at)
+                     VALUES (?1, ?2, ?3, 'active', '2026-01-01T00:00:00Z')",
+                    params![agent_id, channel_id, fixture.context.account_id],
+                )
+                .expect("agent");
+            connection
+                .execute(
+                    "INSERT INTO channel_memberships
+                     (channel_id, agent_id, account_id, device_id, role, visible_from_seq,
+                      state, joined_at)
+                     VALUES (?1, ?2, ?3, ?4, 'member', 1, 'active',
+                             '2026-01-01T00:00:00Z')",
+                    params![
+                        channel_id,
+                        agent_id,
+                        fixture.context.account_id,
+                        fixture.context.device_id
+                    ],
+                )
+                .expect("channel membership");
+        }
+        let ready = visible_channels(&connection, &fixture.context).expect("ready");
+        assert_eq!(ready.len(), 150);
+        let frames = ready_frames(&ready);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            frames[0]["channels"].as_array().expect("channels").len(),
+            READY_CHUNK
+        );
+        assert_eq!(
+            frames[1]["channels"].as_array().expect("channels").len(),
+            50
+        );
+        // Each frame stays well inside the client's 256 KiB message bound.
+        for frame in &frames {
+            assert!(frame.to_string().len() < 256 * 1024);
+        }
+        assert_eq!(fixture.agent_id.len(), 36);
+    }
+
+    #[test]
+    fn an_account_with_no_channels_still_receives_one_ready_frame() {
+        let frames = ready_frames(&[]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["type"].as_str(), Some("ready"));
+        assert_eq!(frames[0]["channels"].as_array().expect("channels").len(), 0);
+    }
+}

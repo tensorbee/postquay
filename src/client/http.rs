@@ -12,11 +12,24 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Response cap for every route except the catch-up pages.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// The events and snapshot pages are bounded by the server's serialized page
+/// budget (512 KiB); this leaves room for the response envelope and escaping so
+/// a maximal page is never refused by the client.
+pub const MAX_PAGE_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub struct HttpResponse {
     pub status: u16,
     pub body: Value,
+    /// A parsed `Retry-After` header, in seconds, when the server supplied one.
+    pub retry_after: Option<u64>,
+}
+
+fn read_retry_after(response: &ureq::Response) -> Option<u64> {
+    response
+        .header("retry-after")
+        .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
 fn agent() -> ureq::Agent {
@@ -30,15 +43,19 @@ fn agent() -> ureq::Agent {
 }
 
 fn read_body(response: ureq::Response) -> Result<Value, ClientError> {
+    read_body_with_limit(response, MAX_RESPONSE_BYTES)
+}
+
+fn read_body_with_limit(response: ureq::Response, maximum: usize) -> Result<Value, ClientError> {
     let mut buffer = Vec::new();
-    let limit = (MAX_RESPONSE_BYTES + 1) as u64;
+    let limit = (maximum + 1) as u64;
     use std::io::Read;
     response
         .into_reader()
         .take(limit)
         .read_to_end(&mut buffer)
         .map_err(|_| ClientError::InvalidResponse)?;
-    if buffer.len() > MAX_RESPONSE_BYTES {
+    if buffer.len() > maximum {
         return Err(ClientError::InvalidResponse);
     }
     if buffer.is_empty() {
@@ -64,11 +81,13 @@ fn request(method: &str, url: &str, body: Option<&Value>) -> Result<HttpResponse
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body(response)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
             body: read_body(response)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
@@ -91,11 +110,13 @@ pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<HttpResponse, Cli
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body(response)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
             body: read_body(response)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
@@ -174,11 +195,13 @@ pub fn session(origin: &str, access_token: &str) -> Result<HttpResponse, ClientE
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body(response)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
             body: read_body(response)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
@@ -372,9 +395,78 @@ pub trait RemoteApi: Send + Sync {
         invite_id: &str,
         secret: &str,
     ) -> Result<HttpResponse, ClientError>;
+    fn create_session(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn heartbeat_session(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _session_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn end_session(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _session_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn publish_message(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn fetch_events(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _after_seq: i64,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn fetch_snapshot(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _snapshot_head: Option<i64>,
+        _after_seq: i64,
+        _generation: Option<i64>,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn fetch_operation(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _operation_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
 }
 
 fn bearer_get(url: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
+    bearer_get_with_limit(url, access_token, MAX_RESPONSE_BYTES)
+}
+
+fn bearer_get_with_limit(
+    url: &str,
+    access_token: &str,
+    maximum: usize,
+) -> Result<HttpResponse, ClientError> {
     match agent()
         .get(url)
         .set("authorization", &format!("Bearer {access_token}"))
@@ -384,12 +476,14 @@ fn bearer_get(url: &str, access_token: &str) -> Result<HttpResponse, ClientError
             let status = response.status();
             Ok(HttpResponse {
                 status,
-                body: read_body(response)?,
+                retry_after: read_retry_after(&response),
+                body: read_body_with_limit(response, maximum)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
-            body: read_body(response)?,
+            retry_after: read_retry_after(&response),
+            body: read_body_with_limit(response, maximum)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
@@ -405,11 +499,13 @@ fn bearer_patch(url: &str, access_token: &str, body: &Value) -> Result<HttpRespo
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body(response)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
             body: read_body(response)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
@@ -426,11 +522,36 @@ fn bearer_post(url: &str, access_token: &str, body: &Value) -> Result<HttpRespon
             let status = response.status();
             Ok(HttpResponse {
                 status,
+                retry_after: read_retry_after(&response),
                 body: read_body(response)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
             status,
+            retry_after: read_retry_after(&response),
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+fn bearer_delete(url: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
+    match agent()
+        .delete(url)
+        .set("authorization", &format!("Bearer {access_token}"))
+        .call()
+    {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                retry_after: read_retry_after(&response),
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            retry_after: read_retry_after(&response),
             body: read_body(response)?,
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
@@ -540,11 +661,181 @@ impl RemoteApi for UreqRemoteApi {
             &json!({"invite_id": invite_id, "secret": secret}),
         )
     }
+
+    fn create_session(
+        &self,
+        origin: &str,
+        access_token: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(&format!("{origin}/v1/sessions"), access_token, body)
+    }
+
+    fn heartbeat_session(
+        &self,
+        origin: &str,
+        access_token: &str,
+        session_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/sessions/{session_id}/heartbeat"),
+            access_token,
+            &json!({}),
+        )
+    }
+
+    fn end_session(
+        &self,
+        origin: &str,
+        access_token: &str,
+        session_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_delete(&format!("{origin}/v1/sessions/{session_id}"), access_token)
+    }
+
+    fn publish_message(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/messages"),
+            access_token,
+            body,
+        )
+    }
+
+    fn fetch_events(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        after_seq: i64,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get_with_limit(
+            &format!("{origin}/v1/channels/{channel_id}/events?after_seq={after_seq}"),
+            access_token,
+            MAX_PAGE_RESPONSE_BYTES,
+        )
+    }
+
+    fn fetch_snapshot(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        snapshot_head: Option<i64>,
+        after_seq: i64,
+        generation: Option<i64>,
+    ) -> Result<HttpResponse, ClientError> {
+        let mut url = format!("{origin}/v1/channels/{channel_id}/snapshot?after_seq={after_seq}");
+        if let Some(head) = snapshot_head {
+            url.push_str(&format!("&snapshot_head={head}"));
+        }
+        if let Some(generation) = generation {
+            url.push_str(&format!("&generation={generation}"));
+        }
+        bearer_get_with_limit(&url, access_token, MAX_PAGE_RESPONSE_BYTES)
+    }
+
+    fn fetch_operation(
+        &self,
+        origin: &str,
+        access_token: &str,
+        operation_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/operations/{operation_id}"),
+            access_token,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// Serve one JSON body to one request on a loopback port. The stub stands in
+    /// for a real service so the client's response caps are exercised directly.
+    fn serve_once(body: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub listener");
+        let address = listener.local_addr().expect("stub address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept one request");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).expect("read the request");
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[test]
+    fn accepts_a_large_catch_up_page_and_keeps_the_default_cap() {
+        let page = json!({
+            "events": [],
+            "next_after_seq": 0,
+            "head_seq": 0,
+            "generation": 1,
+            "visible_from_seq": 1,
+            "has_more": false,
+            "padding": "x".repeat(700 * 1024),
+        });
+        let (origin, handle) = serve_once(page.to_string());
+        let response = UreqRemoteApi
+            .fetch_events(&origin, "pqa_SYNTHETIC", "channel", 0)
+            .expect("a catch-up page over 64 KiB is accepted");
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.body["padding"].as_str().expect("padding").len(),
+            700 * 1024
+        );
+        handle.join().expect("stub thread");
+
+        let (origin, handle) = serve_once(json!({"padding": "x".repeat(70 * 1024)}).to_string());
+        let error = UreqRemoteApi
+            .channel_roster(&origin, "pqa_SYNTHETIC", "channel")
+            .err()
+            .expect("a 70 KiB roster response is refused");
+        assert_eq!(
+            error,
+            ClientError::InvalidResponse,
+            "every other route keeps the 64 KiB cap"
+        );
+        handle.join().expect("stub thread");
+    }
+
+    #[test]
+    fn refuses_a_page_above_the_raised_catch_up_cap() {
+        let page = json!({"padding": "x".repeat(MAX_PAGE_RESPONSE_BYTES + 1)});
+        let (origin, handle) = serve_once(page.to_string());
+        let error = UreqRemoteApi
+            .fetch_snapshot(&origin, "pqa_SYNTHETIC", "channel", None, 0, None)
+            .err()
+            .expect("a page above the raised cap is refused");
+        assert_eq!(error, ClientError::InvalidResponse);
+        handle.join().expect("stub thread");
+    }
 
     #[test]
     fn parses_credentials_and_redacts_debug_output() {

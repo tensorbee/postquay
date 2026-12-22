@@ -770,6 +770,10 @@ fn approved_session_runs_the_agent_cli_in_the_pinned_workspace() {
         "kind": "question",
         "body": "from the pinned workspace",
     });
+    let operation_id = question["operation_id"]
+        .as_str()
+        .expect("operation id")
+        .to_owned();
     let sent = session_run_stdin(
         &home,
         &root,
@@ -778,6 +782,31 @@ fn approved_session_runs_the_agent_cli_in_the_pinned_workspace() {
         question.to_string().as_bytes(),
     );
     assert!(sent.status.success());
+    let sent_value = envelope(&sent);
+    // A local send stays synchronous: the message, event and receipt commit in
+    // one transaction and no server sequence is involved.
+    assert_eq!(sent_value["data"]["state"].as_str(), Some("accepted"));
+    assert_eq!(
+        sent_value["data"]["operation_id"].as_str(),
+        Some(operation_id.as_str())
+    );
+    assert!(
+        sent_value["data"]["message_id"]
+            .as_str()
+            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+    );
+    assert!(sent_value["data"]["remote_seq"].is_null(), "{sent_value}");
+    let receipt = session_run_in(
+        &home,
+        &root,
+        &binding,
+        &["agent", "receipt", &operation_id, "--json"],
+    );
+    assert!(receipt.status.success());
+    assert_eq!(
+        envelope(&receipt)["data"]["message_id"],
+        sent_value["data"]["message_id"]
+    );
 
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut child);

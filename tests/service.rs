@@ -309,7 +309,7 @@ fn status_reports_running_details_and_stop_is_graceful() {
     assert_eq!(value["ok"].as_bool(), Some(true));
     assert_eq!(value["data"]["state"].as_str(), Some("running"));
     assert!(value["data"]["pid"].as_u64().is_some());
-    assert_eq!(value["data"]["schema_version"].as_u64(), Some(4));
+    assert_eq!(value["data"]["schema_version"].as_u64(), Some(7));
 
     let stop = run(&home, &["service", "stop"]);
     assert!(stop.status.success());
@@ -1072,6 +1072,213 @@ fn explicit_binding_disambiguates_ties_at_the_same_root() {
     wait_exit(&mut child);
     cleanup(&home);
     let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn resolves_a_local_thread_only_for_the_requester_and_surfaces_the_derived_state() {
+    let home = home();
+    let (_base, first, second) = git_worktrees();
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "cleanroom", "--agent", "infra"]
+        )
+        .status
+        .success()
+    );
+    let infra_binding = bind(&home, &first, "cleanroom", "infra");
+    let owner_binding = bind(&home, &second, "cleanroom", "owner");
+    assert!(
+        run(&home, &["channel", "start", "cleanroom"])
+            .status
+            .success()
+    );
+
+    let send = |binding: &str, cwd: &Path, payload: &Value| {
+        session_run_stdin(
+            &home,
+            cwd,
+            binding,
+            &["agent", "send", "--stdin", "--json"],
+            payload.to_string().as_bytes(),
+        )
+    };
+    let reply = |binding: &str, cwd: &Path, payload: &Value| {
+        session_run_stdin(
+            &home,
+            cwd,
+            binding,
+            &["agent", "reply", "--stdin", "--json"],
+            payload.to_string().as_bytes(),
+        )
+    };
+    let resolve = |binding: &str, cwd: &Path, payload: &Value| {
+        session_run_stdin(
+            &home,
+            cwd,
+            binding,
+            &["agent", "resolve", "--stdin", "--json"],
+            payload.to_string().as_bytes(),
+        )
+    };
+
+    let question = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "to": "owner",
+        "kind": "question",
+        "subject": "Confirm the staging window",
+        "body": "Is Friday approved?",
+    });
+    let output = send(&infra_binding, &first, &question);
+    assert!(output.status.success());
+    let value = envelope(&output);
+    let root_id = value["data"]["message_id"].as_str().unwrap().to_owned();
+    let thread_id = value["data"]["thread_id"].as_str().unwrap().to_owned();
+
+    // The requester cannot acknowledge or answer its own question.
+    let own_ack = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "parent_id": root_id,
+        "kind": "ack",
+        "body": "",
+    });
+    let output = reply(&infra_binding, &first, &own_ack);
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("not_requester")
+    );
+
+    let ack = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "parent_id": root_id,
+        "kind": "ack",
+        "body": "On it.",
+    });
+    let output = reply(&owner_binding, &second, &ack);
+    assert!(output.status.success());
+    let ack_id = envelope(&output)["data"]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Never acknowledge an acknowledgement.
+    let ack_loop = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "parent_id": ack_id,
+        "kind": "ack",
+        "body": "",
+    });
+    let output = reply(&owner_binding, &second, &ack_loop);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("invalid_parent")
+    );
+
+    let answer = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "parent_id": root_id,
+        "kind": "answer",
+        "body": "Friday is approved.",
+    });
+    let output = reply(&owner_binding, &second, &answer);
+    assert!(output.status.success());
+    let answer_id = envelope(&output)["data"]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Only the requester resolves, and only after an answer.
+    let owner_resolve = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "parent_id": answer_id,
+        "body": "not mine",
+    });
+    let output = resolve(&owner_binding, &second, &owner_resolve);
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("not_requester")
+    );
+
+    let resolution = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "parent_id": answer_id,
+        "body": "Approved.",
+    });
+    let output = resolve(&infra_binding, &first, &resolution);
+    assert!(output.status.success());
+    let value = envelope(&output);
+    assert_eq!(value["data"]["kind"].as_str(), Some("resolution"));
+    assert_eq!(
+        value["data"]["thread_id"].as_str(),
+        Some(thread_id.as_str())
+    );
+
+    // Resolved is terminal.
+    let after = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "parent_id": answer_id,
+        "kind": "status",
+        "subject": "open",
+        "body": "",
+    });
+    let output = reply(&owner_binding, &second, &after);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("thread_resolved")
+    );
+
+    // Both participants read the same derived state and requester.
+    for (binding, cwd) in [(&owner_binding, &second), (&infra_binding, &first)] {
+        let output = session_run_in(&home, cwd, binding, &["agent", "inbox", "--json"]);
+        assert!(output.status.success());
+        let value = envelope(&output);
+        assert_eq!(
+            value["data"]["messages"][0]["thread_state"].as_str(),
+            Some("resolved")
+        );
+        assert_eq!(
+            value["data"]["messages"][0]["requester"]["agent"].as_str(),
+            Some("infra")
+        );
+    }
+    let output = session_run_in(
+        &home,
+        &second,
+        &owner_binding,
+        &["agent", "thread", &thread_id, "--json"],
+    );
+    assert!(output.status.success());
+    let value = envelope(&output);
+    assert_eq!(value["data"]["state"].as_str(), Some("resolved"));
+    assert_eq!(value["data"]["resolved_by"].as_str(), Some("infra"));
+    assert_eq!(
+        value["data"]["messages"][0]["kind"].as_str(),
+        Some("question")
+    );
+    assert_eq!(value["data"]["messages"][1]["kind"].as_str(), Some("ack"));
+    assert_eq!(
+        value["data"]["messages"][2]["kind"].as_str(),
+        Some("answer")
+    );
+    assert_eq!(
+        value["data"]["messages"][3]["kind"].as_str(),
+        Some("resolution")
+    );
+    assert!(
+        value["data"]["messages"][0]["requester_agent_id"]
+            .as_str()
+            .is_some_and(|agent| !agent.is_empty())
+    );
+
+    child.kill().expect("kill the service");
+    wait_exit(&mut child);
 }
 
 #[test]

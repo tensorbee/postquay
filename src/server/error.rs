@@ -74,6 +74,25 @@ pub enum AuthError {
     InviteWrongAccount,
     /// The operation ID was reused with a different body.
     OperationConflict,
+    /// The channel generation in the request is not the current generation.
+    StaleGeneration,
+    /// The addressed recipient name is unknown, retired, inactive or the sender.
+    InvalidRecipient,
+    /// The reply target is unknown, not a question addressed to the sender, or
+    /// belongs to another thread.
+    InvalidParent,
+    /// The message kind is not one of the six documented kinds.
+    InvalidKind,
+    /// The caller may not acknowledge, answer, clarify or resolve this thread:
+    /// a requester cannot acknowledge or answer, and only the root question's
+    /// sender agent with its attribution-snapshot account may resolve.
+    NotRequester,
+    /// The thread already committed a resolution; it is terminal.
+    ThreadResolved,
+    /// A resolution needs at least one substantive answer first.
+    ThreadNotAnswered,
+    /// A message subject or body exceeds its plaintext bound.
+    MessageTooLarge,
     /// The agent session is ended, revoked, expired or otherwise closed.
     SessionClosed,
     /// The requested agent name is already active in the channel.
@@ -85,6 +104,12 @@ pub enum AuthError {
     NoEligibleDevice,
     /// Reassignment was asked to move a channel membership that is not active.
     MembershipRevoked,
+    /// The caller's cursor is below the retained floor; rebuild from a
+    /// snapshot. Dormant until S08 retention exists.
+    CursorExpired {
+        retained_from_seq: i64,
+        head_seq: i64,
+    },
     /// A required server capability (for example `public_origin`) is unset.
     Unavailable,
     Internal,
@@ -125,11 +150,20 @@ impl AuthError {
             Self::InviteConsumed => "invite_consumed",
             Self::InviteWrongAccount => "invite_wrong_account",
             Self::OperationConflict => "operation_conflict",
+            Self::StaleGeneration => "stale_generation",
+            Self::InvalidRecipient => "invalid_recipient",
+            Self::InvalidParent => "invalid_parent",
+            Self::InvalidKind => "invalid_kind",
+            Self::NotRequester => "not_requester",
+            Self::ThreadResolved => "thread_resolved",
+            Self::ThreadNotAnswered => "thread_not_answered",
+            Self::MessageTooLarge => "message_too_large",
             Self::SessionClosed => "session_closed",
             Self::AgentNameConflict => "agent_name_conflict",
             Self::NameRetired => "name_retired",
             Self::NoEligibleDevice => "no_eligible_device",
             Self::MembershipRevoked => "membership_revoked",
+            Self::CursorExpired { .. } => "cursor_expired",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal_error",
         }
@@ -140,6 +174,10 @@ impl AuthError {
             Self::InvalidRequest
             | Self::InvalidPayload
             | Self::InvalidName
+            | Self::InvalidRecipient
+            | Self::InvalidParent
+            | Self::InvalidKind
+            | Self::MessageTooLarge
             | Self::OrganisationRequired { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidToken
             | Self::TokenExpired
@@ -151,7 +189,8 @@ impl AuthError {
             Self::OrgMembershipRequired { .. }
             | Self::AccountDisabled
             | Self::Forbidden
-            | Self::InviteWrongAccount => StatusCode::FORBIDDEN,
+            | Self::InviteWrongAccount
+            | Self::NotRequester => StatusCode::FORBIDDEN,
             Self::NotFound | Self::AccountNotFound | Self::InviteNotFound => StatusCode::NOT_FOUND,
             Self::MemberExists
             | Self::LastAdmin
@@ -163,12 +202,17 @@ impl AuthError {
             | Self::OrgLimit
             | Self::ChannelFull
             | Self::OperationConflict
+            | Self::StaleGeneration
             | Self::SessionClosed
             | Self::AgentNameConflict
             | Self::NameRetired
             | Self::NoEligibleDevice
-            | Self::MembershipRevoked => StatusCode::CONFLICT,
-            Self::InviteExpired | Self::InviteConsumed => StatusCode::GONE,
+            | Self::MembershipRevoked
+            | Self::ThreadResolved
+            | Self::ThreadNotAnswered => StatusCode::CONFLICT,
+            Self::InviteExpired | Self::InviteConsumed | Self::CursorExpired { .. } => {
+                StatusCode::GONE
+            }
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::JwksUnavailable | Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -176,7 +220,7 @@ impl AuthError {
     }
 
     pub fn retryable(&self) -> bool {
-        matches!(self, Self::JwksUnavailable)
+        matches!(self, Self::JwksUnavailable | Self::CursorExpired { .. })
     }
 
     pub fn description(&self) -> &'static str {
@@ -233,8 +277,26 @@ impl AuthError {
             Self::InviteConsumed => "The invitation has already been used.",
             Self::InviteWrongAccount => "The invitation is bound to a different account.",
             Self::OperationConflict => {
-                "The operation ID was already used with a different request body."
+                "The operation ID or message ID conflicts with an earlier committed request."
             }
+            Self::StaleGeneration => {
+                "The channel generation is stale; refresh the channel and retry."
+            }
+            Self::InvalidRecipient => {
+                "The addressed agent is unknown, retired, inactive or the sender."
+            }
+            Self::InvalidParent => {
+                "The reply target is unknown, not a question addressed to the sender, or in another thread."
+            }
+            Self::InvalidKind => "The message kind is not one of the six documented kinds.",
+            Self::NotRequester => {
+                "The caller may not acknowledge, answer, clarify or resolve this thread."
+            }
+            Self::ThreadResolved => "The thread is resolved and accepts no further replies.",
+            Self::ThreadNotAnswered => {
+                "The thread has no substantive answer yet, so it cannot be resolved."
+            }
+            Self::MessageTooLarge => "The message subject or body exceeds its accepted size.",
             Self::SessionClosed => "The agent session is closed; register a new session.",
             Self::AgentNameConflict => "That agent name is already active in this channel.",
             Self::NameRetired => "That agent name was retired and stays reserved in this channel.",
@@ -243,6 +305,9 @@ impl AuthError {
             }
             Self::MembershipRevoked => {
                 "The channel membership is not active; reassignment requires an active membership."
+            }
+            Self::CursorExpired { .. } => {
+                "The cursor is below the retained floor; rebuild the channel from a snapshot."
             }
             Self::Unavailable => "A required server capability is not configured.",
             Self::Internal => "The server could not complete the request.",
@@ -271,6 +336,13 @@ impl IntoResponse for AuthError {
                         .map(|(org_id, name)| json!({"org_id": org_id, "name": name}))
                         .collect::<Vec<_>>()
                 );
+            }
+            Self::CursorExpired {
+                retained_from_seq,
+                head_seq,
+            } => {
+                body["retained_from_seq"] = json!(retained_from_seq);
+                body["head_seq"] = json!(head_seq);
             }
             _ => {}
         }
@@ -326,6 +398,17 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(AuthError::OperationConflict.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::StaleGeneration.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            AuthError::InvalidRecipient.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(AuthError::InvalidParent.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(AuthError::InvalidKind.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(AuthError::NotRequester.status(), StatusCode::FORBIDDEN);
+        assert_eq!(AuthError::ThreadResolved.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::ThreadNotAnswered.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::MessageTooLarge.status(), StatusCode::BAD_REQUEST);
         assert_eq!(AuthError::SessionClosed.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::AgentNameConflict.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::NameRetired.status(), StatusCode::CONFLICT);
@@ -406,6 +489,14 @@ mod tests {
             AuthError::InviteConsumed,
             AuthError::InviteWrongAccount,
             AuthError::OperationConflict,
+            AuthError::StaleGeneration,
+            AuthError::InvalidRecipient,
+            AuthError::InvalidParent,
+            AuthError::InvalidKind,
+            AuthError::NotRequester,
+            AuthError::ThreadResolved,
+            AuthError::ThreadNotAnswered,
+            AuthError::MessageTooLarge,
             AuthError::SessionClosed,
             AuthError::AgentNameConflict,
             AuthError::NameRetired,

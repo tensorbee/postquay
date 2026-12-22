@@ -729,7 +729,11 @@ mod tests {
 
     #[test]
     fn device_poll_responses_map_to_the_documented_states() {
-        let response = |status: u16, body: Value| http::HttpResponse { status, body };
+        let response = |status: u16, body: Value| http::HttpResponse {
+            status,
+            retry_after: None,
+            body,
+        };
 
         match poll_action(&response(200, serde_json::json!({"id_token": "compact"}))) {
             PollAction::Token(token) => assert_eq!(token.as_str(), "compact"),

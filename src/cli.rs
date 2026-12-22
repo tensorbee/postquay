@@ -73,6 +73,7 @@ enum Route {
     AgentContext,
     AgentSend,
     AgentReply,
+    AgentResolve,
     AgentInbox,
     AgentThread(String),
     AgentReceipt(String),
@@ -89,6 +90,14 @@ enum Route {
     Roster {
         profile: Option<String>,
         channel: Option<String>,
+    },
+    SyncStatus {
+        profile: Option<String>,
+        channel: Option<String>,
+    },
+    SyncRepair {
+        channel: String,
+        profile: Option<String>,
     },
     SessionLaunch {
         binding: String,
@@ -120,6 +129,12 @@ enum Route {
         account_id: String,
         operation_id: String,
     },
+    QueueList {
+        channel: Option<String>,
+        profile: Option<String>,
+    },
+    QueueDiscard(String),
+    QueueResubmit(String),
     Failure(ErrorBody),
 }
 
@@ -143,6 +158,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentContext => agent_context(session.as_deref()),
         Route::AgentSend => agent_message(session.as_deref(), "send"),
         Route::AgentReply => agent_message(session.as_deref(), "reply"),
+        Route::AgentResolve => agent_message(session.as_deref(), "resolve"),
         Route::AgentInbox => agent_inbox(session.as_deref()),
         Route::AgentThread(thread_id) => agent_thread(session.as_deref(), &thread_id),
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
@@ -157,6 +173,8 @@ pub fn run(args: Vec<String>) -> ExitCode {
             profile,
         } => bind_command(path, channel, agent, profile),
         Route::Roster { profile, channel } => roster_command(profile, channel),
+        Route::SyncStatus { profile, channel } => sync_status_command(profile, channel),
+        Route::SyncRepair { channel, profile } => sync_repair_command(&channel, profile),
         Route::SessionLaunch {
             binding,
             ttl_seconds,
@@ -196,6 +214,13 @@ pub fn run(args: Vec<String>) -> ExitCode {
             &account_id,
             &operation_id,
         )),
+        Route::QueueList { channel, profile } => {
+            service_result(service::queue_list(channel.as_deref(), profile.as_deref()))
+        }
+        Route::QueueDiscard(operation_id) => service_result(service::queue_discard(&operation_id)),
+        Route::QueueResubmit(operation_id) => {
+            service_result(service::queue_resubmit(&operation_id))
+        }
         Route::Failure(error) => failure(error),
     }
 }
@@ -215,9 +240,11 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "channel"
                         | "bind"
                         | "roster"
+                        | "sync"
                         | "session"
                         | "login"
                         | "profile"
+                        | "queue"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -230,11 +257,71 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "channel" => route_channel(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
         [first, rest @ ..] if first == "roster" => route_roster(rest),
+        [first, rest @ ..] if first == "sync" => route_sync(rest),
         [first, rest @ ..] if first == "session" => route_session(rest),
         [first, rest @ ..] if first == "login" => route_login(rest),
         [first, rest @ ..] if first == "profile" => route_profile(rest),
         [first, rest @ ..] if first == "device" => route_device(rest),
+        [first, rest @ ..] if first == "queue" => route_queue(rest),
         [_, ..] => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn route_queue(args: &[String]) -> Route {
+    match args {
+        [operation, rest @ ..] if operation == "list" => {
+            let mut channel: Option<String> = None;
+            let mut profile: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            Route::QueueList { channel, profile }
+        }
+        [operation, operation_id, flag]
+            if flag == "--json" && matches!(operation.as_str(), "discard" | "resubmit") =>
+        {
+            if Uuid::parse_str(operation_id).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            if operation == "discard" {
+                Route::QueueDiscard(operation_id.clone())
+            } else {
+                Route::QueueResubmit(operation_id.clone())
+            }
+        }
+        [] => Route::Failure(ErrorBody::missing_command()),
+        _ => Route::Failure(ErrorBody::unsupported()),
     }
 }
 
@@ -435,6 +522,32 @@ fn route_channel(args: &[String]) -> Route {
                     Route::Channel(ChannelCommand::Stop { name, profile })
                 }
             }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn route_sync(args: &[String]) -> Route {
+    let Some(command) = args.first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    match command.as_str() {
+        "status" => match parse_command_args(&args[1..], &["profile", "channel"], &["json"]) {
+            Ok((positionals, values, _)) if positionals.is_empty() => Route::SyncStatus {
+                profile: values.get("profile").cloned(),
+                channel: values.get("channel").cloned(),
+            },
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        "repair" => match parse_command_args(&args[1..], &["profile", "channel"], &["json"]) {
+            Ok((positionals, values, _)) if positionals.is_empty() => match values.get("channel") {
+                Some(channel) => Route::SyncRepair {
+                    channel: channel.clone(),
+                    profile: values.get("profile").cloned(),
+                },
+                None => Route::Failure(ErrorBody::unsupported()),
+            },
             _ => Route::Failure(ErrorBody::unsupported()),
         },
         _ => Route::Failure(ErrorBody::unsupported()),
@@ -661,7 +774,8 @@ fn route_agent(args: &[String]) -> Route {
         "receipt" if args.len() == 3 && args[2] == "--json" => Route::AgentReceipt(args[1].clone()),
         "send" if exact(args, &["send", "--stdin", "--json"]) => Route::AgentSend,
         "reply" if exact(args, &["reply", "--stdin", "--json"]) => Route::AgentReply,
-        "send" | "reply" => Route::Failure(ErrorBody::stdin_required()),
+        "resolve" if exact(args, &["resolve", "--stdin", "--json"]) => Route::AgentResolve,
+        "send" | "reply" | "resolve" => Route::Failure(ErrorBody::stdin_required()),
         _ => Route::AgentOther,
     }
 }
@@ -863,6 +977,14 @@ fn roster_command(profile: Option<String>, channel: Option<String>) -> ExitCode 
     service_result(service::roster(profile.as_deref(), channel.as_deref()))
 }
 
+fn sync_status_command(profile: Option<String>, channel: Option<String>) -> ExitCode {
+    service_result(service::sync_status(profile.as_deref(), channel.as_deref()))
+}
+
+fn sync_repair_command(channel: &str, profile: Option<String>) -> ExitCode {
+    service_result(service::sync_repair(channel, profile.as_deref()))
+}
+
 fn agent_context(session: Option<&str>) -> ExitCode {
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
@@ -883,6 +1005,7 @@ fn agent_message(session: Option<&str>, command: &str) -> ExitCode {
     let fields = serde_json::Value::Object(fields);
     let result = match command {
         "send" => service::send(fields),
+        "resolve" => service::resolve(fields),
         _ => service::reply(fields),
     };
     service_result(result)
@@ -1304,7 +1427,9 @@ fn service_exit_code(code: &str) -> u8 {
         | "session_limit"
         | "jwks_unavailable"
         | "remote_unavailable"
-        | "profile_offline" => 4,
+        | "profile_offline"
+        | "queue_expired"
+        | "cursor_expired" => 4,
         "missing_context"
         | "ambiguous_binding"
         | "unknown_binding"
@@ -1330,8 +1455,18 @@ fn service_exit_code(code: &str) -> u8 {
         | "device_revoked"
         | "grant_revoked"
         | "session_closed"
-        | "forbidden" => 5,
+        | "profile_logged_out"
+        | "forbidden"
+        | "not_requester" => 5,
         "stale_generation" | "operation_conflict" => 6,
+        "uncertain_outcome" => 7,
+        "channel_not_open"
+        | "invalid_recipient"
+        | "invalid_parent"
+        | "invalid_kind"
+        | "thread_resolved"
+        | "thread_not_answered"
+        | "message_too_large" => 2,
         "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
         _ => 2,
     }
@@ -1522,6 +1657,22 @@ Usage:
   postquay roster [--profile NAME] [--channel NAME] --json
                                 List local memberships, or fetch a remote
                                 channel roster and merge local binding counts.
+  postquay sync status [--profile NAME] [--channel NAME] --json
+                                Show each remote channel's cursor, state and
+                                lag, plus its stream state, backoff, next poll
+                                and last hint from the running daemon.
+  postquay sync repair --channel NAME [--profile NAME] --json
+                                Force a snapshot rebuild on the next connection;
+                                receipts and read state are preserved.
+  postquay queue list [--channel NAME] [--profile NAME] --json
+                                List queued, uncertain, held and expired writes
+                                without bodies, subjects or replay payloads.
+  postquay queue discard OPERATION_ID --json
+                                Discard a held draft or queued row locally; no
+                                remote call is made.
+  postquay queue resubmit OPERATION_ID --json
+                                Reconcile a held draft or queued row, then
+                                queue it again with a fresh operation ID.
   postquay device set-label --profile NAME --label LABEL --json
                                 Edit the enrolled device alias (owner or admin).
   postquay agent rename --profile NAME --channel NAME --agent-id UUID
@@ -1537,9 +1688,16 @@ Usage:
                                 Revoke an approved local session.
   postquay agent context --json Read the session binding.
   postquay agent send --stdin --json
-                                Publish a local question from JSON on stdin.
+                                Publish a question or standalone status from
+                                JSON on stdin; local channels commit locally,
+                                profile channels defer.
   postquay agent reply --stdin --json
-                                Publish a local answer from JSON on stdin.
+                                Publish an acknowledgement, clarification,
+                                answer or status reply from JSON on stdin.
+  postquay agent resolve --stdin --json
+                                Resolve a thread as its requester from JSON on
+                                stdin. Local channels commit locally; profile
+                                channels defer.
   postquay agent inbox --json   List messages addressed to this agent.
   postquay agent thread ID --json
                                 Read a thread this agent participates in.
@@ -1562,9 +1720,43 @@ a new session to continue. Direct agent commands fail with session_required.
 Linux session handles are implemented; macOS and Windows session launch is
 deferred to F-065. The foreground service is available on Unix and Windows.
 Login installation is implemented for Linux systemd user units; macOS and
-Windows login integration is deferred to F-065. Local context, send, reply,
-inbox, thread and receipt are implemented; other agent commands fail closed
-until the agent API exists. Messages are synthetic, plaintext and local only.
+Windows login integration is deferred to F-065. Context, send, reply and
+receipt are implemented for local channels and for remote profile channels;
+inbox and thread read the local journal, including remote rows ingested by
+ordered catch-up. Messages are plaintext; a remote send stages an outbox row,
+publishes through the profile worker and records the server sequence, or stays
+`uncertain` after an exhausted receipt lookup and two identical re-posts.
+`allow_queue` is explicit per send and defaults to false; with it, a
+disconnected profile commits an expiring `queued` row instead of failing.
+`queue list` shows queued, uncertain, held and recently expired drafts without
+bodies, subjects or payloads; `queue discard` removes a held draft or queued row locally;
+`queue resubmit` reconciles first, rechecks server-observed barriers and queues
+the stored payload under a fresh operation ID. A revoked grant, revoked
+membership, logged-out profile or stale generation holds a replay as a draft
+with `grant_revoked`, `membership_revoked`, `profile_logged_out` or
+`stale_generation`; it is never retried automatically.
+`sync status` reads each remote channel's cursor, state and lag from the last
+fetched page plus this daemon's process-local stream state (`connected`,
+`reconnecting` or `polling`), the current reconnect `backoff_ms`, the next
+`next_poll` time and `last_hint_at`; none of it is persisted, so it reads
+`polling` until the first hint after a restart. Each signed-in profile opens
+one authenticated `GET /v1/events` WebSocket that carries only content-free
+`{channel_id, head_seq, generation}` hints, and the daemon fetches the durable
+events page from the cursor; a hint never carries a body, subject or token.
+When the socket fails the daemon reconnects with capped exponential backoff
+(1 s to 300 s, jitter, `Retry-After` honoured) and polls active channels every
+30 s and idle channels every 120 s, both with jitter, at most eight fetches per
+tick and one in flight per channel. The connect and TLS/WebSocket handshake are
+bounded at 10 s per attempt, frames and messages at 256 KiB; a `ready` frame of
+any channel count is accepted because the server chunks it at 100. A 4001 close
+at the access token's own expiry clears the cached token and reconnects at the
+first rung so the worker refreshes it; only a refresh that fails auth pauses. A
+1008 close or a 401/403 at the upgrade after one forced refresh marks only that
+profile `reauth_required` and stops its socket until re-login. `sync repair` rewinds the cursor, preserves
+receipts and schedules a fixed-head snapshot rebuild in the background. An
+ingested peer is
+stored as `remote_peer`, carries its own account, device and hostname, is never
+bindable (`unknown_agent`) and is never attributed to the local account.
 Roster rows are one per open agent session: agent, account, username, hostname,
 device, session, tool and a server-derived active/stale/offline status. Local
 channels use the fixed identity `local`/`local`/`unknown` plus a deterministic
@@ -1584,8 +1776,11 @@ Named profiles share one journal: `profile list` shows the verified origin,
 organisation, account, device and connection state; remote channels are created
 and joined through a selected profile. A 401, failed refresh or locked credential
 store pauses only that profile's channels, while local channels and other
-profiles keep running; re-login resumes them. Remote inbox, thread, send and
-reply fail `unsupported` until F-023.
+profiles keep running; re-login resumes them. Remote send, reply and receipt are
+implemented; remote inbox and thread fail `unsupported_remote`. A transport
+failure after a remote publish checks the server receipt, then re-posts the
+identical request at most twice, and an exhausted retry exits 7
+`uncertain_outcome`.
 Only `postquay demo` opens sample data. `postquay serve --config PATH` runs
 the private self-hosted server. It binds loopback only unless
 allow_non_loopback is set, prints one JSON readiness line after migrations and
@@ -1595,9 +1790,15 @@ authenticated GET /v1/session, and organisation-scoped channel, invitation and
 membership routes. Sign-in uses the configured OIDC issuer with browser PKCE or
 the device code flow; tokens are opaque and only hashes are stored server-side.
 Refresh secrets live in the OS credential store, never in a plaintext file.
-TLS termination, remote delivery and files remain future stories. Native server
+TLS termination and files remain future stories.
+The profile hint client uses blocking `tungstenite` over rustls and the server
+enables Axum's `ws` feature; the daemon keeps one standard-library thread per
+profile and adds no async runtime. F-025 adds no migration: the server schema
+stays 6 and the local journal stays at schema 6, and message bodies stay
+unencrypted (S4-R7). Native server
 acceptance is Linux-only for now; macOS and Windows are cross-checked with
-Clippy and their native acceptance is deferred.
+Clippy and their native acceptance, including WebSocket sockets, is deferred to
+F-065.
 `postquay tui` reads bounded
 operator snapshots from the running local daemon and applies explicit keyboard
 actions: create a channel, bind a workspace, start or stop a channel, and pause
@@ -1637,6 +1838,18 @@ mod tests {
         assert_eq!(service_exit_code("no_eligible_device"), 2);
         assert_eq!(service_exit_code("stale_generation"), 6);
         assert_eq!(service_exit_code("operation_conflict"), 6);
+        assert_eq!(service_exit_code("uncertain_outcome"), 7);
+        assert_eq!(service_exit_code("queue_expired"), 4);
+        assert_eq!(service_exit_code("cursor_expired"), 4);
+        assert_eq!(service_exit_code("profile_logged_out"), 5);
+        assert_eq!(service_exit_code("channel_not_open"), 2);
+        assert_eq!(service_exit_code("invalid_recipient"), 2);
+        assert_eq!(service_exit_code("invalid_parent"), 2);
+        assert_eq!(service_exit_code("invalid_kind"), 2);
+        assert_eq!(service_exit_code("not_requester"), 5);
+        assert_eq!(service_exit_code("thread_resolved"), 2);
+        assert_eq!(service_exit_code("thread_not_answered"), 2);
+        assert_eq!(service_exit_code("message_too_large"), 2);
         assert_eq!(service_exit_code("invalid_payload"), 2);
     }
 
@@ -1673,6 +1886,69 @@ mod tests {
     #[test]
     fn serve_is_forbidden_inside_an_agent_session() {
         match route(&args(&["serve", "--config", "/tmp/server.toml"]), true) {
+            Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
+            _ => panic!("expected operator_forbidden"),
+        }
+    }
+
+    #[test]
+    fn routes_queue_commands_and_requires_full_ids() {
+        match route(
+            &args(&[
+                "queue",
+                "list",
+                "--channel",
+                "cleanroom",
+                "--profile",
+                "engineering",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::QueueList { channel, profile } => {
+                assert_eq!(channel.as_deref(), Some("cleanroom"));
+                assert_eq!(profile.as_deref(), Some("engineering"));
+            }
+            _ => panic!("expected queue list"),
+        }
+        match route(&args(&["queue", "list", "--json"]), false) {
+            Route::QueueList { channel, profile } => {
+                assert!(channel.is_none());
+                assert!(profile.is_none());
+            }
+            _ => panic!("expected an unfiltered queue list"),
+        }
+        match route(&args(&["queue", "list"]), false) {
+            Route::Failure(error) => assert_eq!(error.code, "json_required"),
+            _ => panic!("expected json_required"),
+        }
+        let operation_id = Uuid::new_v4().to_string();
+        match route(&args(&["queue", "discard", &operation_id, "--json"]), false) {
+            Route::QueueDiscard(id) => assert_eq!(id, operation_id),
+            _ => panic!("expected queue discard"),
+        }
+        match route(
+            &args(&["queue", "resubmit", &operation_id, "--json"]),
+            false,
+        ) {
+            Route::QueueResubmit(id) => assert_eq!(id, operation_id),
+            _ => panic!("expected queue resubmit"),
+        }
+        for command in ["discard", "resubmit"] {
+            match route(&args(&["queue", command, "not-a-uuid", "--json"]), false) {
+                Route::Failure(error) => assert_eq!(error.code, "invalid_payload"),
+                _ => panic!("expected invalid_payload for {command}"),
+            }
+            match route(&args(&["queue", command, &operation_id]), false) {
+                Route::Failure(error) => assert_eq!(error.code, "unsupported_command"),
+                _ => panic!("expected unsupported_command for {command}"),
+            }
+        }
+    }
+
+    #[test]
+    fn queue_is_forbidden_inside_an_agent_session() {
+        match route(&args(&["queue", "list", "--json"]), true) {
             Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
             _ => panic!("expected operator_forbidden"),
         }

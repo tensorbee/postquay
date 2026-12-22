@@ -14,16 +14,26 @@
 
 use crate::client::credential::{CredentialError, CredentialStore};
 use crate::client::http::{AuthHttp, HttpResponse, RemoteApi};
+use crate::client::ws::{self, StreamClient, StreamState, StreamTransport};
 use crate::client::{self, ClientError};
 use crate::profiles::{ProfileRow, RuntimeProfile};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
+
+/// How long the daemon waits between heartbeat checks for running remote
+/// channels. The worker renews a session before this window closes.
+pub const SESSION_HEARTBEAT: Duration = Duration::from_secs(30);
+
+/// Renew a cached server session once it is this old. The server marks a
+/// session `active` for at most 60 s, so a renewal at 20 s leaves room for a
+/// delayed daemon tick instead of slipping to the edge of the window.
+pub const SESSION_RENEW_AFTER: Duration = Duration::from_secs(20);
 
 /// How long the service waits between checks for worker results. The accept
 /// loop also waits at most this long for a new local connection, so local
@@ -117,7 +127,135 @@ pub enum WorkerRequest {
         device_id: String,
         body: Value,
     },
+    StartSession {
+        channel_id: String,
+        agent_id: String,
+    },
+    HeartbeatSession {
+        channel_id: String,
+        agent_id: String,
+    },
+    EndSession {
+        channel_id: String,
+    },
+    PublishMessage {
+        request: PublishRequest,
+    },
+    /// Reconcile queued and uncertain rows against the server receipt, replaying
+    /// only consented rows that the server reports as never committed.
+    QueueReconcile {
+        entries: Vec<QueueReconcileEntry>,
+    },
+    FetchOperation {
+        channel_id: String,
+        operation_id: String,
+    },
+    FetchEvents {
+        channel_id: String,
+        after_seq: i64,
+    },
+    FetchSnapshot {
+        channel_id: String,
+        snapshot_head: Option<i64>,
+        after_seq: i64,
+        generation: Option<i64>,
+    },
+    /// Open (or retry) the profile's hint socket. The worker keeps reconnecting
+    /// itself after the first request, so the service sends this once.
+    OpenStream,
     Logout,
+}
+
+/// Process-local stream notifications sent from a profile worker to the
+/// service thread. The service thread, not the worker, schedules the journal
+/// fetch for a hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerEvent {
+    Hint {
+        profile_id: String,
+        hint: ws::Hint,
+    },
+    Ready {
+        profile_id: String,
+        channels: Vec<ws::ReadyChannel>,
+    },
+    Stream {
+        profile_id: String,
+        state: StreamState,
+        backoff_ms: u64,
+    },
+    /// The socket's credential, grant or membership lapsed. The service pauses
+    /// only this profile; the worker does not reconnect until re-login.
+    StreamAuth {
+        profile_id: String,
+        error: String,
+    },
+}
+
+/// How long the worker waits for a job before servicing the socket. It keeps
+/// local commands responsive while the blocking socket is polled.
+pub const WORKER_SOCKET_POLL: Duration = Duration::from_millis(250);
+
+/// The exact validated body of one remote send, staged by the service thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishRequest {
+    pub channel_id: String,
+    pub agent_id: String,
+    pub message_id: String,
+    pub operation_id: String,
+    pub generation: i64,
+    pub kind: String,
+    pub recipient: Option<String>,
+    pub reply_to: Option<String>,
+    pub subject: String,
+    pub body: String,
+}
+
+/// One queued or uncertain row handed to the worker for receipt reconciliation
+/// and, only when consent and a complete stored payload allow it, one identical
+/// replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueReconcileEntry {
+    /// The server channel and operation to look up. A receipt lookup never
+    /// publishes.
+    pub channel_id: String,
+    pub operation_id: String,
+    /// The consent recorded on the row. A missing receipt fails a row without
+    /// it instead of replaying (S4-R4).
+    pub allow_queue: bool,
+    /// The validated request to replay. `None` keeps the row receipt-only, so a
+    /// missing or damaged payload, or a recorded S4-R3 barrier, can never
+    /// publish default content.
+    pub replay: Option<PublishRequest>,
+}
+
+/// The per-row result of a queue reconciliation. The service applies these on
+/// the journal thread; the worker never writes the journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueOutcome {
+    Accepted {
+        operation_id: String,
+        message_id: String,
+        seq: i64,
+        replayed: bool,
+    },
+    /// The receipt lookup returned 404 for a row without consent. It is failed
+    /// `not_committed` and never replayed (S4-R4).
+    NotCommitted { operation_id: String },
+    /// The server refusal or the recorded server-observed state holds the row
+    /// as a draft (S4-R3).
+    Held {
+        operation_id: String,
+        channel_id: String,
+        reason: String,
+    },
+    /// A documented rejection that is not one of the four barrier reasons.
+    Failed { operation_id: String, code: String },
+    /// The outcome could not be settled; the row keeps its state for a later
+    /// pass.
+    Retry { operation_id: String },
+    /// A replay request may have committed without a receipt.
+    Uncertain { operation_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +326,16 @@ pub struct ReconcileOutcome {
     pub channels: Vec<RemoteChannelSummary>,
 }
 
+/// One raw page response. The body is kept as JSON text so the outcome stays
+/// comparable in tests; the service parses it on the journal thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemotePage {
+    pub status: u16,
+    pub body: String,
+    /// The server's `Retry-After` for a 429/503 poll response, in seconds.
+    pub retry_after: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerOutcome {
     Created(RemoteCreated),
@@ -198,6 +346,30 @@ pub enum WorkerOutcome {
     Renamed(Value),
     Assigned(Value),
     DevicePatched(Value),
+    SessionActive,
+    SessionEnded,
+    MessagePublished {
+        message_id: String,
+        seq: i64,
+        replayed: bool,
+    },
+    QueueReconciled {
+        outcomes: Vec<QueueOutcome>,
+    },
+    OperationFound {
+        channel_id: String,
+        message_id: String,
+        seq: i64,
+    },
+    OperationMissing,
+    EventsPage {
+        channel_id: String,
+        page: RemotePage,
+    },
+    SnapshotPage {
+        channel_id: String,
+        page: RemotePage,
+    },
     LoggedOut,
     Failed(WorkerFailure),
     Panicked,
@@ -219,6 +391,11 @@ pub enum WorkerFailure {
     InvalidResponse,
     /// The invitation belongs to another organisation than the profile.
     OrgMismatch,
+    /// The send may have committed but no receipt or replay confirmed it.
+    Uncertain,
+    /// The server revoked the device grant. A queued write is held rather than
+    /// retried (S4-R3).
+    GrantRevoked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,7 +445,13 @@ fn status_for(failure: &WorkerFailure) -> WorkerStatus {
         WorkerFailure::MissingSecret => WorkerStatus::ReauthRequired {
             error: "credential_not_found".to_owned(),
         },
+        WorkerFailure::GrantRevoked => WorkerStatus::ReauthRequired {
+            error: "device_revoked".to_owned(),
+        },
         WorkerFailure::Locked => WorkerStatus::Locked,
+        WorkerFailure::Uncertain => WorkerStatus::Offline {
+            error: "remote_unavailable".to_owned(),
+        },
         WorkerFailure::Remote(_) | WorkerFailure::InvalidResponse | WorkerFailure::OrgMismatch => {
             WorkerStatus::Connected
         }
@@ -277,6 +460,26 @@ fn status_for(failure: &WorkerFailure) -> WorkerStatus {
 
 struct TokenCache {
     access_token: Option<Zeroizing<String>>,
+}
+
+/// One cached server agent session. Sessions live only in worker memory and are
+/// recreated after a restart; the journal never stores them.
+#[derive(Debug, Clone)]
+struct CachedSession {
+    session_id: String,
+    last_seen: Instant,
+}
+
+#[derive(Default)]
+struct SessionCache {
+    /// One cached session per (remote channel, agent). Two local agents of the
+    /// same profile in one remote channel keep independent sessions, and a
+    /// session for another agent is never silently replaced.
+    sessions: HashMap<(String, String), CachedSession>,
+}
+
+fn session_key(channel_id: &str, agent_id: &str) -> (String, String) {
+    (channel_id.to_owned(), agent_id.to_owned())
 }
 
 /// A worker thread and the channel used to hand it work.
@@ -295,6 +498,8 @@ pub struct WorkerRegistry {
     store: Arc<dyn CredentialStore>,
     auth_http: Arc<dyn AuthHttp>,
     remote: Arc<dyn RemoteApi>,
+    stream: Arc<dyn StreamClient>,
+    events: Sender<WorkerEvent>,
     workers: HashMap<String, WorkerHandle>,
 }
 
@@ -303,11 +508,15 @@ impl WorkerRegistry {
         store: Arc<dyn CredentialStore>,
         auth_http: Arc<dyn AuthHttp>,
         remote: Arc<dyn RemoteApi>,
+        stream: Arc<dyn StreamClient>,
+        events: Sender<WorkerEvent>,
     ) -> Self {
         Self {
             store,
             auth_http,
             remote,
+            stream,
+            events,
             workers: HashMap::new(),
         }
     }
@@ -324,6 +533,8 @@ impl WorkerRegistry {
         let store = Arc::clone(&self.store);
         let auth_http = Arc::clone(&self.auth_http);
         let remote = Arc::clone(&self.remote);
+        let stream = Arc::clone(&self.stream);
+        let events = self.events.clone();
         let worker_identity = identity.clone();
         let name = identity.name.clone();
         let spawned = thread::Builder::new()
@@ -334,6 +545,8 @@ impl WorkerRegistry {
                     store,
                     auth_http,
                     remote,
+                    stream,
+                    events,
                     initial_token.map(Zeroizing::new),
                     receiver,
                 );
@@ -373,6 +586,23 @@ impl WorkerRegistry {
         }
     }
 
+    /// Ask one profile's worker to open its hint socket. The worker owns every
+    /// network call and reconnects itself with capped backoff; the service only
+    /// schedules the first attempt.
+    pub fn start_stream(&mut self, profile_id: &str) -> bool {
+        let Some(handle) = self.workers.get(profile_id) else {
+            return false;
+        };
+        let (reply, _receiver) = mpsc::channel();
+        handle
+            .sender
+            .send(WorkerJob {
+                request: WorkerRequest::OpenStream,
+                reply,
+            })
+            .is_ok()
+    }
+
     /// Stop one profile's worker. The current network call, if any, finishes
     /// before the thread exits; the caller never blocks on it.
     pub fn stop(&mut self, profile_id: &str) {
@@ -389,38 +619,380 @@ impl WorkerRegistry {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // The worker state is explicit for testability.
 fn run_worker(
     identity: WorkerIdentity,
     store: Arc<dyn CredentialStore>,
     auth_http: Arc<dyn AuthHttp>,
     remote: Arc<dyn RemoteApi>,
+    stream_client: Arc<dyn StreamClient>,
+    events: Sender<WorkerEvent>,
     initial_token: Option<Zeroizing<String>>,
     receiver: Receiver<WorkerJob>,
 ) {
     let mut cache = TokenCache {
         access_token: initial_token,
     };
-    while let Ok(job) = receiver.recv() {
-        let WorkerJob { request, reply } = job;
-        let report = match catch_unwind(AssertUnwindSafe(|| {
-            run_job(
-                &mut cache,
-                &identity,
-                store.as_ref(),
-                auth_http.as_ref(),
-                remote.as_ref(),
-                request,
-            )
-        })) {
-            Ok(report) => report,
-            Err(_) => WorkerReport::panicked(),
-        };
-        let _ = reply.send(report);
+    let mut sessions = SessionCache::default();
+    let mut stream: Option<Box<dyn StreamTransport>> = None;
+    let mut backoff = ws::StreamBackoff::new(Instant::now());
+    let mut last_ping = Instant::now();
+    // A lapsed credential pauses only this profile. No reconnect is attempted
+    // until re-login restarts the worker or sends a fresh `OpenStream`.
+    let mut paused = false;
+
+    loop {
+        match receiver.recv_timeout(WORKER_SOCKET_POLL) {
+            Ok(job) => {
+                let WorkerJob { request, reply } = job;
+                if matches!(request, WorkerRequest::OpenStream) {
+                    paused = false;
+                    if stream.is_none() {
+                        let now = Instant::now();
+                        match try_open_stream(
+                            &mut cache,
+                            &identity,
+                            store.as_ref(),
+                            remote.as_ref(),
+                            stream_client.as_ref(),
+                            &events,
+                            &mut backoff,
+                            now,
+                        ) {
+                            StreamOpen::Open(transport) => {
+                                stream = Some(transport);
+                                last_ping = now;
+                            }
+                            StreamOpen::Paused => paused = true,
+                            StreamOpen::Retry => {}
+                        }
+                    }
+                    let _ = reply.send(WorkerReport {
+                        outcome: WorkerOutcome::SessionActive,
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    });
+                    continue;
+                }
+                let report = match catch_unwind(AssertUnwindSafe(|| {
+                    run_job(
+                        &mut cache,
+                        &mut sessions,
+                        &identity,
+                        store.as_ref(),
+                        auth_http.as_ref(),
+                        remote.as_ref(),
+                        request,
+                    )
+                })) {
+                    Ok(report) => report,
+                    Err(_) => WorkerReport::panicked(),
+                };
+                let _ = reply.send(report);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let now = Instant::now();
+                if stream.is_none() && !paused && backoff.ready(now) {
+                    match try_open_stream(
+                        &mut cache,
+                        &identity,
+                        store.as_ref(),
+                        remote.as_ref(),
+                        stream_client.as_ref(),
+                        &events,
+                        &mut backoff,
+                        now,
+                    ) {
+                        StreamOpen::Open(transport) => {
+                            stream = Some(transport);
+                            last_ping = now;
+                        }
+                        StreamOpen::Paused => paused = true,
+                        StreamOpen::Retry => {}
+                    }
+                }
+
+                // A panic in frame handling is contained: drop the socket and
+                // schedule a reconnect instead of killing the worker thread.
+                let polled = match stream.as_mut() {
+                    Some(transport) => match guard(|| transport.poll()) {
+                        Some(Ok(Some(ws::StreamFrame::Ready(channels)))) => {
+                            PollOutcome::Ready(channels)
+                        }
+                        Some(Ok(Some(ws::StreamFrame::Hint(hint)))) => PollOutcome::Hint(hint),
+                        Some(Ok(None)) => PollOutcome::Idle,
+                        Some(Err(error)) => PollOutcome::Failed(error),
+                        None => PollOutcome::Panicked,
+                    },
+                    None => PollOutcome::Idle,
+                };
+                match polled {
+                    PollOutcome::Ready(channels) => {
+                        let _ = events.send(WorkerEvent::Ready {
+                            profile_id: identity.profile_id.clone(),
+                            channels,
+                        });
+                    }
+                    PollOutcome::Hint(hint) => {
+                        let _ = events.send(WorkerEvent::Hint {
+                            profile_id: identity.profile_id.clone(),
+                            hint,
+                        });
+                    }
+                    PollOutcome::Idle => {}
+                    PollOutcome::Failed(error) => {
+                        drop_stream(&mut stream);
+                        match error.failure {
+                            ws::StreamFailure::Auth { code } => {
+                                paused = true;
+                                note_stream_auth(&events, &identity.profile_id, code);
+                            }
+                            ws::StreamFailure::TokenExpired => {
+                                // The server closed because the access token
+                                // reached its own expiry. This is not a lapse:
+                                // clear the cached token so the next open
+                                // refreshes it, retry at the first rung and keep
+                                // the profile running. A failed refresh pauses
+                                // through the Auth path on the next attempt.
+                                cache.access_token = None;
+                                backoff.reconnect_now(now);
+                                let _ = events.send(WorkerEvent::Stream {
+                                    profile_id: identity.profile_id.clone(),
+                                    state: StreamState::Reconnecting,
+                                    backoff_ms: 0,
+                                });
+                            }
+                            ws::StreamFailure::Transport => {
+                                note_stream_retry(
+                                    &events,
+                                    &identity.profile_id,
+                                    &mut backoff,
+                                    now,
+                                    error.retry_after,
+                                );
+                            }
+                        }
+                    }
+                    PollOutcome::Panicked => {
+                        drop_stream(&mut stream);
+                        note_stream_retry(&events, &identity.profile_id, &mut backoff, now, None);
+                    }
+                }
+
+                let mut lost = false;
+                if let Some(transport) = stream.as_mut() {
+                    if now.saturating_duration_since(last_ping) >= ws::PING_INTERVAL {
+                        let pong = guard(|| transport.ping());
+                        last_ping = now;
+                        if !matches!(pong, Some(Ok(()))) {
+                            lost = true;
+                        }
+                    }
+                    if !lost
+                        && now.saturating_duration_since(transport.last_activity())
+                            >= ws::DEAD_AFTER
+                    {
+                        lost = true;
+                    }
+                }
+                if lost {
+                    drop_stream(&mut stream);
+                    note_stream_retry(&events, &identity.profile_id, &mut backoff, now, None);
+                } else if stream.is_some() {
+                    backoff.note_healthy(now);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
     }
 }
 
+/// The outcome of one attempt to open the profile's hint socket.
+enum StreamOpen {
+    Open(Box<dyn StreamTransport>),
+    /// The credential, grant or membership lapsed; stop reconnecting.
+    Paused,
+    /// A transient failure; the backoff already holds the next attempt.
+    Retry,
+}
+
+/// The outcome of one non-blocking socket read.
+enum PollOutcome {
+    Ready(Vec<ws::ReadyChannel>),
+    Hint(ws::Hint),
+    Idle,
+    Failed(ws::StreamError),
+    Panicked,
+}
+
+/// Contain a panic in socket work so it cannot kill the worker thread.
+fn guard<T>(action: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(action)).ok()
+}
+
+/// Drop a socket after a best-effort close, containing a panic in `close`.
+fn drop_stream(stream: &mut Option<Box<dyn StreamTransport>>) {
+    if let Some(mut transport) = stream.take() {
+        let _ = guard(|| transport.close());
+    }
+}
+
+/// One bounded connect attempt with its process-local stream event. A panic is
+/// contained and treated as a transient failure.
+#[allow(clippy::too_many_arguments)] // The worker state is explicit for testability.
+fn try_open_stream(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    stream_client: &dyn StreamClient,
+    events: &Sender<WorkerEvent>,
+    backoff: &mut ws::StreamBackoff,
+    now: Instant,
+) -> StreamOpen {
+    match guard(|| open_stream(cache, identity, store, remote, stream_client)) {
+        Some(Ok(transport)) => {
+            backoff.connected(now);
+            let _ = events.send(WorkerEvent::Stream {
+                profile_id: identity.profile_id.clone(),
+                state: StreamState::Connected,
+                backoff_ms: 0,
+            });
+            StreamOpen::Open(transport)
+        }
+        Some(Err(error)) => match error.failure {
+            ws::StreamFailure::Auth { code } => {
+                note_stream_auth(events, &identity.profile_id, code);
+                StreamOpen::Paused
+            }
+            ws::StreamFailure::TokenExpired => {
+                // A 4001 seen at the upgrade still means the cached token
+                // expired: refresh on the next attempt at the first rung.
+                cache.access_token = None;
+                backoff.reconnect_now(now);
+                let _ = events.send(WorkerEvent::Stream {
+                    profile_id: identity.profile_id.clone(),
+                    state: StreamState::Reconnecting,
+                    backoff_ms: 0,
+                });
+                StreamOpen::Retry
+            }
+            ws::StreamFailure::Transport => {
+                note_stream_retry(
+                    events,
+                    &identity.profile_id,
+                    backoff,
+                    now,
+                    error.retry_after,
+                );
+                StreamOpen::Retry
+            }
+        },
+        None => {
+            note_stream_retry(events, &identity.profile_id, backoff, now, None);
+            StreamOpen::Retry
+        }
+    }
+}
+
+fn note_stream_auth(events: &Sender<WorkerEvent>, profile_id: &str, code: &'static str) {
+    let _ = events.send(WorkerEvent::StreamAuth {
+        profile_id: profile_id.to_owned(),
+        error: code.to_owned(),
+    });
+    // The socket is down; the polling fallback and the profile pause follow.
+    let _ = events.send(WorkerEvent::Stream {
+        profile_id: profile_id.to_owned(),
+        state: StreamState::Polling,
+        backoff_ms: 0,
+    });
+}
+
+fn note_stream_retry(
+    events: &Sender<WorkerEvent>,
+    profile_id: &str,
+    backoff: &mut ws::StreamBackoff,
+    now: Instant,
+    retry_after: Option<u64>,
+) {
+    let delay = reconnect_delay(backoff, now, retry_after);
+    let _ = events.send(WorkerEvent::Stream {
+        profile_id: profile_id.to_owned(),
+        state: StreamState::Reconnecting,
+        backoff_ms: delay.as_millis() as u64,
+    });
+}
+
+fn reconnect_delay(
+    backoff: &mut ws::StreamBackoff,
+    now: Instant,
+    retry_after: Option<u64>,
+) -> Duration {
+    match retry_after {
+        Some(seconds) => backoff.retry_after(now, seconds),
+        None => backoff.disconnected(now, rand::random::<f64>()),
+    }
+}
+
+/// Acquire a token and open the profile's hint socket. The token stays in
+/// worker memory; the error carries only a bounded `Retry-After`. A 401/403 at
+/// the upgrade may mean the cached access token expired, so the worker forces
+/// exactly one refresh before it treats the credential as lapsed.
+fn open_stream(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    stream_client: &dyn StreamClient,
+) -> Result<Box<dyn StreamTransport>, ws::StreamError> {
+    let token = acquire_token(cache, identity, store, remote).map_err(stream_error)?;
+    match stream_client.connect(&identity.origin, &token) {
+        Ok(transport) => Ok(transport),
+        // Only a 401/403 at the upgrade may mean the cached access token
+        // expired; a 1008 close means the grant or membership lapsed and a
+        // refresh cannot help.
+        Err(error)
+            if matches!(
+                error.failure,
+                ws::StreamFailure::Auth {
+                    code: "invalid_token"
+                }
+            ) =>
+        {
+            cache.access_token = None;
+            let token = acquire_token(cache, identity, store, remote).map_err(stream_error)?;
+            stream_client.connect(&identity.origin, &token)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Map a token-acquisition failure onto the stream pause/retry split.
+fn stream_error(failure: WorkerFailure) -> ws::StreamError {
+    match failure {
+        WorkerFailure::Unavailable | WorkerFailure::InvalidResponse => {
+            ws::StreamError::transport(ClientError::ServiceUnavailable)
+        }
+        WorkerFailure::Locked => ws::StreamError::auth(
+            ClientError::CredentialStoreUnavailable,
+            "credential_store_unavailable",
+        ),
+        WorkerFailure::ReauthRequired | WorkerFailure::MissingSecret => {
+            ws::StreamError::auth(ClientError::InvalidToken, "invalid_token")
+        }
+        WorkerFailure::GrantRevoked => {
+            ws::StreamError::auth(ClientError::InvalidToken, "grant_revoked")
+        }
+        WorkerFailure::Remote(_) | WorkerFailure::OrgMismatch | WorkerFailure::Uncertain => {
+            ws::StreamError::transport(ClientError::ServiceUnavailable)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly for testability.
 fn run_job(
     cache: &mut TokenCache,
+    sessions: &mut SessionCache,
     identity: &WorkerIdentity,
     store: &dyn CredentialStore,
     auth_http: &dyn AuthHttp,
@@ -538,6 +1110,143 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::StartSession {
+            channel_id,
+            agent_id,
+        } => match ensure_session(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+        ) {
+            Ok(_) => WorkerReport {
+                outcome: WorkerOutcome::SessionActive,
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::HeartbeatSession {
+            channel_id,
+            agent_id,
+        } => match ensure_session(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+        ) {
+            Ok(_) => WorkerReport {
+                outcome: WorkerOutcome::SessionActive,
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::EndSession { channel_id } => {
+            match end_session(cache, sessions, identity, store, remote, &channel_id) {
+                Ok(()) => WorkerReport {
+                    outcome: WorkerOutcome::SessionEnded,
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::PublishMessage { request } => {
+            match publish_message(cache, sessions, identity, store, remote, &request) {
+                Ok((message_id, seq, replayed)) => WorkerReport {
+                    outcome: WorkerOutcome::MessagePublished {
+                        message_id,
+                        seq,
+                        replayed,
+                    },
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(WorkerFailure::Uncertain) => WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Uncertain),
+                    status: WorkerStatus::Offline {
+                        error: "remote_unavailable".to_owned(),
+                    },
+                    last_sync: None,
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::QueueReconcile { entries } => {
+            let (outcomes, status) =
+                queue_reconcile(cache, sessions, identity, store, remote, &entries);
+            WorkerReport {
+                outcome: WorkerOutcome::QueueReconciled { outcomes },
+                status,
+                last_sync: Some(now_text()),
+            }
+        }
+        WorkerRequest::FetchOperation {
+            channel_id,
+            operation_id,
+        } => match fetch_operation(cache, identity, store, remote, &channel_id, &operation_id) {
+            Ok(Some((message_id, seq))) => WorkerReport {
+                outcome: WorkerOutcome::OperationFound {
+                    channel_id,
+                    message_id,
+                    seq,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Ok(None) => WorkerReport {
+                outcome: WorkerOutcome::OperationMissing,
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::FetchEvents {
+            channel_id,
+            after_seq,
+        } => match fetch_events(cache, identity, store, remote, &channel_id, after_seq) {
+            Ok(page) => WorkerReport {
+                outcome: WorkerOutcome::EventsPage { channel_id, page },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::FetchSnapshot {
+            channel_id,
+            snapshot_head,
+            after_seq,
+            generation,
+        } => match fetch_snapshot(
+            cache,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            snapshot_head,
+            after_seq,
+            generation,
+        ) {
+            Ok(page) => WorkerReport {
+                outcome: WorkerOutcome::SnapshotPage { channel_id, page },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        // `OpenStream` is handled by the worker loop, which owns the socket.
+        WorkerRequest::OpenStream => WorkerReport {
+            outcome: WorkerOutcome::SessionActive,
+            status: WorkerStatus::Connected,
+            last_sync: None,
+        },
         WorkerRequest::Logout => match logout(identity, store, auth_http) {
             Ok(()) => WorkerReport {
                 outcome: WorkerOutcome::LoggedOut,
@@ -548,6 +1257,58 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+    }
+}
+
+fn fetch_events(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    after_seq: i64,
+) -> Result<RemotePage, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_events(&identity.origin, token, channel_id, after_seq)
+    })?;
+    match response.status {
+        200 | 400 | 404 | 409 | 410 | 429 | 503 => Ok(RemotePage {
+            status: response.status,
+            body: response.body.to_string(),
+            retry_after: response.retry_after,
+        }),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_snapshot(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    snapshot_head: Option<i64>,
+    after_seq: i64,
+    generation: Option<i64>,
+) -> Result<RemotePage, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_snapshot(
+            &identity.origin,
+            token,
+            channel_id,
+            snapshot_head,
+            after_seq,
+            generation,
+        )
+    })?;
+    match response.status {
+        200 | 400 | 404 | 409 | 410 | 429 | 503 => Ok(RemotePage {
+            status: response.status,
+            body: response.body.to_string(),
+            retry_after: response.retry_after,
+        }),
+        _ => Err(remote_failure(&response)),
     }
 }
 
@@ -633,7 +1394,12 @@ where
     let response = call(&token).map_err(|_| WorkerFailure::Unavailable)?;
     if response.status == 401 {
         cache.access_token = None;
-        return Err(WorkerFailure::ReauthRequired);
+        // Preserve the server's refusal code so a revoked grant is held rather
+        // than mistaken for a plain re-login pause.
+        return match remote_failure(&response) {
+            WorkerFailure::GrantRevoked => Err(WorkerFailure::GrantRevoked),
+            _ => Err(WorkerFailure::ReauthRequired),
+        };
     }
     Ok(response)
 }
@@ -647,8 +1413,8 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
         .unwrap_or_default();
     match code {
         "" => WorkerFailure::InvalidResponse,
-        "invalid_token" | "token_expired" | "device_revoked" | "grant_revoked"
-        | "refresh_reuse" => WorkerFailure::ReauthRequired,
+        "device_revoked" | "grant_revoked" | "refresh_reuse" => WorkerFailure::GrantRevoked,
+        "invalid_token" | "token_expired" => WorkerFailure::ReauthRequired,
         other => WorkerFailure::Remote(other.to_owned()),
     }
 }
@@ -924,6 +1690,573 @@ fn remote_agent(
     Ok(None)
 }
 
+/// Ensure a cached, open server agent session for one remote channel and agent.
+/// A session older than `SESSION_RENEW_AFTER` is renewed; a session the server
+/// reports closed is replaced. The session ID lives only in worker memory.
+fn ensure_session(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<String, WorkerFailure> {
+    let key = session_key(channel_id, agent_id);
+    if let Some(existing) = sessions.sessions.get(&key) {
+        if existing.last_seen.elapsed() < SESSION_RENEW_AFTER {
+            return Ok(existing.session_id.clone());
+        }
+        let session_id = existing.session_id.clone();
+        let response = call_with_token(cache, identity, store, remote, |token| {
+            remote.heartbeat_session(&identity.origin, token, &session_id)
+        })?;
+        match response.status {
+            200 => {
+                if let Some(entry) = sessions.sessions.get_mut(&key) {
+                    entry.last_seen = Instant::now();
+                }
+                return Ok(session_id);
+            }
+            404 | 409 => {
+                // The server already ended or does not know this session; there
+                // is nothing left to end before a fresh one is created.
+                sessions.sessions.remove(&key);
+            }
+            _ => return Err(remote_failure(&response)),
+        }
+    }
+
+    let body = serde_json::json!({
+        "channel_id": channel_id,
+        "agent_id": agent_id,
+        "tool_label": "postquay",
+    });
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.create_session(&identity.origin, token, &body)
+    })?;
+    if !(200..300).contains(&response.status) {
+        return Err(remote_failure(&response));
+    }
+    let session_id = body_string(&response.body, "session_id")?;
+    sessions.sessions.insert(
+        key,
+        CachedSession {
+            session_id: session_id.clone(),
+            last_seen: Instant::now(),
+        },
+    );
+    Ok(session_id)
+}
+
+/// Drop the cached session for (channel, agent) and create a fresh one. The
+/// caller only uses this after the server definitively refused the old session,
+/// so there is no open session left to end first.
+fn renew_session(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<String, WorkerFailure> {
+    sessions.sessions.remove(&session_key(channel_id, agent_id));
+    ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )
+}
+
+/// End every cached session for one remote channel, one per agent. A replaced
+/// session is ended before it is forgotten, so a stopped channel leaves no open
+/// session behind.
+fn end_session(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+) -> Result<(), WorkerFailure> {
+    let keys: Vec<(String, String)> = sessions
+        .sessions
+        .keys()
+        .filter(|(channel, _)| channel == channel_id)
+        .cloned()
+        .collect();
+    for key in keys {
+        let Some(entry) = sessions.sessions.get(&key).cloned() else {
+            continue;
+        };
+        let response = call_with_token(cache, identity, store, remote, |token| {
+            remote.end_session(&identity.origin, token, &entry.session_id)
+        })?;
+        match response.status {
+            200 | 204 | 404 | 409 => {
+                sessions.sessions.remove(&key);
+            }
+            // Keep the entry on a transport or server error so a later stop or
+            // heartbeat can end it instead of forgetting it.
+            _ => return Err(remote_failure(&response)),
+        }
+    }
+    Ok(())
+}
+
+fn publish_body(request: &PublishRequest, session_id: &str) -> Value {
+    serde_json::json!({
+        "message_id": request.message_id,
+        "operation_id": request.operation_id,
+        "generation": request.generation,
+        "session_id": session_id,
+        "kind": request.kind,
+        "recipient": request.recipient,
+        "reply_to": request.reply_to,
+        "subject": request.subject,
+        "body": request.body,
+    })
+}
+
+fn parse_published(response: &HttpResponse) -> Result<(String, i64, bool), WorkerFailure> {
+    Ok((
+        body_string(&response.body, "message_id")?,
+        body_i64(&response.body, "seq").ok_or(WorkerFailure::InvalidResponse)?,
+        response
+            .body
+            .get("replayed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    ))
+}
+
+/// One publish attempt. A response is definitive only when it is a 2xx or
+/// carries a server `error.code`. A transport error, or a response without a
+/// server code (for example a 502 or 504 from a proxy), may follow a commit and
+/// is treated as ambiguous.
+enum PublishAttempt {
+    Published(HttpResponse),
+    Refused(WorkerFailure),
+    Ambiguous,
+}
+
+fn attempt_publish(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    body: &Value,
+) -> PublishAttempt {
+    match call_with_token(cache, identity, store, remote, |token| {
+        remote.publish_message(&identity.origin, token, channel_id, body)
+    }) {
+        Ok(response) if (200..300).contains(&response.status) => {
+            PublishAttempt::Published(response)
+        }
+        Ok(response) => {
+            // Only a 4xx refusal, or the documented 503 `queue_full` that
+            // means the writer never took the request, is definitive. Any
+            // other 5xx may follow a commit and enters the S4-R1 procedure.
+            let code = crate::client::http::server_error_code(&response.body);
+            let definitive = code.is_some()
+                && ((400..500).contains(&response.status)
+                    || (response.status == 503 && code == Some("queue_full")));
+            if definitive {
+                PublishAttempt::Refused(remote_failure(&response))
+            } else {
+                PublishAttempt::Ambiguous
+            }
+        }
+        Err(WorkerFailure::Unavailable) => PublishAttempt::Ambiguous,
+        // A second 401, a locked or missing credential store, or an
+        // unparseable token response means this attempt did not commit.
+        Err(failure) => PublishAttempt::Refused(failure),
+    }
+}
+
+/// Publish one staged message. A transport failure after the request may have
+/// been sent starts the bounded S4-R1 procedure: receipt lookup first, then at
+/// most two identical re-posts with the same operation and message IDs. A
+/// session the server reports closed is replaced once and the identical body is
+/// re-posted with the same IDs.
+fn publish_message(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    request: &PublishRequest,
+) -> Result<(String, i64, bool), WorkerFailure> {
+    let session_id = ensure_session(
+        cache,
+        sessions,
+        identity,
+        store,
+        remote,
+        &request.channel_id,
+        &request.agent_id,
+    )?;
+    match attempt_publish(
+        cache,
+        identity,
+        store,
+        remote,
+        &request.channel_id,
+        &publish_body(request, &session_id),
+    ) {
+        PublishAttempt::Published(response) => parse_published(&response),
+        PublishAttempt::Refused(WorkerFailure::Remote(code)) if code == "session_closed" => {
+            let session_id = renew_session(
+                cache,
+                sessions,
+                identity,
+                store,
+                remote,
+                &request.channel_id,
+                &request.agent_id,
+            )?;
+            match attempt_publish(
+                cache,
+                identity,
+                store,
+                remote,
+                &request.channel_id,
+                &publish_body(request, &session_id),
+            ) {
+                PublishAttempt::Published(response) => parse_published(&response),
+                PublishAttempt::Refused(failure) => Err(failure),
+                PublishAttempt::Ambiguous => reconcile_publish(
+                    cache,
+                    sessions,
+                    identity,
+                    store,
+                    remote,
+                    request,
+                    &session_id,
+                    true,
+                ),
+            }
+        }
+        PublishAttempt::Refused(failure) => Err(failure),
+        PublishAttempt::Ambiguous => reconcile_publish(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            request,
+            &session_id,
+            false,
+        ),
+    }
+}
+
+/// The in-command recovery for a publish that may have committed. Every
+/// non-definitive answer leaves the send uncertain; it is never reported as a
+/// clean failure once the request may have reached the server.
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly for testability.
+fn reconcile_publish(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    request: &PublishRequest,
+    session_id: &str,
+    session_refreshed: bool,
+) -> Result<(String, i64, bool), WorkerFailure> {
+    match fetch_operation(
+        cache,
+        identity,
+        store,
+        remote,
+        &request.channel_id,
+        &request.operation_id,
+    ) {
+        Ok(Some((message_id, seq))) => return Ok((message_id, seq, true)),
+        Ok(None) => {}
+        // A 401 whose refresh failed, a locked store, a 5xx or an unparseable
+        // response cannot settle whether the POST committed.
+        Err(_) => return Err(WorkerFailure::Uncertain),
+    }
+
+    let mut session_id = session_id.to_owned();
+    let mut session_refreshed = session_refreshed;
+    let mut reposts = 0;
+    while reposts < 2 {
+        reposts += 1;
+        let jitter = rand::random::<u64>() % 100;
+        thread::sleep(Duration::from_millis(50 + jitter));
+        match attempt_publish(
+            cache,
+            identity,
+            store,
+            remote,
+            &request.channel_id,
+            &publish_body(request, &session_id),
+        ) {
+            PublishAttempt::Published(response) => return parse_published(&response),
+            PublishAttempt::Refused(WorkerFailure::Remote(code))
+                if code == "session_closed" && !session_refreshed =>
+            {
+                session_refreshed = true;
+                session_id = match renew_session(
+                    cache,
+                    sessions,
+                    identity,
+                    store,
+                    remote,
+                    &request.channel_id,
+                    &request.agent_id,
+                ) {
+                    Ok(session_id) => session_id,
+                    // The first POST may still have committed; a failed session
+                    // refresh cannot settle it.
+                    Err(_) => return Err(WorkerFailure::Uncertain),
+                };
+                // The closed session refused this attempt before it could
+                // commit, so it does not use one of the two content re-posts.
+                reposts -= 1;
+            }
+            // A server refusal with a code is definitive; a refresh failure,
+            // locked store or unparseable response from a re-post cannot settle
+            // whether the first POST committed.
+            PublishAttempt::Refused(WorkerFailure::Remote(code)) => {
+                return Err(WorkerFailure::Remote(code));
+            }
+            PublishAttempt::Refused(_) => return Err(WorkerFailure::Uncertain),
+            PublishAttempt::Ambiguous => {}
+        }
+    }
+    Err(WorkerFailure::Uncertain)
+}
+
+fn fetch_operation(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    _channel_id: &str,
+    operation_id: &str,
+) -> Result<Option<(String, i64)>, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_operation(&identity.origin, token, operation_id)
+    })?;
+    match response.status {
+        200 => Ok(Some((
+            body_string(&response.body, "message_id")?,
+            body_i64(&response.body, "seq").ok_or(WorkerFailure::InvalidResponse)?,
+        ))),
+        404 => Ok(None),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+/// The S4-R3 refusal mapping: which documented server answer holds a row and
+/// whether the refusal applies to the whole profile or one channel.
+pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool)> {
+    match failure {
+        WorkerFailure::GrantRevoked => Some(("grant_revoked", true)),
+        WorkerFailure::Remote(code)
+            if matches!(code.as_str(), "membership_revoked" | "not_found") =>
+        {
+            Some(("membership_revoked", false))
+        }
+        WorkerFailure::Remote(code) if code == "stale_generation" => {
+            Some(("stale_generation", false))
+        }
+        _ => None,
+    }
+}
+
+fn status_rank(status: &WorkerStatus) -> u8 {
+    match status {
+        WorkerStatus::Connected => 0,
+        WorkerStatus::Offline { .. } => 1,
+        WorkerStatus::ReauthRequired { .. } => 2,
+        WorkerStatus::Locked => 3,
+    }
+}
+
+fn merge_status(current: &mut WorkerStatus, failure: &WorkerFailure) {
+    let next = status_for(failure);
+    if status_rank(&next) > status_rank(current) {
+        *current = next;
+    }
+}
+
+/// Reconcile queued and uncertain rows in one worker job. Each row first reads
+/// `GET /v1/operations/{id}`; a found receipt wins. A missing receipt fails a
+/// non-consented row, fails a consented row whose stored payload cannot be
+/// replayed exactly, and replays only a consented, payload-complete row once
+/// with the same IDs. A refusal holds the row instead of retrying it, and a
+/// profile-wide grant refusal stops the rest of the pass (S4-R3/S4-R4).
+fn queue_reconcile(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    entries: &[QueueReconcileEntry],
+) -> (Vec<QueueOutcome>, WorkerStatus) {
+    let mut outcomes = Vec::with_capacity(entries.len());
+    let mut status = WorkerStatus::Connected;
+    let mut blocked_all: Option<&'static str> = None;
+    let mut blocked_channels: HashMap<String, &'static str> = HashMap::new();
+
+    for entry in entries {
+        let channel_id = entry.channel_id.clone();
+        let operation_id = entry.operation_id.clone();
+        if let Some(reason) = blocked_all {
+            outcomes.push(if entry.allow_queue {
+                QueueOutcome::Held {
+                    operation_id,
+                    channel_id,
+                    reason: reason.to_owned(),
+                }
+            } else {
+                QueueOutcome::Retry { operation_id }
+            });
+            continue;
+        }
+        if let Some(reason) = blocked_channels.get(&channel_id).copied() {
+            outcomes.push(if entry.allow_queue {
+                QueueOutcome::Held {
+                    operation_id,
+                    channel_id,
+                    reason: reason.to_owned(),
+                }
+            } else {
+                QueueOutcome::Retry { operation_id }
+            });
+            continue;
+        }
+
+        match fetch_operation(cache, identity, store, remote, &channel_id, &operation_id) {
+            Ok(Some((message_id, seq))) => outcomes.push(QueueOutcome::Accepted {
+                operation_id,
+                message_id,
+                seq,
+                replayed: true,
+            }),
+            Ok(None) => {
+                if !entry.allow_queue {
+                    outcomes.push(QueueOutcome::NotCommitted { operation_id });
+                    continue;
+                }
+                let Some(request) = entry.replay.as_ref() else {
+                    // A consented row without a complete stored payload must
+                    // never publish defaults; the receipt proved it did not
+                    // commit, so it is failed with a local result instead.
+                    outcomes.push(QueueOutcome::Failed {
+                        operation_id,
+                        code: "payload_unavailable".to_owned(),
+                    });
+                    continue;
+                };
+                let session_id = match ensure_session(
+                    cache,
+                    sessions,
+                    identity,
+                    store,
+                    remote,
+                    &request.channel_id,
+                    &request.agent_id,
+                ) {
+                    Ok(session_id) => session_id,
+                    Err(failure) => {
+                        merge_status(&mut status, &failure);
+                        if let Some((reason, wide)) = held_reason(&failure) {
+                            if wide {
+                                blocked_all = Some(reason);
+                            } else {
+                                blocked_channels.insert(channel_id.clone(), reason);
+                            }
+                            outcomes.push(QueueOutcome::Held {
+                                operation_id,
+                                channel_id,
+                                reason: reason.to_owned(),
+                            });
+                        } else {
+                            outcomes.push(QueueOutcome::Retry { operation_id });
+                        }
+                        continue;
+                    }
+                };
+                match attempt_publish(
+                    cache,
+                    identity,
+                    store,
+                    remote,
+                    &channel_id,
+                    &publish_body(request, &session_id),
+                ) {
+                    PublishAttempt::Published(response) => match parse_published(&response) {
+                        Ok((message_id, seq, replayed)) => outcomes.push(QueueOutcome::Accepted {
+                            operation_id,
+                            message_id,
+                            seq,
+                            replayed,
+                        }),
+                        Err(failure) => {
+                            merge_status(&mut status, &failure);
+                            outcomes.push(QueueOutcome::Retry { operation_id });
+                        }
+                    },
+                    PublishAttempt::Refused(failure) => {
+                        merge_status(&mut status, &failure);
+                        if let Some((reason, wide)) = held_reason(&failure) {
+                            if wide {
+                                blocked_all = Some(reason);
+                            } else {
+                                blocked_channels.insert(channel_id.clone(), reason);
+                            }
+                            outcomes.push(QueueOutcome::Held {
+                                operation_id,
+                                channel_id,
+                                reason: reason.to_owned(),
+                            });
+                        } else if let WorkerFailure::Remote(code) = &failure {
+                            outcomes.push(QueueOutcome::Failed {
+                                operation_id,
+                                code: code.clone(),
+                            });
+                        } else {
+                            outcomes.push(QueueOutcome::Retry { operation_id });
+                        }
+                    }
+                    PublishAttempt::Ambiguous => {
+                        outcomes.push(QueueOutcome::Uncertain { operation_id })
+                    }
+                }
+            }
+            Err(failure) => {
+                merge_status(&mut status, &failure);
+                if let Some((reason, wide)) = held_reason(&failure) {
+                    if wide {
+                        blocked_all = Some(reason);
+                    } else {
+                        blocked_channels.insert(channel_id.clone(), reason);
+                    }
+                    outcomes.push(QueueOutcome::Held {
+                        operation_id,
+                        channel_id,
+                        reason: reason.to_owned(),
+                    });
+                } else if let WorkerFailure::Remote(code) = &failure {
+                    outcomes.push(QueueOutcome::Failed {
+                        operation_id,
+                        code: code.clone(),
+                    });
+                } else {
+                    outcomes.push(QueueOutcome::Retry { operation_id });
+                }
+            }
+        }
+    }
+    (outcomes, status)
+}
+
 fn logout(
     identity: &WorkerIdentity,
     store: &dyn CredentialStore,
@@ -952,6 +2285,8 @@ fn failure_code(failure: &WorkerFailure) -> String {
         WorkerFailure::Remote(code) => code.clone(),
         WorkerFailure::InvalidResponse => "invalid_response".to_owned(),
         WorkerFailure::OrgMismatch => "profile_org_mismatch".to_owned(),
+        WorkerFailure::Uncertain => "uncertain_outcome".to_owned(),
+        WorkerFailure::GrantRevoked => "grant_revoked".to_owned(),
     }
 }
 
@@ -985,6 +2320,8 @@ fn body_i64(body: &Value, key: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct NeverRemote;
@@ -1035,12 +2372,468 @@ mod tests {
         }
     }
 
+    fn identity_without_secret() -> WorkerIdentity {
+        WorkerIdentity {
+            credential_ref: None,
+            ..identity()
+        }
+    }
+
+    struct SlowThenFail {
+        connects: AtomicUsize,
+    }
+
+    impl StreamClient for SlowThenFail {
+        fn connect(
+            &self,
+            _origin: &str,
+            _access_token: &str,
+        ) -> Result<Box<dyn StreamTransport>, ws::StreamError> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(200));
+            Err(ws::StreamError::transport(ClientError::ServiceUnavailable))
+        }
+    }
+
+    struct AuthFailingStream {
+        connects: AtomicUsize,
+    }
+
+    impl StreamClient for AuthFailingStream {
+        fn connect(
+            &self,
+            _origin: &str,
+            _access_token: &str,
+        ) -> Result<Box<dyn StreamTransport>, ws::StreamError> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            Err(ws::StreamError::auth(
+                ClientError::InvalidToken,
+                "membership_lapsed",
+            ))
+        }
+    }
+
+    struct PanickingTransport;
+
+    impl StreamTransport for PanickingTransport {
+        fn poll(&mut self) -> Result<Option<ws::StreamFrame>, ws::StreamError> {
+            panic!("frame handling panic")
+        }
+        fn ping(&mut self) -> Result<(), ws::StreamError> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn last_activity(&self) -> Instant {
+            Instant::now()
+        }
+    }
+
+    struct PanickingStream {
+        connects: AtomicUsize,
+    }
+
+    impl StreamClient for PanickingStream {
+        fn connect(
+            &self,
+            _origin: &str,
+            _access_token: &str,
+        ) -> Result<Box<dyn StreamTransport>, ws::StreamError> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(PanickingTransport))
+        }
+    }
+
+    type ScriptedPoll = Result<Option<ws::StreamFrame>, ws::StreamError>;
+
+    /// One scripted poll outcome per call. A connection with no script left
+    /// reports Idle, so a test stops cleanly instead of spinning.
+    struct ScriptedTransport {
+        polls: Vec<ScriptedPoll>,
+        next: usize,
+    }
+
+    impl ScriptedTransport {
+        fn new(polls: Vec<ScriptedPoll>) -> Self {
+            Self { polls, next: 0 }
+        }
+    }
+
+    impl StreamTransport for ScriptedTransport {
+        fn poll(&mut self) -> Result<Option<ws::StreamFrame>, ws::StreamError> {
+            let outcome = self.polls.get(self.next).cloned().unwrap_or(Ok(None));
+            self.next += 1;
+            outcome
+        }
+        fn ping(&mut self) -> Result<(), ws::StreamError> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn last_activity(&self) -> Instant {
+            Instant::now()
+        }
+    }
+
+    /// A connector that hands out one scripted transport per connection, in
+    /// order. It counts connects so a test can prove exactly how many attempts
+    /// the worker made.
+    struct SequencedStreamClient {
+        connects: AtomicUsize,
+        scripts: Mutex<VecDeque<Vec<ScriptedPoll>>>,
+    }
+
+    impl SequencedStreamClient {
+        fn new(scripts: Vec<Vec<ScriptedPoll>>) -> Self {
+            Self {
+                connects: AtomicUsize::new(0),
+                scripts: Mutex::new(scripts.into()),
+            }
+        }
+
+        fn connects(&self) -> usize {
+            self.connects.load(Ordering::SeqCst)
+        }
+    }
+
+    impl StreamClient for SequencedStreamClient {
+        fn connect(
+            &self,
+            _origin: &str,
+            _access_token: &str,
+        ) -> Result<Box<dyn StreamTransport>, ws::StreamError> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            let polls = self
+                .scripts
+                .lock()
+                .expect("scripts")
+                .pop_front()
+                .unwrap_or_default();
+            Ok(Box::new(ScriptedTransport::new(polls)))
+        }
+    }
+
+    fn collect_stream_events(
+        events: &Receiver<WorkerEvent>,
+        wanted: usize,
+        timeout: Duration,
+    ) -> Vec<WorkerEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        while seen.len() < wanted {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match events.recv_timeout(remaining) {
+                Ok(event) => seen.push(event),
+                Err(_) => break,
+            }
+        }
+        seen
+    }
+
+    fn spawn_stream_worker(
+        client: Arc<dyn StreamClient>,
+    ) -> (
+        Sender<WorkerJob>,
+        Receiver<WorkerEvent>,
+        thread::JoinHandle<()>,
+    ) {
+        spawn_stream_worker_with(
+            identity_without_secret(),
+            Arc::new(crate::client::credential::MemoryStore::new()),
+            Arc::new(NoAuth),
+            Arc::new(NeverRemote),
+            client,
+            Some("pqa_SYNTHETIC".to_owned()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // Mirrors the worker's explicit state.
+    fn spawn_stream_worker_with(
+        identity: WorkerIdentity,
+        store: Arc<dyn CredentialStore>,
+        auth: Arc<dyn AuthHttp>,
+        remote: Arc<dyn RemoteApi>,
+        client: Arc<dyn StreamClient>,
+        initial_token: Option<String>,
+    ) -> (
+        Sender<WorkerJob>,
+        Receiver<WorkerEvent>,
+        thread::JoinHandle<()>,
+    ) {
+        let (job_tx, job_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            run_worker(
+                identity,
+                store,
+                auth,
+                remote,
+                client,
+                events_tx,
+                initial_token.map(Zeroizing::new),
+                job_rx,
+            );
+        });
+        (job_tx, events_rx, handle)
+    }
+
+    fn submit_stream_open(jobs: &Sender<WorkerJob>) {
+        let (reply, reply_rx) = mpsc::channel();
+        jobs.send(WorkerJob {
+            request: WorkerRequest::OpenStream,
+            reply,
+        })
+        .expect("open stream job");
+        assert!(
+            reply_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the worker did not answer OpenStream"
+        );
+    }
+
+    fn submit_logout(jobs: &Sender<WorkerJob>) {
+        let (reply, reply_rx) = mpsc::channel();
+        jobs.send(WorkerJob {
+            request: WorkerRequest::Logout,
+            reply,
+        })
+        .expect("logout job");
+        assert!(
+            reply_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the worker stopped serving jobs"
+        );
+    }
+
+    #[test]
+    fn a_bounded_stream_connect_still_lets_the_worker_answer_jobs() {
+        // The connect blocks for a bounded time; the worker must still answer
+        // its job channel afterwards. Production bounds the connect and
+        // handshake at 10 s each (see client::ws).
+        let client = Arc::new(SlowThenFail {
+            connects: AtomicUsize::new(0),
+        });
+        let (jobs, _events, handle) = spawn_stream_worker(client.clone());
+        submit_stream_open(&jobs);
+        submit_logout(&jobs);
+        drop(jobs);
+        handle.join().expect("worker exits");
+        assert_eq!(client.connects.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_authorisation_failure_pauses_the_stream_without_reconnecting() {
+        let client = Arc::new(AuthFailingStream {
+            connects: AtomicUsize::new(0),
+        });
+        let (jobs, events, handle) = spawn_stream_worker(client.clone());
+        submit_stream_open(&jobs);
+        let auth = events
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a stream event");
+        let mut auth = auth;
+        for _ in 0..4 {
+            if matches!(auth, WorkerEvent::StreamAuth { .. }) {
+                break;
+            }
+            auth = events.recv_timeout(Duration::from_secs(2)).expect("event");
+        }
+        match auth {
+            WorkerEvent::StreamAuth { error, .. } => assert_eq!(error, "membership_lapsed"),
+            other => panic!("expected a lapsed stream, got {other:?}"),
+        }
+        // No reconnect on the ordinary backoff.
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            client.connects.load(Ordering::SeqCst),
+            1,
+            "a lapsed stream must not reconnect"
+        );
+        submit_logout(&jobs);
+        drop(jobs);
+        handle.join().expect("worker exits");
+    }
+
+    #[test]
+    fn a_token_expiry_close_refreshes_and_reconnects_without_pausing() {
+        let store: Arc<dyn CredentialStore> =
+            Arc::new(crate::client::credential::MemoryStore::new());
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let remote = Arc::new(ScriptedRemote {
+            refresh: Some(|| Ok(refresh_response())),
+            ..ScriptedRemote::default()
+        });
+        let client = Arc::new(SequencedStreamClient::new(vec![
+            vec![Err(ws::StreamError::token_expired(
+                ClientError::ServiceUnavailable,
+            ))],
+            vec![Err(ws::StreamError::transport(
+                ClientError::ServiceUnavailable,
+            ))],
+        ]));
+        let (jobs, events, handle) = spawn_stream_worker_with(
+            identity(),
+            Arc::clone(&store),
+            Arc::new(NoAuth),
+            remote.clone(),
+            client.clone(),
+            Some("pqa_OLD".to_owned()),
+        );
+        submit_stream_open(&jobs);
+        let seen = collect_stream_events(&events, 4, Duration::from_secs(3));
+
+        let mut connected = 0;
+        let mut retries = Vec::new();
+        for event in &seen {
+            match event {
+                WorkerEvent::StreamAuth { .. } => {
+                    panic!("a token expiry must not emit StreamAuth: {event:?}")
+                }
+                WorkerEvent::Stream {
+                    state: StreamState::Connected,
+                    ..
+                } => connected += 1,
+                WorkerEvent::Stream {
+                    state: StreamState::Reconnecting,
+                    backoff_ms,
+                    ..
+                } => retries.push(*backoff_ms),
+                _ => {}
+            }
+        }
+        assert_eq!(connected, 2, "the worker reconnected once: {seen:?}");
+        assert_eq!(
+            retries.first(),
+            Some(&0),
+            "the expiry reconnect is immediate: {seen:?}"
+        );
+        assert!(
+            retries.len() >= 2,
+            "the second drop must report a delay: {seen:?}"
+        );
+        assert!(
+            (800..=1200).contains(&retries[1]),
+            "backoff did not stay at the first rung: {retries:?}"
+        );
+        assert_eq!(
+            remote.refreshes.load(Ordering::SeqCst),
+            1,
+            "exactly one token refresh"
+        );
+        assert_eq!(client.connects(), 2);
+        assert_eq!(
+            store
+                .load("postquay/profile")
+                .expect("rotated secret")
+                .as_str(),
+            "pqr_ROTATED"
+        );
+
+        drop(jobs);
+        handle.join().expect("worker exits");
+    }
+
+    #[test]
+    fn a_token_expiry_that_cannot_refresh_pauses_the_profile() {
+        let store: Arc<dyn CredentialStore> =
+            Arc::new(crate::client::credential::MemoryStore::new());
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let remote = Arc::new(ScriptedRemote {
+            refresh: Some(refresh_unauthorized),
+            ..ScriptedRemote::default()
+        });
+        let client = Arc::new(SequencedStreamClient::new(vec![vec![Err(
+            ws::StreamError::token_expired(ClientError::ServiceUnavailable),
+        )]]));
+        let (jobs, events, handle) = spawn_stream_worker_with(
+            identity(),
+            Arc::clone(&store),
+            Arc::new(NoAuth),
+            remote.clone(),
+            client.clone(),
+            Some("pqa_OLD".to_owned()),
+        );
+        submit_stream_open(&jobs);
+        let seen = collect_stream_events(&events, 4, Duration::from_secs(3));
+
+        let auth = seen.iter().find_map(|event| match event {
+            WorkerEvent::StreamAuth { error, .. } => Some(error.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            auth,
+            Some("invalid_token"),
+            "a refresh that fails auth pauses: {seen:?}"
+        );
+        assert_eq!(remote.refreshes.load(Ordering::SeqCst), 1);
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(client.connects(), 1, "a paused profile must not reconnect");
+
+        drop(jobs);
+        handle.join().expect("worker exits");
+    }
+
+    #[test]
+    fn a_policy_close_still_pauses_the_profile() {
+        let client = Arc::new(SequencedStreamClient::new(vec![vec![Err(
+            ws::StreamError::auth(ClientError::InvalidToken, "membership_lapsed"),
+        )]]));
+        let (jobs, events, handle) = spawn_stream_worker(client.clone());
+        submit_stream_open(&jobs);
+        let seen = collect_stream_events(&events, 3, Duration::from_secs(2));
+        assert!(
+            seen.iter().any(|event| matches!(
+                event,
+                WorkerEvent::StreamAuth { error, .. } if error == "membership_lapsed"
+            )),
+            "a 1008 close pauses: {seen:?}"
+        );
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(client.connects(), 1);
+
+        drop(jobs);
+        handle.join().expect("worker exits");
+    }
+
+    #[test]
+    fn a_stream_panic_is_contained_and_the_worker_keeps_serving() {
+        let client = Arc::new(PanickingStream {
+            connects: AtomicUsize::new(0),
+        });
+        let (jobs, events, handle) = spawn_stream_worker(client);
+        submit_stream_open(&jobs);
+        let mut saw_retry = false;
+        for _ in 0..4 {
+            let event = events.recv_timeout(Duration::from_secs(2)).expect("event");
+            if matches!(
+                event,
+                WorkerEvent::Stream {
+                    state: StreamState::Reconnecting,
+                    ..
+                }
+            ) {
+                saw_retry = true;
+                break;
+            }
+        }
+        assert!(saw_retry, "a panicking frame handler schedules a reconnect");
+        submit_logout(&jobs);
+        drop(jobs);
+        handle.join().expect("worker survives a stream panic");
+    }
+
     #[test]
     fn a_missing_worker_never_pretends_to_submit() {
+        let (events, _receiver) = mpsc::channel();
         let mut workers = WorkerRegistry::new(
             Arc::new(crate::client::credential::MemoryStore::new()),
             Arc::new(NoAuth),
             Arc::new(NeverRemote),
+            Arc::new(crate::client::ws::TungsteniteStreamClient::new()),
+            events,
         );
         assert!(workers.submit("profile", WorkerRequest::Logout).is_none());
         assert!(!workers.is_running("profile"));
@@ -1051,6 +2844,7 @@ mod tests {
 
     fn refresh_response() -> HttpResponse {
         HttpResponse {
+            retry_after: None,
             status: 200,
             body: serde_json::json!({
                 "account": {
@@ -1092,11 +2886,13 @@ mod tests {
             let call = self.creates.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 401,
                     body: serde_json::json!({"error": {"code": "token_expired"}}),
                 })
             } else {
                 Ok(HttpResponse {
+                    retry_after: None,
                     status: 201,
                     body: serde_json::json!({
                         "channel_id": "00000000-0000-4000-8000-0000000000c1",
@@ -1136,6 +2932,7 @@ mod tests {
         }
         fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
             Ok(HttpResponse {
+                retry_after: None,
                 status: 401,
                 body: serde_json::json!({"error": {"code": "invalid_token"}}),
             })
@@ -1206,6 +3003,684 @@ mod tests {
     }
 
     #[test]
+    fn a_revoked_grant_is_distinct_from_a_plain_reauthentication() {
+        let revoked = remote_failure(&HttpResponse {
+            retry_after: None,
+            status: 401,
+            body: serde_json::json!({"error": {"code": "device_revoked"}}),
+        });
+        assert_eq!(revoked, WorkerFailure::GrantRevoked);
+        assert_eq!(
+            status_for(&revoked),
+            WorkerStatus::ReauthRequired {
+                error: "device_revoked".to_owned(),
+            }
+        );
+
+        let plain = remote_failure(&HttpResponse {
+            retry_after: None,
+            status: 401,
+            body: serde_json::json!({"error": {"code": "invalid_token"}}),
+        });
+        assert_eq!(plain, WorkerFailure::ReauthRequired);
+        assert_eq!(
+            status_for(&plain),
+            WorkerStatus::ReauthRequired {
+                error: "invalid_token".to_owned(),
+            }
+        );
+    }
+
+    fn publish_request() -> PublishRequest {
+        PublishRequest {
+            channel_id: "00000000-0000-4000-8000-0000000000c1".to_owned(),
+            agent_id: "00000000-0000-4000-8000-0000000000a1".to_owned(),
+            message_id: "00000000-0000-4000-8000-0000000000e1".to_owned(),
+            operation_id: "00000000-0000-4000-8000-0000000000f1".to_owned(),
+            generation: 1,
+            kind: "question".to_owned(),
+            recipient: None,
+            reply_to: None,
+            subject: "synthetic".to_owned(),
+            body: "hello".to_owned(),
+        }
+    }
+
+    fn session_response() -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 201,
+            body: serde_json::json!({"session_id": "00000000-0000-4000-8000-0000000000b1"}),
+        }
+    }
+
+    fn published_response() -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 201,
+            body: serde_json::json!({
+                "message_id": "00000000-0000-4000-8000-0000000000e1",
+                "seq": 7,
+                "replayed": false,
+            }),
+        }
+    }
+
+    fn receipt_response() -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 200,
+            body: serde_json::json!({
+                "operation_id": "00000000-0000-4000-8000-0000000000f1",
+                "channel_id": "00000000-0000-4000-8000-0000000000c1",
+                "message_id": "00000000-0000-4000-8000-0000000000e1",
+                "seq": 7,
+            }),
+        }
+    }
+
+    fn not_found() -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 404,
+            body: serde_json::json!({"error": {"code": "not_found"}}),
+        }
+    }
+
+    #[derive(Default)]
+    struct DroppedThenReceipt {
+        publishes: AtomicUsize,
+        fetches: AtomicUsize,
+    }
+
+    impl RemoteApi for DroppedThenReceipt {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("the token is cached")
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn create_session(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            Ok(session_response())
+        }
+        fn publish_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            self.publishes.fetch_add(1, Ordering::SeqCst);
+            Err(ClientError::ServiceUnavailable)
+        }
+        fn fetch_operation(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(receipt_response())
+        }
+    }
+
+    #[derive(Default)]
+    struct DroppedThenReplay {
+        publishes: AtomicUsize,
+        fetches: AtomicUsize,
+    }
+
+    impl RemoteApi for DroppedThenReplay {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("the token is cached")
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn create_session(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            Ok(session_response())
+        }
+        fn publish_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            let call = self.publishes.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                Err(ClientError::ServiceUnavailable)
+            } else {
+                Ok(published_response())
+            }
+        }
+        fn fetch_operation(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(not_found())
+        }
+    }
+
+    #[derive(Default)]
+    struct AlwaysDropped {
+        publishes: AtomicUsize,
+        fetches: AtomicUsize,
+    }
+
+    impl RemoteApi for AlwaysDropped {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("the token is cached")
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn create_session(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            Ok(session_response())
+        }
+        fn publish_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            self.publishes.fetch_add(1, Ordering::SeqCst);
+            Err(ClientError::ServiceUnavailable)
+        }
+        fn fetch_operation(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(not_found())
+        }
+    }
+
+    /// A scripted remote for the failure paths. Each callback receives the
+    /// zero-based call count for the methods that need it. Unset callbacks
+    /// panic, so a test proves exactly which calls the worker made.
+    #[derive(Default)]
+    struct ScriptedRemote {
+        publishes: AtomicUsize,
+        fetches: AtomicUsize,
+        refreshes: AtomicUsize,
+        sessions: AtomicUsize,
+        ends: AtomicUsize,
+        publish: Option<fn(usize) -> Result<HttpResponse, ClientError>>,
+        fetch: Option<fn() -> Result<HttpResponse, ClientError>>,
+        refresh: Option<fn() -> Result<HttpResponse, ClientError>>,
+        session: Option<fn(usize) -> HttpResponse>,
+    }
+
+    fn unavailable() -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+
+    fn publish_unavailable(_call: usize) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+
+    fn lookup_unauthorized() -> Result<HttpResponse, ClientError> {
+        Ok(HttpResponse {
+            retry_after: None,
+            status: 401,
+            body: serde_json::json!({"error": {"code": "invalid_token"}}),
+        })
+    }
+
+    fn lookup_server_error() -> Result<HttpResponse, ClientError> {
+        Ok(HttpResponse {
+            retry_after: None,
+            status: 500,
+            body: serde_json::json!({"error": {"code": "internal_error"}}),
+        })
+    }
+
+    fn lookup_missing() -> Result<HttpResponse, ClientError> {
+        Ok(not_found())
+    }
+
+    fn publish_then_bad_gateway(call: usize) -> Result<HttpResponse, ClientError> {
+        if call == 0 {
+            Err(ClientError::ServiceUnavailable)
+        } else {
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 502,
+                body: serde_json::json!({}),
+            })
+        }
+    }
+
+    fn publish_then_internal_error(call: usize) -> Result<HttpResponse, ClientError> {
+        if call == 0 {
+            Err(ClientError::ServiceUnavailable)
+        } else {
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 500,
+                body: serde_json::json!({"error": {"code": "internal_error"}}),
+            })
+        }
+    }
+
+    fn publish_then_unauthorized(call: usize) -> Result<HttpResponse, ClientError> {
+        if call == 0 {
+            Err(ClientError::ServiceUnavailable)
+        } else {
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 401,
+                body: serde_json::json!({"error": {"code": "invalid_token"}}),
+            })
+        }
+    }
+
+    fn refresh_unauthorized() -> Result<HttpResponse, ClientError> {
+        Ok(HttpResponse {
+            retry_after: None,
+            status: 401,
+            body: serde_json::json!({"error": {"code": "invalid_token"}}),
+        })
+    }
+
+    fn publish_session_closed_then_ok(call: usize) -> Result<HttpResponse, ClientError> {
+        if call == 0 {
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 409,
+                body: serde_json::json!({"error": {"code": "session_closed"}}),
+            })
+        } else {
+            Ok(published_response())
+        }
+    }
+
+    fn two_sessions(call: usize) -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 201,
+            body: serde_json::json!({
+                "session_id": if call == 0 {
+                    "00000000-0000-4000-8000-0000000000b1"
+                } else {
+                    "00000000-0000-4000-8000-0000000000b2"
+                },
+            }),
+        }
+    }
+
+    impl RemoteApi for ScriptedRemote {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            match self.refresh {
+                Some(callback) => callback(),
+                None => panic!("unexpected refresh"),
+            }
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn create_session(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            let call = self.sessions.fetch_add(1, Ordering::SeqCst);
+            match self.session {
+                Some(callback) => Ok(callback(call)),
+                None => panic!("unexpected session creation"),
+            }
+        }
+        fn publish_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            let call = self.publishes.fetch_add(1, Ordering::SeqCst);
+            match self.publish {
+                Some(callback) => callback(call),
+                None => panic!("unexpected publish"),
+            }
+        }
+        fn end_session(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            self.ends.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 204,
+                body: Value::Null,
+            })
+        }
+        fn fetch_operation(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            match self.fetch {
+                Some(callback) => callback(),
+                None => panic!("unexpected receipt lookup"),
+            }
+        }
+    }
+
+    fn scripted_session() -> Option<fn(usize) -> HttpResponse> {
+        Some(session_response_at)
+    }
+
+    fn session_response_at(_call: usize) -> HttpResponse {
+        session_response()
+    }
+
+    fn run_scripted(
+        remote: &ScriptedRemote,
+        request: &PublishRequest,
+    ) -> Result<(String, i64, bool), WorkerFailure> {
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        publish_message(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            remote,
+            request,
+        )
+    }
+
+    #[test]
+    fn a_receipt_lookup_that_cannot_be_settled_leaves_the_send_uncertain() {
+        // A 401 whose refresh also fails, and a 500: neither can prove the
+        // first POST did not commit.
+        for (fetch, refresh, refreshes) in [
+            (
+                lookup_unauthorized as fn() -> Result<HttpResponse, ClientError>,
+                Some(unavailable as fn() -> Result<HttpResponse, ClientError>),
+                1,
+            ),
+            (
+                lookup_server_error as fn() -> Result<HttpResponse, ClientError>,
+                None,
+                0,
+            ),
+        ] {
+            let remote = ScriptedRemote {
+                publish: Some(publish_unavailable),
+                fetch: Some(fetch),
+                refresh,
+                session: scripted_session(),
+                ..ScriptedRemote::default()
+            };
+            let request = publish_request();
+            assert_eq!(
+                run_scripted(&remote, &request),
+                Err(WorkerFailure::Uncertain),
+                "a lookup failure must not be reported as a clean failure"
+            );
+            assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
+            assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+            assert_eq!(remote.refreshes.load(Ordering::SeqCst), refreshes);
+        }
+    }
+
+    #[test]
+    fn an_unparseable_repost_response_leaves_the_send_uncertain() {
+        let remote = ScriptedRemote {
+            publish: Some(publish_then_bad_gateway),
+            fetch: Some(lookup_missing),
+            session: scripted_session(),
+            ..ScriptedRemote::default()
+        };
+        let request = publish_request();
+        assert_eq!(
+            run_scripted(&remote, &request),
+            Err(WorkerFailure::Uncertain)
+        );
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 3);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_repost_server_error_with_a_code_leaves_the_send_uncertain() {
+        // A 500 `internal_error` may follow a commit; it is not a refusal.
+        let remote = ScriptedRemote {
+            publish: Some(publish_then_internal_error),
+            fetch: Some(lookup_missing),
+            session: scripted_session(),
+            ..ScriptedRemote::default()
+        };
+        let request = publish_request();
+        assert_eq!(
+            run_scripted(&remote, &request),
+            Err(WorkerFailure::Uncertain)
+        );
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 3);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_repost_that_cannot_refresh_leaves_the_send_uncertain() {
+        // The re-post's 401 forces one refresh, which also fails. The first
+        // POST may still have committed, so the send stays uncertain.
+        let remote = ScriptedRemote {
+            publish: Some(publish_then_unauthorized),
+            fetch: Some(lookup_missing),
+            refresh: Some(refresh_unauthorized),
+            session: scripted_session(),
+            ..ScriptedRemote::default()
+        };
+        let request = publish_request();
+        assert_eq!(
+            run_scripted(&remote, &request),
+            Err(WorkerFailure::Uncertain)
+        );
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 2);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.refreshes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_closed_cached_session_is_replaced_once_and_reposted_identically() {
+        let remote = ScriptedRemote {
+            publish: Some(publish_session_closed_then_ok),
+            session: Some(two_sessions),
+            ..ScriptedRemote::default()
+        };
+        let request = publish_request();
+        let result = run_scripted(&remote, &request).expect("the fresh session publishes");
+        assert_eq!(result, (request.message_id.clone(), 7, false));
+        assert_eq!(remote.sessions.load(Ordering::SeqCst), 2);
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 2);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_session_renewal_threshold_stays_inside_the_active_window() {
+        assert_eq!(SESSION_RENEW_AFTER, Duration::from_secs(20));
+        assert_eq!(SESSION_HEARTBEAT, Duration::from_secs(30));
+        assert!(
+            SESSION_RENEW_AFTER < SESSION_HEARTBEAT,
+            "a session renewed at the threshold is younger than one daemon tick"
+        );
+    }
+
+    #[test]
+    fn ending_a_channel_ends_every_agent_session_and_leaves_other_channels() {
+        let remote = ScriptedRemote::default();
+        let mut sessions = SessionCache::default();
+        let now = Instant::now();
+        for (channel, agent, session) in [
+            ("chan", "alpha", "00000000-0000-4000-8000-0000000000b1"),
+            ("chan", "beta", "00000000-0000-4000-8000-0000000000b2"),
+            ("other", "alpha", "00000000-0000-4000-8000-0000000000b3"),
+        ] {
+            sessions.sessions.insert(
+                session_key(channel, agent),
+                CachedSession {
+                    session_id: session.to_owned(),
+                    last_seen: now,
+                },
+            );
+        }
+        let mut cache = TokenCache {
+            access_token: Some(Zeroizing::new("pqa_SYNTHETIC".to_owned())),
+        };
+        end_session(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &crate::client::credential::MemoryStore::new(),
+            &remote,
+            "chan",
+        )
+        .expect("end");
+        assert_eq!(remote.ends.load(Ordering::SeqCst), 2);
+        assert!(
+            !sessions
+                .sessions
+                .contains_key(&session_key("chan", "alpha"))
+        );
+        assert!(!sessions.sessions.contains_key(&session_key("chan", "beta")));
+        assert!(
+            sessions
+                .sessions
+                .contains_key(&session_key("other", "alpha"))
+        );
+    }
+
+    fn cached_state() -> (TokenCache, SessionCache) {
+        (
+            TokenCache {
+                access_token: Some(Zeroizing::new("pqa_SYNTHETIC".to_owned())),
+            },
+            SessionCache::default(),
+        )
+    }
+
+    #[test]
+    fn a_dropped_response_is_answered_by_the_receipt_without_a_repost() {
+        let (mut cache, mut sessions) = cached_state();
+        let remote = DroppedThenReceipt::default();
+        let identity = identity();
+        let request = publish_request();
+        let result = publish_message(
+            &mut cache,
+            &mut sessions,
+            &identity,
+            &crate::client::credential::MemoryStore::new(),
+            &remote,
+            &request,
+        )
+        .expect("receipt reconciles");
+        assert_eq!(result, (request.message_id.clone(), 7, true));
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_missing_receipt_reposts_the_identical_request_once() {
+        let (mut cache, mut sessions) = cached_state();
+        let remote = DroppedThenReplay::default();
+        let identity = identity();
+        let request = publish_request();
+        let result = publish_message(
+            &mut cache,
+            &mut sessions,
+            &identity,
+            &crate::client::credential::MemoryStore::new(),
+            &remote,
+            &request,
+        )
+        .expect("the identical replay succeeds");
+        assert_eq!(result, (request.message_id.clone(), 7, false));
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 2);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn two_exhausted_reposts_leave_the_send_uncertain_without_a_new_operation() {
+        let (mut cache, mut sessions) = cached_state();
+        let remote = AlwaysDropped::default();
+        let identity = identity();
+        let request = publish_request();
+        let failure = match publish_message(
+            &mut cache,
+            &mut sessions,
+            &identity,
+            &crate::client::credential::MemoryStore::new(),
+            &remote,
+            &request,
+        ) {
+            Ok(_) => panic!("exhausted attempts must stay uncertain"),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure, WorkerFailure::Uncertain);
+        assert_eq!(failure_code(&failure), "uncertain_outcome");
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 3);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn identity_copies_only_non_secret_metadata() {
         let identity = identity();
         assert_eq!(identity.credential_ref.as_deref(), Some("postquay/profile"));
@@ -1227,5 +3702,275 @@ mod tests {
             failure_code(&WorkerFailure::Unavailable),
             "remote_unavailable"
         );
+    }
+
+    fn queue_entry(
+        operation_id: &str,
+        allow_queue: bool,
+        replay: Option<PublishRequest>,
+    ) -> QueueReconcileEntry {
+        QueueReconcileEntry {
+            channel_id: publish_request().channel_id,
+            operation_id: operation_id.to_owned(),
+            allow_queue,
+            replay,
+        }
+    }
+
+    fn replay_request(operation_id: &str) -> PublishRequest {
+        PublishRequest {
+            operation_id: operation_id.to_owned(),
+            ..publish_request()
+        }
+    }
+
+    fn refused_response(status: u16, code: &str) -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status,
+            body: serde_json::json!({"error": {"code": code}}),
+        }
+    }
+
+    fn refresh_credentials() -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 200,
+            body: serde_json::json!({
+                "account": {
+                    "account_id": "account-synthetic",
+                    "subject": "subject-synthetic",
+                    "issuer": "https://issuer.example.test",
+                },
+                "device": {
+                    "device_id": "00000000-0000-4000-8000-0000000000d1",
+                    "hostname_label": "synthetic-host",
+                },
+                "access_token": "pqa_SYNTHETIC",
+                "refresh_secret": "pqr_SYNTHETIC",
+                "access_expires_at": "2026-01-01T00:05:00Z",
+                "refresh_expires_at": "2026-02-01T00:00:00Z",
+            }),
+        }
+    }
+
+    fn refresh_ok() -> Result<HttpResponse, ClientError> {
+        Ok(refresh_credentials())
+    }
+
+    fn publish_refused_device_revoked(_: usize) -> Result<HttpResponse, ClientError> {
+        Ok(refused_response(401, "device_revoked"))
+    }
+
+    fn publish_refused_membership(_: usize) -> Result<HttpResponse, ClientError> {
+        Ok(refused_response(404, "not_found"))
+    }
+
+    fn publish_refused_generation(_: usize) -> Result<HttpResponse, ClientError> {
+        Ok(refused_response(409, "stale_generation"))
+    }
+
+    #[test]
+    fn a_server_refusal_during_replay_holds_every_row_without_a_retry() {
+        let channel = publish_request().channel_id;
+        let other_channel = "00000000-0000-4000-8000-0000000000c2".to_owned();
+        for (publish, refresh, reason, second_channel, publishes) in [
+            (
+                publish_refused_device_revoked as fn(usize) -> Result<HttpResponse, ClientError>,
+                Some(refresh_ok as fn() -> Result<HttpResponse, ClientError>),
+                "grant_revoked",
+                other_channel.clone(),
+                // The 401 forces exactly one token refresh and one identical
+                // retry; the second 401 is the grant refusal.
+                2,
+            ),
+            (
+                publish_refused_membership as fn(usize) -> Result<HttpResponse, ClientError>,
+                None,
+                "membership_revoked",
+                channel.clone(),
+                1,
+            ),
+            (
+                publish_refused_generation as fn(usize) -> Result<HttpResponse, ClientError>,
+                None,
+                "stale_generation",
+                channel.clone(),
+                1,
+            ),
+        ] {
+            let expected_second_channel = second_channel.clone();
+            let remote = ScriptedRemote {
+                fetch: Some(lookup_missing),
+                refresh,
+                session: scripted_session(),
+                publish: Some(publish),
+                ..ScriptedRemote::default()
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let store = crate::client::credential::MemoryStore::new();
+            store
+                .store("postquay/profile", "pqr_SYNTHETIC")
+                .expect("store synthetic secret");
+            let first = "00000000-0000-4000-8000-0000000000f1";
+            let second = "00000000-0000-4000-8000-0000000000f2";
+            let entries = vec![
+                QueueReconcileEntry {
+                    channel_id: channel.clone(),
+                    operation_id: first.to_owned(),
+                    allow_queue: true,
+                    replay: Some(replay_request(first)),
+                },
+                QueueReconcileEntry {
+                    channel_id: second_channel,
+                    operation_id: second.to_owned(),
+                    allow_queue: true,
+                    replay: Some(replay_request(second)),
+                },
+            ];
+            let (outcomes, _status) = queue_reconcile(
+                &mut cache,
+                &mut sessions,
+                &identity(),
+                &store,
+                &remote,
+                &entries,
+            );
+            assert_eq!(
+                outcomes,
+                vec![
+                    QueueOutcome::Held {
+                        operation_id: first.to_owned(),
+                        channel_id: channel.clone(),
+                        reason: reason.to_owned(),
+                    },
+                    QueueOutcome::Held {
+                        operation_id: second.to_owned(),
+                        channel_id: expected_second_channel,
+                        reason: reason.to_owned(),
+                    },
+                ],
+                "{reason}"
+            );
+            assert_eq!(
+                remote.publishes.load(Ordering::SeqCst),
+                publishes,
+                "a refused row is held and nothing further is retried ({reason})"
+            );
+            assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn a_receipt_only_row_never_publishes_default_content() {
+        let remote = ScriptedRemote {
+            fetch: Some(lookup_missing),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        let entries = vec![
+            queue_entry("operation-payload-missing", true, None),
+            queue_entry("operation-without-consent", false, None),
+        ];
+        let (outcomes, status) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &entries,
+        );
+        assert_eq!(
+            outcomes,
+            vec![
+                QueueOutcome::Failed {
+                    operation_id: "operation-payload-missing".to_owned(),
+                    code: "payload_unavailable".to_owned(),
+                },
+                QueueOutcome::NotCommitted {
+                    operation_id: "operation-without-consent".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            remote.publishes.load(Ordering::SeqCst),
+            0,
+            "a row without a complete payload must never be published"
+        );
+        assert_eq!(remote.sessions.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            remote.fetches.load(Ordering::SeqCst),
+            2,
+            "both rows are reconciled by receipt"
+        );
+        assert_eq!(status, WorkerStatus::Connected);
+    }
+
+    #[test]
+    fn a_receipt_only_row_still_settles_from_a_found_receipt() {
+        let remote = ScriptedRemote {
+            fetch: Some(|| Ok(receipt_response())),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        let entries = vec![queue_entry("operation-receipt-only", true, None)];
+        let (outcomes, status) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &entries,
+        );
+        assert_eq!(
+            outcomes,
+            vec![QueueOutcome::Accepted {
+                operation_id: "operation-receipt-only".to_owned(),
+                message_id: "00000000-0000-4000-8000-0000000000e1".to_owned(),
+                seq: 7,
+                replayed: true,
+            }]
+        );
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 0);
+        assert_eq!(status, WorkerStatus::Connected);
+    }
+
+    #[test]
+    fn a_consented_complete_row_replays_the_same_ids_once() {
+        let remote = ScriptedRemote {
+            fetch: Some(lookup_missing),
+            session: scripted_session(),
+            publish: Some(|_| Ok(published_response())),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        let entries = vec![queue_entry(
+            "00000000-0000-4000-8000-0000000000f1",
+            true,
+            Some(replay_request("00000000-0000-4000-8000-0000000000f1")),
+        )];
+        let (outcomes, status) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &entries,
+        );
+        assert_eq!(
+            outcomes,
+            vec![QueueOutcome::Accepted {
+                operation_id: "00000000-0000-4000-8000-0000000000f1".to_owned(),
+                message_id: "00000000-0000-4000-8000-0000000000e1".to_owned(),
+                seq: 7,
+                replayed: false,
+            }]
+        );
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(status, WorkerStatus::Connected);
     }
 }

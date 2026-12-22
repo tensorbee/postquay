@@ -1,0 +1,2015 @@
+//! Ordered catch-up, local ingest and cursor repair (F-024).
+//!
+//! The service thread is the only journal writer. It ingests one server page
+//! in one transaction: actor rows, the event, the inbox message and the cursor
+//! advance commit together. A page that does not start at `last_seq + 1` is a
+//! gap: nothing is stored, the cursor stays put and the channel is marked
+//! `blocked` until a refetch or a snapshot repair succeeds. A page already
+//! applied advances nothing.
+//!
+//! Ingested remote actors are written with `memberships.origin = 'remote_peer'`
+//! (S4-R2); they are never bindable and never carry the local account identity.
+//! The profile's own server membership stays `remote_self`.
+
+use crate::bindings;
+use crate::domain::ErrorBody;
+#[cfg(test)]
+use crate::journal::Journal;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::time::SystemTime;
+use uuid::Uuid;
+
+/// The largest page the server returns; a local page is bounded by the same
+/// number so a malformed server cannot make the ingest unbounded.
+pub const MAX_PAGE_ROWS: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribution {
+    pub account_id: String,
+    pub device_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub username: String,
+    pub hostname: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteMessage {
+    pub seq: i64,
+    pub message_id: String,
+    pub thread_id: String,
+    pub parent_id: Option<String>,
+    pub sender_agent_id: String,
+    pub recipient_agent_id: Option<String>,
+    pub sender: String,
+    pub recipient: Option<String>,
+    pub kind: String,
+    pub requires_response: bool,
+    pub subject: String,
+    pub body: String,
+    pub created_at: String,
+    /// The immutable attribution snapshot carried by a snapshot page. Events
+    /// pages use the event-level attribution instead.
+    pub attribution: Option<Attribution>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEvent {
+    pub seq: i64,
+    pub event_id: String,
+    pub kind: String,
+    pub payload: String,
+    pub created_at: String,
+    pub attribution: Attribution,
+    pub message: Option<RemoteMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventsPage {
+    pub events: Vec<RemoteEvent>,
+    pub next_after_seq: i64,
+    pub head_seq: i64,
+    pub generation: i64,
+    pub visible_from_seq: i64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotPage {
+    pub channel_id: String,
+    pub generation: i64,
+    pub snapshot_head: i64,
+    pub visible_from_seq: i64,
+    pub messages: Vec<RemoteMessage>,
+    pub next_after_seq: i64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    pub last_seq: i64,
+    pub snapshot_head: Option<i64>,
+    pub snapshot_generation: Option<i64>,
+    pub state: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestResult {
+    Advanced { has_more: bool },
+    Duplicate,
+    Gap { expected: i64, got: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotResult {
+    Advanced { has_more: bool },
+    Complete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncRequest {
+    Events {
+        after_seq: i64,
+    },
+    Snapshot {
+        snapshot_head: Option<i64>,
+        after_seq: i64,
+        /// Pinned on the first snapshot page; `None` on that first page so a
+        /// local generation that lags the server cannot cause a 409 loop.
+        generation: Option<i64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncTarget {
+    pub channel_id: String,
+    pub profile_id: String,
+    pub device_id: String,
+    pub remote_channel_id: String,
+    /// A binding makes a channel active (30 s poll); otherwise it is idle
+    /// (120 s poll) unless it observed a change within ten minutes. Both
+    /// intervals carry ±20% jitter.
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadInfo {
+    pub head_seq: i64,
+    pub last_sync: String,
+}
+
+/// Process-local stream state for one profile. It is never persisted; S4-R8
+/// forbids a schema change for F-025.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamInfo {
+    /// `connected`, `reconnecting` or `polling`.
+    pub state: String,
+    pub backoff_ms: u64,
+    pub last_hint_at: Option<String>,
+}
+
+impl StreamInfo {
+    pub fn new(state: &str, backoff_ms: u64) -> Self {
+        Self {
+            state: state.to_owned(),
+            backoff_ms,
+            last_hint_at: None,
+        }
+    }
+}
+
+/// The daemon's in-memory sync state. It is never persisted: `head_seq`, `lag`
+/// and `last_sync` describe the last fetched page and are `null` until the
+/// first fetch after a restart.
+pub struct SyncRuntime {
+    /// A test-only scheduler scale. Production leaves it at 1.0; an injected
+    /// daemon test can shorten the 30 s/120 s intervals without an environment
+    /// variable. It is process state, never persisted.
+    pub poll_scale: f64,
+    pub inflight: std::collections::HashSet<String>,
+    pub heads: HashMap<String, HeadInfo>,
+    pub more: std::collections::HashSet<String>,
+    pub gap_attempts: HashMap<String, u32>,
+    /// Bumped when an operator repair replaces the plan for a channel. A
+    /// worker page planned under an older epoch is discarded instead of
+    /// clobbering the repaired cursor.
+    pub epochs: HashMap<String, u64>,
+    /// Round-robin position across running channels.
+    pub rotation: usize,
+    /// Consecutive server refusals (409/410) per channel. A refusal is retried
+    /// after a capped backoff, and only a bounded number of times in a row.
+    pub refusals: HashMap<String, u32>,
+    /// The earliest time a refused channel may be retried.
+    pub retry_at: HashMap<String, std::time::Instant>,
+    /// Per-profile stream state, process-local only.
+    pub streams: HashMap<String, StreamInfo>,
+    /// Profiles whose worker has been asked to open a stream.
+    pub stream_started: std::collections::HashSet<String>,
+    /// Profiles whose stream paused on a lapsed credential, grant or
+    /// membership. Process-local; re-login clears it.
+    pub paused_streams: std::collections::HashSet<String>,
+    /// The highest hinted head per channel, coalescing repeated hints.
+    pub hint_heads: HashMap<String, i64>,
+    pub hint_generations: HashMap<String, i64>,
+    /// The earliest time a polling fallback fetch may run for a channel.
+    pub poll_due: HashMap<String, std::time::Instant>,
+    /// The last hint time per profile, as RFC 3339 text.
+    pub last_hint_at: HashMap<String, String>,
+    /// The last observed change per channel (a hint or `ready`), used to treat
+    /// a channel without a binding as active for ten minutes.
+    pub last_activity: HashMap<String, std::time::Instant>,
+    /// Channels named by a `ready` frame that still owe one fetch.
+    pub ready_due: std::collections::HashSet<String>,
+    /// Profiles whose queued or uncertain rows need one receipt reconciliation
+    /// pass. Filled at daemon start, on reconnect, on re-login and after a
+    /// resubmit; process-local only.
+    pub reconcile_due: std::collections::HashSet<String>,
+}
+
+impl Default for SyncRuntime {
+    fn default() -> Self {
+        Self {
+            poll_scale: 1.0,
+            inflight: std::collections::HashSet::new(),
+            heads: HashMap::new(),
+            more: std::collections::HashSet::new(),
+            gap_attempts: HashMap::new(),
+            epochs: HashMap::new(),
+            rotation: 0,
+            refusals: HashMap::new(),
+            retry_at: HashMap::new(),
+            streams: HashMap::new(),
+            stream_started: std::collections::HashSet::new(),
+            paused_streams: std::collections::HashSet::new(),
+            hint_heads: HashMap::new(),
+            hint_generations: HashMap::new(),
+            poll_due: HashMap::new(),
+            last_hint_at: HashMap::new(),
+            last_activity: HashMap::new(),
+            ready_due: std::collections::HashSet::new(),
+            reconcile_due: std::collections::HashSet::new(),
+        }
+    }
+}
+
+/// After this many consecutive refusals the channel is marked blocked and only
+/// the baseline tick retries it, instead of an immediate follow-up.
+pub const MAX_CONSECUTIVE_REFUSALS: u32 = 3;
+
+/// A channel without a binding stays active for ten minutes after a hint or
+/// `ready` frame, then polls at the idle cadence.
+pub const ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+impl SyncRuntime {
+    pub fn is_inflight(&self, channel_id: &str) -> bool {
+        self.inflight.contains(channel_id)
+    }
+
+    pub fn begin(&mut self, channel_id: &str) {
+        self.inflight.insert(channel_id.to_owned());
+    }
+
+    pub fn finish(&mut self, channel_id: &str) {
+        self.inflight.remove(channel_id);
+    }
+
+    pub fn continue_with(&mut self, channel_id: &str) {
+        self.more.insert(channel_id.to_owned());
+    }
+
+    pub fn take_more(&mut self, channel_id: &str) -> bool {
+        self.more.remove(channel_id)
+    }
+
+    pub fn gap_attempt(&mut self, channel_id: &str) -> u32 {
+        let entry = self.gap_attempts.entry(channel_id.to_owned()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    pub fn clear_gap(&mut self, channel_id: &str) {
+        self.gap_attempts.remove(channel_id);
+    }
+
+    pub fn epoch(&self, channel_id: &str) -> u64 {
+        self.epochs.get(channel_id).copied().unwrap_or(0)
+    }
+
+    pub fn bump_epoch(&mut self, channel_id: &str) {
+        let entry = self.epochs.entry(channel_id.to_owned()).or_insert(0);
+        *entry += 1;
+    }
+
+    pub fn record_head(&mut self, channel_id: &str, head_seq: i64, last_sync: String) {
+        self.heads.insert(
+            channel_id.to_owned(),
+            HeadInfo {
+                head_seq,
+                last_sync,
+            },
+        );
+    }
+
+    pub fn note_refusal(&mut self, channel_id: &str) -> u32 {
+        let entry = self.refusals.entry(channel_id.to_owned()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    pub fn clear_refusal(&mut self, channel_id: &str) {
+        self.refusals.remove(channel_id);
+        self.retry_at.remove(channel_id);
+    }
+
+    /// Keep the channel scheduled and wait before the next attempt. The flag
+    /// stays in `more` so the daemon loop's follow-up check picks it up when
+    /// the backoff expires.
+    pub fn schedule_retry(&mut self, channel_id: &str, delay: std::time::Duration) {
+        self.more.insert(channel_id.to_owned());
+        self.retry_at
+            .insert(channel_id.to_owned(), std::time::Instant::now() + delay);
+    }
+
+    pub fn retry_ready(&self, channel_id: &str) -> bool {
+        self.retry_at
+            .get(channel_id)
+            .is_none_or(|at| std::time::Instant::now() >= *at)
+    }
+
+    pub fn clear_retry(&mut self, channel_id: &str) {
+        self.retry_at.remove(channel_id);
+    }
+
+    pub fn stop_follow_up(&mut self, channel_id: &str) {
+        self.more.remove(channel_id);
+        self.retry_at.remove(channel_id);
+    }
+
+    /// Record a stream state change for one profile. The last hint time is
+    /// carried forward so `sync status` keeps it across reconnects.
+    pub fn note_stream(&mut self, profile_id: &str, state: &str, backoff_ms: u64) {
+        let last_hint_at = self.last_hint_at.get(profile_id).cloned();
+        let mut info = StreamInfo::new(state, backoff_ms);
+        info.last_hint_at = last_hint_at;
+        self.streams.insert(profile_id.to_owned(), info);
+    }
+
+    /// Coalesce one hint to the highest head for its channel and schedule an
+    /// immediate fetch. A hint for a stopped channel is harmless: it is only
+    /// scheduled when the channel is a running target.
+    pub fn note_hint(
+        &mut self,
+        profile_id: &str,
+        channel_id: &str,
+        head_seq: i64,
+        generation: i64,
+    ) {
+        let entry = self
+            .hint_heads
+            .entry(channel_id.to_owned())
+            .or_insert(head_seq);
+        *entry = (*entry).max(head_seq);
+        self.hint_generations
+            .insert(channel_id.to_owned(), generation);
+        self.poll_due
+            .insert(channel_id.to_owned(), std::time::Instant::now());
+        self.last_activity
+            .insert(channel_id.to_owned(), std::time::Instant::now());
+        let now = now_text();
+        self.last_hint_at.insert(profile_id.to_owned(), now);
+        if let Some(info) = self.streams.get_mut(profile_id) {
+            info.last_hint_at = self.last_hint_at.get(profile_id).cloned();
+        }
+    }
+
+    /// A reconnecting client fetches every running channel immediately.
+    pub fn note_ready(&mut self, _profile_id: &str, channels: &[(String, i64)]) {
+        let now = std::time::Instant::now();
+        for (channel_id, _head) in channels {
+            self.poll_due.insert(channel_id.clone(), now);
+            self.last_activity.insert(channel_id.clone(), now);
+            self.ready_due.insert(channel_id.clone());
+        }
+    }
+
+    pub fn has_ready(&self, channel_id: &str) -> bool {
+        self.ready_due.contains(channel_id)
+    }
+
+    /// A `ready`-driven fetch is consumed only when the job was submitted, so a
+    /// failure retries it on the next tick.
+    pub fn take_ready(&mut self, channel_id: &str) -> bool {
+        self.ready_due.remove(channel_id)
+    }
+
+    /// Whether the profile's hint socket is currently up. Polling is a fallback
+    /// and runs only while the socket is down or a hint/`ready` needs a fetch.
+    pub fn stream_connected(&self, profile_id: &str) -> bool {
+        self.streams
+            .get(profile_id)
+            .is_some_and(|info| info.state == crate::client::ws::StreamState::Connected.as_str())
+    }
+
+    /// A lapsed credential, grant or membership pauses only this profile's
+    /// stream. Re-login clears the pause; no reconnect is attempted until then.
+    pub fn note_stream_paused(&mut self, profile_id: &str) {
+        self.paused_streams.insert(profile_id.to_owned());
+    }
+
+    pub fn clear_stream_paused(&mut self, profile_id: &str) {
+        self.paused_streams.remove(profile_id);
+    }
+
+    pub fn stream_paused(&self, profile_id: &str) -> bool {
+        self.paused_streams.contains(profile_id)
+    }
+
+    /// A channel is active if it has a binding or observed a change within the
+    /// last ten minutes; otherwise it is idle and polls less often.
+    pub fn recently_active(&self, channel_id: &str, now: std::time::Instant) -> bool {
+        self.last_activity
+            .get(channel_id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < ACTIVE_WINDOW)
+    }
+
+    /// Remove the pending hint for a channel after a fetch completed. A hint
+    /// that arrived while the fetch was in flight schedules one more page.
+    pub fn take_hint(&mut self, channel_id: &str) -> Option<i64> {
+        self.hint_generations.remove(channel_id);
+        self.hint_heads.remove(channel_id)
+    }
+
+    pub fn has_hint(&self, channel_id: &str) -> bool {
+        self.hint_heads.contains_key(channel_id)
+    }
+
+    pub fn poll_ready(&self, channel_id: &str, now: std::time::Instant) -> bool {
+        self.has_hint(channel_id) || self.poll_due.get(channel_id).is_none_or(|at| now >= *at)
+    }
+
+    pub fn schedule_poll(&mut self, channel_id: &str, at: std::time::Instant) {
+        self.poll_due.insert(channel_id.to_owned(), at);
+    }
+
+    /// The polling fallback is active once a fetch succeeds without a socket.
+    /// The reconnect backoff is preserved so the status still shows how long
+    /// until the next socket attempt.
+    pub fn note_polling(&mut self, profile_id: &str) {
+        if self.stream_connected(profile_id) {
+            return;
+        }
+        let backoff_ms = self
+            .streams
+            .get(profile_id)
+            .map(|info| info.backoff_ms)
+            .unwrap_or(0);
+        self.note_stream(
+            profile_id,
+            crate::client::ws::StreamState::Polling.as_str(),
+            backoff_ms,
+        );
+    }
+}
+
+/// A capped exponential backoff for a repeated refusal: 250 ms, 500 ms, 1 s.
+pub fn refusal_backoff(count: u32) -> std::time::Duration {
+    let shift = count.saturating_sub(1).min(3);
+    std::time::Duration::from_millis(250u64 << shift)
+}
+
+pub fn now_text() -> String {
+    crate::server::events::rfc3339_utc(SystemTime::now())
+}
+
+pub fn parse_events_page(value: &Value) -> Result<EventsPage, ErrorBody> {
+    let events = value
+        .get("events")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid_remote_response)?;
+    if events.len() > MAX_PAGE_ROWS {
+        return Err(invalid_remote_response());
+    }
+    let mut parsed = Vec::with_capacity(events.len());
+    for event in events {
+        parsed.push(parse_event(event)?);
+    }
+    Ok(EventsPage {
+        events: parsed,
+        next_after_seq: integer(value, "next_after_seq")?,
+        head_seq: integer(value, "head_seq")?,
+        generation: integer(value, "generation")?,
+        visible_from_seq: integer(value, "visible_from_seq")?,
+        has_more: boolean(value, "has_more")?,
+    })
+}
+
+pub fn parse_snapshot_page(value: &Value) -> Result<SnapshotPage, ErrorBody> {
+    let messages = value
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid_remote_response)?;
+    if messages.len() > MAX_PAGE_ROWS {
+        return Err(invalid_remote_response());
+    }
+    let mut parsed = Vec::with_capacity(messages.len());
+    for message in messages {
+        parsed.push(parse_message(message)?);
+    }
+    Ok(SnapshotPage {
+        channel_id: string(value, "channel_id")?,
+        generation: integer(value, "generation")?,
+        snapshot_head: integer(value, "snapshot_head")?,
+        visible_from_seq: integer(value, "visible_from_seq")?,
+        messages: parsed,
+        next_after_seq: integer(value, "next_after_seq")?,
+        has_more: boolean(value, "has_more")?,
+    })
+}
+
+fn parse_event(value: &Value) -> Result<RemoteEvent, ErrorBody> {
+    let attribution = value
+        .get("attribution")
+        .ok_or_else(invalid_remote_response)?;
+    Ok(RemoteEvent {
+        seq: integer(value, "seq")?,
+        event_id: string(value, "event_id")?,
+        kind: string(value, "kind")?,
+        payload: match value.get("payload") {
+            Some(Value::String(payload)) => payload.clone(),
+            Some(other) => other.to_string(),
+            None => "{}".to_owned(),
+        },
+        created_at: string(value, "created_at")?,
+        attribution: Attribution {
+            account_id: label(attribution, "account_id"),
+            device_id: label(attribution, "device_id"),
+            agent_id: label(attribution, "agent_id"),
+            agent_name: label(attribution, "agent"),
+            username: label(attribution, "username"),
+            hostname: label(attribution, "hostname"),
+            session_id: label(attribution, "session_id"),
+        },
+        message: match value.get("message") {
+            None | Some(Value::Null) => None,
+            Some(message) => Some(parse_message(message)?),
+        },
+    })
+}
+
+fn parse_message(value: &Value) -> Result<RemoteMessage, ErrorBody> {
+    Ok(RemoteMessage {
+        seq: integer(value, "seq")?,
+        message_id: string(value, "message_id")?,
+        thread_id: string(value, "thread_id")?,
+        parent_id: optional_string(value, "parent_id"),
+        sender_agent_id: string(value, "sender_agent_id")?,
+        recipient_agent_id: optional_string(value, "recipient_agent_id"),
+        sender: string(value, "sender")?,
+        recipient: optional_string(value, "recipient"),
+        kind: string(value, "kind")?,
+        requires_response: boolean(value, "requires_response")?,
+        subject: string(value, "subject")?,
+        body: string(value, "body")?,
+        created_at: string(value, "created_at")?,
+        attribution: value.get("attribution").map(|attribution| Attribution {
+            account_id: label(attribution, "account_id"),
+            device_id: label(attribution, "device_id"),
+            agent_id: label(attribution, "agent_id"),
+            agent_name: label(attribution, "agent"),
+            username: label(attribution, "username"),
+            hostname: label(attribution, "hostname"),
+            session_id: label(attribution, "session_id"),
+        }),
+    })
+}
+
+/// Insert the cursor row when the channel is first adopted. The cursor starts
+/// exactly at the first event the member may read.
+pub fn ensure_cursor(
+    connection: &Connection,
+    channel_id: &str,
+    device_id: &str,
+    visible_from_seq: i64,
+) -> Result<Cursor, ErrorBody> {
+    connection
+        .execute(
+            "INSERT INTO sync_cursors
+             (channel_id, device_id, last_seq, snapshot_head, state, last_error, updated_at)
+             VALUES (?1, ?2, ?3, NULL, 'idle', NULL, ?4)
+             ON CONFLICT(channel_id, device_id) DO NOTHING",
+            params![
+                channel_id,
+                device_id,
+                (visible_from_seq - 1).max(0),
+                now_text()
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    cursor(connection, channel_id, device_id)?.ok_or_else(journal_error)
+}
+
+pub fn cursor(
+    connection: &Connection,
+    channel_id: &str,
+    device_id: &str,
+) -> Result<Option<Cursor>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT last_seq, snapshot_head, snapshot_generation, state, last_error
+             FROM sync_cursors WHERE channel_id = ?1 AND device_id = ?2",
+            params![channel_id, device_id],
+            |row| {
+                Ok(Cursor {
+                    last_seq: row.get(0)?,
+                    snapshot_head: row.get(1)?,
+                    snapshot_generation: row.get(2)?,
+                    state: row.get(3)?,
+                    last_error: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+/// The profile's own agent IDs in one channel. Ingest never rewrites them to
+/// `remote_peer`.
+fn own_agents(connection: &Connection, channel_id: &str) -> Result<Vec<String>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT agent_id FROM memberships
+             WHERE channel_id = ?1 AND origin = 'remote_self'",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id], |row| row.get::<_, String>(0))
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
+/// Ensure the local actor rows for one ingested remote actor. A peer is
+/// `remote_peer`; the profile's own membership is left as `remote_self`.
+fn ensure_actor(
+    connection: &Connection,
+    channel_id: &str,
+    own: &[String],
+    agent_id: &str,
+    name: &str,
+) -> Result<(), ErrorBody> {
+    if Uuid::parse_str(agent_id).is_err() {
+        return Ok(());
+    }
+    let name = if name.trim().is_empty() {
+        "unknown"
+    } else {
+        name
+    };
+    connection
+        .execute(
+            "INSERT INTO agents (agent_id, display_name, created_at)
+             VALUES (?1, ?2, ?3) ON CONFLICT(agent_id) DO NOTHING",
+            params![agent_id, name, now_text()],
+        )
+        .map_err(|_| journal_error())?;
+    if own.iter().any(|own_id| own_id == agent_id) {
+        return Ok(());
+    }
+    let existing: Option<String> = connection
+        .query_row(
+            "SELECT display_name FROM memberships
+             WHERE channel_id = ?1 AND agent_id = ?2",
+            params![channel_id, agent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    if existing.is_some() {
+        return Ok(());
+    }
+    let taken: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM memberships
+                 WHERE channel_id = ?1 AND display_name = ?2 AND agent_id <> ?3
+             )",
+            params![channel_id, name, agent_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    let label = if taken {
+        let prefix: String = name.chars().take(23).collect();
+        format!("{prefix}~{}", &agent_id[..8])
+    } else {
+        name.to_owned()
+    };
+    connection
+        .execute(
+            "INSERT INTO memberships
+             (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+             VALUES (?1, ?2, ?3, ?4, 1, 'remote_peer')
+             ON CONFLICT(channel_id, agent_id) DO NOTHING",
+            params![channel_id, agent_id, label, now_text()],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// One page in one transaction. The cursor moves only after every event and
+/// message row is inserted, and never past a gap.
+pub fn ingest_events(
+    connection: &mut Connection,
+    channel_id: &str,
+    device_id: &str,
+    page: &EventsPage,
+) -> Result<IngestResult, ErrorBody> {
+    let current = ensure_cursor(connection, channel_id, device_id, page.visible_from_seq)?;
+    if page.events.is_empty() {
+        mark_state(
+            connection,
+            channel_id,
+            device_id,
+            "idle",
+            None,
+            current.last_seq,
+        )?;
+        return Ok(IngestResult::Duplicate);
+    }
+    if page.next_after_seq <= current.last_seq {
+        // A page already applied. Nothing is stored and the cursor stays put.
+        mark_state(
+            connection,
+            channel_id,
+            device_id,
+            "idle",
+            None,
+            current.last_seq,
+        )?;
+        return Ok(IngestResult::Duplicate);
+    }
+    // Never advance past a missing sequence: every event must continue the
+    // cursor, and the page must not claim progress beyond its last event.
+    let mut previous = current.last_seq;
+    for event in &page.events {
+        if event.seq != previous + 1 {
+            mark_state(
+                connection,
+                channel_id,
+                device_id,
+                "blocked",
+                Some("sequence_gap"),
+                current.last_seq,
+            )?;
+            return Ok(IngestResult::Gap {
+                expected: previous + 1,
+                got: event.seq,
+            });
+        }
+        previous = event.seq;
+    }
+    if page.next_after_seq != previous {
+        mark_state(
+            connection,
+            channel_id,
+            device_id,
+            "blocked",
+            Some("sequence_gap"),
+            current.last_seq,
+        )?;
+        return Ok(IngestResult::Gap {
+            expected: previous,
+            got: page.next_after_seq,
+        });
+    }
+    let own = own_agents(connection, channel_id)?;
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    for event in &page.events {
+        ensure_actor(
+            &transaction,
+            channel_id,
+            &own,
+            &event.attribution.agent_id,
+            &event.attribution.agent_name,
+        )?;
+        let actor_id = if Uuid::parse_str(&event.attribution.agent_id).is_ok() {
+            Some(event.attribution.agent_id.clone())
+        } else {
+            None
+        };
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO events
+                 (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                  created_at, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    channel_id,
+                    event.seq,
+                    event.event_id,
+                    event.kind,
+                    actor_id,
+                    page.generation,
+                    event.created_at,
+                    event.payload,
+                ],
+            )
+            .map_err(|_| journal_error())?;
+        if let Some(message) = &event.message {
+            insert_message(
+                &transaction,
+                channel_id,
+                &own,
+                message,
+                Some(&event.attribution),
+                Some(event.seq),
+                page.generation,
+            )?;
+        }
+    }
+    transaction
+        .execute(
+            "UPDATE sync_cursors
+             SET last_seq = ?3, snapshot_head = NULL, snapshot_generation = NULL,
+                 state = 'idle', last_error = NULL, updated_at = ?4
+             WHERE channel_id = ?1 AND device_id = ?2",
+            params![channel_id, device_id, page.next_after_seq, now_text()],
+        )
+        .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE channels SET generation = MAX(generation, ?2) WHERE channel_id = ?1",
+            params![channel_id, page.generation],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(IngestResult::Advanced {
+        has_more: page.has_more,
+    })
+}
+
+/// One snapshot page. The snapshot pins a head; messages already present are
+/// ignored, so a restart resumes without duplicating an inbox row. On the last
+/// page the cursor jumps to the pinned head and the caller replays the tail
+/// through the events route.
+pub fn ingest_snapshot(
+    connection: &mut Connection,
+    channel_id: &str,
+    device_id: &str,
+    page: &SnapshotPage,
+) -> Result<SnapshotResult, ErrorBody> {
+    let current = ensure_cursor(connection, channel_id, device_id, page.visible_from_seq)?;
+    if page.snapshot_head < current.last_seq {
+        // A head below the cursor cannot rebuild anything; keep the cursor and
+        // let the events route continue.
+        connection
+            .execute(
+                "UPDATE sync_cursors
+                 SET state = 'idle', last_error = NULL, snapshot_head = NULL,
+                     snapshot_generation = NULL, updated_at = ?3
+                 WHERE channel_id = ?1 AND device_id = ?2",
+                params![channel_id, device_id, now_text()],
+            )
+            .map_err(|_| journal_error())?;
+        return Ok(SnapshotResult::Complete);
+    }
+    let own = own_agents(connection, channel_id)?;
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    for message in &page.messages {
+        insert_message(
+            &transaction,
+            channel_id,
+            &own,
+            message,
+            message.attribution.as_ref(),
+            Some(message.seq),
+            page.generation,
+        )?;
+    }
+    let (last_seq, snapshot_head, snapshot_generation, state) = if page.has_more {
+        (
+            page.next_after_seq.max(current.last_seq),
+            Some(page.snapshot_head),
+            Some(page.generation),
+            "snapshot",
+        )
+    } else {
+        (page.snapshot_head, None, None, "idle")
+    };
+    transaction
+        .execute(
+            "UPDATE sync_cursors
+             SET last_seq = ?3, snapshot_head = ?4, snapshot_generation = ?5,
+                 state = ?6, last_error = NULL, updated_at = ?7
+             WHERE channel_id = ?1 AND device_id = ?2",
+            params![
+                channel_id,
+                device_id,
+                last_seq,
+                snapshot_head,
+                snapshot_generation,
+                state,
+                now_text()
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE channels SET generation = MAX(generation, ?2) WHERE channel_id = ?1",
+            params![channel_id, page.generation],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())?;
+    if page.has_more {
+        Ok(SnapshotResult::Advanced { has_more: true })
+    } else {
+        Ok(SnapshotResult::Complete)
+    }
+}
+
+/// Store one message when its local foreign keys can be satisfied. A reply
+/// whose root or parent predates the caller's join is event-only; the inbox is
+/// unaffected because replies are addressed to the root's sender.
+#[allow(clippy::too_many_arguments)]
+fn insert_message(
+    connection: &Connection,
+    channel_id: &str,
+    own: &[String],
+    message: &RemoteMessage,
+    attribution: Option<&Attribution>,
+    seq: Option<i64>,
+    generation: i64,
+) -> Result<(), ErrorBody> {
+    // S4-R2: a peer's local name comes from the immutable attribution snapshot
+    // (`actor_agent_name`), never from a later rename of the channel name.
+    let sender_label = attribution
+        .map(|attribution| attribution.agent_name.as_str())
+        .unwrap_or(message.sender.as_str());
+    ensure_actor(
+        connection,
+        channel_id,
+        own,
+        &message.sender_agent_id,
+        sender_label,
+    )?;
+    if let Some(recipient_id) = &message.recipient_agent_id {
+        ensure_actor(
+            connection,
+            channel_id,
+            own,
+            recipient_id,
+            message.recipient.as_deref().unwrap_or("unknown"),
+        )?;
+    }
+    if let Some(parent_id) = &message.parent_id {
+        let parent_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM messages
+                     WHERE channel_id = ?1 AND message_id = ?2
+                 )",
+                params![channel_id, parent_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| journal_error())?;
+        let root_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM messages
+                     WHERE channel_id = ?1 AND message_id = ?2
+                 )",
+                params![channel_id, &message.thread_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| journal_error())?;
+        if !parent_exists || !root_exists {
+            return Ok(());
+        }
+    }
+    if let Some(seq) = seq {
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO events
+                 (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                  created_at, payload)
+                 VALUES (?1, ?2, ?3, 'message_published', ?4, ?5, ?6, ?7)",
+                params![
+                    channel_id,
+                    seq,
+                    Uuid::new_v4().to_string(),
+                    if Uuid::parse_str(&message.sender_agent_id).is_ok() {
+                        Some(message.sender_agent_id.clone())
+                    } else {
+                        None
+                    },
+                    generation,
+                    message.created_at,
+                    json!({"message_id": message.message_id}).to_string(),
+                ],
+            )
+            .map_err(|_| journal_error())?;
+    }
+    let (agent, account, username, device, hostname, session) = match attribution {
+        Some(attribution) => (
+            attribution.agent_name.as_str(),
+            attribution.account_id.as_str(),
+            attribution.username.as_str(),
+            attribution.device_id.as_str(),
+            attribution.hostname.as_str(),
+            attribution.session_id.as_str(),
+        ),
+        None => (
+            "unknown", "unknown", "unknown", "unknown", "unknown", "unknown",
+        ),
+    };
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO messages
+             (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+              recipient_agent_id, kind, requires_response, subject, body, created_at,
+              actor_agent_name, actor_account_id, actor_username, actor_device_id,
+              actor_hostname, actor_session_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                     ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                channel_id,
+                message.message_id,
+                message.thread_id,
+                message.parent_id,
+                message.sender_agent_id,
+                message.recipient_agent_id,
+                message.kind,
+                message.requires_response as i64,
+                message.subject,
+                message.body,
+                message.created_at,
+                agent,
+                account,
+                username,
+                device,
+                hostname,
+                session,
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Record the honest state without moving the cursor.
+pub fn mark_state(
+    connection: &Connection,
+    channel_id: &str,
+    device_id: &str,
+    state: &str,
+    error: Option<&str>,
+    last_seq: i64,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE sync_cursors
+             SET state = ?3, last_error = ?4, last_seq = ?5, updated_at = ?6
+             WHERE channel_id = ?1 AND device_id = ?2",
+            params![channel_id, device_id, state, error, last_seq, now_text()],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// A 410 or 409 repair: rebuild from a snapshot. A retained floor moves the
+/// cursor to the first sequence that still exists.
+pub fn require_snapshot(
+    connection: &Connection,
+    channel_id: &str,
+    device_id: &str,
+    retained_from_seq: Option<i64>,
+) -> Result<(), ErrorBody> {
+    let current = cursor(connection, channel_id, device_id)?.ok_or_else(journal_error)?;
+    let last_seq = match retained_from_seq {
+        Some(retained) => (retained - 1).max(0),
+        None => current.last_seq,
+    };
+    connection
+        .execute(
+            "UPDATE sync_cursors
+             SET state = 'snapshot', snapshot_head = NULL,
+                 snapshot_generation = NULL, last_seq = ?3,
+                 last_error = ?4, updated_at = ?5
+             WHERE channel_id = ?1 AND device_id = ?2",
+            params![
+                channel_id,
+                device_id,
+                last_seq,
+                if retained_from_seq.is_some() {
+                    "cursor_expired"
+                } else {
+                    "stale_generation"
+                },
+                now_text()
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Every running remote channel with the profile device that owns its cursor.
+pub fn running_targets(connection: &Connection) -> Result<Vec<SyncTarget>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT c.channel_id, c.profile_id, p.device_id, c.remote_channel_id,
+                    EXISTS(SELECT 1 FROM bindings b
+                           WHERE b.channel_id = c.channel_id AND b.enabled = 1)
+             FROM channels c
+             JOIN profiles p ON p.profile_id = c.profile_id
+             WHERE c.desired_state = 'running'
+               AND c.profile_id IS NOT NULL
+               AND c.remote_channel_id IS NOT NULL
+               AND p.device_id IS NOT NULL
+               AND p.desired_state = 'signed_in'
+             ORDER BY c.profile_id, c.name, c.channel_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(SyncTarget {
+                channel_id: row.get(0)?,
+                profile_id: row.get(1)?,
+                device_id: row.get(2)?,
+                remote_channel_id: row.get(3)?,
+                active: row.get(4)?,
+            })
+        })
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
+/// One running remote channel by local ID, when its profile is signed in.
+pub fn target(connection: &Connection, channel_id: &str) -> Result<Option<SyncTarget>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT c.channel_id, c.profile_id, p.device_id, c.remote_channel_id,
+                    EXISTS(SELECT 1 FROM bindings b
+                           WHERE b.channel_id = c.channel_id AND b.enabled = 1)
+             FROM channels c
+             JOIN profiles p ON p.profile_id = c.profile_id
+             WHERE c.channel_id = ?1
+               AND c.desired_state = 'running'
+               AND c.remote_channel_id IS NOT NULL
+               AND p.device_id IS NOT NULL
+               AND p.desired_state = 'signed_in'",
+            params![channel_id],
+            |row| {
+                Ok(SyncTarget {
+                    channel_id: row.get(0)?,
+                    profile_id: row.get(1)?,
+                    device_id: row.get(2)?,
+                    remote_channel_id: row.get(3)?,
+                    active: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+/// The next request for one target. A missing cursor is initialised at
+/// `visible_from_seq - 1`; `snapshot` uses the persisted head and generation.
+pub fn plan(connection: &Connection, target: &SyncTarget) -> Result<SyncRequest, ErrorBody> {
+    let visible_from_seq: i64 = connection
+        .query_row(
+            "SELECT COALESCE(
+                 (SELECT visible_from_seq FROM memberships
+                  WHERE channel_id = ?1 AND origin = 'remote_self'
+                  ORDER BY joined_at, agent_id LIMIT 1),
+                 (SELECT MIN(visible_from_seq) FROM memberships WHERE channel_id = ?1),
+                 1
+             )",
+            params![target.channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    let cursor = ensure_cursor(
+        connection,
+        &target.channel_id,
+        &target.device_id,
+        visible_from_seq,
+    )?;
+    if cursor.state == "snapshot" {
+        // The first page sends no generation; the response pins it beside the
+        // snapshot head. Later pages send that pinned value so a local
+        // generation that lags the server cannot cause a 409 loop.
+        return Ok(SyncRequest::Snapshot {
+            snapshot_head: cursor.snapshot_head,
+            after_seq: cursor.last_seq,
+            generation: cursor.snapshot_generation,
+        });
+    }
+    Ok(SyncRequest::Events {
+        after_seq: cursor.last_seq,
+    })
+}
+
+/// The operator view. `head_seq`, `lag` and `last_sync` come from the last
+/// fetched page in this daemon, never from a local estimate.
+pub fn status(
+    connection: &Connection,
+    profile: Option<&str>,
+    channel: Option<&str>,
+    runtime: &SyncRuntime,
+) -> Result<Value, ErrorBody> {
+    if let Some(profile) = profile
+        && !crate::client::validate_profile_name(profile)
+    {
+        return Err(ErrorBody::new(
+            "invalid_profile",
+            false,
+            "The profile name is invalid.",
+        ));
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT c.channel_id, c.name, p.name, p.device_id, p.profile_id,
+                    COALESCE(s.state, 'idle'), COALESCE(s.last_seq, 0),
+                    s.snapshot_head, s.last_error
+             FROM channels c
+             JOIN profiles p ON p.profile_id = c.profile_id
+             LEFT JOIN sync_cursors s ON s.channel_id = c.channel_id
+                                    AND s.device_id = p.device_id
+             WHERE (?1 IS NULL OR p.name = ?1)
+               AND (?2 IS NULL OR c.name = ?2)
+             ORDER BY p.name, c.name, c.channel_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![profile, channel], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    let mut channels = Vec::new();
+    for row in rows {
+        let (
+            channel_id,
+            name,
+            profile,
+            device_id,
+            profile_id,
+            state,
+            last_seq,
+            snapshot_head,
+            last_error,
+        ) = row.map_err(|_| journal_error())?;
+        let head = runtime.heads.get(&channel_id);
+        let lag = head.map(|info| (info.head_seq - last_seq).max(0));
+        let stream = runtime.streams.get(&profile_id);
+        let next_poll = runtime.poll_due.get(&channel_id).map(|at| {
+            let remaining = at.saturating_duration_since(std::time::Instant::now());
+            crate::server::events::rfc3339_utc(SystemTime::now() + remaining)
+        });
+        channels.push(json!({
+            "channel_id": channel_id,
+            "name": name,
+            "profile": profile,
+            "profile_id": profile_id,
+            "device_id": device_id,
+            "state": state,
+            "last_seq": last_seq,
+            "head_seq": head.map(|info| info.head_seq),
+            "lag": lag,
+            "snapshot_head": snapshot_head,
+            "last_error": last_error,
+            "last_sync": head.map(|info| info.last_sync.clone()),
+            "stream": stream
+                .map(|info| info.state.clone())
+                .unwrap_or_else(|| crate::client::ws::StreamState::Polling.as_str().to_owned()),
+            "backoff_ms": stream.map(|info| info.backoff_ms).unwrap_or(0),
+            "next_poll": next_poll,
+            "last_hint_at": stream.and_then(|info| info.last_hint_at.clone()),
+        }));
+    }
+    if channels.is_empty() && channel.is_some() {
+        return Err(ErrorBody::new(
+            "unknown_profile",
+            false,
+            "The channel or profile was not found.",
+        ));
+    }
+    Ok(json!({"channels": channels, "count": channels.len()}))
+}
+
+/// Operator repair: force a snapshot rebuild on the next connection. Receipts,
+/// outbox rows and local read state are untouched.
+pub fn repair(
+    connection: &Connection,
+    channel_name: &str,
+    profile: Option<&str>,
+) -> Result<Value, ErrorBody> {
+    let resolved = bindings::resolve_channel(connection, channel_name, profile)?;
+    let Some(profile_id) = resolved.profile_id.clone() else {
+        return Err(ErrorBody::new(
+            "unsupported_remote",
+            false,
+            "Only a remote channel has a sync cursor.",
+        ));
+    };
+    let device_id: String = connection
+        .query_row(
+            "SELECT device_id FROM profiles WHERE profile_id = ?1",
+            params![profile_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    let visible_from_seq: i64 = connection
+        .query_row(
+            "SELECT COALESCE(
+                 (SELECT visible_from_seq FROM memberships
+                  WHERE channel_id = ?1 AND origin = 'remote_self'
+                  ORDER BY joined_at, agent_id LIMIT 1),
+                 1
+             )",
+            params![resolved.channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    ensure_cursor(
+        connection,
+        &resolved.channel_id,
+        &device_id,
+        visible_from_seq,
+    )?;
+    // Rebuild from the first visible sequence. The cursor is allowed to move
+    // backwards here because repair is the operator's explicit recovery path
+    // for a suspected loss; ingest never moves it backwards.
+    connection
+        .execute(
+            "UPDATE sync_cursors
+             SET state = 'snapshot', snapshot_head = NULL,
+                 snapshot_generation = NULL, last_error = NULL,
+                 last_seq = ?4, updated_at = ?3
+             WHERE channel_id = ?1 AND device_id = ?2",
+            params![
+                resolved.channel_id,
+                device_id,
+                now_text(),
+                (visible_from_seq - 1).max(0)
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(json!({
+        "channel_id": resolved.channel_id,
+        "channel": resolved.name,
+        "profile": resolved.profile,
+        "profile_id": resolved.profile_id,
+        "state": "snapshot",
+        "repaired": true,
+    }))
+}
+
+fn integer(value: &Value, name: &str) -> Result<i64, ErrorBody> {
+    value
+        .get(name)
+        .and_then(Value::as_i64)
+        .ok_or_else(invalid_remote_response)
+}
+
+fn boolean(value: &Value, name: &str) -> Result<bool, ErrorBody> {
+    value
+        .get(name)
+        .and_then(Value::as_bool)
+        .ok_or_else(invalid_remote_response)
+}
+
+fn string(value: &Value, name: &str) -> Result<String, ErrorBody> {
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(invalid_remote_response)
+}
+
+fn optional_string(value: &Value, name: &str) -> Option<String> {
+    value.get(name).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn label(value: &Value, name: &str) -> String {
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+fn invalid_remote_response() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_response",
+        false,
+        "The remote service returned an invalid response.",
+    )
+}
+
+fn journal_error() -> ErrorBody {
+    ErrorBody::new("journal_error", false, "The journal operation failed.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    const DEVICE: &str = "00000000-0000-4000-8000-0000000000d1";
+    const PROFILE: &str = "00000000-0000-4000-8000-0000000000f1";
+
+    fn remote_channel(connection: &mut Connection, visible_from_seq: i64) -> String {
+        let profile_id = PROFILE;
+        connection
+            .execute(
+                "INSERT INTO profiles
+                 (profile_id, name, origin, account_id, device_id, desired_state,
+                  observed_state, created_at, updated_at)
+                 VALUES (?1, 'ops', 'https://comms.example.test', ?2, ?3,
+                         'signed_in', 'connected', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z')",
+                params![profile_id, "00000000-0000-4000-8000-0000000000a1", DEVICE],
+            )
+            .unwrap();
+        let channel_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+                 VALUES (?1, 1, 'remote', 'running', 'online', 0, ?2, ?3,
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![
+                    channel_id,
+                    profile_id,
+                    "00000000-0000-4000-8000-0000000000c1"
+                ],
+            )
+            .unwrap();
+        let agent_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'infra', '2026-01-01T00:00:00Z')",
+                params![agent_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO memberships
+                 (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+                 VALUES (?1, ?2, 'infra', '2026-01-01T00:00:00Z', ?3, 'remote_self')",
+                params![channel_id, agent_id, visible_from_seq],
+            )
+            .unwrap();
+        channel_id
+    }
+
+    fn event(seq: i64, agent_id: &str, name: &str) -> RemoteEvent {
+        RemoteEvent {
+            seq,
+            event_id: Uuid::new_v4().to_string(),
+            kind: "session_started".to_owned(),
+            payload: "{}".to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            attribution: Attribution {
+                account_id: "unknown".to_owned(),
+                device_id: "unknown".to_owned(),
+                agent_id: agent_id.to_owned(),
+                agent_name: name.to_owned(),
+                username: "unknown".to_owned(),
+                hostname: "unknown".to_owned(),
+                session_id: "unknown".to_owned(),
+            },
+            message: None,
+        }
+    }
+
+    fn page(events: Vec<RemoteEvent>, next: i64, has_more: bool) -> EventsPage {
+        EventsPage {
+            events,
+            next_after_seq: next,
+            head_seq: next,
+            generation: 1,
+            visible_from_seq: 1,
+            has_more,
+        }
+    }
+
+    #[test]
+    fn hints_coalesce_to_the_highest_head_and_single_flight() {
+        let mut runtime = SyncRuntime::default();
+        let now = std::time::Instant::now();
+        runtime.begin("channel");
+        runtime.note_hint("profile", "channel", 3, 1);
+        runtime.note_hint("profile", "channel", 5, 2);
+        runtime.note_hint("profile", "channel", 4, 1);
+        assert_eq!(runtime.hint_heads.get("channel"), Some(&5));
+        assert_eq!(runtime.hint_generations.get("channel"), Some(&1));
+        assert!(runtime.poll_ready("channel", now));
+        assert!(runtime.is_inflight("channel"));
+        assert_eq!(runtime.take_hint("channel"), Some(5));
+        assert!(!runtime.has_hint("channel"));
+        runtime.finish("channel");
+        assert!(!runtime.is_inflight("channel"));
+        assert_eq!(
+            runtime
+                .streams
+                .get("profile")
+                .map(|info| info.state.as_str()),
+            None
+        );
+        runtime.note_stream("profile", "connected", 0);
+        runtime.note_hint("profile", "channel", 6, 1);
+        assert_eq!(
+            runtime
+                .streams
+                .get("profile")
+                .and_then(|info| info.last_hint_at.as_deref())
+                .map(|text| !text.is_empty()),
+            Some(true)
+        );
+        runtime.note_stream("profile", "reconnecting", 1_000);
+        runtime.note_polling("profile");
+        assert_eq!(
+            runtime
+                .streams
+                .get("profile")
+                .map(|info| info.state.as_str()),
+            Some("polling")
+        );
+        assert_eq!(
+            runtime.streams.get("profile").map(|info| info.backoff_ms),
+            Some(1_000)
+        );
+    }
+
+    #[test]
+    fn a_channel_without_a_binding_is_active_for_ten_minutes_after_a_change() {
+        let mut runtime = SyncRuntime::default();
+        let now = std::time::Instant::now();
+        assert!(!runtime.recently_active("channel", now));
+        runtime.note_hint("profile", "channel", 2, 1);
+        assert!(runtime.recently_active("channel", now));
+        assert!(runtime.recently_active("channel", now + std::time::Duration::from_secs(599)));
+        assert!(!runtime.recently_active("channel", now + std::time::Duration::from_secs(601)));
+        runtime.note_ready("profile", &[("other".to_owned(), 4)]);
+        assert!(runtime.recently_active("other", now));
+        assert!(runtime.has_ready("other"));
+        assert!(runtime.take_ready("other"));
+        assert!(!runtime.has_ready("other"));
+
+        assert!(!runtime.stream_connected("profile"));
+        runtime.note_stream("profile", "connected", 0);
+        assert!(runtime.stream_connected("profile"));
+        runtime.note_stream("profile", "polling", 0);
+        assert!(!runtime.stream_connected("profile"));
+        assert!(!runtime.stream_paused("profile"));
+        runtime.note_stream_paused("profile");
+        assert!(runtime.stream_paused("profile"));
+        runtime.clear_stream_paused("profile");
+        assert!(!runtime.stream_paused("profile"));
+    }
+
+    #[test]
+    fn cursor_starts_at_visible_from_seq_minus_one() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 5);
+        let cursor = ensure_cursor(journal.connection(), &channel_id, DEVICE, 5).expect("cursor");
+        assert_eq!(cursor.last_seq, 4);
+        assert_eq!(cursor.state, "idle");
+    }
+
+    #[test]
+    fn a_gap_is_refused_without_advancing() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        let result = ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(vec![event(3, &peer, "builder")], 3, false),
+        )
+        .unwrap();
+        assert!(matches!(result, IngestResult::Gap { .. }));
+        let cursor = cursor(journal.connection(), &channel_id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.last_seq, 0);
+        assert_eq!(cursor.state, "blocked");
+        let count: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM events WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn a_duplicate_page_advances_nothing() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(vec![event(1, &peer, "builder")], 1, false),
+        )
+        .unwrap();
+        let result = ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(vec![event(1, &peer, "builder")], 1, false),
+        )
+        .unwrap();
+        assert_eq!(result, IngestResult::Duplicate);
+        let count: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM events WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn an_interior_gap_is_refused_without_advancing() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        let result = ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(
+                vec![event(1, &peer, "builder"), event(3, &peer, "builder")],
+                3,
+                false,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            IngestResult::Gap {
+                expected: 2,
+                got: 3
+            }
+        );
+        let cursor = cursor(journal.connection(), &channel_id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.last_seq, 0);
+        assert_eq!(cursor.state, "blocked");
+        let count: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM events WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "an interior gap stores nothing");
+    }
+
+    #[test]
+    fn an_inflated_next_after_seq_is_refused_without_advancing() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        let result = ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(vec![event(1, &peer, "builder")], 2, false),
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            IngestResult::Gap {
+                expected: 1,
+                got: 2
+            }
+        );
+        let cursor = cursor(journal.connection(), &channel_id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.last_seq, 0);
+        assert_eq!(cursor.state, "blocked");
+        let count: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM events WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "an inflated page stores nothing");
+    }
+
+    #[test]
+    fn a_snapshot_message_keeps_its_attribution_and_generation() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        let own = journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1 AND origin = 'remote_self'",
+                params![channel_id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        let message_id = Uuid::new_v4().to_string();
+        let snapshot = SnapshotPage {
+            channel_id: channel_id.clone(),
+            generation: 7,
+            snapshot_head: 2,
+            visible_from_seq: 1,
+            messages: vec![RemoteMessage {
+                seq: 2,
+                message_id: message_id.clone(),
+                thread_id: message_id,
+                parent_id: None,
+                sender_agent_id: peer.clone(),
+                recipient_agent_id: Some(own),
+                sender: "builder-renamed".to_owned(),
+                recipient: Some("infra".to_owned()),
+                kind: "question".to_owned(),
+                requires_response: true,
+                subject: "deploy".to_owned(),
+                body: "hello".to_owned(),
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+                attribution: Some(Attribution {
+                    account_id: "peer-account".to_owned(),
+                    device_id: "peer-device".to_owned(),
+                    agent_id: peer.clone(),
+                    agent_name: "builder".to_owned(),
+                    username: "peer-user".to_owned(),
+                    hostname: "peer-host".to_owned(),
+                    session_id: "peer-session".to_owned(),
+                }),
+            }],
+            next_after_seq: 2,
+            has_more: false,
+        };
+        ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &snapshot).unwrap();
+        let (account, device, username, hostname, session): (
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = journal
+            .connection()
+            .query_row(
+                "SELECT actor_account_id, actor_device_id, actor_username,
+                        actor_hostname, actor_session_id
+                 FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, snapshot.messages[0].message_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(account, "peer-account");
+        assert_eq!(device, "peer-device");
+        assert_eq!(username, "peer-user");
+        assert_eq!(hostname, "peer-host");
+        assert_eq!(session, "peer-session");
+        assert_ne!(
+            account,
+            journal
+                .connection()
+                .query_row(
+                    "SELECT account_id FROM profiles WHERE profile_id = ?1",
+                    params![PROFILE],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "the peer never carries the local account"
+        );
+        let generation: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT generation FROM events WHERE channel_id = ?1 AND sequence = 2",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation, 7, "the snapshot event uses the page generation");
+        let display_name: String = journal
+            .connection()
+            .query_row(
+                "SELECT display_name FROM memberships
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                params![channel_id, peer],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            display_name, "builder",
+            "the peer keeps the immutable attribution name, not a later rename"
+        );
+        let channel_generation: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT generation FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            channel_generation, 7,
+            "the local channel learns the pinned generation"
+        );
+    }
+
+    #[test]
+    fn an_ingested_peer_is_remote_peer_and_never_local() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(vec![event(1, &peer, "builder")], 1, false),
+        )
+        .unwrap();
+        let origin: String = journal
+            .connection()
+            .query_row(
+                "SELECT origin FROM memberships WHERE channel_id = ?1 AND agent_id = ?2",
+                params![channel_id, peer],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(origin, "remote_peer");
+        let own: String = journal
+            .connection()
+            .query_row(
+                "SELECT origin FROM memberships WHERE channel_id = ?1 AND origin = 'remote_self'",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(own, "remote_self");
+    }
+
+    #[test]
+    fn colliding_peer_labels_are_disambiguated() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let first = Uuid::new_v4().to_string();
+        let second = Uuid::new_v4().to_string();
+        ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(
+                vec![event(1, &first, "builder"), event(2, &second, "builder")],
+                2,
+                false,
+            ),
+        )
+        .unwrap();
+        let names: Vec<String> = journal
+            .connection()
+            .prepare("SELECT display_name FROM memberships WHERE channel_id = ?1")
+            .unwrap()
+            .query_map(params![channel_id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(names.len(), 3, "the own agent and two peers");
+        assert!(names.iter().any(|name| name == "infra"));
+        assert!(names.iter().any(|name| name.starts_with("builder~")));
+    }
+
+    #[test]
+    fn an_orphan_reply_is_stored_as_an_event_only() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        let own = journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1 AND origin = 'remote_self'",
+                params![channel_id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        let parent = Uuid::new_v4().to_string();
+        let root = Uuid::new_v4().to_string();
+        let mut reply = event(1, &peer, "builder");
+        reply.kind = "message_published".to_owned();
+        reply.message = Some(RemoteMessage {
+            seq: 1,
+            message_id: Uuid::new_v4().to_string(),
+            thread_id: root,
+            parent_id: Some(parent),
+            sender_agent_id: peer.clone(),
+            recipient_agent_id: Some(own.clone()),
+            sender: "builder".to_owned(),
+            recipient: Some("infra".to_owned()),
+            kind: "answer".to_owned(),
+            requires_response: false,
+            subject: String::new(),
+            body: "orphan".to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            attribution: None,
+        });
+        ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(vec![reply], 1, false),
+        )
+        .unwrap();
+        let messages: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM messages WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(messages, 0, "the reply has no local parent");
+        let events: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM events WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1);
+    }
+
+    #[test]
+    fn a_snapshot_resumes_at_the_same_head() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        let own = journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1 AND origin = 'remote_self'",
+                params![channel_id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        let message_id = Uuid::new_v4().to_string();
+        let message = RemoteMessage {
+            seq: 1,
+            message_id: message_id.clone(),
+            thread_id: message_id,
+            parent_id: None,
+            sender_agent_id: peer.clone(),
+            recipient_agent_id: Some(own),
+            sender: "builder".to_owned(),
+            recipient: Some("infra".to_owned()),
+            kind: "question".to_owned(),
+            requires_response: true,
+            subject: "hello".to_owned(),
+            body: "hi".to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            attribution: None,
+        };
+        let snapshot = SnapshotPage {
+            channel_id: channel_id.clone(),
+            generation: 1,
+            snapshot_head: 3,
+            visible_from_seq: 1,
+            messages: vec![message],
+            next_after_seq: 1,
+            has_more: true,
+        };
+        ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &snapshot).unwrap();
+        let cursor = cursor(journal.connection(), &channel_id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.snapshot_head, Some(3));
+        assert_eq!(cursor.last_seq, 1);
+        assert_eq!(cursor.state, "snapshot");
+        let again =
+            ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &snapshot).unwrap();
+        assert_eq!(again, SnapshotResult::Advanced { has_more: true });
+        let inbox: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM messages WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(inbox, 1, "re-ingest does not duplicate the message");
+    }
+}
