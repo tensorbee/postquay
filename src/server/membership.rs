@@ -133,13 +133,6 @@ pub enum AgentState {
 }
 
 impl AgentState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Retired => "retired",
-        }
-    }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "active" => Some(Self::Active),
@@ -225,6 +218,13 @@ pub struct ChannelEvent {
     pub seq: i64,
     pub kind: String,
     pub payload: String,
+    pub actor_account_id: Option<String>,
+    pub actor_device_id: Option<String>,
+    pub actor_agent_id: Option<String>,
+    pub actor_session_id: Option<String>,
+    pub actor_username: Option<String>,
+    pub actor_hostname: Option<String>,
+    pub actor_agent_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,15 +283,15 @@ pub struct JoinChannelInput {
     pub agent_name: String,
 }
 
-struct ChannelRow {
-    channel_id: String,
-    name: String,
-    display_name: String,
-    visibility: ChannelVisibility,
-    history_policy: HistoryPolicy,
-    head_seq: i64,
-    generation: i64,
-    state: ChannelState,
+pub(crate) struct ChannelRow {
+    pub(crate) channel_id: String,
+    pub(crate) name: String,
+    pub(crate) display_name: String,
+    pub(crate) visibility: ChannelVisibility,
+    pub(crate) history_policy: HistoryPolicy,
+    pub(crate) head_seq: i64,
+    pub(crate) generation: i64,
+    pub(crate) state: ChannelState,
 }
 
 /// Column tuple selected by `resolve_channel`.
@@ -309,11 +309,11 @@ type AccessRowValues = (
     String,
 );
 
-struct MembershipRow {
-    agent_id: String,
-    role: ChannelRole,
-    visible_from_seq: i64,
-    state: String,
+pub(crate) struct MembershipRow {
+    pub(crate) agent_id: String,
+    pub(crate) role: ChannelRole,
+    pub(crate) visible_from_seq: i64,
+    pub(crate) state: String,
 }
 
 /// Validate the shared short-name rule and the optional display name and
@@ -468,6 +468,7 @@ pub fn create_channel(
     let attribution = attribution(
         &transaction,
         context,
+        &channel_id,
         Some(&agent_id),
         Some(&input.agent_name),
     )?;
@@ -619,6 +620,7 @@ pub fn create_invitation(
     let attribution = attribution(
         &transaction,
         context,
+        &channel.channel_id,
         actor_agent_id.as_deref(),
         actor_agent_name.as_deref(),
     )?;
@@ -904,6 +906,7 @@ pub fn redeem(
     let attribution = attribution(
         &transaction,
         context,
+        &channel.channel_id,
         Some(&agent_id),
         Some(&target.reserved_agent_name),
     )?;
@@ -1028,6 +1031,7 @@ pub fn join_channel(
     let attribution = attribution(
         &transaction,
         context,
+        &channel.channel_id,
         Some(&agent_id),
         Some(&input.agent_name),
     )?;
@@ -1124,7 +1128,9 @@ pub fn channel_detail(
     })
 }
 
-/// The channel roster: current agent names, account IDs and state.
+/// The channel agent roster used by reconciliation: current names, accounts and
+/// state. F-064's per-session roster lives in `roster.rs`.
+#[allow(dead_code)] // Retained for reconciliation tests; the HTTP route uses session rows.
 pub fn roster(
     connection: &Connection,
     context: &AuthContext,
@@ -1233,7 +1239,10 @@ pub fn channel_events(
     let first = after_seq.max(membership.visible_from_seq);
     let mut statement = connection
         .prepare(
-            "SELECT seq, kind, payload FROM events
+            "SELECT seq, kind, payload,
+                    actor_account_id, actor_device_id, actor_agent_id, actor_session_id,
+                    actor_username, actor_hostname, actor_agent_name
+             FROM events
              WHERE channel_id = ?1 AND seq >= ?2
              ORDER BY seq LIMIT ?3",
         )
@@ -1244,6 +1253,13 @@ pub fn channel_events(
                 seq: row.get(0)?,
                 kind: row.get(1)?,
                 payload: row.get(2)?,
+                actor_account_id: row.get(3)?,
+                actor_device_id: row.get(4)?,
+                actor_agent_id: row.get(5)?,
+                actor_session_id: row.get(6)?,
+                actor_username: row.get(7)?,
+                actor_hostname: row.get(8)?,
+                actor_agent_name: row.get(9)?,
             })
         })
         .map_err(|_| AuthError::Internal)?
@@ -1268,7 +1284,7 @@ fn operation_digest(input: &CreateChannelInput) -> String {
     invitations::hash_hex(&digest)
 }
 
-fn require_active_member(
+pub(crate) fn require_active_member(
     transaction: &Transaction<'_>,
     context: &AuthContext,
 ) -> Result<(), AuthError> {
@@ -1286,7 +1302,7 @@ fn require_active_member(
     }
 }
 
-fn resolve_channel(
+pub(crate) fn resolve_channel(
     connection: &Connection,
     org_id: &str,
     channel_id: &str,
@@ -1337,7 +1353,7 @@ fn resolve_channel(
     }))
 }
 
-fn channel_membership(
+pub(crate) fn channel_membership(
     connection: &Connection,
     channel_id: &str,
     account_id: &str,
@@ -1411,7 +1427,7 @@ fn channel_access_from_row(row: AccessRowValues) -> Option<ChannelAccess> {
     })
 }
 
-fn require_channel_member_read(
+pub(crate) fn require_channel_member_read(
     connection: &Connection,
     context: &AuthContext,
     channel_id: &str,
@@ -1439,7 +1455,7 @@ fn require_channel_member(
     Ok(membership)
 }
 
-fn require_channel_admin(
+pub(crate) fn require_channel_admin(
     transaction: &Transaction<'_>,
     context: &AuthContext,
     channel_id: &str,
@@ -1526,7 +1542,7 @@ fn channel_agent_name(
         .map_err(|_| AuthError::Internal)
 }
 
-fn caller_channel_agent(
+pub(crate) fn caller_channel_agent(
     connection: &Connection,
     channel_id: &str,
     account_id: &str,
@@ -1646,6 +1662,7 @@ fn sweep_expired(
 fn attribution(
     connection: &Connection,
     context: &AuthContext,
+    channel_id: &str,
     agent_id: Option<&str>,
     agent_name: Option<&str>,
 ) -> Result<AttributionSnapshot, AuthError> {
@@ -1666,19 +1683,28 @@ fn attribution(
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
+    let session_id = match agent_id {
+        Some(agent_id) => crate::server::sessions::active_session_id(
+            connection,
+            channel_id,
+            agent_id,
+            &context.device_id,
+            &context.account_id,
+        )?,
+        None => None,
+    };
     Ok(AttributionSnapshot {
         account_id: context.account_id.clone(),
         device_id: context.device_id.clone(),
         agent_id: agent_id.map(str::to_owned),
-        // F-064 adds agent sessions; F-021 has no session identifier.
-        session_id: None,
+        session_id,
         username,
         hostname,
         agent_name: agent_name.map(str::to_owned),
     })
 }
 
-fn append_error(error: events::EventError) -> AuthError {
+pub(crate) fn append_error(error: events::EventError) -> AuthError {
     match error {
         events::EventError::UnknownChannel => AuthError::NotFound,
         events::EventError::HeadConflict => AuthError::Internal,
@@ -1686,7 +1712,7 @@ fn append_error(error: events::EventError) -> AuthError {
     }
 }
 
-fn constraint_contains(error: &rusqlite::Error, needle: &str) -> bool {
+pub(crate) fn constraint_contains(error: &rusqlite::Error, needle: &str) -> bool {
     matches!(
         error,
         rusqlite::Error::SqliteFailure(code, Some(message))

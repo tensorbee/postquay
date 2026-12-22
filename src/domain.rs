@@ -398,6 +398,19 @@ impl ErrorBody {
                 false,
                 "The operation ID was reused with a different request.",
             ),
+            "session_closed" => (
+                false,
+                "The agent session is closed; register a new session.",
+            ),
+            "agent_name_conflict" => (false, "That agent name is already active in this channel."),
+            "name_retired" => (
+                false,
+                "That agent name was retired and stays reserved in this channel.",
+            ),
+            "no_eligible_device" => (
+                false,
+                "The target account has no unrevoked device with an active grant in this organisation.",
+            ),
             "invalid_payload" | "invalid_request" => {
                 (false, "The remote service rejected the request payload.")
             }
@@ -426,6 +439,10 @@ impl ErrorBody {
             "account_disabled" => "account_disabled",
             "forbidden" => "forbidden",
             "operation_conflict" => "operation_conflict",
+            "session_closed" => "session_closed",
+            "agent_name_conflict" => "agent_name_conflict",
+            "name_retired" => "name_retired",
+            "no_eligible_device" => "no_eligible_device",
             "invalid_payload" => "invalid_payload",
             "invalid_request" => "invalid_request",
             "unavailable" => "unavailable",
@@ -472,8 +489,10 @@ impl ErrorBody {
             | "account_disabled"
             | "device_revoked"
             | "grant_revoked"
+            | "session_closed"
             | "forbidden" => 5,
-            "stale_generation" => 6,
+            "stale_generation" | "operation_conflict" => 6,
+            "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
             _ => 2,
         }
     }
@@ -561,6 +580,38 @@ mod tests {
         assert_eq!(value["error"]["code"].as_str(), Some("unsupported_command"));
         assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
         assert!(value.get("data").is_none());
+    }
+
+    #[test]
+    fn identity_and_operation_errors_keep_documented_exit_codes() {
+        assert_eq!(ErrorBody::new("session_closed", false, "").exit_code(), 5);
+        assert_eq!(
+            ErrorBody::new("agent_name_conflict", false, "").exit_code(),
+            2
+        );
+        assert_eq!(ErrorBody::new("name_retired", false, "").exit_code(), 2);
+        assert_eq!(
+            ErrorBody::new("no_eligible_device", false, "").exit_code(),
+            2
+        );
+        assert_eq!(
+            ErrorBody::new("operation_conflict", false, "").exit_code(),
+            6
+        );
+
+        // A remote failure keeps its own code instead of collapsing to
+        // `remote_error`, so the documented exit status survives.
+        for (code, exit) in [
+            ("session_closed", 5),
+            ("agent_name_conflict", 2),
+            ("name_retired", 2),
+            ("no_eligible_device", 2),
+            ("operation_conflict", 6),
+        ] {
+            let body = ErrorBody::invite_error(code);
+            assert_eq!(body.code, code);
+            assert_eq!(body.exit_code(), exit);
+        }
     }
 
     #[test]

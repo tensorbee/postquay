@@ -100,6 +100,23 @@ pub enum WorkerRequest {
         replay: Vec<ReplayRequest>,
         known_remote_ids: Vec<String>,
     },
+    FetchRoster {
+        channel_id: String,
+    },
+    RenameAgent {
+        channel_id: String,
+        agent_id: String,
+        body: Value,
+    },
+    AssignAgent {
+        channel_id: String,
+        agent_id: String,
+        body: Value,
+    },
+    PatchDevice {
+        device_id: String,
+        body: Value,
+    },
     Logout,
 }
 
@@ -177,6 +194,10 @@ pub enum WorkerOutcome {
     Preview(RemotePreview),
     Joined(RemoteMembership),
     Reconciled(ReconcileOutcome),
+    Roster(Value),
+    Renamed(Value),
+    Assigned(Value),
+    DevicePatched(Value),
     LoggedOut,
     Failed(WorkerFailure),
     Panicked,
@@ -447,6 +468,56 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::FetchRoster { channel_id } => {
+            match fetch_roster(cache, identity, store, remote, &channel_id) {
+                Ok(value) => WorkerReport {
+                    outcome: WorkerOutcome::Roster(value),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::RenameAgent {
+            channel_id,
+            agent_id,
+            body,
+        } => match remote_body(cache, identity, store, remote, |token| {
+            remote.rename_agent(&identity.origin, token, &channel_id, &agent_id, &body)
+        }) {
+            Ok(value) => WorkerReport {
+                outcome: WorkerOutcome::Renamed(value),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::AssignAgent {
+            channel_id,
+            agent_id,
+            body,
+        } => match remote_body(cache, identity, store, remote, |token| {
+            remote.assign_agent(&identity.origin, token, &channel_id, &agent_id, &body)
+        }) {
+            Ok(value) => WorkerReport {
+                outcome: WorkerOutcome::Assigned(value),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::PatchDevice { device_id, body } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.patch_device(&identity.origin, token, &device_id, &body)
+            }) {
+                Ok(value) => WorkerReport {
+                    outcome: WorkerOutcome::DevicePatched(value),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::Reconcile {
             full,
             replay,
@@ -771,6 +842,41 @@ fn reconcile(
         replay: replay_outcomes,
         channels: summaries,
     })
+}
+
+/// Fetch one channel roster as a bounded JSON body.
+fn fetch_roster(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+) -> Result<Value, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.channel_roster(&identity.origin, token, channel_id)
+    })?;
+    if response.status != 200 {
+        return Err(remote_failure(&response));
+    }
+    Ok(response.body)
+}
+
+/// Run one authenticated JSON operation and return the server body.
+fn remote_body<F>(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    mut call: F,
+) -> Result<Value, WorkerFailure>
+where
+    F: FnMut(&str) -> Result<HttpResponse, ClientError>,
+{
+    let response = call_with_token(cache, identity, store, remote, &mut call)?;
+    if !(200..300).contains(&response.status) {
+        return Err(remote_failure(&response));
+    }
+    Ok(response.body)
 }
 
 /// Find this profile's agent in a remote channel roster. The account ID comes

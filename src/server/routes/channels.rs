@@ -11,8 +11,9 @@ use crate::server::error::AuthError;
 use crate::server::http::writer_error_response;
 use crate::server::membership::{
     self, ChannelAccess, ChannelMembershipResult, ChannelVisibility, CreateChannelInput,
-    HistoryPolicy, JoinChannelInput, MAX_EVENT_PAGE, RosterEntry,
+    HistoryPolicy, JoinChannelInput, MAX_EVENT_PAGE,
 };
+use crate::server::roster;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, Query, State};
@@ -110,15 +111,16 @@ pub async fn roster(
         return AuthError::Internal.into_response();
     };
     let database = runtime.database.clone();
+    let now = state.clock().now();
     let result = tokio::task::spawn_blocking(move || {
         let connection =
             crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
-        membership::roster(&connection, &context, &channel_id)
+        roster::roster(&connection, &context, &channel_id, now)
     })
     .await;
     match result {
-        Ok(Ok(roster)) => Json(json!({
-            "agents": roster.iter().map(roster_json).collect::<Vec<_>>(),
+        Ok(Ok(agents)) => Json(json!({
+            "agents": agents.iter().map(roster_json).collect::<Vec<_>>(),
         }))
         .into_response(),
         Ok(Err(error)) => error.into_response(),
@@ -154,6 +156,15 @@ pub async fn events(
                     "seq": event.seq,
                     "kind": event.kind,
                     "payload": event.payload,
+                    "attribution": {
+                        "account_id": event.actor_account_id.as_deref().unwrap_or("unknown"),
+                        "username": event.actor_username.as_deref().unwrap_or("unknown"),
+                        "hostname": event.actor_hostname.as_deref().unwrap_or("unknown"),
+                        "device_id": event.actor_device_id.as_deref().unwrap_or("unknown"),
+                        "agent_id": event.actor_agent_id.as_deref().unwrap_or("unknown"),
+                        "agent": event.actor_agent_name.as_deref().unwrap_or("unknown"),
+                        "session_id": event.actor_session_id.as_deref().unwrap_or("unknown"),
+                    },
                 }))
                 .collect::<Vec<_>>(),
             "limit": MAX_EVENT_PAGE,
@@ -222,12 +233,21 @@ pub(crate) fn membership_json(result: &ChannelMembershipResult) -> Value {
     body
 }
 
-fn roster_json(entry: &RosterEntry) -> Value {
+fn roster_json(entry: &roster::RosterRow) -> Value {
     json!({
         "agent_id": entry.agent_id,
+        "agent": entry.agent,
         "name": entry.name,
+        "kind": entry.kind,
         "account_id": entry.account_id,
-        "state": entry.state.as_str(),
+        "username": entry.username,
+        "hostname": entry.hostname,
+        "device_id": entry.device_id,
+        "session_id": entry.session_id,
+        "tool": entry.tool,
+        "status": entry.status.as_str(),
+        "last_seen": entry.last_seen,
+        "retired": entry.retired,
     })
 }
 

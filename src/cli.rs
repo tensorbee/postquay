@@ -102,6 +102,24 @@ enum Route {
     ProfileList {
         all: bool,
     },
+    DeviceSetLabel {
+        profile: String,
+        label: String,
+    },
+    AgentRename {
+        profile: String,
+        channel: String,
+        agent_id: String,
+        name: String,
+        operation_id: String,
+    },
+    AgentAssign {
+        profile: String,
+        channel: String,
+        agent_id: String,
+        account_id: String,
+        operation_id: String,
+    },
     Failure(ErrorBody),
 }
 
@@ -149,6 +167,35 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::Login(options) => login(options),
         Route::ProfileLogout(profile) => profile_logout(profile),
         Route::ProfileList { all } => service_result(service::profile_list(all)),
+        Route::DeviceSetLabel { profile, label } => {
+            service_result(service::device_set_label(&profile, &label))
+        }
+        Route::AgentRename {
+            profile,
+            channel,
+            agent_id,
+            name,
+            operation_id,
+        } => service_result(service::agent_rename(
+            &profile,
+            &channel,
+            &agent_id,
+            &name,
+            &operation_id,
+        )),
+        Route::AgentAssign {
+            profile,
+            channel,
+            agent_id,
+            account_id,
+            operation_id,
+        } => service_result(service::agent_assign(
+            &profile,
+            &channel,
+            &agent_id,
+            &account_id,
+            &operation_id,
+        )),
         Route::Failure(error) => failure(error),
     }
 }
@@ -186,6 +233,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "session" => route_session(rest),
         [first, rest @ ..] if first == "login" => route_login(rest),
         [first, rest @ ..] if first == "profile" => route_profile(rest),
+        [first, rest @ ..] if first == "device" => route_device(rest),
         [_, ..] => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -486,7 +534,115 @@ fn parse_launch(args: &[String]) -> Route {
     }
 }
 
+fn route_device(args: &[String]) -> Route {
+    match args {
+        [command, rest @ ..] if command == "set-label" => {
+            match parse_command_args(rest, &["profile", "label"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let (Some(profile), Some(label)) =
+                        (values.remove("profile"), values.remove("label"))
+                    else {
+                        return Route::Failure(ErrorBody::unsupported());
+                    };
+                    Route::DeviceSetLabel { profile, label }
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
+        [] => Route::Failure(ErrorBody::missing_command()),
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
 fn route_agent(args: &[String]) -> Route {
+    match args.first().map(String::as_str) {
+        Some("rename") => {
+            return match parse_command_args(
+                &args[1..],
+                &["profile", "channel", "agent-id", "name", "operation-id"],
+                &["json"],
+            ) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let (
+                        Some(profile),
+                        Some(channel),
+                        Some(agent_id),
+                        Some(name),
+                        Some(operation_id),
+                    ) = (
+                        values.remove("profile"),
+                        values.remove("channel"),
+                        values.remove("agent-id"),
+                        values.remove("name"),
+                        values.remove("operation-id"),
+                    )
+                    else {
+                        return Route::Failure(ErrorBody::unsupported());
+                    };
+                    if Uuid::parse_str(&agent_id).is_err()
+                        || Uuid::parse_str(&operation_id).is_err()
+                    {
+                        return Route::Failure(ErrorBody::invalid_payload());
+                    }
+                    Route::AgentRename {
+                        profile,
+                        channel,
+                        agent_id,
+                        name,
+                        operation_id,
+                    }
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            };
+        }
+        Some("assign") => {
+            return match parse_command_args(
+                &args[1..],
+                &[
+                    "profile",
+                    "channel",
+                    "agent-id",
+                    "account-id",
+                    "operation-id",
+                ],
+                &["json"],
+            ) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let (
+                        Some(profile),
+                        Some(channel),
+                        Some(agent_id),
+                        Some(account_id),
+                        Some(operation_id),
+                    ) = (
+                        values.remove("profile"),
+                        values.remove("channel"),
+                        values.remove("agent-id"),
+                        values.remove("account-id"),
+                        values.remove("operation-id"),
+                    )
+                    else {
+                        return Route::Failure(ErrorBody::unsupported());
+                    };
+                    if Uuid::parse_str(&agent_id).is_err()
+                        || Uuid::parse_str(&account_id).is_err()
+                        || Uuid::parse_str(&operation_id).is_err()
+                    {
+                        return Route::Failure(ErrorBody::invalid_payload());
+                    }
+                    Route::AgentAssign {
+                        profile,
+                        channel,
+                        agent_id,
+                        account_id,
+                        operation_id,
+                    }
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            };
+        }
+        _ => {}
+    }
     let json = args.iter().any(|arg| arg == "--json");
     let operation = match args.iter().find(|arg| arg.as_str() != "--json") {
         Some(operation) => operation.as_str(),
@@ -1173,8 +1329,10 @@ fn service_exit_code(code: &str) -> u8 {
         | "account_disabled"
         | "device_revoked"
         | "grant_revoked"
+        | "session_closed"
         | "forbidden" => 5,
-        "stale_generation" => 6,
+        "stale_generation" | "operation_conflict" => 6,
+        "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
         _ => 2,
     }
 }
@@ -1362,7 +1520,17 @@ Usage:
   postquay bind PATH --channel NAME --agent AGENT [--profile NAME]
                                 Bind a workspace root to a channel and agent.
   postquay roster [--profile NAME] [--channel NAME] --json
-                                List local memberships with binding counts.
+                                List local memberships, or fetch a remote
+                                channel roster and merge local binding counts.
+  postquay device set-label --profile NAME --label LABEL --json
+                                Edit the enrolled device alias (owner or admin).
+  postquay agent rename --profile NAME --channel NAME --agent-id UUID
+                --name NAME --operation-id UUID --json
+                                Rename a channel agent; the agent ID is kept.
+  postquay agent assign --profile NAME --channel NAME --agent-id UUID
+                --account-id UUID --operation-id UUID --json
+                                Reassign a channel agent to an active member;
+                                needs an active device grant (409 otherwise).
   postquay session launch --binding BINDING_UUID [--ttl SECONDS] -- PROGRAM ARGS
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
@@ -1397,6 +1565,21 @@ Login installation is implemented for Linux systemd user units; macOS and
 Windows login integration is deferred to F-065. Local context, send, reply,
 inbox, thread and receipt are implemented; other agent commands fail closed
 until the agent API exists. Messages are synthetic, plaintext and local only.
+Roster rows are one per open agent session: agent, account, username, hostname,
+device, session, tool and a server-derived active/stale/offline status. Local
+channels use the fixed identity `local`/`local`/`unknown` plus a deterministic
+local device ID and never read the OS user or host name; a profile channel shows
+that profile's verified account and device with `unknown` labels until the
+server roster is fetched. Remote rows never become active from local presence.
+Identity is derived from the token, membership, agent and device rows, never
+from a request body; `sender`, `from`, `username`, `hostname`, `device_id`,
+`account_id`, `agent_id` and `agent_name` overrides are refused. Session
+heartbeat after `session_closed` requires a new session. Rename and assign are
+admin-only and idempotent by operation ID. Assign chooses only an unrevoked
+device with an active organisation grant for the target account and returns 409
+`no_eligible_device` when there is none, so a membership never references
+another account's device; reassignment keeps the agent's channel role.
+
 Named profiles share one journal: `profile list` shows the verified origin,
 organisation, account, device and connection state; remote channels are created
 and joined through a selected profile. A 401, failed refresh or locked credential
@@ -1447,7 +1630,12 @@ mod tests {
         assert_eq!(service_exit_code("membership_revoked"), 5);
         assert_eq!(service_exit_code("action_not_allowed"), 5);
         assert_eq!(service_exit_code("operator_forbidden"), 5);
+        assert_eq!(service_exit_code("session_closed"), 5);
+        assert_eq!(service_exit_code("agent_name_conflict"), 2);
+        assert_eq!(service_exit_code("name_retired"), 2);
+        assert_eq!(service_exit_code("no_eligible_device"), 2);
         assert_eq!(service_exit_code("stale_generation"), 6);
+        assert_eq!(service_exit_code("operation_conflict"), 6);
         assert_eq!(service_exit_code("invalid_payload"), 2);
     }
 

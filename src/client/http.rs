@@ -329,6 +329,35 @@ pub trait RemoteApi: Send + Sync {
         access_token: &str,
         channel_id: &str,
     ) -> Result<HttpResponse, ClientError>;
+    fn rename_agent(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _agent_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn assign_agent(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _agent_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn patch_device(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _device_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn join_preview(
         &self,
         origin: &str,
@@ -350,6 +379,27 @@ fn bearer_get(url: &str, access_token: &str) -> Result<HttpResponse, ClientError
         .get(url)
         .set("authorization", &format!("Bearer {access_token}"))
         .call()
+    {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+fn bearer_patch(url: &str, access_token: &str, body: &Value) -> Result<HttpResponse, ClientError> {
+    match agent()
+        .patch(url)
+        .set("authorization", &format!("Bearer {access_token}"))
+        .send_json(body.clone())
     {
         Ok(response) => {
             let status = response.status();
@@ -416,6 +466,50 @@ impl RemoteApi for UreqRemoteApi {
         bearer_get(
             &format!("{origin}/v1/channels/{channel_id}/roster"),
             access_token,
+        )
+    }
+
+    fn rename_agent(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        agent_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/agents/{agent_id}/rename"),
+            access_token,
+            body,
+        )
+    }
+
+    fn assign_agent(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        agent_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/agents/{agent_id}/assign"),
+            access_token,
+            body,
+        )
+    }
+
+    fn patch_device(
+        &self,
+        origin: &str,
+        access_token: &str,
+        device_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_patch(
+            &format!("{origin}/v1/devices/{device_id}"),
+            access_token,
+            body,
         )
     }
 

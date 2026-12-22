@@ -253,7 +253,12 @@ pub fn host_is_loopback(host: Option<&str>) -> bool {
 /// Suggested short device label: the first label of the OS hostname, stripped
 /// of controls and capped. Never a full DNS name, account path or address.
 pub fn suggested_hostname() -> String {
-    let raw = os_hostname();
+    hostname_label(&os_hostname())
+}
+
+/// Bound and sanitise a raw host name for the device label. Pure so tests never
+/// read the real host environment.
+fn hostname_label(raw: &str) -> String {
     let label = raw.split('.').next().unwrap_or("device");
     let cleaned: String = label
         .chars()
@@ -406,11 +411,15 @@ mod tests {
 
     #[test]
     fn suggests_a_short_control_free_hostname() {
-        let hostname = suggested_hostname();
-        assert!(!hostname.is_empty());
+        // Pure label mapping: the test never reads the real host environment.
+        let hostname = hostname_label("Synthetic-Host.Example.Test");
+        assert_eq!(hostname, "Synthetic-Host");
         assert!(hostname.len() <= 64);
         assert!(!hostname.contains('.'));
         assert!(!hostname.chars().any(char::is_control));
+        assert_eq!(hostname_label("bad host\u{1b}\n"), "badhost");
+        assert_eq!(hostname_label(""), "device");
+        assert_eq!(hostname_label(&"x".repeat(80)).len(), 64);
     }
 
     #[test]

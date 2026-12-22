@@ -221,6 +221,7 @@ struct ExitSetup {
     a_token: String,
     b_token: String,
     channel_id: String,
+    agent_id: String,
     invite_id: String,
     secret: String,
 }
@@ -245,6 +246,7 @@ fn exit_setup() -> ExitSetup {
         .as_str()
         .expect("channel id")
         .to_owned();
+    let agent_id = channel["agent_id"].as_str().expect("agent id").to_owned();
 
     let (status, invitation) =
         create_invitation(&server, &a_token, &channel_id, &b_account, "builder");
@@ -261,6 +263,7 @@ fn exit_setup() -> ExitSetup {
         a_token,
         b_token,
         channel_id,
+        agent_id,
         invite_id,
         secret,
     }
@@ -329,6 +332,25 @@ fn private_channel_invitation_preview_redeem_and_reads() {
     assert!(consumed_by.is_some());
     assert!(consumed_agent.is_some());
 
+    // Open one session per member; the roster lists sessions, not memberships.
+    let (status, session_a) = post(
+        server.address,
+        "/v1/sessions",
+        &json!({"channel_id": setup.channel_id, "agent_id": setup.agent_id}),
+        Some(&setup.a_token),
+    );
+    assert_eq!(status, 201, "{session_a}");
+    let (status, session_b) = post(
+        server.address,
+        "/v1/sessions",
+        &json!({
+            "channel_id": setup.channel_id,
+            "agent_id": redeemed["agent_id"],
+        }),
+        Some(&setup.b_token),
+    );
+    assert_eq!(status, 201, "{session_b}");
+
     // The redeeming member reads the channel, roster and events it may see.
     let (status, detail) = get(
         server.address,
@@ -361,9 +383,15 @@ fn private_channel_invitation_preview_redeem_and_reads() {
     );
     assert_eq!(status, 200, "{events}");
     let events = events["events"].as_array().expect("events");
-    assert_eq!(events.len(), 1, "from_join hides pre-join history");
+    assert_eq!(events.len(), 3, "from_join hides pre-join history");
     assert_eq!(events[0]["seq"].as_u64(), Some(3));
     assert_eq!(events[0]["kind"].as_str(), Some("member_joined"));
+    assert!(
+        events
+            .iter()
+            .skip(1)
+            .all(|event| event["kind"] == "session_started")
+    );
 
     let (status, events) = get(
         server.address,
@@ -371,16 +399,17 @@ fn private_channel_invitation_preview_redeem_and_reads() {
         Some(&setup.a_token),
     );
     assert_eq!(status, 200);
-    assert_eq!(events["events"].as_array().expect("events").len(), 3);
+    assert_eq!(events["events"].as_array().expect("events").len(), 5);
 
     // A lost redeem response can be retried by the same account.
+    let head_before_replay = head(&server.database(), &setup.channel_id);
     let (status, replay) = redeem(server, &setup.b_token, &setup.invite_id, &setup.secret);
     assert_eq!(status, 200, "{replay}");
     assert_eq!(replay["replayed"].as_bool(), Some(true));
     assert_eq!(replay["agent_id"].as_str(), redeemed["agent_id"].as_str());
     assert_eq!(
         head(&server.database(), &setup.channel_id),
-        3,
+        head_before_replay,
         "no second join"
     );
 

@@ -5,6 +5,7 @@
 //! separate read-only connection per request. WAL, foreign keys and a busy
 //! timeout are set on every connection; the writer uses `synchronous=FULL`.
 
+use crate::server::agents::{self, AssignAgentInput, AssignResult, RenameAgentInput, RenameResult};
 use crate::server::auth::tokens::{self, IssuedCredentials};
 use crate::server::context::{AuthContext, MembershipState, OrgRole};
 use crate::server::error::AuthError;
@@ -13,6 +14,7 @@ use crate::server::membership::{
     self, ChannelMembershipResult, CreateChannelInput, CreateInvitationInput, CreatedInvitation,
     JoinChannelInput,
 };
+use crate::server::sessions::{self, CreateSessionInput, SessionRecord};
 use crate::server::tenancy::{self, AddMemberInput, MemberRecord};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
@@ -96,6 +98,41 @@ pub enum WriteRequest {
         invite_id: String,
         secret: Zeroizing<String>,
         reply: oneshot::Sender<Result<ChannelMembershipResult, AuthError>>,
+    },
+    CreateSession {
+        context: AuthContext,
+        input: CreateSessionInput,
+        reply: oneshot::Sender<Result<SessionRecord, AuthError>>,
+    },
+    HeartbeatSession {
+        context: AuthContext,
+        session_id: String,
+        reply: oneshot::Sender<Result<SessionRecord, AuthError>>,
+    },
+    EndSession {
+        context: AuthContext,
+        session_id: String,
+        reply: oneshot::Sender<Result<SessionRecord, AuthError>>,
+    },
+    PatchDevice {
+        context: AuthContext,
+        device_id: String,
+        hostname_label: String,
+        reply: oneshot::Sender<Result<(String, String), AuthError>>,
+    },
+    RenameAgent {
+        context: AuthContext,
+        channel_id: String,
+        agent_id: String,
+        input: RenameAgentInput,
+        reply: oneshot::Sender<Result<RenameResult, AuthError>>,
+    },
+    AssignAgent {
+        context: AuthContext,
+        channel_id: String,
+        agent_id: String,
+        input: AssignAgentInput,
+        reply: oneshot::Sender<Result<AssignResult, AuthError>>,
     },
     Shutdown,
 }
@@ -358,6 +395,94 @@ impl Writer {
                                 &context,
                                 &invite_id,
                                 &secret,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CreateSession {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = sessions::create_session(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::HeartbeatSession {
+                            context,
+                            session_id,
+                            reply,
+                        } => {
+                            let result = sessions::heartbeat(
+                                &mut connection,
+                                &context,
+                                &session_id,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::EndSession {
+                            context,
+                            session_id,
+                            reply,
+                        } => {
+                            let result = sessions::end_session(
+                                &mut connection,
+                                &context,
+                                &session_id,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PatchDevice {
+                            context,
+                            device_id,
+                            hostname_label,
+                            reply,
+                        } => {
+                            let result = sessions::patch_device_label(
+                                &mut connection,
+                                &context,
+                                &device_id,
+                                &hostname_label,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::RenameAgent {
+                            context,
+                            channel_id,
+                            agent_id,
+                            input,
+                            reply,
+                        } => {
+                            let result = agents::rename(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                &agent_id,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::AssignAgent {
+                            context,
+                            channel_id,
+                            agent_id,
+                            input,
+                            reply,
+                        } => {
+                            let result = agents::assign(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                &agent_id,
+                                &input,
                                 clock.now(),
                             );
                             let _ = reply.send(result);
@@ -719,6 +844,137 @@ impl WriterClient {
                 context,
                 invite_id,
                 secret,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_create_session(
+        &self,
+        context: AuthContext,
+        input: CreateSessionInput,
+    ) -> Result<oneshot::Receiver<Result<SessionRecord, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CreateSession {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_heartbeat_session(
+        &self,
+        context: AuthContext,
+        session_id: String,
+    ) -> Result<oneshot::Receiver<Result<SessionRecord, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::HeartbeatSession {
+                context,
+                session_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_end_session(
+        &self,
+        context: AuthContext,
+        session_id: String,
+    ) -> Result<oneshot::Receiver<Result<SessionRecord, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::EndSession {
+                context,
+                session_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn try_patch_device(
+        &self,
+        context: AuthContext,
+        device_id: String,
+        hostname_label: String,
+    ) -> Result<oneshot::Receiver<Result<(String, String), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PatchDevice {
+                context,
+                device_id,
+                hostname_label,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_rename_agent(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        agent_id: String,
+        input: RenameAgentInput,
+    ) -> Result<oneshot::Receiver<Result<RenameResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::RenameAgent {
+                context,
+                channel_id,
+                agent_id,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_assign_agent(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        agent_id: String,
+        input: AssignAgentInput,
+    ) -> Result<oneshot::Receiver<Result<AssignResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::AssignAgent {
+                context,
+                channel_id,
+                agent_id,
+                input,
                 reply,
             },
         )?;

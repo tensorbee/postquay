@@ -21,8 +21,8 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 | F-020 | [plan](../../.claude/plans/F-020-design.md) | Organisation and administrator grants | M | done | - | F-019 |
 | F-021 | [plan](../../.claude/plans/F-021-design.md) | Private invitations and team-open membership | M | done | - | F-020 |
 | F-022 | [plan](../../.claude/plans/F-022-design.md) | Profile and channel registry | S | done | - | F-017, F-021 |
-| F-064 | [plan](../../.claude/plans/F-064-design.md) | Attribute live agent sessions to users and devices | M | pending | - | F-015, F-021, F-022, F-063 |
+| F-064 | [plan](../../.claude/plans/F-064-design.md) | Attribute live agent sessions to users and devices | M | done | - | F-015, F-021, F-022, F-063 |
 
-Ready to start: F-064
+Ready to start: none
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

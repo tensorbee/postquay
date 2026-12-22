@@ -74,6 +74,15 @@ pub enum AuthError {
     InviteWrongAccount,
     /// The operation ID was reused with a different body.
     OperationConflict,
+    /// The agent session is ended, revoked, expired or otherwise closed.
+    SessionClosed,
+    /// The requested agent name is already active in the channel.
+    AgentNameConflict,
+    /// The requested agent name was retired and stays reserved.
+    NameRetired,
+    /// Reassignment found no unrevoked device with an active organisation grant
+    /// for the target account.
+    NoEligibleDevice,
     /// A required server capability (for example `public_origin`) is unset.
     Unavailable,
     Internal,
@@ -114,6 +123,10 @@ impl AuthError {
             Self::InviteConsumed => "invite_consumed",
             Self::InviteWrongAccount => "invite_wrong_account",
             Self::OperationConflict => "operation_conflict",
+            Self::SessionClosed => "session_closed",
+            Self::AgentNameConflict => "agent_name_conflict",
+            Self::NameRetired => "name_retired",
+            Self::NoEligibleDevice => "no_eligible_device",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal_error",
         }
@@ -146,7 +159,11 @@ impl AuthError {
             | Self::NotOrgMember
             | Self::OrgLimit
             | Self::ChannelFull
-            | Self::OperationConflict => StatusCode::CONFLICT,
+            | Self::OperationConflict
+            | Self::SessionClosed
+            | Self::AgentNameConflict
+            | Self::NameRetired
+            | Self::NoEligibleDevice => StatusCode::CONFLICT,
             Self::InviteExpired | Self::InviteConsumed => StatusCode::GONE,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::JwksUnavailable | Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -213,6 +230,12 @@ impl AuthError {
             Self::InviteWrongAccount => "The invitation is bound to a different account.",
             Self::OperationConflict => {
                 "The operation ID was already used with a different request body."
+            }
+            Self::SessionClosed => "The agent session is closed; register a new session.",
+            Self::AgentNameConflict => "That agent name is already active in this channel.",
+            Self::NameRetired => "That agent name was retired and stays reserved in this channel.",
+            Self::NoEligibleDevice => {
+                "The target account has no unrevoked device with an active grant in this organisation."
             }
             Self::Unavailable => "A required server capability is not configured.",
             Self::Internal => "The server could not complete the request.",
@@ -296,6 +319,10 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(AuthError::OperationConflict.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::SessionClosed.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::AgentNameConflict.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::NameRetired.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::NoEligibleDevice.status(), StatusCode::CONFLICT);
         assert_eq!(
             AuthError::Unavailable.status(),
             StatusCode::SERVICE_UNAVAILABLE
@@ -371,6 +398,10 @@ mod tests {
             AuthError::InviteConsumed,
             AuthError::InviteWrongAccount,
             AuthError::OperationConflict,
+            AuthError::SessionClosed,
+            AuthError::AgentNameConflict,
+            AuthError::NameRetired,
+            AuthError::NoEligibleDevice,
             AuthError::Unavailable,
             AuthError::Internal,
         ] {

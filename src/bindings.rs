@@ -871,6 +871,22 @@ pub fn channel_list(connection: &Connection, runtime: &ProfileRuntime) -> Result
 }
 
 /// Local memberships with their channel and profile context.
+/// Count local workspace bindings for one channel agent. The server roster
+/// never sees these paths; the CLI merges this local count after the fetch.
+pub fn binding_count(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<i64, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM bindings WHERE channel_id = ?1 AND agent_id = ?2",
+            params![channel_id, agent_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
+
 pub fn roster(
     connection: &Connection,
     profile: Option<&str>,

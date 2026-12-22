@@ -309,7 +309,7 @@ fn status_reports_running_details_and_stop_is_graceful() {
     assert_eq!(value["ok"].as_bool(), Some(true));
     assert_eq!(value["data"]["state"].as_str(), Some("running"));
     assert!(value["data"]["pid"].as_u64().is_some());
-    assert_eq!(value["data"]["schema_version"].as_u64(), Some(3));
+    assert_eq!(value["data"]["schema_version"].as_u64(), Some(4));
 
     let stop = run(&home, &["service", "stop"]);
     assert!(stop.status.success());
@@ -1315,7 +1315,7 @@ fn publishes_questions_and_answers_with_scoped_receipts_and_replay() {
     });
     let output = send(&infra_binding, &first, &changed);
     assert!(!output.status.success());
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(6));
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
         Some("operation_conflict")

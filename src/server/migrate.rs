@@ -10,7 +10,7 @@
 use rusqlite::Connection;
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -18,6 +18,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("schema/002_auth.sql")),
     (3, include_str!("schema/003_tenancy.sql")),
     (4, include_str!("schema/004_membership.sql")),
+    (5, include_str!("schema/005_attribution.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -76,6 +77,9 @@ const V4_CHANNEL_COLUMNS: &[&str] = &[
     "operation_id",
     "operation_digest",
 ];
+
+const V5_TABLES: &[&str] = &["agent_sessions"];
+const V5_INDEXES: &[&str] = &["agent_sessions_active", "agent_sessions_by_channel"];
 
 #[derive(Debug)]
 #[allow(dead_code)] // Fields are diagnostics for tests and logs; public descriptions stay generic.
@@ -242,7 +246,8 @@ fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError
 /// database. Version 0 is an empty database; version 1 requires the F-018
 /// objects; version 2 additionally requires the F-019 objects; version 3
 /// requires the F-020 tenancy objects and the org-scoped credential columns;
-/// version 4 requires the F-021 channel, membership and invitation objects.
+/// version 4 requires the F-021 channel, membership and invitation objects;
+/// version 5 requires F-064's agent session table and its indexes.
 fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
     if version == 0 {
         return Ok(());
@@ -307,6 +312,18 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         for column in V4_CHANNEL_COLUMNS {
             if !column_exists(connection, "channels", column)? {
                 missing.push(format!("column channels.{column}"));
+            }
+        }
+    }
+    if version >= 5 {
+        for table in V5_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V5_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
             }
         }
     }
@@ -469,6 +486,88 @@ mod tests {
         assert_eq!(visibility, "private");
         assert_eq!(history, "from_join");
         assert_eq!(state, "open");
+    }
+
+    #[test]
+    fn migrates_a_version_four_database_and_keeps_membership_rows() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..4] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 4);
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, name, display_name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010', 'infra', 'Infra', '2026-01-01T00:00:00Z');",
+            )
+            .expect("pre-005 channel");
+
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        for table in V5_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        for index in V5_INDEXES {
+            assert!(
+                object_exists(&connection, "index", index).expect("lookup"),
+                "missing {index}"
+            );
+        }
+        let name: String = connection
+            .query_row(
+                "SELECT name FROM channels WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("upgraded channel");
+        assert_eq!(name, "infra", "the pre-005 channel is kept");
+    }
+
+    #[test]
+    fn a_failed_version_five_migration_leaves_version_four_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..4] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            5,
+            "CREATE TABLE partial_sessions (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 4);
+        assert!(!object_exists(&connection, "table", "partial_sessions").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "agent_sessions").expect("lookup"));
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_five_schema() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .execute_batch("DROP INDEX agent_sessions_active")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        match error {
+            MigrationError::InvalidSchema { missing } => {
+                assert!(
+                    missing
+                        .iter()
+                        .any(|item| item.contains("agent_sessions_active"))
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]

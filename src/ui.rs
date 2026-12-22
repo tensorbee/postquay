@@ -174,12 +174,12 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
 
     let (navigation, actions) = if area.width >= 100 {
         (
-            "  ↑↓ Channel   ←→ Thread   PgUp/PgDn Messages   Home/End   R Refresh   Q Detach",
+            "  ↑↓ Channel   ←→ Thread   PgUp/PgDn Messages   Home/End   I Roster   R Refresh   Q Detach",
             "  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume",
         )
     } else {
         (
-            "  ↑↓ Ch   ←→ Th   PgUp/PgDn Msgs   Home/End   R Refresh   Q Detach",
+            "  ↑↓ Ch   ←→ Th   PgUp/PgDn Msgs   Home/End   I Roster   R Refresh   Q Detach",
             "  N New   B Bind   S Start   X Stop   P Pause   U Resume",
         )
     };
@@ -203,12 +203,68 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
     };
     controls.push(notice);
     f.render_widget(Paragraph::new(controls).bg(BAR), keys);
+    if state.show_roster {
+        draw_roster(f, state, area);
+    }
     if let Some(form) = &state.form {
         draw_form(f, form, area);
     }
     if !color {
         reset_cells(f);
     }
+}
+
+fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let width = area.width.clamp(1, 92);
+    let rows = state
+        .selected_channel()
+        .map_or(0, |channel| channel.roster.len());
+    let desired_height = (rows as u16).saturating_add(3);
+    let height = desired_height.min(area.height).max(4);
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, popup);
+    let mut lines = Vec::new();
+    match state.selected_channel() {
+        None => lines.push(Line::from("Select a channel first.".fg(MUTED))),
+        Some(channel) if channel.roster.is_empty() => {
+            lines.push(Line::from("No agent sessions in this channel.".fg(MUTED)))
+        }
+        Some(channel) => {
+            for row in &channel.roster {
+                let status_color = match row.status.as_str() {
+                    "active" | "local" => MINT,
+                    "stale" | "unknown" => GOLD,
+                    _ => ROSE,
+                };
+                let mut spans = vec![
+                    tag(format!("@{}", fit(&row.agent, 32)), SKY),
+                    format!("  {}@{}", fit(&row.username, 32), fit(&row.hostname, 64)).fg(TEXT),
+                    format!("  {} · {}", fit(&row.kind, 12), row.status).fg(status_color),
+                ];
+                if let Some(tool) = &row.tool {
+                    spans.push(format!("  tool {}", fit(tool, 24)).fg(MUTED));
+                }
+                if let Some(seen) = &row.last_seen {
+                    spans.push(format!("  seen {}", fit(seen, 24)).fg(MUTED));
+                }
+                lines.push(Line::from(spans));
+            }
+        }
+    }
+    lines.push(Line::from(
+        "I close · labels bounded · full IDs in JSON".fg(MUTED),
+    ));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("ROSTER · SESSIONS".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
 }
 
 fn draw_form(f: &mut Frame, form: &crate::tui::FormState, area: Rect) {
@@ -573,8 +629,13 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
         for message in &thread.messages {
             let recipient = message.recipient.as_deref().unwrap_or("channel");
+            let sender = message
+                .attribution
+                .as_ref()
+                .map(|attribution| attribution.label())
+                .unwrap_or_else(|| message.sender.clone());
             let mut header = vec![
-                tag(format!("@{}", fit(&message.sender, 16)), SKY),
+                tag(format!("@{}", fit(&sender, 80)), SKY),
                 " → ".fg(MUTED),
                 tag(format!("@{}", fit(recipient, 16)), SKY),
                 format!("   {}", fit(&message.kind, 12)).fg(GOLD),

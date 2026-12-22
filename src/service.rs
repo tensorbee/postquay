@@ -642,7 +642,60 @@ pub fn roster(profile: Option<&str>, channel: Option<&str>) -> Result<Value, Ser
     if let Some(channel) = channel {
         fields.insert("channel".into(), json!(channel));
     }
+    // A remote roster is fetched by the profile worker; local channels keep
+    // the journal-only view.
+    if profile.is_some() && channel.is_some() {
+        return request_with("roster_remote", Value::Object(fields), false);
+    }
     request_with("roster", Value::Object(fields), false)
+}
+
+pub fn device_set_label(profile: &str, label: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "device_set_label",
+        json!({"profile": profile, "label": label}),
+        false,
+    )
+}
+
+pub fn agent_rename(
+    profile: &str,
+    channel: &str,
+    agent_id: &str,
+    name: &str,
+    operation_id: &str,
+) -> Result<Value, ServiceError> {
+    request_with(
+        "agent_rename",
+        json!({
+            "profile": profile,
+            "channel": channel,
+            "agent_id": agent_id,
+            "name": name,
+            "operation_id": operation_id,
+        }),
+        false,
+    )
+}
+
+pub fn agent_assign(
+    profile: &str,
+    channel: &str,
+    agent_id: &str,
+    account_id: &str,
+    operation_id: &str,
+) -> Result<Value, ServiceError> {
+    request_with(
+        "agent_assign",
+        json!({
+            "profile": profile,
+            "channel": channel,
+            "agent_id": agent_id,
+            "account_id": account_id,
+            "operation_id": operation_id,
+        }),
+        false,
+    )
 }
 
 pub fn profile_list(all: bool) -> Result<Value, ServiceError> {
@@ -942,7 +995,11 @@ fn client_read_timeout(command: &str) -> Duration {
         | "channel_join_preview"
         | "channel_join"
         | "channel_list"
-        | "profile_logout" => ipc::DEFERRED_READ_TIMEOUT,
+        | "profile_logout"
+        | "roster_remote"
+        | "agent_rename"
+        | "agent_assign"
+        | "device_set_label" => ipc::DEFERRED_READ_TIMEOUT,
         _ => ipc::IO_TIMEOUT,
     }
 }
@@ -1150,6 +1207,16 @@ enum DeferredKind {
     },
     ChannelList,
     Logout {
+        row: ProfileRow,
+    },
+    Roster {
+        row: ProfileRow,
+        channel_id: String,
+        channel: String,
+    },
+    Rename,
+    Assign,
+    DeviceLabel {
         row: ProfileRow,
     },
     ReconcileBackground,
@@ -1376,7 +1443,31 @@ fn dispatch_async(
                     None => session::DEFAULT_TTL_SECONDS,
                 };
                 let context = bindings::binding_context(journal.connection(), binding_id)?;
-                let (grant, capability) = sessions.create(&context, ttl_seconds)?;
+                let identity = match &context.profile_id {
+                    None => session::Identity::local(&state_dir().map_err(|_| {
+                        ErrorBody::new(
+                            "invalid_state_directory",
+                            false,
+                            "The state directory is unavailable.",
+                        )
+                    })?),
+                    Some(profile_id) => {
+                        let profile = profiles::find_by_id(journal.connection(), profile_id)
+                            .map_err(profile_error_body)?
+                            .ok_or_else(|| {
+                                ErrorBody::new(
+                                    "unknown_profile",
+                                    false,
+                                    "The profile is not available.",
+                                )
+                            })?;
+                        session::Identity::remote(
+                            profile.account_id.as_deref(),
+                            profile.device_id.as_deref(),
+                        )
+                    }
+                };
+                let (grant, capability) = sessions.create(&context, &identity, ttl_seconds)?;
                 let expires_in_seconds = grant.expires_in_seconds();
                 let expires_at = grant.expires_at_epoch;
                 Ok(json!({
@@ -1416,7 +1507,14 @@ fn dispatch_async(
         "snapshot" => {
             let result = (|| {
                 reject_fields(value, &["version", "request_id", "command"])?;
-                let mut snapshot = snapshot::snapshot(journal.connection(), profiles)?;
+                let state = state_dir().map_err(|_| {
+                    ErrorBody::new(
+                        "invalid_state_directory",
+                        false,
+                        "The state directory is unavailable.",
+                    )
+                })?;
+                let mut snapshot = snapshot::snapshot(journal.connection(), profiles, &state)?;
                 let preferences = lifecycle.preferences();
                 if let Some(object) = snapshot.as_object_mut() {
                     object.insert("paused".into(), json!(preferences.paused));
@@ -1765,7 +1863,12 @@ fn dispatch_async(
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
-                let data = messages::send(journal.connection_mut(), &context, &payload(value))?;
+                let data = messages::send(
+                    journal.connection_mut(),
+                    &context,
+                    &message_attribution(&grant),
+                    &payload(value),
+                )?;
                 Ok((context_with_session(&context, &grant), data))
             })();
             context_command(request_id, result)
@@ -1792,7 +1895,12 @@ fn dispatch_async(
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
-                let data = messages::reply(journal.connection_mut(), &context, &payload(value))?;
+                let data = messages::reply(
+                    journal.connection_mut(),
+                    &context,
+                    &message_attribution(&grant),
+                    &payload(value),
+                )?;
                 Ok((context_with_session(&context, &grant), data))
             })();
             context_command(request_id, result)
@@ -1889,6 +1997,18 @@ fn remote_command(
             value, request_id, journal, profiles, workers,
         )),
         "profile_logout" => Some(profile_logout_command(value, request_id, journal, workers)),
+        "device_set_label" => Some(device_set_label_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "agent_rename" => Some(agent_rename_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "agent_assign" => Some(agent_assign_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "roster_remote" => Some(roster_remote_command(
+            value, request_id, journal, profiles, workers,
+        )),
         _ => None,
     }
 }
@@ -2209,6 +2329,227 @@ fn profile_logout_command(
     })();
     match result {
         Ok(outcome) => outcome,
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn device_set_label_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "profile", "label"],
+        )?;
+        let profile = field(value, "profile")?;
+        let label = field(value, "label")?;
+        validate_remote_label(label, 64)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let device_id = row
+            .device_id
+            .clone()
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::PatchDevice {
+                    device_id,
+                    body: json!({"hostname_label": label}),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::DeviceLabel { row: row.clone() },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn agent_rename_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "agent_id",
+                "name",
+                "operation_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let agent_id = field(value, "agent_id")?;
+        let name = field(value, "name")?;
+        let operation_id = field(value, "operation_id")?;
+        if Uuid::parse_str(agent_id).is_err() || Uuid::parse_str(operation_id).is_err() {
+            return Err(invalid_request());
+        }
+        if !crate::names::is_valid_short_name(name) {
+            return Err(invalid_name());
+        }
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let resolved = bindings::resolve_channel(journal.connection(), channel, Some(profile))?;
+        let channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::RenameAgent {
+                    channel_id,
+                    agent_id: agent_id.to_owned(),
+                    body: json!({"name": name, "operation_id": operation_id}),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Rename,
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn agent_assign_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "agent_id",
+                "account_id",
+                "operation_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let agent_id = field(value, "agent_id")?;
+        let account_id = field(value, "account_id")?;
+        let operation_id = field(value, "operation_id")?;
+        if Uuid::parse_str(agent_id).is_err()
+            || Uuid::parse_str(account_id).is_err()
+            || Uuid::parse_str(operation_id).is_err()
+        {
+            return Err(invalid_request());
+        }
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let resolved = bindings::resolve_channel(journal.connection(), channel, Some(profile))?;
+        let channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::AssignAgent {
+                    channel_id,
+                    agent_id: agent_id.to_owned(),
+                    body: json!({"account_id": account_id, "operation_id": operation_id}),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Assign,
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn roster_remote_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "profile", "channel"],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let resolved = bindings::resolve_channel(journal.connection(), channel, Some(profile))?;
+        let channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::FetchRoster {
+                    channel_id: channel_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Roster {
+                row: row.clone(),
+                channel_id,
+                channel: channel.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
         Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
     }
 }
@@ -2601,6 +2942,131 @@ fn resolve_deferred(
                 Err(error) => failure(request_id, error),
             }
         }
+        DeferredKind::Roster {
+            row,
+            channel_id,
+            channel,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status(
+                journal,
+                profiles,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::Roster(body) => {
+                    let mut agents = body
+                        .get("agents")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    for agent in &mut agents {
+                        if let Some(object) = agent.as_object_mut() {
+                            let agent_id =
+                                object.get("agent_id").and_then(Value::as_str).unwrap_or("");
+                            let count = bindings::binding_count(
+                                journal.connection(),
+                                &channel_id,
+                                agent_id,
+                            )
+                            .unwrap_or(0);
+                            object.insert("binding_count".into(), json!(count));
+                        }
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "channel_id": channel_id,
+                            "channel": channel,
+                            "profile": row.name,
+                            "profile_id": row.profile_id,
+                            "agents": agents,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::Rename => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status(
+                journal,
+                profiles,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::Renamed(body) => success(request_id, body),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::Assign => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status(
+                journal,
+                profiles,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::Assigned(body) => success(request_id, body),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::DeviceLabel { row } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status(
+                journal,
+                profiles,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::DevicePatched(body) => success(
+                    request_id,
+                    json!({
+                        "profile": row.name,
+                        "profile_id": row.profile_id,
+                        "device_id": body.get("device_id").cloned().unwrap_or(Value::Null),
+                        "hostname_label": body.get("hostname_label").cloned().unwrap_or(Value::Null),
+                    }),
+                ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
         DeferredKind::Logout { row } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             // A failed logout never changes the signed-in row here; the
@@ -2714,6 +3180,24 @@ fn remote_timeout(kind: &DeferredKind) -> ErrorBody {
         _ => "The remote read did not finish in time; retry when the profile is reachable.",
     };
     ErrorBody::new("service_unavailable", true, description)
+}
+
+fn validate_remote_label(label: &str, limit: usize) -> Result<(), ErrorBody> {
+    let trimmed = label.trim();
+    if trimmed.is_empty()
+        || trimmed != label
+        || trimmed.chars().count() > limit
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(|character| {
+            matches!(
+                character,
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+        })
+    {
+        return Err(invalid_request());
+    }
+    Ok(())
 }
 
 fn invalid_name() -> ErrorBody {
@@ -3055,10 +3539,25 @@ fn authorize_session(
     Ok((context, grant))
 }
 
+fn message_attribution(grant: &session::Grant) -> messages::MessageAttribution {
+    messages::MessageAttribution {
+        agent_name: grant.agent.clone(),
+        account_id: grant.account_id.clone(),
+        username: grant.username.clone(),
+        hostname: grant.hostname.clone(),
+        device_id: grant.device_id.clone(),
+        session_id: grant.session_id.clone(),
+    }
+}
+
 fn context_with_session(context: &bindings::Context, grant: &session::Grant) -> Value {
     let mut value = context.to_json();
     if let Some(object) = value.as_object_mut() {
         object.insert("session_id".into(), json!(grant.session_id.clone()));
+        object.insert("account_id".into(), json!(grant.account_id.clone()));
+        object.insert("username".into(), json!(grant.username.clone()));
+        object.insert("hostname".into(), json!(grant.hostname.clone()));
+        object.insert("device_id".into(), json!(grant.device_id.clone()));
         object.insert("instance_id".into(), json!(grant.instance_id.clone()));
         object.insert(
             "session_expires_in_seconds".into(),

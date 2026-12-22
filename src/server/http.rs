@@ -69,6 +69,12 @@ pub enum Handler {
     ListChannelInvitations,
     JoinPreview,
     RedeemInvitation,
+    CreateSession,
+    SessionHeartbeat,
+    SessionEnd,
+    PatchDevice,
+    RenameAgent,
+    AssignAgent,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +226,42 @@ pub const ROUTES: &[RouteSpec] = &[
         auth: AuthClass::Tenant,
         handler: Handler::RedeemInvitation,
     },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/sessions",
+        auth: AuthClass::Tenant,
+        handler: Handler::CreateSession,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/sessions/{session_id}/heartbeat",
+        auth: AuthClass::Tenant,
+        handler: Handler::SessionHeartbeat,
+    },
+    RouteSpec {
+        method: Method::DELETE,
+        path: "/v1/sessions/{session_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::SessionEnd,
+    },
+    RouteSpec {
+        method: Method::PATCH,
+        path: "/v1/devices/{device_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::PatchDevice,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/agents/{agent_id}/rename",
+        auth: AuthClass::Tenant,
+        handler: Handler::RenameAgent,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/agents/{agent_id}/assign",
+        auth: AuthClass::Tenant,
+        handler: Handler::AssignAgent,
+    },
 ];
 
 pub fn router(state: AppState) -> Router {
@@ -274,6 +316,12 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         }
         (Method::POST, Handler::JoinPreview) => post(routes::invitations::join_preview),
         (Method::POST, Handler::RedeemInvitation) => post(routes::invitations::redeem),
+        (Method::POST, Handler::CreateSession) => post(routes::sessions::create_session),
+        (Method::POST, Handler::SessionHeartbeat) => post(routes::sessions::heartbeat),
+        (Method::DELETE, Handler::SessionEnd) => delete(routes::sessions::end_session),
+        (Method::PATCH, Handler::PatchDevice) => patch(routes::sessions::patch_device),
+        (Method::POST, Handler::RenameAgent) => post(routes::sessions::rename_agent),
+        (Method::POST, Handler::AssignAgent) => post(routes::sessions::assign_agent),
         _ => MethodRouter::new(),
     }
 }
@@ -834,6 +882,8 @@ mod tests {
         path.replace("{account_id}", "00000000-0000-4000-8000-000000000001")
             .replace("{device_id}", "00000000-0000-4000-8000-000000000002")
             .replace("{channel_id}", "00000000-0000-4000-8000-000000000003")
+            .replace("{agent_id}", "00000000-0000-4000-8000-000000000004")
+            .replace("{session_id}", "00000000-0000-4000-8000-000000000005")
     }
 
     fn empty_request(route: &RouteSpec) -> Request<Body> {
@@ -846,7 +896,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 23);
+        assert_eq!(ROUTES.len(), 29);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -866,7 +916,13 @@ mod tests {
                 | "/v1/channels/{channel_id}/join"
                 | "/v1/channels/{channel_id}/invitations"
                 | "/v1/join-preview"
-                | "/v1/invitations/redeem" => {
+                | "/v1/invitations/redeem"
+                | "/v1/sessions"
+                | "/v1/sessions/{session_id}/heartbeat"
+                | "/v1/sessions/{session_id}"
+                | "/v1/devices/{device_id}"
+                | "/v1/channels/{channel_id}/agents/{agent_id}/rename"
+                | "/v1/channels/{channel_id}/agents/{agent_id}/assign" => {
                     assert_eq!(route.auth, AuthClass::Tenant, "{}", route.path)
                 }
                 other => panic!("unclassified route {other}"),

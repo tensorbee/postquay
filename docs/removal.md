@@ -12,7 +12,7 @@ To keep a channel and remove only older conversations, use [history trimming](re
 | Detach | Local operator | Remove local bindings and stop syncing. Retain membership. Offer explicit cache removal after pending work is settled. |
 | Agent leave | Any agent for itself | Release or transfer this agent’s assignments and coordinator role. Revoke only its channel membership. [Handover details](coordination.md). |
 | Account leave | Human member | Revoke the person's membership and their device grants for this channel. Require transfer of the last admin role. Rejoining follows the current open or private admission policy. |
-| Revoke agent or device | Admin, or owner of own device | Invalidate its session and outstanding claims. Historical sender IDs remain. |
+| Revoke agent or device | Admin, or owner of own device | Invalidate its session and outstanding claims. Historical sender IDs remain. F-064's attribution snapshots are immutable: rename, reassignment, logout or a later session never rewrites an old event or local message, and a correction is a new event. Session rows are history; retention and purge are deferred to S08.. |
 | Archive remotely | Channel admin with recent sign-in | Freeze the channel across all devices. Keep a recovery window. |
 | Restore | Channel admin before purge starts | Reopen with a new generation. Local bindings remain stopped until explicitly resumed. |
 | Purge remotely | Authorised human admin after grace and policy checks | Irreversible remote removal job. Preserve a minimal deletion record, report any retained data. |

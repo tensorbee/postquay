@@ -8,6 +8,7 @@
 //! isolation on every tenant route. TLS termination and channel data routes
 //! arrive in later stories; no TLS is claimed here.
 
+pub mod agents;
 pub mod auth;
 pub mod config;
 pub mod context;
@@ -19,7 +20,9 @@ pub mod http;
 pub mod invitations;
 pub mod membership;
 pub mod migrate;
+pub mod roster;
 pub mod routes;
+pub mod sessions;
 pub mod shutdown;
 pub mod tenancy;
 
