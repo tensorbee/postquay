@@ -81,6 +81,16 @@ pub enum AuthError {
     /// The reply target is unknown, not a question addressed to the sender, or
     /// belongs to another thread.
     InvalidParent,
+    /// The message kind is not one of the six documented kinds.
+    InvalidKind,
+    /// The caller may not acknowledge, answer, clarify or resolve this thread:
+    /// a requester cannot acknowledge or answer, and only the root question's
+    /// sender agent with its attribution-snapshot account may resolve.
+    NotRequester,
+    /// The thread already committed a resolution; it is terminal.
+    ThreadResolved,
+    /// A resolution needs at least one substantive answer first.
+    ThreadNotAnswered,
     /// A message subject or body exceeds its plaintext bound.
     MessageTooLarge,
     /// The agent session is ended, revoked, expired or otherwise closed.
@@ -143,6 +153,10 @@ impl AuthError {
             Self::StaleGeneration => "stale_generation",
             Self::InvalidRecipient => "invalid_recipient",
             Self::InvalidParent => "invalid_parent",
+            Self::InvalidKind => "invalid_kind",
+            Self::NotRequester => "not_requester",
+            Self::ThreadResolved => "thread_resolved",
+            Self::ThreadNotAnswered => "thread_not_answered",
             Self::MessageTooLarge => "message_too_large",
             Self::SessionClosed => "session_closed",
             Self::AgentNameConflict => "agent_name_conflict",
@@ -162,6 +176,7 @@ impl AuthError {
             | Self::InvalidName
             | Self::InvalidRecipient
             | Self::InvalidParent
+            | Self::InvalidKind
             | Self::MessageTooLarge
             | Self::OrganisationRequired { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidToken
@@ -174,7 +189,8 @@ impl AuthError {
             Self::OrgMembershipRequired { .. }
             | Self::AccountDisabled
             | Self::Forbidden
-            | Self::InviteWrongAccount => StatusCode::FORBIDDEN,
+            | Self::InviteWrongAccount
+            | Self::NotRequester => StatusCode::FORBIDDEN,
             Self::NotFound | Self::AccountNotFound | Self::InviteNotFound => StatusCode::NOT_FOUND,
             Self::MemberExists
             | Self::LastAdmin
@@ -191,7 +207,9 @@ impl AuthError {
             | Self::AgentNameConflict
             | Self::NameRetired
             | Self::NoEligibleDevice
-            | Self::MembershipRevoked => StatusCode::CONFLICT,
+            | Self::MembershipRevoked
+            | Self::ThreadResolved
+            | Self::ThreadNotAnswered => StatusCode::CONFLICT,
             Self::InviteExpired | Self::InviteConsumed | Self::CursorExpired { .. } => {
                 StatusCode::GONE
             }
@@ -269,6 +287,14 @@ impl AuthError {
             }
             Self::InvalidParent => {
                 "The reply target is unknown, not a question addressed to the sender, or in another thread."
+            }
+            Self::InvalidKind => "The message kind is not one of the six documented kinds.",
+            Self::NotRequester => {
+                "The caller may not acknowledge, answer, clarify or resolve this thread."
+            }
+            Self::ThreadResolved => "The thread is resolved and accepts no further replies.",
+            Self::ThreadNotAnswered => {
+                "The thread has no substantive answer yet, so it cannot be resolved."
             }
             Self::MessageTooLarge => "The message subject or body exceeds its accepted size.",
             Self::SessionClosed => "The agent session is closed; register a new session.",
@@ -378,6 +404,10 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(AuthError::InvalidParent.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(AuthError::InvalidKind.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(AuthError::NotRequester.status(), StatusCode::FORBIDDEN);
+        assert_eq!(AuthError::ThreadResolved.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::ThreadNotAnswered.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::MessageTooLarge.status(), StatusCode::BAD_REQUEST);
         assert_eq!(AuthError::SessionClosed.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::AgentNameConflict.status(), StatusCode::CONFLICT);
@@ -462,6 +492,10 @@ mod tests {
             AuthError::StaleGeneration,
             AuthError::InvalidRecipient,
             AuthError::InvalidParent,
+            AuthError::InvalidKind,
+            AuthError::NotRequester,
+            AuthError::ThreadResolved,
+            AuthError::ThreadNotAnswered,
             AuthError::MessageTooLarge,
             AuthError::SessionClosed,
             AuthError::AgentNameConflict,

@@ -119,6 +119,10 @@ pub struct ThreadView {
     pub subject: String,
     pub participants: Vec<String>,
     pub message_count: usize,
+    /// Derived from the thread's messages; never a stored column.
+    pub state: String,
+    /// The root question's sender agent, shown as `requester @agent`.
+    pub requester: Option<String>,
     pub messages: Vec<MessageView>,
 }
 
@@ -635,6 +639,17 @@ impl ThreadView {
             .iter()
             .map(MessageView::from_value)
             .collect::<Result<Vec<_>, _>>()?;
+        let requester = value
+            .get("requester")
+            .and_then(|requester| requester.get("agent"))
+            .and_then(Value::as_str)
+            .map(|agent| sanitize(agent, MAX_FIELD))
+            .or_else(|| {
+                value
+                    .get("requester_agent_id")
+                    .and_then(Value::as_str)
+                    .map(|agent| sanitize(agent, MAX_FIELD))
+            });
         Ok(Self {
             id: text(value, "thread_id")?,
             subject: sanitize(&text(value, "subject")?, MAX_FIELD),
@@ -643,6 +658,12 @@ impl ThreadView {
                 .get("message_count")
                 .and_then(Value::as_u64)
                 .unwrap_or(messages.len() as u64) as usize,
+            state: value
+                .get("state")
+                .and_then(Value::as_str)
+                .map(|state| sanitize(state, 32))
+                .unwrap_or_else(|| "open".to_owned()),
+            requester,
             messages,
         })
     }
@@ -1593,6 +1614,8 @@ mod tests {
             subject: subject.to_owned(),
             participants: vec!["infra".into(), "owner".into()],
             message_count: 1,
+            state: "open".into(),
+            requester: Some("infra".into()),
             messages: vec![MessageView {
                 id: format!("m-{id}"),
                 parent_id: None,
@@ -1643,6 +1666,27 @@ mod tests {
         )]));
         let screen = text(&render(&state, 120, 30, true));
         assert!(screen.contains("@infra · alex@synthetic-host"), "{screen}");
+        assert!(screen.contains("question"), "{screen}");
+    }
+
+    #[test]
+    fn the_thread_header_shows_the_derived_state_and_requester() {
+        let mut answered = thread("t1", "one");
+        answered.state = "answered".into();
+        answered.requester = Some("owner".into());
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "cleanroom", vec![answered])]));
+        let screen = text(&render(&state, 120, 30, true));
+        assert!(screen.contains("answered · requester @owner"), "{screen}");
+
+        let mut resolved = thread("t1", "one");
+        resolved.state = "resolved".into();
+        resolved.requester = Some("owner".into());
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "cleanroom", vec![resolved])]));
+        let screen = text(&render(&state, 120, 30, true));
+        assert!(screen.contains("resolved · requester @owner"), "{screen}");
+        assert!(!screen.contains("open ·"), "{screen}");
     }
 
     #[test]

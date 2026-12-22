@@ -21,6 +21,7 @@ use crate::server::membership::{
 };
 use crate::server::sessions;
 use crate::server::stream::StreamHub;
+use crate::threads::{self, ThreadMessage};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
@@ -31,8 +32,6 @@ pub const MESSAGE_PUBLISHED: &str = "message_published";
 /// Plaintext bounds. The server schema repeats them as CHECKs.
 pub const MAX_SUBJECT: usize = 512;
 pub const MAX_BODY: usize = 65_536;
-/// Only question and answer are accepted until F-027 broadens the kind table.
-pub const ACCEPTED_KINDS: &[&str] = &["question", "answer"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishInput {
@@ -48,6 +47,9 @@ pub struct PublishInput {
     pub reply_to: Option<String>,
     pub subject: String,
     pub body: String,
+    /// Accepted for a uniform request shape and validated against the kind, but
+    /// never trusted: the server derives the stored value from `kind`.
+    pub requires_response: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,12 +87,12 @@ pub fn validate_input(input: &PublishInput) -> Result<(), AuthError> {
     if input.generation < 1 {
         return Err(AuthError::InvalidPayload);
     }
-    if !ACCEPTED_KINDS.contains(&input.kind.as_str()) {
-        return Err(AuthError::InvalidPayload);
+    if !threads::is_kind(&input.kind) {
+        return Err(AuthError::InvalidKind);
     }
     match input.kind.as_str() {
-        "question" => {
-            if input.reply_to.is_some() {
+        threads::QUESTION => {
+            if input.reply_to.is_some() || input.requires_response == Some(false) {
                 return Err(AuthError::InvalidPayload);
             }
             if let Some(recipient) = &input.recipient
@@ -99,12 +101,24 @@ pub fn validate_input(input: &PublishInput) -> Result<(), AuthError> {
                 return Err(AuthError::InvalidRecipient);
             }
         }
-        "answer" => {
-            if input.reply_to.is_none() || input.recipient.is_some() {
+        threads::STATUS => {
+            if input.recipient.is_some()
+                || input.requires_response == Some(true)
+                || input.subject.chars().count() > threads::MAX_STATUS_MARKER
+            {
                 return Err(AuthError::InvalidPayload);
             }
         }
-        _ => return Err(AuthError::InvalidPayload),
+        threads::CLARIFICATION | threads::ACK | threads::ANSWER | threads::RESOLUTION => {
+            if input.reply_to.is_none()
+                || input.recipient.is_some()
+                || input.requires_response == Some(true)
+                || !input.subject.is_empty()
+            {
+                return Err(AuthError::InvalidPayload);
+            }
+        }
+        _ => return Err(AuthError::InvalidKind),
     }
     if input.subject.chars().count() > MAX_SUBJECT {
         return Err(AuthError::MessageTooLarge);
@@ -113,6 +127,64 @@ pub fn validate_input(input: &PublishInput) -> Result<(), AuthError> {
         return Err(AuthError::MessageTooLarge);
     }
     Ok(())
+}
+
+/// Map the shared reply-rule refusal onto the server error envelope.
+fn reply_error(error: threads::ReplyRuleError) -> AuthError {
+    match error {
+        threads::ReplyRuleError::InvalidParent => AuthError::InvalidParent,
+        threads::ReplyRuleError::NotRequester => AuthError::NotRequester,
+        threads::ReplyRuleError::ThreadResolved => AuthError::ThreadResolved,
+        threads::ReplyRuleError::ThreadNotAnswered => AuthError::ThreadNotAnswered,
+    }
+}
+
+/// Load every message in one thread, in committed event order, with the
+/// immutable attribution account and the caller's visibility boundary. The
+/// sequence comes from the receipt's unique `(channel_id, message_id)` index
+/// and the attribution from the event primary key, so no `json_extract` scan of
+/// `events` is needed. The caller's `visible_from_seq` hides older messages
+/// from the parent lookup; the rest are still loaded so the requester and
+/// derived state are complete.
+const LOAD_THREAD_SQL: &str = "SELECT m.message_id, m.parent_id, m.thread_id, m.sender_agent_id,
+            m.recipient_agent_id, m.kind, m.subject,
+            COALESCE(e.actor_account_id, 'unknown'), r.seq
+     FROM messages m
+     JOIN message_receipts r
+       ON r.channel_id = m.channel_id AND r.message_id = m.message_id
+     LEFT JOIN events e
+       ON e.channel_id = r.channel_id AND e.seq = r.seq
+      AND e.kind = 'message_published'
+     WHERE m.channel_id = ?1 AND m.thread_id = ?2
+     ORDER BY r.seq";
+
+fn load_thread(
+    connection: &Connection,
+    channel_id: &str,
+    thread_id: &str,
+    visible_from_seq: i64,
+) -> Result<Vec<ThreadMessage>, AuthError> {
+    let mut statement = connection
+        .prepare(LOAD_THREAD_SQL)
+        .map_err(|_| AuthError::Internal)?;
+    let rows = statement
+        .query_map(params![channel_id, thread_id], |row| {
+            let sequence: i64 = row.get(8)?;
+            Ok(ThreadMessage {
+                message_id: row.get(0)?,
+                parent_id: row.get(1)?,
+                thread_id: row.get(2)?,
+                sender_agent_id: row.get(3)?,
+                recipient_agent_id: row.get(4)?,
+                kind: row.get(5)?,
+                subject: row.get(6)?,
+                account_id: row.get(7)?,
+                visible: sequence >= visible_from_seq,
+            })
+        })
+        .map_err(|_| AuthError::Internal)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| AuthError::Internal)
 }
 
 /// Commit one message, its event and its receipt in one writer transaction.
@@ -176,15 +248,19 @@ pub fn publish_with_hints(
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)?;
-    let membership_active: bool = transaction
+    let membership_active: Option<i64> = transaction
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM channel_memberships
-             WHERE channel_id = ?1 AND agent_id = ?2 AND account_id = ?3 AND state = 'active')",
+            "SELECT visible_from_seq FROM channel_memberships
+             WHERE channel_id = ?1 AND agent_id = ?2 AND account_id = ?3 AND state = 'active'",
             params![channel.channel_id, agent_id, context.account_id],
             |row| row.get(0),
         )
+        .optional()
         .map_err(|_| AuthError::Internal)?;
-    if !agent_active || !membership_active {
+    let Some(visible_from_seq) = membership_active else {
+        return Err(AuthError::NotFound);
+    };
+    if !agent_active {
         return Err(AuthError::NotFound);
     }
 
@@ -225,69 +301,92 @@ pub fn publish_with_hints(
         return Err(AuthError::StaleGeneration);
     }
 
-    let (parent_id, thread_id, recipient_id) = match &input.reply_to {
-        Some(parent_id) => {
-            let parent: Option<(String, String, Option<String>, String)> = transaction
-                .query_row(
-                    "SELECT thread_id, sender_agent_id, recipient_agent_id, kind
-                     FROM messages WHERE channel_id = ?1 AND message_id = ?2",
-                    params![channel.channel_id, parent_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional()
-                .map_err(|_| AuthError::Internal)?;
-            let Some((parent_thread, parent_sender, parent_recipient, parent_kind)) = parent else {
-                return Err(AuthError::InvalidParent);
-            };
-            if parent_kind != "question"
-                || parent_recipient.as_deref() != Some(agent_id.as_str())
-                || parent_sender == agent_id
-            {
-                return Err(AuthError::InvalidParent);
+    let (parent_id, thread_id, recipient_id) = if let Some(parent_id) = &input.reply_to {
+        // The parent must be readable and its thread complete. A parent in
+        // another channel is simply absent from this scoped lookup.
+        let parent_thread: Option<String> = transaction
+            .query_row(
+                "SELECT thread_id FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel.channel_id, parent_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| AuthError::Internal)?;
+        let Some(parent_thread) = parent_thread else {
+            return Err(AuthError::InvalidParent);
+        };
+        let thread = load_thread(
+            &transaction,
+            &channel.channel_id,
+            &parent_thread,
+            visible_from_seq,
+        )?;
+        threads::validate_reply(
+            &input.kind,
+            parent_id,
+            &agent_id,
+            &context.account_id,
+            &thread,
+            &input.subject,
+        )
+        .map_err(reply_error)?;
+        let parent = thread
+            .iter()
+            .find(|message| message.message_id == *parent_id)
+            .ok_or(AuthError::InvalidParent)?;
+        (
+            Some(parent_id.clone()),
+            parent.thread_id.clone(),
+            threads::reply_recipient(&input.kind, &thread, parent, &agent_id),
+        )
+    } else {
+        match input.kind.as_str() {
+            threads::QUESTION => {
+                let recipient = match &input.recipient {
+                    Some(name) => {
+                        let resolved: Option<String> = transaction
+                            .query_row(
+                                "SELECT a.agent_id FROM channel_agents a
+                                 JOIN channel_agent_names n
+                                     ON n.agent_id = a.agent_id AND n.channel_id = a.channel_id
+                                 WHERE a.channel_id = ?1 AND n.name = ?2
+                                   AND a.state = 'active' AND n.retired_at IS NULL",
+                                params![channel.channel_id, name],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(|_| AuthError::Internal)?;
+                        let Some(recipient) = resolved else {
+                            return Err(AuthError::InvalidRecipient);
+                        };
+                        if recipient == agent_id {
+                            return Err(AuthError::InvalidRecipient);
+                        }
+                        let active: bool = transaction
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM channel_memberships
+                                 WHERE channel_id = ?1 AND agent_id = ?2 AND state = 'active')",
+                                params![channel.channel_id, recipient],
+                                |row| row.get(0),
+                            )
+                            .map_err(|_| AuthError::Internal)?;
+                        if !active {
+                            return Err(AuthError::InvalidRecipient);
+                        }
+                        Some(recipient)
+                    }
+                    None => None,
+                };
+                (None, input.message_id.clone(), recipient)
             }
-            (Some(parent_id.clone()), parent_thread, Some(parent_sender))
-        }
-        None => {
-            let recipient = match &input.recipient {
-                Some(name) => {
-                    let resolved: Option<String> = transaction
-                        .query_row(
-                            "SELECT a.agent_id FROM channel_agents a
-                             JOIN channel_agent_names n
-                                 ON n.agent_id = a.agent_id AND n.channel_id = a.channel_id
-                             WHERE a.channel_id = ?1 AND n.name = ?2
-                               AND a.state = 'active' AND n.retired_at IS NULL",
-                            params![channel.channel_id, name],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .map_err(|_| AuthError::Internal)?;
-                    let Some(recipient) = resolved else {
-                        return Err(AuthError::InvalidRecipient);
-                    };
-                    if recipient == agent_id {
-                        return Err(AuthError::InvalidRecipient);
-                    }
-                    let active: bool = transaction
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM channel_memberships
-                             WHERE channel_id = ?1 AND agent_id = ?2 AND state = 'active')",
-                            params![channel.channel_id, recipient],
-                            |row| row.get(0),
-                        )
-                        .map_err(|_| AuthError::Internal)?;
-                    if !active {
-                        return Err(AuthError::InvalidRecipient);
-                    }
-                    Some(recipient)
-                }
-                None => None,
-            };
-            (None, input.message_id.clone(), recipient)
+            // A standalone status is its own informational thread and has no
+            // recipient. Every other kind is a reply (checked above).
+            threads::STATUS => (None, input.message_id.clone(), None),
+            _ => return Err(AuthError::InvalidPayload),
         }
     };
 
-    let requires_response = i64::from(input.kind == "question");
+    let requires_response = i64::from(input.kind == threads::QUESTION);
     transaction
         .execute(
             "INSERT INTO messages (
@@ -456,6 +555,8 @@ mod tests {
         admin: AuthContext,
         member: AuthContext,
         channel_id: String,
+        admin_account: String,
+        member_account: String,
         admin_agent: String,
         member_agent: String,
         admin_session: SessionRecord,
@@ -613,6 +714,8 @@ mod tests {
             admin,
             member,
             channel_id,
+            admin_account,
+            member_account,
             admin_agent: created.agent_id,
             member_agent,
             admin_session,
@@ -632,6 +735,7 @@ mod tests {
             reply_to: None,
             subject: "deploy".to_owned(),
             body: "Can you deploy?".to_owned(),
+            requires_response: None,
         }
     }
 
@@ -972,6 +1076,7 @@ mod tests {
         reply.kind = "answer".to_owned();
         reply.recipient = None;
         reply.reply_to = Some(Uuid::new_v4().to_string());
+        reply.subject = String::new();
         assert_eq!(
             publish(
                 &mut connection,
@@ -1007,6 +1112,7 @@ mod tests {
             reply_to: Some(root.message_id.clone()),
             subject: String::new(),
             body: "Deployed.".to_owned(),
+            requires_response: None,
         };
         let result = publish(
             &mut connection,
@@ -1026,6 +1132,251 @@ mod tests {
         assert_eq!(row.0, root.message_id, "the reply joins the root thread");
         assert_eq!(row.1.as_deref(), Some(fixture.admin_agent.as_str()));
         assert_eq!(row.2, fixture.member_agent);
+    }
+
+    #[test]
+    fn loads_a_thread_by_receipt_sequence_without_an_events_scan() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+
+        // A broadcast question starts the thread.
+        let mut root_input = question(&fixture);
+        root_input.recipient = None;
+        let root = publish(
+            &mut connection,
+            &fixture.admin,
+            &root_input,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("root");
+
+        // Unrelated questions in the same channel are interleaved with the
+        // thread's replies. The thread load must not pick them up and must not
+        // scan the channel's event payloads.
+        for offset in [20, 40] {
+            let mut other = question(&fixture);
+            other.recipient = Some("sam".to_owned());
+            publish(
+                &mut connection,
+                &fixture.admin,
+                &other,
+                FixedClock::at(T0 + offset).now(),
+            )
+            .expect("unrelated question");
+        }
+
+        let answer = reply_input(
+            &fixture,
+            &fixture.member_session.session_id,
+            "answer",
+            &root.message_id,
+            "",
+            "Deployed.",
+        );
+        let answer = publish(
+            &mut connection,
+            &fixture.member,
+            &answer,
+            FixedClock::at(T0 + 30).now(),
+        )
+        .expect("answer");
+        let clarification = reply_input(
+            &fixture,
+            &fixture.admin_session.session_id,
+            "clarification",
+            &answer.message_id,
+            "",
+            "Which environment?",
+        );
+        let clarification = publish(
+            &mut connection,
+            &fixture.admin,
+            &clarification,
+            FixedClock::at(T0 + 50).now(),
+        )
+        .expect("clarification");
+        let second_answer = reply_input(
+            &fixture,
+            &fixture.member_session.session_id,
+            "answer",
+            &clarification.message_id,
+            "",
+            "Staging.",
+        );
+        let second_answer = publish(
+            &mut connection,
+            &fixture.member,
+            &second_answer,
+            FixedClock::at(T0 + 60).now(),
+        )
+        .expect("second answer");
+
+        let thread =
+            load_thread(&connection, &fixture.channel_id, &root.message_id, 1).expect("thread");
+        let ids: Vec<&str> = thread
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                root.message_id.as_str(),
+                answer.message_id.as_str(),
+                clarification.message_id.as_str(),
+                second_answer.message_id.as_str(),
+            ],
+            "the thread keeps committed event order and excludes unrelated threads"
+        );
+        assert_eq!(
+            thread
+                .iter()
+                .map(|message| message.account_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                fixture.admin_account.as_str(),
+                fixture.member_account.as_str(),
+                fixture.admin_account.as_str(),
+                fixture.member_account.as_str(),
+            ],
+            "attribution comes from each message's immutable event snapshot"
+        );
+
+        // The indexed lookup joins receipts by (channel_id, message_id) and
+        // events by (channel_id, seq); there is no full scan of events. The
+        // remaining `messages` scan is the known limit recorded in the review.
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {LOAD_THREAD_SQL}"))
+            .expect("prepare load thread plan");
+        let plan = statement
+            .query_map(params![fixture.channel_id, root.message_id], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("query plan")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan rows");
+        assert!(
+            plan.iter().all(|detail| !detail.contains("SCAN events")),
+            "the thread load must not scan events: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("message_receipts")),
+            "the sequence comes from the receipt index: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn a_reassigned_holder_cannot_ack_answer_or_resolve_a_broadcast_question() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        // Full history keeps the reassigned membership able to read the root,
+        // so the refusal is the requester rule rather than an invisible parent.
+        connection
+            .execute(
+                "UPDATE channels SET history_policy = 'full' WHERE channel_id = ?1",
+                params![fixture.channel_id],
+            )
+            .expect("full history");
+
+        let mut root_input = question(&fixture);
+        root_input.recipient = None;
+        let root = publish(
+            &mut connection,
+            &fixture.admin,
+            &root_input,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("broadcast question");
+
+        // F-064 reassigns the requester agent to the member account.
+        crate::server::agents::assign(
+            &mut connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            &fixture.admin_agent,
+            &crate::server::agents::AssignAgentInput {
+                operation_id: Uuid::new_v4().to_string(),
+                account_id: fixture.member_account.clone(),
+            },
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("reassign");
+        connection
+            .execute(
+                "UPDATE channel_memberships SET visible_from_seq = 1
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                params![fixture.channel_id, fixture.admin_agent],
+            )
+            .expect("full history for the reassigned membership");
+
+        // The new holder is the same sender agent under the member account.
+        let new_holder_session = sessions::create_session(
+            &mut connection,
+            &fixture.member,
+            &CreateSessionInput {
+                channel_id: fixture.channel_id.clone(),
+                agent_id: fixture.admin_agent.clone(),
+                tool_label: None,
+            },
+            FixedClock::at(T0 + 30).now(),
+        )
+        .expect("new holder session");
+
+        let before: (i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM messages WHERE channel_id = ?1),
+                        (SELECT count(*) FROM message_receipts WHERE channel_id = ?1)",
+                params![fixture.channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("counts before");
+
+        for kind in ["ack", "answer", "resolution"] {
+            let input = reply_input(
+                &fixture,
+                &new_holder_session.session_id,
+                kind,
+                &root.message_id,
+                "",
+                "not mine",
+            );
+            assert_eq!(
+                publish(
+                    &mut connection,
+                    &fixture.member,
+                    &input,
+                    FixedClock::at(T0 + 40).now(),
+                )
+                .expect_err("the reassigned holder is still the requester agent"),
+                AuthError::NotRequester,
+                "{kind} from the reassigned holder"
+            );
+        }
+
+        let after: (i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM messages WHERE channel_id = ?1),
+                        (SELECT count(*) FROM message_receipts WHERE channel_id = ?1)",
+                params![fixture.channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("counts after");
+        assert_eq!(after, before, "every refusal writes nothing");
+
+        let thread =
+            load_thread(&connection, &fixture.channel_id, &root.message_id, 1).expect("thread");
+        assert_eq!(thread.len(), 1, "the refused replies wrote no messages");
+        assert_eq!(
+            threads::derive_state(&thread),
+            threads::ThreadState::Open,
+            "the thread stays open for review"
+        );
+        let requester = threads::requester(&thread).expect("requester");
+        assert_eq!(requester.0, fixture.admin_agent);
+        assert_eq!(
+            requester.1, fixture.admin_account,
+            "the immutable attribution snapshot still names the previous account"
+        );
     }
 
     #[test]
@@ -1247,6 +1598,7 @@ mod tests {
             reply_to: Some(root.message_id.clone()),
             subject: String::new(),
             body: "Deployed.".to_owned(),
+            requires_response: None,
         };
         let first = publish(
             &mut connection,
@@ -1329,6 +1681,537 @@ mod tests {
         );
     }
 
+    fn reply_input(
+        fixture: &Fixture,
+        session_id: &str,
+        kind: &str,
+        parent: &str,
+        subject: &str,
+        body: &str,
+    ) -> PublishInput {
+        PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: session_id.to_owned(),
+            kind: kind.to_owned(),
+            recipient: None,
+            reply_to: Some(parent.to_owned()),
+            subject: subject.to_owned(),
+            body: body.to_owned(),
+            requires_response: None,
+        }
+    }
+
+    fn write_counts(connection: &Connection, channel_id: &str) -> (i64, i64, i64) {
+        let messages = connection
+            .query_row(
+                "SELECT count(*) FROM messages WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("messages");
+        let events = connection
+            .query_row(
+                "SELECT count(*) FROM events WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("events");
+        let receipts = connection
+            .query_row(
+                "SELECT count(*) FROM message_receipts WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("receipts");
+        (messages, events, receipts)
+    }
+
+    fn assert_refused(
+        connection: &mut Connection,
+        context: &AuthContext,
+        input: &PublishInput,
+        expected: AuthError,
+    ) {
+        let before = write_counts(connection, &input.channel_id);
+        let error = publish(connection, context, input, FixedClock::at(T0 + 40).now())
+            .expect_err("refused");
+        assert_eq!(error, expected);
+        assert_eq!(
+            write_counts(connection, &input.channel_id),
+            before,
+            "a refusal writes nothing"
+        );
+    }
+
+    #[test]
+    fn enforces_the_kind_parent_and_actor_table_inside_the_commit() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let root = publish(
+            &mut connection,
+            &fixture.admin,
+            &question(&fixture),
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("root question");
+
+        // S4-R5: the requester cannot acknowledge or answer its own question.
+        assert_refused(
+            &mut connection,
+            &fixture.admin,
+            &reply_input(
+                &fixture,
+                &fixture.admin_session.session_id,
+                "ack",
+                &root.message_id,
+                "",
+                "",
+            ),
+            AuthError::NotRequester,
+        );
+        assert_refused(
+            &mut connection,
+            &fixture.admin,
+            &reply_input(
+                &fixture,
+                &fixture.admin_session.session_id,
+                "answer",
+                &root.message_id,
+                "",
+                "Deployed.",
+            ),
+            AuthError::NotRequester,
+        );
+
+        // The addressed member may acknowledge and answer.
+        let ack = reply_input(
+            &fixture,
+            &fixture.member_session.session_id,
+            "ack",
+            &root.message_id,
+            "",
+            "On it.",
+        );
+        let ack = publish(
+            &mut connection,
+            &fixture.member,
+            &ack,
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("ack");
+        // Never acknowledge an acknowledgement.
+        assert_refused(
+            &mut connection,
+            &fixture.member,
+            &reply_input(
+                &fixture,
+                &fixture.member_session.session_id,
+                "ack",
+                &ack.message_id,
+                "",
+                "",
+            ),
+            AuthError::InvalidParent,
+        );
+        let answer = reply_input(
+            &fixture,
+            &fixture.member_session.session_id,
+            "answer",
+            &root.message_id,
+            "",
+            "Deployed.",
+        );
+        let answer = publish(
+            &mut connection,
+            &fixture.member,
+            &answer,
+            FixedClock::at(T0 + 30).now(),
+        )
+        .expect("answer");
+        // Never answer an answer.
+        assert_refused(
+            &mut connection,
+            &fixture.member,
+            &reply_input(
+                &fixture,
+                &fixture.member_session.session_id,
+                "answer",
+                &answer.message_id,
+                "",
+                "",
+            ),
+            AuthError::InvalidParent,
+        );
+        // Only the requester resolves.
+        assert_refused(
+            &mut connection,
+            &fixture.member,
+            &reply_input(
+                &fixture,
+                &fixture.member_session.session_id,
+                "resolution",
+                &answer.message_id,
+                "",
+                "",
+            ),
+            AuthError::NotRequester,
+        );
+        // A requester's clarification on its own root addresses the answerer.
+        let clarification = reply_input(
+            &fixture,
+            &fixture.admin_session.session_id,
+            "clarification",
+            &root.message_id,
+            "",
+            "Which environment?",
+        );
+        let clarification = publish(
+            &mut connection,
+            &fixture.admin,
+            &clarification,
+            FixedClock::at(T0 + 40).now(),
+        )
+        .expect("clarification");
+        let recipient: Option<String> = connection
+            .query_row(
+                "SELECT recipient_agent_id FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                params![fixture.channel_id, clarification.message_id],
+                |row| row.get(0),
+            )
+            .expect("clarification row");
+        assert_eq!(
+            recipient.as_deref(),
+            Some(fixture.member_agent.as_str()),
+            "a clarification on the requester's own root addresses the other side"
+        );
+        let second_answer = reply_input(
+            &fixture,
+            &fixture.member_session.session_id,
+            "answer",
+            &clarification.message_id,
+            "",
+            "Staging.",
+        );
+        let second_answer = publish(
+            &mut connection,
+            &fixture.member,
+            &second_answer,
+            FixedClock::at(T0 + 50).now(),
+        )
+        .expect("answer to clarification");
+        let resolution = reply_input(
+            &fixture,
+            &fixture.admin_session.session_id,
+            "resolution",
+            &second_answer.message_id,
+            "",
+            "Done.",
+        );
+        let resolution = publish(
+            &mut connection,
+            &fixture.admin,
+            &resolution,
+            FixedClock::at(T0 + 60).now(),
+        )
+        .expect("resolution");
+        assert_eq!(
+            resolution.seq,
+            second_answer.seq + 1,
+            "resolution is the next committed event"
+        );
+        // Resolved is terminal: no further reply of any kind.
+        assert_refused(
+            &mut connection,
+            &fixture.member,
+            &reply_input(
+                &fixture,
+                &fixture.member_session.session_id,
+                "ack",
+                &resolution.message_id,
+                "",
+                "",
+            ),
+            AuthError::ThreadResolved,
+        );
+        assert_refused(
+            &mut connection,
+            &fixture.admin,
+            &reply_input(
+                &fixture,
+                &fixture.admin_session.session_id,
+                "status",
+                &resolution.message_id,
+                "open",
+                "",
+            ),
+            AuthError::ThreadResolved,
+        );
+    }
+
+    #[test]
+    fn refuses_a_resolution_without_an_answer_and_status_misuse() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let root = publish(
+            &mut connection,
+            &fixture.admin,
+            &question(&fixture),
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("root question");
+        // Silence never resolves work.
+        assert_refused(
+            &mut connection,
+            &fixture.admin,
+            &reply_input(
+                &fixture,
+                &fixture.admin_session.session_id,
+                "resolution",
+                &root.message_id,
+                "",
+                "",
+            ),
+            AuthError::ThreadNotAnswered,
+        );
+        // A bounded status marker is accepted and does not need a response.
+        let status = reply_input(
+            &fixture,
+            &fixture.member_session.session_id,
+            "status",
+            &root.message_id,
+            "blocked",
+            "Waiting on the vendor.",
+        );
+        let status = publish(
+            &mut connection,
+            &fixture.member,
+            &status,
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("status");
+        let row: (i64, String) = connection
+            .query_row(
+                "SELECT requires_response, subject FROM messages
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![fixture.channel_id, status.message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("status row");
+        assert_eq!(row, (0, "blocked".to_owned()));
+        assert_refused(
+            &mut connection,
+            &fixture.member,
+            &reply_input(
+                &fixture,
+                &fixture.member_session.session_id,
+                "status",
+                &root.message_id,
+                &"x".repeat(threads::MAX_STATUS_MARKER + 1),
+                "",
+            ),
+            AuthError::InvalidPayload,
+        );
+        let mut status_with_recipient = reply_input(
+            &fixture,
+            &fixture.member_session.session_id,
+            "status",
+            &root.message_id,
+            "blocked",
+            "",
+        );
+        status_with_recipient.recipient = Some("infra".to_owned());
+        assert_refused(
+            &mut connection,
+            &fixture.member,
+            &status_with_recipient,
+            AuthError::InvalidPayload,
+        );
+        // A standalone status is informational and its own thread.
+        let mut standalone = question(&fixture);
+        standalone.kind = "status".to_owned();
+        standalone.recipient = None;
+        standalone.subject = "blocked".to_owned();
+        let standalone = publish(
+            &mut connection,
+            &fixture.admin,
+            &standalone,
+            FixedClock::at(T0 + 30).now(),
+        )
+        .expect("standalone status");
+        let row: (String, Option<String>, i64) = connection
+            .query_row(
+                "SELECT thread_id, recipient_agent_id, requires_response FROM messages
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![fixture.channel_id, standalone.message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("standalone row");
+        assert_eq!(
+            row,
+            (standalone.message_id.clone(), None, 0),
+            "a standalone status starts its own informational thread"
+        );
+    }
+
+    #[test]
+    fn refuses_a_cross_channel_parent_an_invisible_parent_and_bad_shapes() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let root = publish(
+            &mut connection,
+            &fixture.admin,
+            &question(&fixture),
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("root question");
+
+        // A parent in another channel is absent from this channel's lookup.
+        let second = membership::create_channel(
+            &mut connection,
+            &fixture.admin,
+            &CreateChannelInput {
+                name: "other".to_owned(),
+                display_name: None,
+                visibility: ChannelVisibility::Private,
+                history_policy: HistoryPolicy::FromJoin,
+                agent_name: "infra".to_owned(),
+                operation_id: None,
+            },
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("second channel");
+        let second_session = sessions::create_session(
+            &mut connection,
+            &fixture.admin,
+            &CreateSessionInput {
+                channel_id: second.channel.channel_id.clone(),
+                agent_id: second.agent_id.clone(),
+                tool_label: None,
+            },
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("second session");
+        let second_root = publish(
+            &mut connection,
+            &fixture.admin,
+            &PublishInput {
+                channel_id: second.channel.channel_id.clone(),
+                message_id: Uuid::new_v4().to_string(),
+                operation_id: Uuid::new_v4().to_string(),
+                generation: 1,
+                session_id: second_session.session_id.clone(),
+                kind: "question".to_owned(),
+                recipient: None,
+                reply_to: None,
+                subject: "other".to_owned(),
+                body: "Elsewhere.".to_owned(),
+                requires_response: None,
+            },
+            FixedClock::at(T0 + 30).now(),
+        )
+        .expect("second root");
+        assert_refused(
+            &mut connection,
+            &fixture.member,
+            &reply_input(
+                &fixture,
+                &fixture.member_session.session_id,
+                "answer",
+                &second_root.message_id,
+                "",
+                "",
+            ),
+            AuthError::InvalidParent,
+        );
+
+        // A parent below the caller's visibility boundary is refused.
+        let visible_after: i64 = connection
+            .query_row(
+                "SELECT max(seq) + 1 FROM events WHERE channel_id = ?1",
+                params![fixture.channel_id],
+                |row| row.get(0),
+            )
+            .expect("visible boundary");
+        connection
+            .execute(
+                "UPDATE channel_memberships SET visible_from_seq = ?1
+                 WHERE channel_id = ?2 AND agent_id = ?3",
+                params![visible_after, fixture.channel_id, fixture.member_agent],
+            )
+            .expect("hide history");
+        assert_refused(
+            &mut connection,
+            &fixture.member,
+            &reply_input(
+                &fixture,
+                &fixture.member_session.session_id,
+                "ack",
+                &root.message_id,
+                "",
+                "",
+            ),
+            AuthError::InvalidParent,
+        );
+
+        // A question cannot carry a parent: follow-ups are new threads.
+        let mut question_reply = question(&fixture);
+        question_reply.reply_to = Some(root.message_id.clone());
+        assert_refused(
+            &mut connection,
+            &fixture.admin,
+            &question_reply,
+            AuthError::InvalidPayload,
+        );
+        // Replies carry no subject and never require a response.
+        assert_refused(
+            &mut connection,
+            &fixture.member,
+            &reply_input(
+                &fixture,
+                &fixture.member_session.session_id,
+                "answer",
+                &root.message_id,
+                "subject",
+                "",
+            ),
+            AuthError::InvalidPayload,
+        );
+        let mut answer_requires = reply_input(
+            &fixture,
+            &fixture.member_session.session_id,
+            "answer",
+            &root.message_id,
+            "",
+            "",
+        );
+        answer_requires.requires_response = Some(true);
+        assert_refused(
+            &mut connection,
+            &fixture.member,
+            &answer_requires,
+            AuthError::InvalidPayload,
+        );
+        // A resolution carries no subject and no evidence yet.
+        let mut resolution_subject = reply_input(
+            &fixture,
+            &fixture.admin_session.session_id,
+            "resolution",
+            &root.message_id,
+            "done",
+            "",
+        );
+        resolution_subject.requires_response = None;
+        assert_refused(
+            &mut connection,
+            &fixture.admin,
+            &resolution_subject,
+            AuthError::InvalidPayload,
+        );
+    }
+
     #[test]
     fn validation_bounds_the_request_before_any_write() {
         let fixture_input = |body: String, subject: String| PublishInput {
@@ -1342,6 +2225,7 @@ mod tests {
             reply_to: None,
             subject,
             body,
+            requires_response: None,
         };
         assert!(
             validate_input(&fixture_input(
@@ -1361,15 +2245,41 @@ mod tests {
             AuthError::MessageTooLarge
         );
         let mut wrong_kind = fixture_input(String::new(), String::new());
-        wrong_kind.kind = "ack".to_owned();
+        wrong_kind.kind = "bogus".to_owned();
         assert_eq!(
             validate_input(&wrong_kind).expect_err("kind"),
-            AuthError::InvalidPayload
+            AuthError::InvalidKind
         );
         let mut missing_parent = fixture_input(String::new(), String::new());
         missing_parent.kind = "answer".to_owned();
         assert_eq!(
             validate_input(&missing_parent).expect_err("answer needs a parent"),
+            AuthError::InvalidPayload
+        );
+        let mut question_requires_false = fixture_input(String::new(), String::new());
+        question_requires_false.requires_response = Some(false);
+        assert_eq!(
+            validate_input(&question_requires_false).expect_err("question needs a response"),
+            AuthError::InvalidPayload
+        );
+        let mut status = fixture_input(String::new(), "blocked".to_owned());
+        status.kind = "status".to_owned();
+        assert!(validate_input(&status).is_ok());
+        status.requires_response = Some(true);
+        assert_eq!(
+            validate_input(&status).expect_err("status never needs a response"),
+            AuthError::InvalidPayload
+        );
+        status.requires_response = None;
+        status.subject = "x".repeat(threads::MAX_STATUS_MARKER + 1);
+        assert_eq!(
+            validate_input(&status).expect_err("bounded status marker"),
+            AuthError::InvalidPayload
+        );
+        status.subject = "blocked".to_owned();
+        status.recipient = Some("sam".to_owned());
+        assert_eq!(
+            validate_input(&status).expect_err("status has no recipient"),
             AuthError::InvalidPayload
         );
     }

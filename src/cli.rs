@@ -73,6 +73,7 @@ enum Route {
     AgentContext,
     AgentSend,
     AgentReply,
+    AgentResolve,
     AgentInbox,
     AgentThread(String),
     AgentReceipt(String),
@@ -157,6 +158,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentContext => agent_context(session.as_deref()),
         Route::AgentSend => agent_message(session.as_deref(), "send"),
         Route::AgentReply => agent_message(session.as_deref(), "reply"),
+        Route::AgentResolve => agent_message(session.as_deref(), "resolve"),
         Route::AgentInbox => agent_inbox(session.as_deref()),
         Route::AgentThread(thread_id) => agent_thread(session.as_deref(), &thread_id),
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
@@ -772,7 +774,8 @@ fn route_agent(args: &[String]) -> Route {
         "receipt" if args.len() == 3 && args[2] == "--json" => Route::AgentReceipt(args[1].clone()),
         "send" if exact(args, &["send", "--stdin", "--json"]) => Route::AgentSend,
         "reply" if exact(args, &["reply", "--stdin", "--json"]) => Route::AgentReply,
-        "send" | "reply" => Route::Failure(ErrorBody::stdin_required()),
+        "resolve" if exact(args, &["resolve", "--stdin", "--json"]) => Route::AgentResolve,
+        "send" | "reply" | "resolve" => Route::Failure(ErrorBody::stdin_required()),
         _ => Route::AgentOther,
     }
 }
@@ -1002,6 +1005,7 @@ fn agent_message(session: Option<&str>, command: &str) -> ExitCode {
     let fields = serde_json::Value::Object(fields);
     let result = match command {
         "send" => service::send(fields),
+        "resolve" => service::resolve(fields),
         _ => service::reply(fields),
     };
     service_result(result)
@@ -1451,10 +1455,17 @@ fn service_exit_code(code: &str) -> u8 {
         | "grant_revoked"
         | "session_closed"
         | "profile_logged_out"
-        | "forbidden" => 5,
+        | "forbidden"
+        | "not_requester" => 5,
         "stale_generation" | "operation_conflict" => 6,
         "uncertain_outcome" => 7,
-        "channel_not_open" | "invalid_recipient" | "invalid_parent" | "message_too_large" => 2,
+        "channel_not_open"
+        | "invalid_recipient"
+        | "invalid_parent"
+        | "invalid_kind"
+        | "thread_resolved"
+        | "thread_not_answered"
+        | "message_too_large" => 2,
         "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
         _ => 2,
     }
@@ -1676,11 +1687,16 @@ Usage:
                                 Revoke an approved local session.
   postquay agent context --json Read the session binding.
   postquay agent send --stdin --json
-                                Publish a question from JSON on stdin; local
-                                channels commit locally, profile channels defer.
+                                Publish a question or standalone status from
+                                JSON on stdin; local channels commit locally,
+                                profile channels defer.
   postquay agent reply --stdin --json
-                                Publish an answer from JSON on stdin; local
-                                channels commit locally, profile channels defer.
+                                Publish an acknowledgement, clarification,
+                                answer or status reply from JSON on stdin.
+  postquay agent resolve --stdin --json
+                                Resolve a thread as its requester from JSON on
+                                stdin. Local channels commit locally; profile
+                                channels defer.
   postquay agent inbox --json   List messages addressed to this agent.
   postquay agent thread ID --json
                                 Read a thread this agent participates in.
@@ -1827,6 +1843,10 @@ mod tests {
         assert_eq!(service_exit_code("channel_not_open"), 2);
         assert_eq!(service_exit_code("invalid_recipient"), 2);
         assert_eq!(service_exit_code("invalid_parent"), 2);
+        assert_eq!(service_exit_code("invalid_kind"), 2);
+        assert_eq!(service_exit_code("not_requester"), 5);
+        assert_eq!(service_exit_code("thread_resolved"), 2);
+        assert_eq!(service_exit_code("thread_not_answered"), 2);
         assert_eq!(service_exit_code("message_too_large"), 2);
         assert_eq!(service_exit_code("invalid_payload"), 2);
     }

@@ -32,3 +32,4 @@ Generated from done stories and completion records.
 | F-024 | Ordered catch-up and cursor repair | S04 | M | not measured | 2026-12-22 |
 | F-025 | WebSocket hints and polling fallback | S04 | S | not measured | 2026-12-22 |
 | F-026 | Offline journal and uncertain sends | S04 | M | not measured | 2026-12-22 |
+| F-027 | End-to-end threaded conversations | S04 | M | not measured | 2026-12-22 |

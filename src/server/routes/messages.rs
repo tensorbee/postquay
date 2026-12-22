@@ -31,6 +31,7 @@ const REJECTED_FIELDS: &[&str] = &[
     "thread_id",
     "org_id",
     "role",
+    "evidence",
 ];
 
 pub async fn publish(
@@ -123,6 +124,7 @@ fn parse_publish(value: &Value, channel_id: String) -> Result<PublishInput, Auth
         "reply_to",
         "subject",
         "body",
+        "requires_response",
     ];
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err(AuthError::InvalidPayload);
@@ -141,6 +143,13 @@ fn parse_publish(value: &Value, channel_id: String) -> Result<PublishInput, Auth
             Some(_) => Err(AuthError::InvalidPayload),
         }
     };
+    let optional_bool = |name: &str| -> Result<Option<bool>, AuthError> {
+        match object.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(AuthError::InvalidPayload),
+        }
+    };
     let generation = object
         .get("generation")
         .and_then(Value::as_i64)
@@ -156,6 +165,7 @@ fn parse_publish(value: &Value, channel_id: String) -> Result<PublishInput, Auth
         reply_to: optional("reply_to")?,
         subject: optional("subject")?.unwrap_or_default(),
         body: field("body")?,
+        requires_response: optional_bool("requires_response")?,
     };
     messages::validate_input(&input)?;
     Ok(input)

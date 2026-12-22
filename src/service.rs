@@ -968,6 +968,10 @@ pub fn reply(fields: Value) -> Result<Value, ServiceError> {
     request_with("reply", fields, false)
 }
 
+pub fn resolve(fields: Value) -> Result<Value, ServiceError> {
+    request_with("resolve", fields, false)
+}
+
 pub fn inbox(session: &str) -> Result<Value, ServiceError> {
     request_with("inbox", json!({"session": session}), false)
 }
@@ -1210,6 +1214,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "device_set_label"
         | "send"
         | "reply"
+        | "resolve"
         | "receipt"
         | "queue_resubmit" => ipc::DEFERRED_READ_TIMEOUT,
         _ => ipc::IO_TIMEOUT,
@@ -1585,7 +1590,7 @@ fn dispatch_async(
 
     let agent_command = matches!(
         command,
-        "context" | "send" | "reply" | "inbox" | "thread" | "receipt"
+        "context" | "send" | "reply" | "resolve" | "inbox" | "thread" | "receipt"
     );
     if !agent_command && value.get("session").is_some() {
         return DispatchResult::Reply(failure(request_id, ErrorBody::operator_forbidden()), false);
@@ -2391,6 +2396,7 @@ fn dispatch_async(
                         "operation_id",
                         "parent_id",
                         "kind",
+                        "subject",
                         "body",
                         "requires_response",
                         "allow_queue",
@@ -2444,6 +2450,112 @@ fn dispatch_async(
                         ));
                     } else {
                         match messages::reply_remote(journal.connection_mut(), &context, &fields) {
+                            Ok(staged) => {
+                                if !sendable {
+                                    pending_result = Some(DispatchResult::Reply(
+                                        queued_envelope(
+                                            request_id, journal, &context, &grant, &staged,
+                                        ),
+                                        false,
+                                    ));
+                                } else {
+                                    match submit_publish(
+                                        journal,
+                                        profiles,
+                                        workers,
+                                        request_id.clone(),
+                                        &profile_id,
+                                        &context,
+                                        &staged,
+                                    ) {
+                                        Ok(deferred) => {
+                                            pending_result =
+                                                Some(DispatchResult::Deferred(Box::new(deferred)));
+                                        }
+                                        Err(error) => {
+                                            pending_result = Some(DispatchResult::Reply(
+                                                failure(request_id, error),
+                                                false,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                pending_result =
+                                    Some(DispatchResult::Reply(failure(request_id, error), false));
+                            }
+                        }
+                    }
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
+        }
+        "resolve" => {
+            let parsed = (|| {
+                reject_fields(
+                    value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "session",
+                        "operation_id",
+                        "parent_id",
+                        "body",
+                        "requires_response",
+                        "allow_queue",
+                    ],
+                )?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "resolve")?;
+                if lifecycle.preferences().paused {
+                    return Err(service_paused());
+                }
+                let profile_id = remote_profile(journal.connection(), profiles, &context)?;
+                Ok((context, grant, payload(value), profile_id))
+            })();
+            match parsed {
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Ok((context, grant, fields, None)) => {
+                    match messages::resolve(
+                        journal.connection_mut(),
+                        &context,
+                        &message_attribution(&grant),
+                        &fields,
+                    ) {
+                        Ok(data) => (
+                            Envelope::success(
+                                request_id,
+                                context_with_session(&context, &grant),
+                                data,
+                            ),
+                            false,
+                        ),
+                        Err(error) => {
+                            pending_result =
+                                Some(DispatchResult::Reply(failure(request_id, error), false));
+                            (success(domain::request_id(), Value::Null), false)
+                        }
+                    }
+                }
+                Ok((context, grant, fields, Some(profile_id))) => {
+                    let allow_queue = fields
+                        .get("allow_queue")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let sendable = profile_sendable(journal.connection(), profiles, &profile_id);
+                    if !allow_queue && !sendable {
+                        pending_result = Some(DispatchResult::Reply(
+                            failure(request_id, send_unavailable_without_consent()),
+                            false,
+                        ));
+                    } else {
+                        match messages::resolve_remote(journal.connection_mut(), &context, &fields)
+                        {
                             Ok(staged) => {
                                 if !sendable {
                                     pending_result = Some(DispatchResult::Reply(

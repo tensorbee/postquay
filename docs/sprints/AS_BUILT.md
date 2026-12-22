@@ -30,3 +30,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S04 · [F-024 Ordered catch-up and cursor repair](as-built/S04/F-024.md) · 2026-12-22
 - S04 · [F-025 WebSocket hints and polling fallback](as-built/S04/F-025.md) · 2026-12-22
 - S04 · [F-026 Offline journal and uncertain sends](as-built/S04/F-026.md) · 2026-12-22
+- S04 · [F-027 End-to-end threaded conversations](as-built/S04/F-027.md) · 2026-12-22

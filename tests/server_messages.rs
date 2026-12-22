@@ -285,6 +285,345 @@ fn publish_replay_conflict_receipt_and_single_commit() {
 }
 
 #[test]
+fn thread_kinds_and_requester_rules_are_enforced_over_http() {
+    let issuer = TestIssuer::start();
+    let server = start(&issuer);
+    let a = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let a_token = access(&a);
+    add_member(&server, &issuer, &a_token, "subject-b");
+    let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    let b_token = access(&b);
+    let b_account = account(&b);
+
+    let channel = create_channel(&server, &a_token);
+    let channel_id = channel["channel_id"].as_str().expect("channel id");
+    let a_agent = channel["agent_id"].as_str().expect("agent id");
+    let (status, invitation) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/invitations"),
+        &json!({"intended_account_id": b_account, "agent_name": "builder"}),
+        Some(&a_token),
+    );
+    assert_eq!(status, 201, "{invitation}");
+    let invite = invitation["invite"].as_str().expect("invite");
+    let rest = invite.strip_prefix("postquay://").expect("invite scheme");
+    let (_origin, rest) = rest.split_once("/join/").expect("join path");
+    let (invite_id, secret) = rest.split_once('#').expect("invite id and secret");
+    let (status, redeemed) = post(
+        server.address,
+        "/v1/invitations/redeem",
+        &json!({"invite_id": invite_id, "secret": secret}),
+        Some(&b_token),
+    );
+    assert_eq!(status, 200, "{redeemed}");
+    let b_agent = redeemed["agent_id"].as_str().expect("b agent");
+
+    let a_session = create_session(&server, &a_token, channel_id, a_agent);
+    let a_session_id = a_session["session_id"].as_str().expect("a session");
+    let b_session = create_session(&server, &b_token, channel_id, b_agent);
+    let b_session_id = b_session["session_id"].as_str().expect("b session");
+
+    let root_id = uuid::Uuid::new_v4().to_string();
+    let body = question(
+        &root_id,
+        &uuid::Uuid::new_v4().to_string(),
+        1,
+        a_session_id,
+        "builder",
+    );
+    let (status, published) = publish(&server, &a_token, channel_id, &body);
+    assert_eq!(status, 201, "{published}");
+
+    // The requester cannot acknowledge or answer its own question.
+    for kind in ["ack", "answer"] {
+        let (status, refused) = publish(
+            &server,
+            &a_token,
+            channel_id,
+            &json!({
+                "message_id": uuid::Uuid::new_v4().to_string(),
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "generation": 1,
+                "session_id": a_session_id,
+                "kind": kind,
+                "reply_to": root_id,
+                "body": "",
+            }),
+        );
+        assert_eq!(status, 403, "{kind}: {refused}");
+        assert_eq!(refused["error"]["code"].as_str(), Some("not_requester"));
+    }
+
+    let ack_id = uuid::Uuid::new_v4().to_string();
+    let (status, ack) = publish(
+        &server,
+        &b_token,
+        channel_id,
+        &json!({
+            "message_id": ack_id,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": b_session_id,
+            "kind": "ack",
+            "reply_to": root_id,
+            "body": "On it.",
+        }),
+    );
+    assert_eq!(status, 201, "{ack}");
+
+    // Never acknowledge an acknowledgement.
+    let (status, refused) = publish(
+        &server,
+        &b_token,
+        channel_id,
+        &json!({
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": b_session_id,
+            "kind": "ack",
+            "reply_to": ack_id,
+            "body": "",
+        }),
+    );
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("invalid_parent"));
+
+    let answer_id = uuid::Uuid::new_v4().to_string();
+    let (status, answer) = publish(
+        &server,
+        &b_token,
+        channel_id,
+        &json!({
+            "message_id": answer_id,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": b_session_id,
+            "kind": "answer",
+            "reply_to": root_id,
+            "body": "Deployed.",
+        }),
+    );
+    assert_eq!(status, 201, "{answer}");
+
+    // Only the requester resolves.
+    let (status, refused) = publish(
+        &server,
+        &b_token,
+        channel_id,
+        &json!({
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": b_session_id,
+            "kind": "resolution",
+            "reply_to": answer_id,
+            "body": "",
+        }),
+    );
+    assert_eq!(status, 403, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("not_requester"));
+
+    let resolution_id = uuid::Uuid::new_v4().to_string();
+    let (status, resolution) = publish(
+        &server,
+        &a_token,
+        channel_id,
+        &json!({
+            "message_id": resolution_id,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": a_session_id,
+            "kind": "resolution",
+            "reply_to": answer_id,
+            "body": "Approved.",
+        }),
+    );
+    assert_eq!(status, 201, "{resolution}");
+
+    // Resolved is terminal.
+    let (status, refused) = publish(
+        &server,
+        &b_token,
+        channel_id,
+        &json!({
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": b_session_id,
+            "kind": "status",
+            "reply_to": resolution_id,
+            "subject": "open",
+            "body": "",
+        }),
+    );
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("thread_resolved"));
+
+    // A resolution with no answer is refused.
+    let silent_root = uuid::Uuid::new_v4().to_string();
+    let (status, silent) = publish(
+        &server,
+        &a_token,
+        channel_id,
+        &json!({
+            "message_id": silent_root,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": a_session_id,
+            "kind": "question",
+            "recipient": "builder",
+            "subject": "silent",
+            "body": "No answer.",
+        }),
+    );
+    assert_eq!(status, 201, "{silent}");
+    let (status, refused) = publish(
+        &server,
+        &a_token,
+        channel_id,
+        &json!({
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": a_session_id,
+            "kind": "resolution",
+            "reply_to": silent_root,
+            "body": "",
+        }),
+    );
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(
+        refused["error"]["code"].as_str(),
+        Some("thread_not_answered")
+    );
+
+    // A bounded status is accepted and never asks for a response.
+    let (status, status_message) = publish(
+        &server,
+        &b_token,
+        channel_id,
+        &json!({
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": b_session_id,
+            "kind": "status",
+            "reply_to": silent_root,
+            "subject": "blocked",
+            "body": "Waiting.",
+        }),
+    );
+    assert_eq!(status, 201, "{status_message}");
+
+    // Bad shapes, unknown kinds and fields F-030 owns.
+    for (label, body) in [
+        (
+            "status marker too long",
+            json!({
+                "message_id": uuid::Uuid::new_v4().to_string(),
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "generation": 1,
+                "session_id": b_session_id,
+                "kind": "status",
+                "subject": "x".repeat(33),
+                "body": "",
+            }),
+        ),
+        (
+            "question with parent",
+            json!({
+                "message_id": uuid::Uuid::new_v4().to_string(),
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "generation": 1,
+                "session_id": a_session_id,
+                "kind": "question",
+                "reply_to": root_id,
+                "body": "",
+            }),
+        ),
+        (
+            "answer with subject",
+            json!({
+                "message_id": uuid::Uuid::new_v4().to_string(),
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "generation": 1,
+                "session_id": b_session_id,
+                "kind": "answer",
+                "reply_to": root_id,
+                "subject": "subject",
+                "body": "",
+            }),
+        ),
+        (
+            "resolution evidence",
+            json!({
+                "message_id": uuid::Uuid::new_v4().to_string(),
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "generation": 1,
+                "session_id": a_session_id,
+                "kind": "resolution",
+                "reply_to": root_id,
+                "body": "",
+                "evidence": "synthetic",
+            }),
+        ),
+        (
+            "lease field",
+            json!({
+                "message_id": uuid::Uuid::new_v4().to_string(),
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "generation": 1,
+                "session_id": a_session_id,
+                "kind": "question",
+                "lease_id": uuid::Uuid::new_v4().to_string(),
+                "body": "",
+            }),
+        ),
+        (
+            "fence field",
+            json!({
+                "message_id": uuid::Uuid::new_v4().to_string(),
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "generation": 1,
+                "session_id": a_session_id,
+                "kind": "question",
+                "fence": 1,
+                "body": "",
+            }),
+        ),
+    ] {
+        let (status, refused) = publish(&server, &a_token, channel_id, &body);
+        assert_eq!(status, 400, "{label}: {refused}");
+        assert_eq!(
+            refused["error"]["code"].as_str(),
+            Some("invalid_payload"),
+            "{label}"
+        );
+    }
+    let (status, refused) = publish(
+        &server,
+        &a_token,
+        channel_id,
+        &json!({
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": a_session_id,
+            "kind": "bogus",
+            "body": "",
+        }),
+    );
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("invalid_kind"));
+
+    // Six committed messages in the first thread, one root plus one status in
+    // the second, and every refusal wrote nothing.
+    assert_eq!(count(&server, "messages", channel_id), 6);
+    let _ = server.stop_gracefully();
+}
+
+#[test]
 fn refusals_are_specific_and_write_nothing() {
     let issuer = TestIssuer::start();
     let server = start(&issuer);

@@ -6,9 +6,11 @@
 
 use crate::bindings::Context;
 use crate::domain::ErrorBody;
+use crate::threads::{self, ThreadMessage};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 const MAX_BODY: usize = 65_536;
@@ -30,6 +32,15 @@ const REPLY_FIELDS: &[&str] = &[
     "operation_id",
     "parent_id",
     "kind",
+    "subject",
+    "body",
+    "requires_response",
+    "allow_queue",
+];
+
+const RESOLVE_FIELDS: &[&str] = &[
+    "operation_id",
+    "parent_id",
     "body",
     "requires_response",
     "allow_queue",
@@ -61,45 +72,91 @@ pub fn send(
 ) -> Result<Value, ErrorBody> {
     reject_unknown(fields, SEND_FIELDS)?;
     let operation_id = operation_id(fields)?;
-    let recipient = string(fields, "to")?;
     let kind = string(fields, "kind")?;
-    if kind != "question" {
-        return Err(invalid_payload());
+    if !threads::is_kind(kind) {
+        return Err(invalid_kind());
     }
-    let subject = optional_string(fields, "subject")?.unwrap_or_default();
-    let body = string(fields, "body")?;
-    bound_text(subject, MAX_SUBJECT)?;
-    bound_text(body, MAX_BODY)?;
-    let requires_response = optional_bool(fields, "requires_response")?.unwrap_or(true);
-
-    let recipient_id = recipient_id(connection, context, recipient)?;
-    let digest = sha256(
-        json!({
-            "to": recipient,
-            "kind": kind,
-            "subject": subject,
-            "body": body,
-            "requires_response": requires_response,
-        })
-        .to_string(),
-    );
-
-    publish(
-        connection,
-        context,
-        attribution,
-        NewMessage {
-            operation_id: &operation_id,
-            digest: &digest,
-            kind,
-            subject,
-            body,
-            requires_response,
-            parent_id: None,
-            thread_id: None,
-            recipient_id: &recipient_id,
-        },
-    )
+    match kind {
+        threads::QUESTION => {
+            let recipient = string(fields, "to")?;
+            let subject = optional_string(fields, "subject")?.unwrap_or_default();
+            let body = string(fields, "body")?;
+            bound_text(subject, MAX_SUBJECT)?;
+            bound_text(body, MAX_BODY)?;
+            let requires_response = optional_bool(fields, "requires_response")?.unwrap_or(true);
+            if !requires_response {
+                return Err(invalid_payload());
+            }
+            let recipient_id = recipient_id(connection, context, recipient)?;
+            let digest = sha256(
+                json!({
+                    "to": recipient,
+                    "kind": kind,
+                    "subject": subject,
+                    "body": body,
+                    "requires_response": requires_response,
+                })
+                .to_string(),
+            );
+            publish(
+                connection,
+                context,
+                attribution,
+                NewMessage {
+                    operation_id: &operation_id,
+                    digest: &digest,
+                    kind,
+                    subject,
+                    body,
+                    requires_response,
+                    parent_id: None,
+                    thread_id: None,
+                    recipient_id: Some(&recipient_id),
+                },
+            )
+        }
+        threads::STATUS => {
+            if optional_string(fields, "to")?.is_some() {
+                return Err(invalid_payload());
+            }
+            let subject = optional_string(fields, "subject")?.unwrap_or_default();
+            if subject.chars().count() > threads::MAX_STATUS_MARKER {
+                return Err(invalid_payload());
+            }
+            let body = string(fields, "body")?;
+            bound_text(body, MAX_BODY)?;
+            if optional_bool(fields, "requires_response")?.unwrap_or(false) {
+                return Err(invalid_payload());
+            }
+            let digest = sha256(
+                json!({
+                    "to": "",
+                    "kind": kind,
+                    "subject": subject,
+                    "body": body,
+                    "requires_response": false,
+                })
+                .to_string(),
+            );
+            publish(
+                connection,
+                context,
+                attribution,
+                NewMessage {
+                    operation_id: &operation_id,
+                    digest: &digest,
+                    kind,
+                    subject,
+                    body,
+                    requires_response: false,
+                    parent_id: None,
+                    thread_id: None,
+                    recipient_id: None,
+                },
+            )
+        }
+        _ => Err(invalid_payload()),
+    }
 }
 
 pub fn reply(
@@ -112,37 +169,59 @@ pub fn reply(
     let operation_id = operation_id(fields)?;
     let parent_id = operation_id_from(fields, "parent_id")?;
     let kind = string(fields, "kind")?;
-    if kind != "answer" {
+    if !threads::is_kind(kind) {
+        return Err(invalid_kind());
+    }
+    if !matches!(
+        kind,
+        threads::CLARIFICATION | threads::ACK | threads::ANSWER | threads::STATUS
+    ) {
         return Err(invalid_payload());
+    }
+    let subject = optional_string(fields, "subject")?.unwrap_or_default();
+    match kind {
+        threads::STATUS => {
+            if subject.chars().count() > threads::MAX_STATUS_MARKER {
+                return Err(invalid_payload());
+            }
+        }
+        _ => {
+            if !subject.is_empty() {
+                return Err(invalid_payload());
+            }
+        }
     }
     let body = string(fields, "body")?;
     bound_text(body, MAX_BODY)?;
-    let requires_response = optional_bool(fields, "requires_response")?.unwrap_or(false);
-
-    let parent: (String, String, String) = connection
-        .query_row(
-            "SELECT thread_id, sender_agent_id, recipient_agent_id
-             FROM messages WHERE channel_id = ?1 AND message_id = ?2 AND kind = 'question'",
-            params![&context.channel_id, &parent_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .map_err(|_| journal_error())?
-        .ok_or_else(invalid_parent)?;
-    if parent.2 != context.agent_id || parent.1 == context.agent_id {
-        return Err(invalid_parent());
+    if optional_bool(fields, "requires_response")?.unwrap_or(false) {
+        return Err(invalid_payload());
     }
-
-    let digest = sha256(
-        json!({
-            "parent_id": parent_id,
-            "kind": kind,
-            "body": body,
-            "requires_response": requires_response,
-        })
-        .to_string(),
-    );
-
+    let (thread_id, recipient_id) =
+        validate_local_reply(connection, context, attribution, &parent_id, kind, subject)?;
+    // Keep the F-012 reply digest for the original kinds so a committed retry
+    // still replays; a status marker is part of its own digest.
+    let digest = if kind == threads::STATUS {
+        sha256(
+            json!({
+                "parent_id": parent_id,
+                "kind": kind,
+                "subject": subject,
+                "body": body,
+                "requires_response": false,
+            })
+            .to_string(),
+        )
+    } else {
+        sha256(
+            json!({
+                "parent_id": parent_id,
+                "kind": kind,
+                "body": body,
+                "requires_response": false,
+            })
+            .to_string(),
+        )
+    };
     publish(
         connection,
         context,
@@ -151,12 +230,64 @@ pub fn reply(
             operation_id: &operation_id,
             digest: &digest,
             kind,
+            subject,
+            body,
+            requires_response: false,
+            parent_id: Some(&parent_id),
+            thread_id: Some(&thread_id),
+            recipient_id: recipient_id.as_deref(),
+        },
+    )
+}
+
+/// Resolve one local thread. This is the only local path that writes a
+/// `resolution`; the shared reply table binds it to the root question's sender
+/// agent and attribution-snapshot account.
+pub fn resolve(
+    connection: &mut Connection,
+    context: &Context,
+    attribution: &MessageAttribution,
+    fields: &Map<String, Value>,
+) -> Result<Value, ErrorBody> {
+    reject_unknown(fields, RESOLVE_FIELDS)?;
+    let operation_id = operation_id(fields)?;
+    let parent_id = operation_id_from(fields, "parent_id")?;
+    let body = optional_string(fields, "body")?.unwrap_or_default();
+    bound_text(body, MAX_BODY)?;
+    if optional_bool(fields, "requires_response")?.unwrap_or(false) {
+        return Err(invalid_payload());
+    }
+    let (thread_id, recipient_id) = validate_local_reply(
+        connection,
+        context,
+        attribution,
+        &parent_id,
+        threads::RESOLUTION,
+        "",
+    )?;
+    let digest = sha256(
+        json!({
+            "parent_id": parent_id,
+            "kind": threads::RESOLUTION,
+            "body": body,
+            "requires_response": false,
+        })
+        .to_string(),
+    );
+    publish(
+        connection,
+        context,
+        attribution,
+        NewMessage {
+            operation_id: &operation_id,
+            digest: &digest,
+            kind: threads::RESOLUTION,
             subject: "",
             body,
-            requires_response,
+            requires_response: false,
             parent_id: Some(&parent_id),
-            thread_id: Some(&parent.0),
-            recipient_id: &parent.1,
+            thread_id: Some(&thread_id),
+            recipient_id: recipient_id.as_deref(),
         },
     )
 }
@@ -181,10 +312,10 @@ pub struct RemoteMessage {
     pub payload: String,
 }
 
-/// Validate and stage a remote question. The outbox row commits with
-/// `state='queued'` and no message row: the message exists only once the server
-/// commits it. A repeated operation ID with the same digest returns the same
-/// client `message_id` without a second row.
+/// Validate and stage a remote top-level message (`question` or `status`). The
+/// outbox row commits with `state='queued'` and no message row: the message
+/// exists only once the server commits it. A repeated operation ID with the
+/// same digest returns the same client `message_id` without a second row.
 pub fn send_remote(
     connection: &mut Connection,
     context: &Context,
@@ -192,37 +323,71 @@ pub fn send_remote(
 ) -> Result<RemoteMessage, ErrorBody> {
     reject_unknown(fields, SEND_FIELDS)?;
     let operation_id = operation_id(fields)?;
-    let recipient = string(fields, "to")?;
     let kind = string(fields, "kind")?;
-    if kind != "question" {
-        return Err(invalid_payload());
+    if !threads::is_kind(kind) {
+        return Err(invalid_kind());
     }
-    let subject = optional_string(fields, "subject")?.unwrap_or_default();
-    let body = string(fields, "body")?;
-    bound_text(subject, MAX_SUBJECT)?;
-    bound_text(body, MAX_BODY)?;
-    // The server derives `requires_response` from the kind; the field is
-    // accepted for a uniform request shape and validated, then ignored.
-    optional_bool(fields, "requires_response")?;
     let allow_queue = optional_bool(fields, "allow_queue")?.unwrap_or(false);
-    if !crate::names::is_valid_short_name(recipient) || recipient == context.agent {
-        return Err(unknown_recipient());
+    match kind {
+        threads::QUESTION => {
+            let recipient = string(fields, "to")?;
+            let subject = optional_string(fields, "subject")?.unwrap_or_default();
+            let body = string(fields, "body")?;
+            bound_text(subject, MAX_SUBJECT)?;
+            bound_text(body, MAX_BODY)?;
+            // The server derives `requires_response` from the kind; the field is
+            // accepted for a uniform request shape and validated, then ignored.
+            let requires_response = optional_bool(fields, "requires_response")?.unwrap_or(true);
+            if !requires_response {
+                return Err(invalid_payload());
+            }
+            if !crate::names::is_valid_short_name(recipient) || recipient == context.agent {
+                return Err(unknown_recipient());
+            }
+            stage_remote(
+                connection,
+                context,
+                &operation_id,
+                kind,
+                Some(recipient.to_owned()),
+                None,
+                subject.to_owned(),
+                body.to_owned(),
+                allow_queue,
+            )
+        }
+        threads::STATUS => {
+            if optional_string(fields, "to")?.is_some() {
+                return Err(invalid_payload());
+            }
+            let subject = optional_string(fields, "subject")?.unwrap_or_default();
+            if subject.chars().count() > threads::MAX_STATUS_MARKER {
+                return Err(invalid_payload());
+            }
+            let body = string(fields, "body")?;
+            bound_text(body, MAX_BODY)?;
+            if optional_bool(fields, "requires_response")?.unwrap_or(false) {
+                return Err(invalid_payload());
+            }
+            stage_remote(
+                connection,
+                context,
+                &operation_id,
+                kind,
+                None,
+                None,
+                subject.to_owned(),
+                body.to_owned(),
+                allow_queue,
+            )
+        }
+        _ => Err(invalid_payload()),
     }
-    stage_remote(
-        connection,
-        context,
-        &operation_id,
-        "question",
-        Some(recipient.to_owned()),
-        None,
-        subject.to_owned(),
-        body.to_owned(),
-        allow_queue,
-    )
 }
 
-/// Validate and stage a remote answer. The server derives the thread and
-/// recipient from the parent, so no local message row is required.
+/// Validate and stage a remote reply (`clarification`, `ack`, `answer` or
+/// `status`). The server derives the thread and recipient from the parent and
+/// enforces the parent/actor table inside its commit.
 pub fn reply_remote(
     connection: &mut Connection,
     context: &Context,
@@ -232,18 +397,68 @@ pub fn reply_remote(
     let operation_id = operation_id(fields)?;
     let parent_id = operation_id_from(fields, "parent_id")?;
     let kind = string(fields, "kind")?;
-    if kind != "answer" {
+    if !threads::is_kind(kind) {
+        return Err(invalid_kind());
+    }
+    if !matches!(
+        kind,
+        threads::CLARIFICATION | threads::ACK | threads::ANSWER | threads::STATUS
+    ) {
         return Err(invalid_payload());
+    }
+    let subject = optional_string(fields, "subject")?.unwrap_or_default();
+    match kind {
+        threads::STATUS => {
+            if subject.chars().count() > threads::MAX_STATUS_MARKER {
+                return Err(invalid_payload());
+            }
+        }
+        _ => {
+            if !subject.is_empty() {
+                return Err(invalid_payload());
+            }
+        }
     }
     let body = string(fields, "body")?;
     bound_text(body, MAX_BODY)?;
-    optional_bool(fields, "requires_response")?;
+    if optional_bool(fields, "requires_response")?.unwrap_or(false) {
+        return Err(invalid_payload());
+    }
     let allow_queue = optional_bool(fields, "allow_queue")?.unwrap_or(false);
     stage_remote(
         connection,
         context,
         &operation_id,
-        "answer",
+        kind,
+        None,
+        Some(parent_id),
+        subject.to_owned(),
+        body.to_owned(),
+        allow_queue,
+    )
+}
+
+/// Validate and stage a remote resolution. The body is a bounded optional note;
+/// `evidence` is refused until F-030 owns verification.
+pub fn resolve_remote(
+    connection: &mut Connection,
+    context: &Context,
+    fields: &Map<String, Value>,
+) -> Result<RemoteMessage, ErrorBody> {
+    reject_unknown(fields, RESOLVE_FIELDS)?;
+    let operation_id = operation_id(fields)?;
+    let parent_id = operation_id_from(fields, "parent_id")?;
+    let body = optional_string(fields, "body")?.unwrap_or_default();
+    bound_text(body, MAX_BODY)?;
+    if optional_bool(fields, "requires_response")?.unwrap_or(false) {
+        return Err(invalid_payload());
+    }
+    let allow_queue = optional_bool(fields, "allow_queue")?.unwrap_or(false);
+    stage_remote(
+        connection,
+        context,
+        &operation_id,
+        threads::RESOLUTION,
         None,
         Some(parent_id),
         String::new(),
@@ -584,7 +799,7 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
     let object = value.as_object()?;
     let kind = object.get("kind")?.as_str()?;
     let (recipient, reply_to) = match kind {
-        "question" => {
+        threads::QUESTION => {
             let recipient = object.get("recipient")?.as_str()?;
             if !crate::names::is_valid_short_name(recipient)
                 || object.get("reply_to").is_some_and(|value| !value.is_null())
@@ -593,7 +808,24 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
             }
             (Some(recipient.to_owned()), None)
         }
-        "answer" => {
+        threads::STATUS => {
+            if object
+                .get("recipient")
+                .is_some_and(|value| !value.is_null())
+            {
+                return None;
+            }
+            let reply_to = match object.get("reply_to") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => {
+                    Uuid::parse_str(value).ok()?;
+                    Some(value.clone())
+                }
+                Some(_) => return None,
+            };
+            (None, reply_to)
+        }
+        threads::CLARIFICATION | threads::ACK | threads::ANSWER | threads::RESOLUTION => {
             let reply_to = object.get("reply_to")?.as_str()?;
             Uuid::parse_str(reply_to).ok()?;
             if object
@@ -611,6 +843,23 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
         Some(_) => return None,
         None => String::new(),
     };
+    match kind {
+        threads::QUESTION => {
+            if subject.chars().count() > MAX_SUBJECT {
+                return None;
+            }
+        }
+        threads::STATUS => {
+            if subject.chars().count() > threads::MAX_STATUS_MARKER {
+                return None;
+            }
+        }
+        _ => {
+            if !subject.is_empty() {
+                return None;
+            }
+        }
+    }
     let body = object.get("body")?.as_str()?.to_owned();
     let digest = remote_digest(
         &entry.message_id,
@@ -1385,8 +1634,26 @@ pub fn inbox(connection: &Connection, context: &Context) -> Result<Value, ErrorB
         .map_err(|_| journal_error())?;
 
     let mut messages = Vec::new();
+    let mut summaries: HashMap<String, ThreadSummary> = HashMap::new();
     for row in rows {
-        messages.push(row.map_err(|_| journal_error())?);
+        let mut value = row.map_err(|_| journal_error())?;
+        let thread_id = value["thread_id"]
+            .as_str()
+            .ok_or_else(journal_error)?
+            .to_owned();
+        if !summaries.contains_key(&thread_id) {
+            let summary = thread_summary(connection, &context.channel_id, &thread_id)?;
+            summaries.insert(thread_id.clone(), summary);
+        }
+        let summary = summaries.get(&thread_id).expect("summary cached above");
+        if let (Some(target), Some(fields)) =
+            (value.as_object_mut(), thread_fields(summary).as_object())
+        {
+            for (key, field) in fields {
+                target.insert(key.clone(), field.clone());
+            }
+        }
+        messages.push(value);
     }
     if messages.len() > MAX_INBOX {
         return Err(result_too_large());
@@ -1475,7 +1742,23 @@ pub fn thread(
     for row in rows {
         messages.push(row.map_err(|_| journal_error())?);
     }
-    Ok(json!({"thread_id": thread_id, "messages": messages, "count": messages.len()}))
+    let summary = thread_summary(connection, &context.channel_id, &thread_id)?;
+    if let Some(fields) = thread_fields(&summary).as_object() {
+        for message in &mut messages {
+            if let Some(target) = message.as_object_mut() {
+                for (key, field) in fields {
+                    target.insert(key.clone(), field.clone());
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "thread_id": thread_id,
+        "state": summary.state.map(threads::ThreadState::as_str),
+        "resolved_by": summary.resolved_by,
+        "messages": messages,
+        "count": messages.len(),
+    }))
 }
 
 pub fn receipt(
@@ -1498,7 +1781,7 @@ struct NewMessage<'a> {
     requires_response: bool,
     parent_id: Option<&'a str>,
     thread_id: Option<&'a str>,
-    recipient_id: &'a str,
+    recipient_id: Option<&'a str>,
 }
 
 fn publish(
@@ -1690,6 +1973,197 @@ pub fn receipt_for_owner(
     }))
 }
 
+/// Load every message in one local thread in committed event order. Local
+/// journals only hold complete threads (an orphan reply is stored as an event
+/// only), so every row here is visible. The attribution is already on the
+/// message row; the event payload is parsed in Rust to map each message to its
+/// committed sequence, so no `json_extract` scan is used and the order stays the
+/// event order rather than wall-clock time.
+pub(crate) fn load_thread(
+    connection: &Connection,
+    channel_id: &str,
+    thread_id: &str,
+) -> Result<Vec<ThreadMessage>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT m.message_id, m.parent_id, m.thread_id, m.sender_agent_id,
+                    m.recipient_agent_id, m.kind, m.subject, m.actor_account_id
+             FROM messages m
+             WHERE m.channel_id = ?1 AND m.thread_id = ?2",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id, thread_id], |row| {
+            Ok(ThreadMessage {
+                message_id: row.get(0)?,
+                parent_id: row.get(1)?,
+                thread_id: row.get(2)?,
+                sender_agent_id: row.get(3)?,
+                recipient_agent_id: row.get(4)?,
+                kind: row.get(5)?,
+                subject: row.get(6)?,
+                account_id: row.get(7)?,
+                visible: true,
+            })
+        })
+        .map_err(|_| journal_error())?;
+    let mut thread = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())?;
+
+    // The local journal has no receipt table and no sequence column on
+    // `messages`. Read the message-published events once in committed order and
+    // map their payload IDs, instead of joining every event by payload.
+    let mut events = connection
+        .prepare(
+            "SELECT sequence, payload FROM events
+             WHERE channel_id = ?1 AND kind = 'message_published'
+             ORDER BY sequence",
+        )
+        .map_err(|_| journal_error())?;
+    let mut sequence_by_message: HashMap<String, i64> = HashMap::new();
+    let event_rows = events
+        .query_map(params![channel_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|_| journal_error())?;
+    for event in event_rows {
+        let (sequence, payload) = event.map_err(|_| journal_error())?;
+        if let Ok(value) = serde_json::from_str::<Value>(&payload)
+            && let Some(message_id) = value.get("message_id").and_then(Value::as_str)
+        {
+            sequence_by_message.insert(message_id.to_owned(), sequence);
+        }
+    }
+    thread.sort_by_key(|message| {
+        sequence_by_message
+            .get(&message.message_id)
+            .copied()
+            .unwrap_or(i64::MAX)
+    });
+    Ok(thread)
+}
+
+/// Validate one local reply against the shared table and return the thread and
+/// recipient the caller cannot supply itself.
+fn validate_local_reply(
+    connection: &Connection,
+    context: &Context,
+    attribution: &MessageAttribution,
+    parent_id: &str,
+    kind: &str,
+    status_marker: &str,
+) -> Result<(String, Option<String>), ErrorBody> {
+    let thread_id: Option<String> = connection
+        .query_row(
+            "SELECT thread_id FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+            params![&context.channel_id, parent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let Some(thread_id) = thread_id else {
+        return Err(invalid_parent());
+    };
+    let thread = load_thread(connection, &context.channel_id, &thread_id)?;
+    threads::validate_reply(
+        kind,
+        parent_id,
+        &context.agent_id,
+        &attribution.account_id,
+        &thread,
+        status_marker,
+    )
+    .map_err(reply_error)?;
+    let parent = thread
+        .iter()
+        .find(|message| message.message_id == parent_id)
+        .ok_or_else(invalid_parent)?;
+    Ok((
+        parent.thread_id.clone(),
+        threads::reply_recipient(kind, &thread, parent, &context.agent_id),
+    ))
+}
+
+fn reply_error(error: threads::ReplyRuleError) -> ErrorBody {
+    match error {
+        threads::ReplyRuleError::InvalidParent => invalid_parent(),
+        threads::ReplyRuleError::NotRequester => not_requester(),
+        threads::ReplyRuleError::ThreadResolved => thread_resolved(),
+        threads::ReplyRuleError::ThreadNotAnswered => thread_not_answered(),
+    }
+}
+
+/// The derived state and requester of one local thread. A thread without a
+/// readable root (which the local journal never stores) has no state.
+struct ThreadSummary {
+    state: Option<threads::ThreadState>,
+    requester_agent_id: Option<String>,
+    requester_agent: Option<String>,
+    requester_account_id: Option<String>,
+    resolved_by: Option<String>,
+}
+
+fn thread_summary(
+    connection: &Connection,
+    channel_id: &str,
+    thread_id: &str,
+) -> Result<ThreadSummary, ErrorBody> {
+    let thread = load_thread(connection, channel_id, thread_id)?;
+    let requester = threads::requester(&thread);
+    let state = Some(threads::derive_state(&thread));
+    let (requester_agent_id, requester_account_id) = match requester {
+        Some((agent, account)) => (Some(agent.to_owned()), Some(account.to_owned())),
+        None => (None, None),
+    };
+    let requester_agent = match requester_agent_id.as_deref() {
+        Some(agent_id) => display_name(connection, channel_id, agent_id)?,
+        None => None,
+    };
+    let resolved_by = thread
+        .iter()
+        .find(|message| message.kind == threads::RESOLUTION)
+        .map(|message| message.sender_agent_id.as_str())
+        .map(|agent_id| display_name(connection, channel_id, agent_id))
+        .transpose()?
+        .flatten();
+    Ok(ThreadSummary {
+        state,
+        requester_agent_id,
+        requester_agent,
+        requester_account_id,
+        resolved_by,
+    })
+}
+
+fn display_name(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<Option<String>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT display_name FROM memberships
+             WHERE channel_id = ?1 AND agent_id = ?2",
+            params![channel_id, agent_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+/// The per-message thread fields added by F-027.
+fn thread_fields(summary: &ThreadSummary) -> Value {
+    json!({
+        "thread_state": summary.state.map(threads::ThreadState::as_str),
+        "requester_agent_id": summary.requester_agent_id,
+        "requester": summary.requester_agent.as_ref().map(|agent| json!({
+            "agent": agent,
+            "account_id": summary.requester_account_id,
+        })),
+    })
+}
+
 fn recipient_id(
     connection: &Connection,
     context: &Context,
@@ -1796,6 +2270,38 @@ fn invalid_payload() -> ErrorBody {
         "invalid_payload",
         false,
         "The message payload is invalid or contains unsupported fields.",
+    )
+}
+
+fn invalid_kind() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_kind",
+        false,
+        "The message kind is not one of the six documented kinds.",
+    )
+}
+
+fn not_requester() -> ErrorBody {
+    ErrorBody::new(
+        "not_requester",
+        false,
+        "The caller may not acknowledge, answer, clarify or resolve this thread.",
+    )
+}
+
+fn thread_resolved() -> ErrorBody {
+    ErrorBody::new(
+        "thread_resolved",
+        false,
+        "The thread is resolved and accepts no further replies.",
+    )
+}
+
+fn thread_not_answered() -> ErrorBody {
+    ErrorBody::new(
+        "thread_not_answered",
+        false,
+        "The thread has no substantive answer yet, so it cannot be resolved.",
     )
 }
 
@@ -1995,6 +2501,400 @@ mod tests {
         let thread = thread(journal.connection(), &context, question).unwrap();
         assert_eq!(thread["messages"][0]["message_id"].as_str(), Some(question));
         assert_eq!(thread["messages"][1]["message_id"].as_str(), Some(answer));
+    }
+
+    fn local_context(channel_id: &str, agent_id: &str, agent: &str) -> Context {
+        Context {
+            channel_id: channel_id.to_owned(),
+            channel: "cleanroom".into(),
+            generation: 1,
+            agent_id: agent_id.to_owned(),
+            agent: agent.to_owned(),
+            binding: format!("cleanroom-{agent}"),
+            desired: "running".into(),
+            root: "/workspace".into(),
+            profile: None,
+            profile_id: None,
+            remote_channel_id: None,
+            organisation_id: None,
+            connection: None,
+        }
+    }
+
+    fn local_attribution(agent: &str, account: &str) -> MessageAttribution {
+        MessageAttribution {
+            agent_name: agent.to_owned(),
+            account_id: account.to_owned(),
+            username: "synthetic".to_owned(),
+            hostname: "synthetic-host".to_owned(),
+            device_id: "00000000-0000-4000-8000-0000000000d1".to_owned(),
+            session_id: "00000000-0000-4000-8000-0000000000s1".to_owned(),
+        }
+    }
+
+    fn local_pair(
+        journal: &mut crate::journal::Journal,
+    ) -> (
+        String,
+        Context,
+        Context,
+        MessageAttribution,
+        MessageAttribution,
+    ) {
+        let channel =
+            crate::bindings::create_channel(journal.connection_mut(), "cleanroom", "infra")
+                .unwrap();
+        let channel_id = channel["channel_id"].as_str().unwrap().to_owned();
+        let infra_id = channel["agent_id"].as_str().unwrap().to_owned();
+        let owner_id = "00000000-0000-4000-8000-0000000000aa".to_owned();
+        let created_at = "2026-01-01T00:00:00.000Z";
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'owner', ?2)",
+                params![&owner_id, created_at],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO memberships (channel_id, agent_id, display_name, joined_at)
+                 VALUES (?1, ?2, 'owner', ?3)",
+                params![&channel_id, &owner_id, created_at],
+            )
+            .unwrap();
+        (
+            channel_id.clone(),
+            local_context(&channel_id, &infra_id, "infra"),
+            local_context(&channel_id, &owner_id, "owner"),
+            local_attribution("infra", "account-a"),
+            local_attribution("owner", "account-b"),
+        )
+    }
+
+    #[test]
+    fn local_reply_and_resolve_share_the_server_table() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (channel_id, infra, owner, infra_attribution, owner_attribution) =
+            local_pair(&mut journal);
+
+        // The requester asks and cannot acknowledge or answer its own question.
+        let root = send(
+            journal.connection_mut(),
+            &infra,
+            &infra_attribution,
+            &send_fields(&Uuid::new_v4().to_string(), false, "deploy?"),
+        )
+        .unwrap();
+        let root_id = root["message_id"].as_str().unwrap().to_owned();
+        let reply_fields = |kind: &str, parent: &str, body: &str| {
+            fields(json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "parent_id": parent,
+                "kind": kind,
+                "body": body,
+            }))
+        };
+        assert_eq!(
+            reply(
+                journal.connection_mut(),
+                &infra,
+                &infra_attribution,
+                &reply_fields("ack", &root_id, ""),
+            )
+            .unwrap_err()
+            .code,
+            "not_requester"
+        );
+        assert_eq!(
+            reply(
+                journal.connection_mut(),
+                &infra,
+                &infra_attribution,
+                &reply_fields("answer", &root_id, ""),
+            )
+            .unwrap_err()
+            .code,
+            "not_requester"
+        );
+        let ack = reply(
+            journal.connection_mut(),
+            &owner,
+            &owner_attribution,
+            &reply_fields("ack", &root_id, ""),
+        )
+        .unwrap();
+        let ack_id = ack["message_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            reply(
+                journal.connection_mut(),
+                &owner,
+                &owner_attribution,
+                &reply_fields("ack", &ack_id, ""),
+            )
+            .unwrap_err()
+            .code,
+            "invalid_parent"
+        );
+        let answer = reply(
+            journal.connection_mut(),
+            &owner,
+            &owner_attribution,
+            &reply_fields("answer", &root_id, "deployed"),
+        )
+        .unwrap();
+        let answer_id = answer["message_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            reply(
+                journal.connection_mut(),
+                &owner,
+                &owner_attribution,
+                &reply_fields("answer", &answer_id, ""),
+            )
+            .unwrap_err()
+            .code,
+            "invalid_parent"
+        );
+        assert_eq!(
+            resolve(
+                journal.connection_mut(),
+                &owner,
+                &owner_attribution,
+                &fields(json!({
+                    "operation_id": Uuid::new_v4().to_string(),
+                    "parent_id": answer_id,
+                })),
+            )
+            .unwrap_err()
+            .code,
+            "not_requester"
+        );
+        // A requester's clarification on its own root addresses the answerer.
+        let clarification = reply(
+            journal.connection_mut(),
+            &infra,
+            &infra_attribution,
+            &reply_fields("clarification", &root_id, "which environment?"),
+        )
+        .unwrap();
+        let clarification_id = clarification["message_id"].as_str().unwrap().to_owned();
+        let recipient: Option<String> = journal
+            .connection()
+            .query_row(
+                "SELECT recipient_agent_id FROM messages
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![&channel_id, &clarification_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recipient.as_deref(), Some(owner.agent_id.as_str()));
+        let second_answer = reply(
+            journal.connection_mut(),
+            &owner,
+            &owner_attribution,
+            &reply_fields("answer", &clarification_id, "staging"),
+        )
+        .unwrap();
+        let second_answer_id = second_answer["message_id"].as_str().unwrap().to_owned();
+        let resolution = resolve(
+            journal.connection_mut(),
+            &infra,
+            &infra_attribution,
+            &fields(json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "parent_id": second_answer_id,
+                "body": "done",
+            })),
+        )
+        .unwrap();
+        assert_eq!(resolution["kind"].as_str(), Some("resolution"));
+        assert_eq!(
+            reply(
+                journal.connection_mut(),
+                &owner,
+                &owner_attribution,
+                &reply_fields("ack", &second_answer_id, ""),
+            )
+            .unwrap_err()
+            .code,
+            "thread_resolved"
+        );
+
+        // Inbox and thread JSON derive the state and requester on both sides.
+        let inbox = inbox(journal.connection(), &owner).unwrap();
+        assert_eq!(
+            inbox["messages"][0]["thread_state"].as_str(),
+            Some("resolved")
+        );
+        assert_eq!(
+            inbox["messages"][0]["requester"]["agent"].as_str(),
+            Some("infra")
+        );
+        let thread_json = thread(journal.connection(), &owner, &root_id).unwrap();
+        assert_eq!(thread_json["state"].as_str(), Some("resolved"));
+        assert_eq!(thread_json["resolved_by"].as_str(), Some("infra"));
+        assert_eq!(
+            thread_json["messages"][0]["kind"].as_str(),
+            Some("question")
+        );
+        assert_eq!(
+            thread_json["messages"][0]["requester_agent_id"].as_str(),
+            Some(infra.agent_id.as_str())
+        );
+    }
+
+    #[test]
+    fn local_resolution_requires_an_answer_and_status_stays_bounded() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (_, infra, owner, infra_attribution, owner_attribution) = local_pair(&mut journal);
+        let root = send(
+            journal.connection_mut(),
+            &infra,
+            &infra_attribution,
+            &send_fields(&Uuid::new_v4().to_string(), false, "deploy?"),
+        )
+        .unwrap();
+        let root_id = root["message_id"].as_str().unwrap().to_owned();
+        // Silence never resolves work.
+        assert_eq!(
+            resolve(
+                journal.connection_mut(),
+                &infra,
+                &infra_attribution,
+                &fields(json!({
+                    "operation_id": Uuid::new_v4().to_string(),
+                    "parent_id": root_id,
+                })),
+            )
+            .unwrap_err()
+            .code,
+            "thread_not_answered"
+        );
+        // A blocked status derives blocked and carries no response request.
+        let status = reply(
+            journal.connection_mut(),
+            &owner,
+            &owner_attribution,
+            &fields(json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "parent_id": root_id,
+                "kind": "status",
+                "subject": "blocked",
+                "body": "waiting",
+            })),
+        )
+        .unwrap();
+        assert_eq!(status["kind"].as_str(), Some("status"));
+        let thread_json = thread(journal.connection(), &infra, &root_id).unwrap();
+        assert_eq!(thread_json["state"].as_str(), Some("blocked"));
+        assert_eq!(
+            reply(
+                journal.connection_mut(),
+                &owner,
+                &owner_attribution,
+                &fields(json!({
+                    "operation_id": Uuid::new_v4().to_string(),
+                    "parent_id": root_id,
+                    "kind": "status",
+                    "subject": "x".repeat(threads::MAX_STATUS_MARKER + 1),
+                    "body": "",
+                })),
+            )
+            .unwrap_err()
+            .code,
+            "invalid_payload"
+        );
+        assert_eq!(
+            reply(
+                journal.connection_mut(),
+                &owner,
+                &owner_attribution,
+                &fields(json!({
+                    "operation_id": Uuid::new_v4().to_string(),
+                    "parent_id": root_id,
+                    "kind": "bogus",
+                    "body": "",
+                })),
+            )
+            .unwrap_err()
+            .code,
+            "invalid_kind"
+        );
+        // A standalone status is informational and opens its own thread.
+        let standalone = send(
+            journal.connection_mut(),
+            &infra,
+            &infra_attribution,
+            &fields(json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "kind": "status",
+                "subject": "blocked",
+                "body": "informational",
+            })),
+        )
+        .unwrap();
+        let standalone_id = standalone["message_id"].as_str().unwrap().to_owned();
+        let thread_json = thread(journal.connection(), &infra, &standalone_id).unwrap();
+        assert_eq!(thread_json["state"].as_str(), Some("open"));
+        assert!(thread_json["requester"].is_null());
+    }
+
+    #[test]
+    fn remote_reply_and_resolve_stage_every_kind() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let stage = |kind: &str, subject: &str, parent: Option<&str>| {
+            let mut value = json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "kind": kind,
+                "subject": subject,
+                "body": "synthetic",
+            });
+            if let Some(parent) = parent {
+                value["parent_id"] = json!(parent);
+            }
+            fields(value)
+        };
+        let parent = Uuid::new_v4().to_string();
+        let question = send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&Uuid::new_v4().to_string(), false, "deploy?"),
+        )
+        .unwrap();
+        assert_eq!(question.kind, "question");
+        let status = send_remote(
+            journal.connection_mut(),
+            &context,
+            &stage("status", "blocked", None),
+        )
+        .unwrap();
+        assert_eq!(status.kind, "status");
+        for kind in ["clarification", "ack", "answer", "status"] {
+            let staged = reply_remote(
+                journal.connection_mut(),
+                &context,
+                &stage(
+                    kind,
+                    if kind == "status" { "blocked" } else { "" },
+                    Some(&parent),
+                ),
+            )
+            .unwrap();
+            assert_eq!(staged.kind, kind);
+        }
+        let resolved = resolve_remote(
+            journal.connection_mut(),
+            &context,
+            &fields(json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "parent_id": parent,
+                "body": "done",
+            })),
+        )
+        .unwrap();
+        assert_eq!(resolved.kind, "resolution");
     }
 
     fn remote_fixture(journal: &mut crate::journal::Journal) -> (Context, String) {

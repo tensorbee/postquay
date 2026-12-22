@@ -734,10 +734,11 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             lines.push(Line::default());
         }
         format!(
-            "MESSAGES  {}/{}  {}",
+            "MESSAGES  {}/{}  {}  · {}",
             thread.messages.len(),
             thread.message_count,
-            fit(&thread.subject, 30)
+            fit(&thread.subject, 30),
+            thread_state_label(thread)
         )
     } else {
         lines.push(Line::from("Select a thread with ← →.".fg(MUTED)));
@@ -753,6 +754,19 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     state.message_rows.set(max_scroll);
     let scroll = state.message_scroll.min(max_scroll).min(u16::MAX as usize) as u16;
     f.render_widget(paragraph.scroll((scroll, 0)), area);
+}
+
+/// The thread header's derived state and requester. A resolved thread never
+/// renders as open; the state comes from the messages, not a stored column.
+fn thread_state_label(thread: &crate::tui::ThreadView) -> String {
+    match thread.requester.as_deref() {
+        Some(requester) => format!(
+            "{} · requester @{}",
+            fit(&thread.state, 24),
+            fit(requester, 16)
+        ),
+        None => fit(&thread.state, 32),
+    }
 }
 
 fn fit(text: &str, limit: usize) -> String {

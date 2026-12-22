@@ -501,6 +501,10 @@ impl ErrorBody {
             "stale_generation" => "stale_generation",
             "invalid_recipient" => "invalid_recipient",
             "invalid_parent" => "invalid_parent",
+            "invalid_kind" => "invalid_kind",
+            "not_requester" => "not_requester",
+            "thread_resolved" => "thread_resolved",
+            "thread_not_answered" => "thread_not_answered",
             "message_too_large" => "message_too_large",
             "uncertain_outcome" => "uncertain_outcome",
             "session_closed" => "session_closed",
@@ -558,10 +562,17 @@ impl ErrorBody {
             | "grant_revoked"
             | "session_closed"
             | "profile_logged_out"
-            | "forbidden" => 5,
+            | "forbidden"
+            | "not_requester" => 5,
             "stale_generation" | "operation_conflict" => 6,
             "uncertain_outcome" => 7,
-            "channel_not_open" | "invalid_recipient" | "invalid_parent" | "message_too_large" => 2,
+            "channel_not_open"
+            | "invalid_recipient"
+            | "invalid_parent"
+            | "invalid_kind"
+            | "thread_resolved"
+            | "thread_not_answered"
+            | "message_too_large" => 2,
             "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
             _ => 2,
         }
@@ -689,6 +700,13 @@ mod tests {
             2
         );
         assert_eq!(ErrorBody::new("invalid_parent", false, "").exit_code(), 2);
+        assert_eq!(ErrorBody::new("invalid_kind", false, "").exit_code(), 2);
+        assert_eq!(ErrorBody::new("not_requester", false, "").exit_code(), 5);
+        assert_eq!(ErrorBody::new("thread_resolved", false, "").exit_code(), 2);
+        assert_eq!(
+            ErrorBody::new("thread_not_answered", false, "").exit_code(),
+            2
+        );
         assert_eq!(
             ErrorBody::new("message_too_large", false, "").exit_code(),
             2

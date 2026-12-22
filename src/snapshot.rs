@@ -446,6 +446,13 @@ struct Threads {
     truncated: bool,
 }
 
+struct ThreadSummary {
+    state: crate::threads::ThreadState,
+    requester_agent_id: Option<String>,
+    requester_agent: Option<String>,
+    requester_account_id: Option<String>,
+}
+
 fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<Threads, ErrorBody> {
     let message_count: i64 = count(connection, "messages", Some(channel_id))?;
     let thread_count: i64 = connection
@@ -598,11 +605,18 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
             .unwrap_or_default()
             .into_iter()
             .collect::<Vec<_>>();
+        let summary = thread_summary(connection, channel_id, &thread_id)?;
         threads.push(json!({
             "thread_id": thread_id,
             "subject": subject,
             "participants": participants,
             "message_count": totals.get(&thread_id).copied().unwrap_or(messages.len()),
+            "state": summary.state.as_str(),
+            "requester_agent_id": summary.requester_agent_id,
+            "requester": summary.requester_agent.map(|agent| json!({
+                "agent": agent,
+                "account_id": summary.requester_account_id,
+            })),
             "messages": messages,
         }));
     }
@@ -613,6 +627,46 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
         message_count: message_count as usize,
         truncated,
     })
+}
+
+fn thread_summary(
+    connection: &Connection,
+    channel_id: &str,
+    thread_id: &str,
+) -> Result<ThreadSummary, ErrorBody> {
+    let thread = crate::messages::load_thread(connection, channel_id, thread_id)?;
+    let requester = crate::threads::requester(&thread);
+    let state = crate::threads::derive_state(&thread);
+    let (requester_agent_id, requester_account_id) = match requester {
+        Some((agent, account)) => (Some(agent.to_owned()), Some(account.to_owned())),
+        None => (None, None),
+    };
+    let requester_agent = match requester_agent_id.as_deref() {
+        Some(agent_id) => member_name(connection, channel_id, agent_id)?,
+        None => None,
+    };
+    Ok(ThreadSummary {
+        state,
+        requester_agent_id,
+        requester_agent,
+        requester_account_id,
+    })
+}
+
+fn member_name(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<Option<String>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT display_name FROM memberships
+             WHERE channel_id = ?1 AND agent_id = ?2",
+            params![channel_id, agent_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())
 }
 
 fn bodies(
