@@ -1,27 +1,27 @@
-# Current Sprint, S04
+# Current Sprint, S05
 
-Branch: `sprint/s04`
+Branch: `sprint/s05`
 
-## S04, Reliable remote messaging
+## S05, Files and operator pilot
 
 Milestone: Remote pilot
 
-Goal: Deliver durable messages between devices across intermittent networks.
+Goal: Move large evidence packages safely and run the first isolated DigitalOcean pilot.
 
-Exit: Disconnect after commit and reconnect from two devices. Each sees the right thread exactly once in its inbox.
+Exit: Resume a 150 MiB transfer over a broken link, verify bytes and restore a synthetic project on a replacement host.
 
-Design: [docs/system.md](../system.md)
+Design: [docs/digitalocean.md](../digitalocean.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-023 | [plan](../../.claude/plans/F-023-design.md) | Atomic publish and durable receipts | M | done | - | F-012, F-020, F-064 |
-| F-024 | [plan](../../.claude/plans/F-024-design.md) | Ordered catch-up and cursor repair | M | done | - | F-023 |
-| F-025 | [plan](../../.claude/plans/F-025-design.md) | WebSocket hints and polling fallback | S | done | - | F-022, F-024 |
-| F-026 | [plan](../../.claude/plans/F-026-design.md) | Offline journal and uncertain sends | M | done | - | F-023, F-024 |
-| F-027 | [plan](../../.claude/plans/F-027-design.md) | End-to-end threaded conversations | M | done | - | F-025, F-026 |
+| F-028 | - | Bounded file spool and manifests | M | pending | - | F-023 |
+| F-029 | - | Resumable attachment transport | M | pending | - | F-028 |
+| F-030 | - | Evidence inspection and recovery | S | pending | - | F-027, F-029 |
+| F-031 | - | DigitalOcean deployment package | M | pending | - | F-018, F-020 |
+| F-032 | - | Off-host backup and restore drill | M | pending | - | F-029, F-031 |
 
-Ready to start: none
+Ready to start: F-028, F-031
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.
