@@ -22,3 +22,9 @@ Generated from done stories and completion records.
 | F-015 | Bind CLI sessions to approved projects | S02 | M | not measured | 2026-12-21 |
 | F-016 | Live channel list and thread browser | S02 | M | not measured | 2026-12-21 |
 | F-017 | Real onboarding and service controls | S02 | S | not measured | 2026-12-21 |
+| F-018 | Rust server and SQLite event log | S03 | M | not measured | 2026-12-21 |
+| F-019 | Sign-in and device credentials | S03 | M | not measured | 2026-12-21 |
+| F-020 | Organisation and administrator grants | S03 | M | not measured | 2026-12-21 |
+| F-021 | Private invitations and team-open membership | S03 | M | not measured | 2026-12-21 |
+| F-022 | Profile and channel registry | S03 | S | not measured | 2026-12-22 |
+| F-064 | Attribute live agent sessions to users and devices | S03 | M | not measured | 2026-12-22 |

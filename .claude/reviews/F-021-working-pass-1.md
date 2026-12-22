@@ -1,0 +1,47 @@
+# F-021 working review, pass 1 (deepseek)
+
+I reviewed the uncommitted F-021 diff on `sprint/s03` over `f4a55e2` (23 modified files and 7 new files) against the approved plan, the S03 rulings R1–R12 and the story acceptance. I read:
+
+- `src/server/schema/004_membership.sql`, `src/server/migrate.rs` and the schema assertions in `tests/server.rs`, `tests/auth.rs` and `tests/support/server.rs`
+- `src/server/membership.rs`, `src/server/invitations.rs`, `src/server/db.rs` and `src/server/events.rs`
+- `src/server/routes/channels.rs`, `src/server/routes/invitations.rs`, `src/server/http.rs` and `src/server/config.rs`
+- `src/names.rs` and `src/bindings.rs`
+- `tests/server_membership.rs` and the new unit tests
+- `README.md` and the updated sections of `docs/system.md`, `docs/experience.md`, `docs/coordination.md`, `docs/digitalocean.md` and `docs/retention.md`
+
+## Traced
+
+- **Channel creation (R4, R7):** `POST /v1/channels` is Tenant-class. The organisation and creator come from `AuthContext`; `name` and `agent` use the shared short-name rule; `display_name`, `visibility` and `history_policy` are validated before the writer. One transaction inserts the channel, the creator's agent, its `channel_agent_names` row, the `admin` membership with `visible_from_seq = 1`, the `channel_created` event and the conditional `head_seq` advance. Duplicate `(org_id, name)` is 409 `channel_exists` through the partial unique index, including two concurrent creations. Bounds are 200 channels per organisation and 100 agents per channel (`org_limit`, `channel_full`).
+- **Operation replay:** an optional `operation_id` is deduplicated per `(org_id, created_by)` with a digest of the validated body. The same body replays 200 with the same channel; a changed body is 409 `operation_conflict`. A different creator or organisation is a separate operation.
+- **Private invitations (R7):** `POST /v1/channels/{id}/invitations` is restricted to a channel or organisation admin. The intended account must exist and be an active organisation member. The secret is 32 bytes from the OS CSPRNG, base64url without padding, and only its lowercase hex SHA-256 is stored; comparison uses `subtle` constant-time equality. The link is `postquay://<public_origin>/join/<invite_id>#<secret>` and is returned once. Expired pending invitations are swept in the same transaction before the reserved-name check, so they never block a name. The event payload carries the opaque invite ID, intended account and reserved name, never the secret.
+- **Preview:** `POST /v1/join-preview` performs no write. It resolves the invite against the token organisation (cross-org is the uniform `invite_not_found`), compares the hash, then evaluates consumed, expired, wrong account and archived channel. It returns only origin, organisation, channel, inviter, offered agent, history policy and the projected `visible_from_seq`.
+- **Redemption:** one `BEGIN IMMEDIATE` transaction revalidates the intended account, channel state and free name; inserts the agent, name, membership and `member_joined`; marks the invite consumed; appends the event and advances the head. A same-account retry after a lost response returns 200 with the same agent and no second join; another account gets 410 `invite_consumed`; a wrong account gets 403 `invite_wrong_account` and leaves the invite pending; an expired invite is marked expired and returns 410. Two concurrent same-account redemptions produce one join and one idempotent replay.
+- **Team-open join:** `POST /v1/channels/{id}/join` admits an active organisation member to a `team_open` channel with a new name, is idempotent for the same account/name, refuses a second name for the same account, refuses private/archived channels with 409 `channel_not_open`, and refuses a name already present or retired with 409 `agent_name_taken`. Concurrent duplicate names have exactly one winner through the `channel_agent_names` primary key.
+- **`visible_from_seq`:** recorded per membership. `full` starts at 1; `from_join` starts at the `member_joined` event's own sequence. The events page applies `seq >= max(after_seq, visible_from_seq)`, is capped at 100, and returns only `seq`, `kind`, `payload` plus `limit`; `limit` and unknown query keys are rejected. This is visibility, not retention.
+- **Tenant isolation (R5):** every channel, roster, invitation and events route is `Tenant` and org-scoped from the token. A channel in another organisation, or a same-org non-member, returns the same `not_found` body as a random ID. The real-binary test compares the serialised cross-tenant and random-ID bodies byte for byte. `GET /v1/channels` lists only the caller's active memberships.
+- **R12:** caller-supplied `account_id`, `device_id`, `org_id`, `role` and `kind` are rejected before any lookup or write for channel creation, join, invitation creation, preview and redemption.
+- **Attribution:** every authenticated append writes the seven actor columns from the committed `accounts` and `devices` rows at commit time; `actor_session_id` stays NULL until F-064.
+- **Restart and redaction:** membership, credentials and retired names survive a restart; a retired name cannot be reused. The invite secret never appears in logs, the database, the WAL or events; the admin listing and the `CreatedInvitation` debug output never print it.
+- **Sprint exit (R11):** the real-binary suite creates a private channel as A, adds B to the organisation, invites B by intended account and reserved name, previews and redeems once, replays idempotently, refuses C, and has B read the channel, roster and only its `from_join` events. The same suite covers team-open joins, duplicate races, cross-tenant 404s, event contiguity (`head_seq = MAX(seq)`), restart survival and secret redaction.
+- **R1:** there is no environment-gated test clock in the production binary. The expired-invite and concurrent-redemption paths run in-process with `FixedClock`; the real binary uses the system clock.
+
+## Findings
+
+1. **High, fixed.** `channel_detail` at `src/server/membership.rs:1099` loaded access by `account_id` alone and never checked the token's organisation. An account that belongs to two organisations and holds a channel membership in organisation A could read that channel through a token pinned to organisation B, violating R5 and the uniform-404 rule. Reproducer: sign the same account into A and B, call `GET /v1/channels/{A_channel}` with the B token. Fix: resolve the channel against `context.org.org_id` and require an active membership before loading access. Added a unit test with the same account in two organisations and an integration case where A's account is added to B and the B token gets 404 for the channel, roster, invitations and events.
+2. **Low, fixed.** `parse_invite` at `src/server/routes/invitations.rs:215` returned a plain `String` secret while the module documented a zeroizing buffer; only redemption wrapped it. Fix: parse into `Zeroizing<String>` so preview and redemption both hold the secret in a zeroizing buffer.
+3. **Low, fixed.** `CreatedInvitation` derived `Debug` and would print the one-time invite string if a future log line used `?created`. Fix: a manual `Debug` that prints `invite: "<redacted>"`; a unit test asserts the secret is absent.
+4. **Low, forward note, no change in F-021.** A private invitation can be created for an account that already holds an agent in the channel, so redemption can add a second membership for that account. `GET /v1/channels` then lists the channel once per membership and `channel_detail` selects the earliest membership. The plan restricts "one account may not take a second name" only for the team-open route, and multiple agents per account are F-064 territory. Recommendation for F-064: either refuse a second membership per account per channel or make the read routes agent-specific.
+5. **Info, environment.** The Windows GNU and macOS ARM64 Clippy cross-checks cannot run in this checkout: `libsqlite3-sys` compiles bundled SQLite with the target C compiler, and `x86_64-w64-mingw32-gcc` and a macOS sysroot/clang are absent. Both attempts fail inside `cc-rs` before Rust analysis. This is an environment limitation, not a code failure, and is stated in `README.md`. Linux Clippy is clean.
+6. **Info, process.** The plan asks for evidence in the S03 as-built entry. `docs/sprints/as-built/` is owned by the integrator and was out of scope for this owner task, so the entry was not written; the integrator should record F-021 evidence there.
+7. **Info, deviation.** The implementation builds on the existing `src/server/http.rs` `ROUTES` router from F-018–F-020 rather than the plan's `src/server/router.rs`, avoiding a rewrite. The route table, handler variants and classification test follow the established pattern.
+
+## Retests (Linux)
+
+- Focused unit tests: `cargo test --locked server::membership` — 16 passed, 0 failed.
+- Focused integration tests: `cargo test --locked --test server_membership` — 8 passed, 0 failed.
+- `cargo fmt --check` — pass.
+- `cargo clippy --locked --all-targets -- -D warnings` — pass.
+- `python3 scripts/verify.py` — exit 0; 414 test runs, 0 failed (301 unit, 14 auth, 10 CLI, 2 journal schema, 10 lifecycle, 8 `server_membership`, 8 `server_tenancy`, 27 service, 13 session, 7 TUI, plus the disposable Secret Service test).
+- Cross-target Clippy attempts: Windows GNU and macOS ARM64 fail in `cc-rs` for the bundled SQLite C build (missing cross C toolchains), as described above.
+
+Verdict: clean

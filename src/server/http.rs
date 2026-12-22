@@ -1,0 +1,1377 @@
+//! HTTP surface for the server.
+//!
+//! The router is built from one `ROUTES` table. Classes are `Public` (health),
+//! `PreAuth` (auth config, exchange, refresh, logout) and `Tenant` (everything
+//! else). Every `Tenant` route is wrapped with the session extractor, so it
+//! cannot run without a validated access token. Request bodies are capped at
+//! 64 KiB, every route has a 10 second timeout, and request logs carry only the
+//! method, matched route template, status and latency.
+
+use crate::server::AppState;
+use crate::server::auth::extractor::require_session;
+use crate::server::auth::oidc::{self, Flow};
+use crate::server::auth::tokens::{self, IssuedCredentials};
+use crate::server::db::WriterError;
+use crate::server::error::AuthError;
+use crate::server::events::EventError;
+use crate::server::routes;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{MethodRouter, delete, get, patch, post};
+use axum::{Json, Router};
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
+
+pub const MAX_REQUEST_BODY: usize = 64 * 1024;
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MAX_HOSTNAME_LABEL: usize = 128;
+pub const MAX_PLATFORM_LENGTH: usize = 64;
+pub const MAX_NONCE_LENGTH: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthClass {
+    /// Unauthenticated health probes.
+    Public,
+    /// Authentication exchange routes; no access token required.
+    PreAuth,
+    /// Every authenticated tenant route. No `Option<OrgContext>`.
+    Tenant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handler {
+    Livez,
+    Readyz,
+    AuthConfig,
+    Exchange,
+    Refresh,
+    Logout,
+    Session,
+    Org,
+    AdminMembersList,
+    AdminMembersAdd,
+    AdminMemberPatch,
+    AdminMemberDelete,
+    AdminDeviceRevoke,
+    CreateChannel,
+    ListChannels,
+    ChannelDetail,
+    ChannelRoster,
+    ChannelEvents,
+    ChannelJoin,
+    CreateInvitation,
+    ListChannelInvitations,
+    JoinPreview,
+    RedeemInvitation,
+    CreateSession,
+    SessionHeartbeat,
+    SessionEnd,
+    PatchDevice,
+    RenameAgent,
+    AssignAgent,
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteSpec {
+    pub method: Method,
+    pub path: &'static str,
+    pub auth: AuthClass,
+    pub handler: Handler,
+}
+
+/// The single route table. Health routes are public; the auth routes are
+/// pre-auth; `/v1/session` is a tenant route guarded by the extractor.
+pub const ROUTES: &[RouteSpec] = &[
+    RouteSpec {
+        method: Method::GET,
+        path: "/livez",
+        auth: AuthClass::Public,
+        handler: Handler::Livez,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/readyz",
+        auth: AuthClass::Public,
+        handler: Handler::Readyz,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/auth/config",
+        auth: AuthClass::PreAuth,
+        handler: Handler::AuthConfig,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/auth/exchange",
+        auth: AuthClass::PreAuth,
+        handler: Handler::Exchange,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/auth/refresh",
+        auth: AuthClass::PreAuth,
+        handler: Handler::Refresh,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/auth/logout",
+        auth: AuthClass::PreAuth,
+        handler: Handler::Logout,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/session",
+        auth: AuthClass::Tenant,
+        handler: Handler::Session,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/org",
+        auth: AuthClass::Tenant,
+        handler: Handler::Org,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/admin/members",
+        auth: AuthClass::Tenant,
+        handler: Handler::AdminMembersList,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/members",
+        auth: AuthClass::Tenant,
+        handler: Handler::AdminMembersAdd,
+    },
+    RouteSpec {
+        method: Method::PATCH,
+        path: "/v1/admin/members/{account_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::AdminMemberPatch,
+    },
+    RouteSpec {
+        method: Method::DELETE,
+        path: "/v1/admin/members/{account_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::AdminMemberDelete,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/devices/{device_id}/revoke",
+        auth: AuthClass::Tenant,
+        handler: Handler::AdminDeviceRevoke,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels",
+        auth: AuthClass::Tenant,
+        handler: Handler::CreateChannel,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels",
+        auth: AuthClass::Tenant,
+        handler: Handler::ListChannels,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::ChannelDetail,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/roster",
+        auth: AuthClass::Tenant,
+        handler: Handler::ChannelRoster,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/events",
+        auth: AuthClass::Tenant,
+        handler: Handler::ChannelEvents,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/join",
+        auth: AuthClass::Tenant,
+        handler: Handler::ChannelJoin,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/invitations",
+        auth: AuthClass::Tenant,
+        handler: Handler::CreateInvitation,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/invitations",
+        auth: AuthClass::Tenant,
+        handler: Handler::ListChannelInvitations,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/join-preview",
+        auth: AuthClass::Tenant,
+        handler: Handler::JoinPreview,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/invitations/redeem",
+        auth: AuthClass::Tenant,
+        handler: Handler::RedeemInvitation,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/sessions",
+        auth: AuthClass::Tenant,
+        handler: Handler::CreateSession,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/sessions/{session_id}/heartbeat",
+        auth: AuthClass::Tenant,
+        handler: Handler::SessionHeartbeat,
+    },
+    RouteSpec {
+        method: Method::DELETE,
+        path: "/v1/sessions/{session_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::SessionEnd,
+    },
+    RouteSpec {
+        method: Method::PATCH,
+        path: "/v1/devices/{device_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::PatchDevice,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/agents/{agent_id}/rename",
+        auth: AuthClass::Tenant,
+        handler: Handler::RenameAgent,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/agents/{agent_id}/assign",
+        auth: AuthClass::Tenant,
+        handler: Handler::AssignAgent,
+    },
+];
+
+pub fn router(state: AppState) -> Router {
+    let mut router = Router::new();
+    for route in ROUTES {
+        let method = method_router(route);
+        let method = if route.auth == AuthClass::Tenant {
+            method.layer(middleware::from_fn_with_state(
+                state.clone(),
+                require_session,
+            ))
+        } else {
+            method
+        };
+        router = router.route(route.path, method);
+    }
+    router
+        .with_state(state)
+        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            REQUEST_TIMEOUT,
+        ))
+        .layer(middleware::from_fn(log_requests))
+}
+
+/// Build the method router for one route table entry.
+fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
+    match (route.method.clone(), route.handler) {
+        (Method::GET, Handler::Livez) => get(livez),
+        (Method::GET, Handler::Readyz) => get(readyz),
+        (Method::GET, Handler::AuthConfig) => get(auth_config),
+        (Method::POST, Handler::Exchange) => post(exchange),
+        (Method::POST, Handler::Refresh) => post(refresh),
+        (Method::POST, Handler::Logout) => post(logout),
+        (Method::GET, Handler::Session) => get(routes::org::session),
+        (Method::GET, Handler::Org) => get(routes::org::org),
+        (Method::GET, Handler::AdminMembersList) => get(routes::admin::list_members),
+        (Method::POST, Handler::AdminMembersAdd) => post(routes::admin::add_member),
+        (Method::PATCH, Handler::AdminMemberPatch) => patch(routes::admin::patch_member),
+        (Method::DELETE, Handler::AdminMemberDelete) => delete(routes::admin::delete_member),
+        (Method::POST, Handler::AdminDeviceRevoke) => post(routes::admin::revoke_device),
+        (Method::POST, Handler::CreateChannel) => post(routes::channels::create_channel),
+        (Method::GET, Handler::ListChannels) => get(routes::channels::list_channels),
+        (Method::GET, Handler::ChannelDetail) => get(routes::channels::channel_detail),
+        (Method::GET, Handler::ChannelRoster) => get(routes::channels::roster),
+        (Method::GET, Handler::ChannelEvents) => get(routes::channels::events),
+        (Method::POST, Handler::ChannelJoin) => post(routes::channels::join),
+        (Method::POST, Handler::CreateInvitation) => post(routes::invitations::create_invitation),
+        (Method::GET, Handler::ListChannelInvitations) => {
+            get(routes::invitations::list_invitations)
+        }
+        (Method::POST, Handler::JoinPreview) => post(routes::invitations::join_preview),
+        (Method::POST, Handler::RedeemInvitation) => post(routes::invitations::redeem),
+        (Method::POST, Handler::CreateSession) => post(routes::sessions::create_session),
+        (Method::POST, Handler::SessionHeartbeat) => post(routes::sessions::heartbeat),
+        (Method::DELETE, Handler::SessionEnd) => delete(routes::sessions::end_session),
+        (Method::PATCH, Handler::PatchDevice) => patch(routes::sessions::patch_device),
+        (Method::POST, Handler::RenameAgent) => post(routes::sessions::rename_agent),
+        (Method::POST, Handler::AssignAgent) => post(routes::sessions::assign_agent),
+        _ => MethodRouter::new(),
+    }
+}
+
+async fn livez() -> Response {
+    Json(json!({ "status": "ok" })).into_response()
+}
+
+async fn readyz(State(state): State<AppState>) -> Response {
+    use crate::server::Readiness;
+    match state.readiness() {
+        Readiness::Ready => (StatusCode::OK, Json(json!({ "status": "ready" }))).into_response(),
+        Readiness::Starting => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "starting" })),
+        )
+            .into_response(),
+        Readiness::ShuttingDown => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "shutting_down" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn auth_config(State(state): State<AppState>) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    Json(json!({
+        "issuer": runtime.config.issuer,
+        "client_id": runtime.config.client_id,
+        "scopes": runtime.config.scopes,
+        "device_code": runtime.config.device_code,
+    }))
+    .into_response()
+}
+
+struct ExchangeBody {
+    id_token: zeroize::Zeroizing<String>,
+    flow: Flow,
+    nonce: Option<zeroize::Zeroizing<String>>,
+    organisation_id: Option<String>,
+    hostname_label: String,
+    platform: Option<String>,
+    device_id: Option<String>,
+}
+
+impl std::fmt::Debug for ExchangeBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExchangeBody")
+            .field("id_token", &"<redacted>")
+            .field("flow", &self.flow)
+            .field("nonce", &"<redacted>")
+            .field("organisation_id", &self.organisation_id)
+            .field("hostname_label", &self.hostname_label)
+            .field("platform", &self.platform)
+            .field("device_id", &self.device_id)
+            .finish()
+    }
+}
+
+async fn exchange(
+    State(state): State<AppState>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let value = match payload {
+        Ok(Json(value)) => value,
+        Err(_) => return AuthError::InvalidRequest.into_response(),
+    };
+    let body = match parse_exchange(&value) {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    // The parsed body owns zeroizing copies; release the raw JSON early.
+    drop(value);
+
+    let config = runtime.config.clone();
+    let jwks = Arc::clone(&runtime.jwks);
+    let now = state.clock().now();
+    let id_token = body.id_token;
+    let flow = body.flow;
+    let nonce = body.nonce;
+    let validated = tokio::task::spawn_blocking(move || {
+        oidc::validate_id_token(
+            &jwks,
+            &config,
+            &id_token,
+            flow,
+            nonce.as_ref().map(|value| value.as_str()),
+            now,
+        )
+    })
+    .await;
+    let validated = match validated {
+        Ok(Ok(validated)) => validated,
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => return AuthError::Internal.into_response(),
+    };
+
+    let input = tokens::ExchangeInput {
+        issuer: validated.issuer,
+        subject: validated.subject,
+        username: validated.username,
+        id_token_hash: validated.token_hash,
+        id_token_expires_at: validated.expires_at_epoch,
+        requested_device_id: body.device_id,
+        hostname_label: body.hostname_label,
+        platform: body.platform,
+        organisation_id: body.organisation_id,
+        now,
+        access_ttl: runtime.config.access_token_ttl,
+        refresh_ttl: runtime.config.refresh_token_ttl,
+    };
+
+    let receiver = match runtime.writer.try_exchange(input) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(credentials)) => Json(credentials_json(&credentials)).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+async fn refresh(
+    State(state): State<AppState>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let value = match payload {
+        Ok(Json(value)) => value,
+        Err(_) => return AuthError::InvalidRequest.into_response(),
+    };
+    let Some(secret) = parse_secret(&value, "refresh_secret", tokens::REFRESH_TOKEN_PREFIX) else {
+        return AuthError::InvalidPayload.into_response();
+    };
+    drop(value);
+
+    let receiver = match runtime.writer.try_refresh(
+        secret,
+        runtime.config.access_token_ttl,
+        runtime.config.refresh_token_ttl,
+    ) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(credentials)) => Json(credentials_json(&credentials)).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let value = match payload {
+        Ok(Json(value)) => value,
+        Err(_) => return AuthError::InvalidRequest.into_response(),
+    };
+    let Some(secret) = parse_secret(&value, "refresh_secret", tokens::REFRESH_TOKEN_PREFIX) else {
+        return AuthError::InvalidPayload.into_response();
+    };
+    drop(value);
+
+    let receiver = match runtime.writer.try_logout(secret) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(())) => Json(json!({ "revoked": true })).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+fn parse_exchange(value: &Value) -> Result<ExchangeBody, AuthError> {
+    let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
+    let allowed = ["id_token", "flow", "nonce", "organisation_id", "device"];
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(AuthError::InvalidPayload);
+    }
+
+    let id_token = object
+        .get("id_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or(AuthError::InvalidPayload)?;
+    let id_token = zeroize::Zeroizing::new(id_token.to_owned());
+
+    let flow = match object.get("flow").and_then(Value::as_str) {
+        Some("browser") => Flow::Browser,
+        Some("device") => Flow::Device,
+        _ => return Err(AuthError::InvalidPayload),
+    };
+
+    let nonce = match object.get("nonce") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            if value.is_empty()
+                || value.len() > MAX_NONCE_LENGTH
+                || value.chars().any(char::is_control)
+            {
+                return Err(AuthError::InvalidPayload);
+            }
+            Some(zeroize::Zeroizing::new(value.clone()))
+        }
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
+
+    let organisation_id = match object.get("organisation_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            if uuid::Uuid::parse_str(value).is_err() {
+                return Err(AuthError::InvalidPayload);
+            }
+            Some(value.clone())
+        }
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
+
+    let device = object
+        .get("device")
+        .and_then(Value::as_object)
+        .ok_or(AuthError::InvalidPayload)?;
+    let device_allowed = ["hostname_label", "platform", "device_id"];
+    if device
+        .keys()
+        .any(|key| !device_allowed.contains(&key.as_str()))
+    {
+        return Err(AuthError::InvalidPayload);
+    }
+
+    let hostname_label = device
+        .get("hostname_label")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.trim().is_empty()
+                && value.len() <= MAX_HOSTNAME_LABEL
+                && !value.chars().any(char::is_control)
+        })
+        .map(|value| value.trim().to_owned())
+        .ok_or(AuthError::InvalidPayload)?;
+
+    let platform = match device.get("platform") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            if value.is_empty()
+                || value.len() > MAX_PLATFORM_LENGTH
+                || value.chars().any(char::is_control)
+            {
+                return Err(AuthError::InvalidPayload);
+            }
+            Some(value.clone())
+        }
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
+
+    let device_id = match device.get("device_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            if uuid::Uuid::parse_str(value).is_err() {
+                return Err(AuthError::InvalidPayload);
+            }
+            Some(value.clone())
+        }
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
+
+    Ok(ExchangeBody {
+        id_token,
+        flow,
+        nonce,
+        organisation_id,
+        hostname_label,
+        platform,
+        device_id,
+    })
+}
+
+/// Parse a `{ "<field>": "pqr_..." }` body. Unknown fields and malformed
+/// secrets are refused before any database work.
+fn parse_secret(value: &Value, field: &str, prefix: &str) -> Option<zeroize::Zeroizing<String>> {
+    let object = value.as_object()?;
+    if object.len() != 1 || !object.contains_key(field) {
+        return None;
+    }
+    let secret = object.get(field)?.as_str()?;
+    if !tokens::is_well_formed(secret, prefix) {
+        return None;
+    }
+    Some(zeroize::Zeroizing::new(secret.to_owned()))
+}
+
+fn credentials_json(credentials: &IssuedCredentials) -> Value {
+    let mut body = Map::new();
+    body.insert(
+        "account".into(),
+        json!({
+            "account_id": credentials.account_id,
+            "username": credentials.username,
+            "subject": credentials.subject,
+            "issuer": credentials.issuer,
+        }),
+    );
+    body.insert(
+        "device".into(),
+        json!({
+            "device_id": credentials.device_id,
+            "hostname_label": credentials.hostname_label,
+        }),
+    );
+    body.insert(
+        "access_token".into(),
+        Value::String((*credentials.access_token).clone()),
+    );
+    body.insert(
+        "access_expires_at".into(),
+        Value::String(credentials.access_expires_at.clone()),
+    );
+    body.insert(
+        "refresh_secret".into(),
+        Value::String((*credentials.refresh_secret).clone()),
+    );
+    body.insert(
+        "refresh_expires_at".into(),
+        Value::String(credentials.refresh_expires_at.clone()),
+    );
+    if let Some(organisation_id) = &credentials.organisation_id {
+        body.insert(
+            "organisation_id".into(),
+            Value::String(organisation_id.clone()),
+        );
+        if let Some(organisation_name) = &credentials.organisation_name {
+            body.insert(
+                "organisation".into(),
+                json!({
+                    "org_id": organisation_id,
+                    "name": organisation_name,
+                }),
+            );
+        }
+    }
+    Value::Object(body)
+}
+
+/// Structured HTTP error envelope. Descriptions never echo payloads.
+pub fn error_response(
+    status: StatusCode,
+    code: &'static str,
+    retryable: bool,
+    description: &'static str,
+) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "code": code,
+                "retryable": retryable,
+                "description": description,
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Map a writer queue or liveness failure to a retryable 503.
+#[allow(dead_code)] // Data routes in F-019 onward use this mapping.
+pub fn writer_error_response(error: WriterError) -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        error.code(),
+        error.retryable(),
+        error.description(),
+    )
+}
+
+/// Map an event append failure to the documented HTTP status.
+#[allow(dead_code)] // Data routes in F-019 onward use this mapping.
+pub fn event_error_response(error: &EventError) -> Response {
+    match error {
+        EventError::UnknownChannel => error_response(
+            StatusCode::NOT_FOUND,
+            error.code(),
+            error.retryable(),
+            error.description(),
+        ),
+        EventError::HeadConflict => error_response(
+            StatusCode::CONFLICT,
+            error.code(),
+            error.retryable(),
+            error.description(),
+        ),
+        EventError::Storage(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.code(),
+            error.retryable(),
+            error.description(),
+        ),
+    }
+}
+
+/// Log only method, matched route template, status and latency. Headers,
+/// bodies, query strings, tokens and file names are never logged.
+async fn log_requests(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|path| path.as_str().to_owned())
+        .unwrap_or_else(|| "<unmatched>".to_owned());
+    let started = Instant::now();
+    let response = next.run(request).await;
+    tracing::info!(
+        method = %method,
+        route = %route,
+        status = response.status().as_u16(),
+        latency_ms = started.elapsed().as_millis() as u64,
+        "request"
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::Readiness;
+    use crate::server::auth::AccessTokenReader;
+    use crate::server::auth::config::AuthConfig;
+    use crate::server::auth::jwks::{FetchError, JwksCache, OidcFetcher};
+    use crate::server::context::AuthContext;
+    use crate::server::db::WriterClient;
+    use crate::server::test_support::FixedClock;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+    use std::time::SystemTime;
+    use tower::ServiceExt;
+
+    struct NoFetch;
+
+    impl OidcFetcher for NoFetch {
+        fn fetch(&self, _url: &str) -> Result<Vec<u8>, FetchError> {
+            Err(FetchError::Transport)
+        }
+    }
+
+    struct NoTokens;
+
+    impl AccessTokenReader for NoTokens {
+        fn lookup(
+            &self,
+            _token_hash: &[u8; 32],
+            _now: SystemTime,
+        ) -> Result<Option<AuthContext>, AuthError> {
+            Ok(None)
+        }
+    }
+
+    fn state() -> AppState {
+        AppState::new(
+            "127.0.0.1:0".parse().expect("address"),
+            3,
+            Arc::new(FixedClock::at(0)),
+        )
+    }
+
+    fn auth_state() -> AppState {
+        state_with_reader(Arc::new(NoTokens))
+    }
+
+    fn state_with_reader(reader: Arc<dyn AccessTokenReader>) -> AppState {
+        let state = state();
+        state.set_auth(crate::server::AuthRuntime {
+            config: AuthConfig::validate(
+                "https://id.example.test",
+                "postquay-client",
+                &["openid".to_owned(), "profile".to_owned()],
+                false,
+                900,
+                2_592_000,
+                300,
+                60,
+                false,
+            )
+            .expect("auth config"),
+            jwks: Arc::new(JwksCache::new(
+                Arc::new(NoFetch),
+                state.clock(),
+                Duration::from_secs(300),
+            )),
+            writer: WriterClient::test_client(),
+            reader,
+            database: std::path::PathBuf::from("/nonexistent/server.sqlite3"),
+            public_origin: Some("https://comms.example.test".to_owned()),
+        });
+        state
+    }
+
+    fn ready_state() -> AppState {
+        let state = auth_state();
+        state.writer_up().store(true, Ordering::SeqCst);
+        state.set_ready();
+        state
+    }
+
+    async fn body_json(response: Response) -> serde_json::Value {
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    fn post(path: &str, body: &str) -> Request<Body> {
+        Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    #[test]
+    fn exchange_body_debug_redacts_the_id_token_and_nonce() {
+        let body = ExchangeBody {
+            id_token: zeroize::Zeroizing::new("header.payload.signature".to_owned()),
+            flow: Flow::Browser,
+            nonce: Some(zeroize::Zeroizing::new("nonce-secret".to_owned())),
+            organisation_id: None,
+            hostname_label: "synthetic-host".to_owned(),
+            platform: Some("linux".to_owned()),
+            device_id: None,
+        };
+        let debug = format!("{body:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("header.payload.signature"));
+        assert!(!debug.contains("nonce-secret"));
+    }
+
+    /// Replace every path parameter with a synthetic UUID so a route can be
+    /// exercised without a real target.
+    fn concrete_path(path: &str) -> String {
+        path.replace("{account_id}", "00000000-0000-4000-8000-000000000001")
+            .replace("{device_id}", "00000000-0000-4000-8000-000000000002")
+            .replace("{channel_id}", "00000000-0000-4000-8000-000000000003")
+            .replace("{agent_id}", "00000000-0000-4000-8000-000000000004")
+            .replace("{session_id}", "00000000-0000-4000-8000-000000000005")
+    }
+
+    fn empty_request(route: &RouteSpec) -> Request<Body> {
+        Request::builder()
+            .method(route.method.clone())
+            .uri(concrete_path(route.path))
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    #[test]
+    fn every_route_has_an_auth_class_and_only_health_is_public() {
+        assert_eq!(ROUTES.len(), 29);
+        for route in ROUTES {
+            match route.path {
+                "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
+                "/v1/auth/config" | "/v1/auth/exchange" | "/v1/auth/refresh"
+                | "/v1/auth/logout" => {
+                    assert_eq!(route.auth, AuthClass::PreAuth, "{}", route.path)
+                }
+                "/v1/session"
+                | "/v1/org"
+                | "/v1/admin/members"
+                | "/v1/admin/members/{account_id}"
+                | "/v1/admin/devices/{device_id}/revoke"
+                | "/v1/channels"
+                | "/v1/channels/{channel_id}"
+                | "/v1/channels/{channel_id}/roster"
+                | "/v1/channels/{channel_id}/events"
+                | "/v1/channels/{channel_id}/join"
+                | "/v1/channels/{channel_id}/invitations"
+                | "/v1/join-preview"
+                | "/v1/invitations/redeem"
+                | "/v1/sessions"
+                | "/v1/sessions/{session_id}/heartbeat"
+                | "/v1/sessions/{session_id}"
+                | "/v1/devices/{device_id}"
+                | "/v1/channels/{channel_id}/agents/{agent_id}/rename"
+                | "/v1/channels/{channel_id}/agents/{agent_id}/assign" => {
+                    assert_eq!(route.auth, AuthClass::Tenant, "{}", route.path)
+                }
+                other => panic!("unclassified route {other}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_tenant_route_returns_401_without_a_token() {
+        for route in ROUTES {
+            if route.auth != AuthClass::Tenant {
+                continue;
+            }
+            let response = router(ready_state())
+                .oneshot(empty_request(route))
+                .await
+                .expect("response");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{}",
+                route.path
+            );
+            assert_eq!(
+                body_json(response).await["error"]["code"],
+                "invalid_token",
+                "{}",
+                route.path
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn livez_is_always_ok() {
+        let response = router(state())
+            .oneshot(Request::get("/livez").body(Body::empty()).unwrap())
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn readyz_tracks_starting_ready_and_shutting_down() {
+        let state = state();
+        let response = router(state.clone())
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(response).await["status"], "starting");
+
+        state.writer_up().store(true, Ordering::SeqCst);
+        state.set_ready();
+        assert_eq!(state.readiness(), Readiness::Ready);
+        let response = router(state.clone())
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["status"], "ready");
+
+        state.writer_up().store(false, Ordering::SeqCst);
+        let response = router(state.clone())
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(response).await["status"], "starting");
+
+        state.writer_up().store(true, Ordering::SeqCst);
+        state.set_shutting_down();
+        let response = router(state)
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(response).await["status"], "shutting_down");
+    }
+
+    #[tokio::test]
+    async fn auth_config_exposes_no_secrets_or_tenant_data() {
+        let response = router(ready_state())
+            .oneshot(Request::get("/v1/auth/config").body(Body::empty()).unwrap())
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["issuer"], "https://id.example.test");
+        assert_eq!(body["client_id"], "postquay-client");
+        assert_eq!(body["device_code"], false);
+        assert!(body["scopes"].is_array());
+        assert!(body.get("account").is_none());
+        assert!(body.get("token").is_none());
+    }
+
+    #[tokio::test]
+    async fn tenant_routes_reject_a_malformed_or_unknown_bearer_token() {
+        for token in ["pqa_synthetic", "pqr_wrongprefix"] {
+            let response = router(ready_state())
+                .oneshot(
+                    Request::get("/v1/session")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{token}");
+            assert_eq!(body_json(response).await["error"]["code"], "invalid_token");
+        }
+
+        for path in [
+            "/v1/events",
+            "/v1/operations/00000000-0000-4000-8000-000000000001",
+        ] {
+            let response = router(ready_state())
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+
+        // A channel route now exists and is Tenant-class, so a missing token is
+        // a 401 rather than the old 404 for an unimplemented path.
+        let response = router(ready_state())
+            .oneshot(Request::get("/v1/channels").body(Body::empty()).unwrap())
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_expired_access_token_is_a_401_token_expired_with_the_injected_clock() {
+        use crate::server::auth::DbAccessTokenReader;
+        use crate::server::auth::tokens;
+        use crate::server::test_support::temp_database;
+        use std::time::UNIX_EPOCH;
+
+        let (directory, path, connection) = temp_database();
+        let org_id = uuid::Uuid::new_v4().to_string();
+        let account_id = uuid::Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES (?1, 'Synthetic A', '2026-01-01T00:00:00Z')",
+                rusqlite::params![org_id],
+            )
+            .expect("organisation");
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'subject-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![account_id],
+            )
+            .expect("account");
+        connection
+            .execute(
+                "INSERT INTO org_memberships
+                 (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'admin', 'human', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![org_id, account_id],
+            )
+            .expect("membership");
+        let issued = {
+            let mut connection = connection;
+            tokens::exchange(
+                &mut connection,
+                &tokens::ExchangeInput {
+                    issuer: "https://id.example.test".to_owned(),
+                    subject: "subject-1".to_owned(),
+                    username: None,
+                    id_token_hash: [7u8; 32],
+                    id_token_expires_at: 1_600,
+                    requested_device_id: None,
+                    hostname_label: "synthetic-host".to_owned(),
+                    platform: None,
+                    organisation_id: None,
+                    now: UNIX_EPOCH + Duration::from_secs(1_000),
+                    access_ttl: Duration::from_secs(900),
+                    refresh_ttl: Duration::from_secs(2_592_000),
+                },
+            )
+            .expect("exchange")
+        };
+
+        let state = AppState::new(
+            "127.0.0.1:0".parse().expect("address"),
+            3,
+            Arc::new(FixedClock::at(2_000)),
+        );
+        state.set_auth(crate::server::AuthRuntime {
+            config: AuthConfig::validate(
+                "https://id.example.test",
+                "postquay-client",
+                &["openid".to_owned()],
+                false,
+                900,
+                2_592_000,
+                300,
+                60,
+                false,
+            )
+            .expect("auth config"),
+            jwks: Arc::new(JwksCache::new(
+                Arc::new(NoFetch),
+                state.clock(),
+                Duration::from_secs(300),
+            )),
+            writer: WriterClient::test_client(),
+            reader: Arc::new(DbAccessTokenReader::new(&path)),
+            database: path.clone(),
+            public_origin: Some("https://comms.example.test".to_owned()),
+        });
+        state.writer_up().store(true, Ordering::SeqCst);
+        state.set_ready();
+
+        let response = router(state)
+            .oneshot(
+                Request::get("/v1/session")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", issued.access_token.as_str()),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(body_json(response).await["error"]["code"], "token_expired");
+        drop(directory);
+    }
+
+    #[tokio::test]
+    async fn exchange_rejects_identity_fields_and_unknown_keys() {
+        for body in [
+            json!({"id_token": "x", "flow": "browser", "account_id": "forged"}),
+            json!({"id_token": "x", "flow": "browser", "username": "forged"}),
+            json!({"id_token": "x", "flow": "browser", "role": "admin"}),
+            json!({"id_token": "x", "flow": "browser", "device": {"hostname_label": "h", "extra": true}}),
+            json!({"id_token": "x", "flow": "browser"}),
+            json!({"id_token": "x", "flow": "other", "device": {"hostname_label": "h"}}),
+            json!({"id_token": "", "flow": "browser", "device": {"hostname_label": "h"}}),
+        ] {
+            let response = router(ready_state())
+                .oneshot(post("/v1/auth/exchange", &body.to_string()))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(
+                body_json(response).await["error"]["code"],
+                "invalid_payload"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exchange_refuses_device_flow_when_the_server_disables_it() {
+        let body = json!({
+            "id_token": "header.payload.signature",
+            "flow": "device",
+            "device": {"hostname_label": "synthetic-host"},
+        });
+        let response = router(ready_state())
+            .oneshot(post("/v1/auth/exchange", &body.to_string()))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(response).await["error"]["code"],
+            "invalid_request"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_and_logout_refuse_malformed_or_extra_fields() {
+        for (path, body) in [
+            ("/v1/auth/refresh", json!({})),
+            ("/v1/auth/refresh", json!({"refresh_secret": "pqa_wrong"})),
+            (
+                "/v1/auth/refresh",
+                json!({"refresh_secret": "pqr_synthetic", "extra": true}),
+            ),
+            ("/v1/auth/logout", json!({})),
+            ("/v1/auth/logout", json!({"refresh_secret": "pqa_wrong"})),
+            (
+                "/v1/auth/logout",
+                json!({"refresh_secret": "pqr_synthetic", "account_id": "x"}),
+            ),
+        ] {
+            let response = router(ready_state())
+                .oneshot(post(path, &body.to_string()))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path} {body}");
+            assert_eq!(
+                body_json(response).await["error"]["code"],
+                "invalid_payload"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_writer_is_a_retryable_service_unavailable() {
+        let body = json!({"refresh_secret": "pqr_synthetic"});
+        let response = router(ready_state())
+            .oneshot(post("/v1/auth/refresh", &body.to_string()))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "internal_error");
+        assert_eq!(body["error"]["retryable"], true);
+    }
+
+    #[tokio::test]
+    async fn oversized_requests_are_rejected_before_routing() {
+        let response = router(state())
+            .oneshot(
+                Request::post("/livez")
+                    .header("content-length", (MAX_REQUEST_BODY + 1).to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn writer_failures_map_to_retryable_service_unavailable() {
+        let response = writer_error_response(WriterError::QueueFull);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "queue_full");
+        assert_eq!(body["error"]["retryable"], true);
+
+        let response = writer_error_response(WriterError::WriterDown);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(response).await["error"]["code"], "internal_error");
+    }
+
+    #[tokio::test]
+    async fn event_failures_map_to_documented_statuses() {
+        let response = event_error_response(&EventError::UnknownChannel);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_json(response).await["error"]["code"],
+            "unknown_channel"
+        );
+
+        let response = event_error_response(&EventError::HeadConflict);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "head_conflict");
+        assert_eq!(body["error"]["retryable"], true);
+
+        let response = event_error_response(&EventError::Storage("synthetic".to_owned()));
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_json(response).await["error"]["code"], "internal_error");
+    }
+
+    #[derive(Clone)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("capture lock")
+                .extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_logs() -> Arc<Mutex<Vec<u8>>> {
+        static BUFFER: std::sync::OnceLock<Arc<Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+        BUFFER
+            .get_or_init(|| {
+                let buffer = Arc::new(Mutex::new(Vec::new()));
+                let subscriber = tracing_subscriber::fmt()
+                    .with_writer(CaptureWriter(Arc::clone(&buffer)))
+                    .with_ansi(false)
+                    .with_target(false)
+                    .without_time()
+                    .with_max_level(tracing::Level::INFO)
+                    .finish();
+                tracing::subscriber::set_global_default(subscriber)
+                    .expect("install the test log capture subscriber");
+                buffer
+            })
+            .clone()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_logs_omit_queries_bodies_and_headers() {
+        let captured = capture_logs();
+
+        let response = router(ready_state())
+            .oneshot(
+                Request::get("/livez?token=SECRET123&invite=SECRET456")
+                    .header("authorization", "Bearer SECRET789")
+                    .body(Body::from("SECRETBODY"))
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = router(ready_state())
+            .oneshot(post(
+                "/v1/auth/refresh",
+                r#"{"refresh_secret":"pqr_SECRETREFRESH"}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let logs =
+            String::from_utf8(captured.lock().expect("capture lock").clone()).expect("utf-8 logs");
+        assert!(
+            logs.contains("/livez"),
+            "route template is logged: {logs:?}"
+        );
+        assert!(logs.contains("/v1/auth/refresh"));
+        assert!(logs.contains("request"));
+        for secret in [
+            "SECRET123",
+            "SECRET456",
+            "SECRET789",
+            "SECRETBODY",
+            "SECRETREFRESH",
+            "token=",
+        ] {
+            assert!(!logs.contains(secret), "log leaked {secret}: {logs:?}");
+        }
+    }
+}

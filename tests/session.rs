@@ -419,6 +419,17 @@ fn raw_ipc_requires_a_session_and_rejects_overrides() {
         context["context"]["session_id"].as_str(),
         Some(handle.session_id.as_str())
     );
+    assert_eq!(context["context"]["account_id"].as_str(), Some("local"));
+    assert_eq!(
+        context["context"]["username"].as_str(),
+        Some("local"),
+        "context never reads the OS user"
+    );
+    assert_eq!(
+        context["context"]["hostname"].as_str(),
+        Some("unknown"),
+        "context never reads the host name"
+    );
 
     for fields in [
         json!({"cwd": root.to_str().unwrap()}),
@@ -539,6 +550,46 @@ fn two_sessions_in_one_checkout_stay_isolated() {
     assert_eq!(
         owner_inbox["data"]["messages"][0]["sender"].as_str(),
         Some("infra")
+    );
+    let attribution = &owner_inbox["data"]["messages"][0]["attribution"];
+    assert_eq!(attribution["agent"].as_str(), Some("infra"));
+    assert_eq!(attribution["account_id"].as_str(), Some("local"));
+    assert_eq!(
+        attribution["username"].as_str(),
+        Some("local"),
+        "a local-only send never records the OS user"
+    );
+    assert_eq!(
+        attribution["hostname"].as_str(),
+        Some("unknown"),
+        "a local-only send never records the host name"
+    );
+    let device = attribution["device_id"].as_str().expect("device id");
+    assert_eq!(device.len(), 36);
+    assert_eq!(Uuid::parse_str(device).expect("uuid").to_string(), device);
+    assert_eq!(
+        attribution["session_id"].as_str(),
+        Some(infra.session_id.as_str())
+    );
+
+    let thread_id = question["data"]["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let thread = raw_request(
+        &home,
+        session_request(&owner.capability, "thread", json!({"thread_id": thread_id})),
+    );
+    assert_eq!(thread["ok"].as_bool(), Some(true));
+    let thread_message = &thread["data"]["messages"][0];
+    assert_eq!(thread_message["sender"].as_str(), Some("infra"));
+    assert_eq!(
+        thread_message["attribution"]["account_id"].as_str(),
+        Some("local")
+    );
+    assert_eq!(
+        thread_message["attribution"]["hostname"].as_str(),
+        Some("unknown")
     );
 
     let infra_inbox = raw_request(

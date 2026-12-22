@@ -33,9 +33,23 @@ const REPLY_FIELDS: &[&str] = &[
     "requires_response",
 ];
 
+/// The verified send-time snapshot copied from an approved session grant. It is
+/// written in the same transaction as the message, event and outbox rows and is
+/// never refreshed from a later membership or rename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageAttribution {
+    pub agent_name: String,
+    pub account_id: String,
+    pub username: String,
+    pub hostname: String,
+    pub device_id: String,
+    pub session_id: String,
+}
+
 pub fn send(
     connection: &mut Connection,
     context: &Context,
+    attribution: &MessageAttribution,
     fields: &Map<String, Value>,
 ) -> Result<Value, ErrorBody> {
     reject_unknown(fields, SEND_FIELDS)?;
@@ -66,6 +80,7 @@ pub fn send(
     publish(
         connection,
         context,
+        attribution,
         NewMessage {
             operation_id: &operation_id,
             digest: &digest,
@@ -83,6 +98,7 @@ pub fn send(
 pub fn reply(
     connection: &mut Connection,
     context: &Context,
+    attribution: &MessageAttribution,
     fields: &Map<String, Value>,
 ) -> Result<Value, ErrorBody> {
     reject_unknown(fields, REPLY_FIELDS)?;
@@ -123,6 +139,7 @@ pub fn reply(
     publish(
         connection,
         context,
+        attribution,
         NewMessage {
             operation_id: &operation_id,
             digest: &digest,
@@ -141,7 +158,9 @@ pub fn inbox(connection: &Connection, context: &Context) -> Result<Value, ErrorB
     let mut statement = connection
         .prepare(
             "SELECT m.message_id, m.thread_id, m.parent_id,
-                    s.display_name, m.kind, m.subject, m.requires_response, m.created_at
+                    s.display_name, m.kind, m.subject, m.requires_response, m.created_at,
+                    m.actor_agent_name, m.actor_account_id, m.actor_username,
+                    m.actor_device_id, m.actor_hostname, m.actor_session_id
              FROM messages m
              JOIN events e ON e.channel_id = m.channel_id
                          AND e.kind = 'message_published'
@@ -166,6 +185,14 @@ pub fn inbox(connection: &Connection, context: &Context) -> Result<Value, ErrorB
                     "subject": row.get::<_, String>(5)?,
                     "requires_response": row.get::<_, i64>(6)? != 0,
                     "created_at": row.get::<_, String>(7)?,
+                    "attribution": {
+                        "agent": row.get::<_, String>(8)?,
+                        "account_id": row.get::<_, String>(9)?,
+                        "username": row.get::<_, String>(10)?,
+                        "device_id": row.get::<_, String>(11)?,
+                        "hostname": row.get::<_, String>(12)?,
+                        "session_id": row.get::<_, String>(13)?,
+                    },
                 }))
             },
         )
@@ -218,7 +245,9 @@ pub fn thread(
         .prepare(
             "SELECT m.message_id, m.thread_id, m.parent_id,
                     s.display_name, r.display_name, m.kind, m.subject, m.body,
-                    m.requires_response, m.created_at
+                    m.requires_response, m.created_at,
+                    m.actor_agent_name, m.actor_account_id, m.actor_username,
+                    m.actor_device_id, m.actor_hostname, m.actor_session_id
              FROM messages m
              JOIN events e ON e.channel_id = m.channel_id
                          AND e.kind = 'message_published'
@@ -244,6 +273,14 @@ pub fn thread(
                 "body": row.get::<_, String>(7)?,
                 "requires_response": row.get::<_, i64>(8)? != 0,
                 "created_at": row.get::<_, String>(9)?,
+                "attribution": {
+                    "agent": row.get::<_, String>(10)?,
+                    "account_id": row.get::<_, String>(11)?,
+                    "username": row.get::<_, String>(12)?,
+                    "device_id": row.get::<_, String>(13)?,
+                    "hostname": row.get::<_, String>(14)?,
+                    "session_id": row.get::<_, String>(15)?,
+                },
             }))
         })
         .map_err(|_| journal_error())?;
@@ -281,6 +318,7 @@ struct NewMessage<'a> {
 fn publish(
     connection: &mut Connection,
     context: &Context,
+    attribution: &MessageAttribution,
     message: NewMessage<'_>,
 ) -> Result<Value, ErrorBody> {
     let transaction = connection.transaction().map_err(|_| journal_error())?;
@@ -327,8 +365,11 @@ fn publish(
         .execute(
             "INSERT INTO messages
              (channel_id, message_id, thread_id, parent_id, sender_agent_id,
-              recipient_agent_id, kind, requires_response, subject, body, created_at)
+              recipient_agent_id, kind, requires_response, subject, body,
+              actor_agent_name, actor_account_id, actor_username, actor_device_id,
+              actor_hostname, actor_session_id, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                     ?11, ?12, ?13, ?14, ?15, ?16,
                      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
             params![
                 &context.channel_id,
@@ -341,6 +382,12 @@ fn publish(
                 message.requires_response as i64,
                 message.subject,
                 message.body,
+                &attribution.agent_name,
+                &attribution.account_id,
+                &attribution.username,
+                &attribution.device_id,
+                &attribution.hostname,
+                &attribution.session_id,
             ],
         )
         .map_err(|_| journal_error())?;
@@ -710,6 +757,11 @@ mod tests {
             binding: "cleanroom-owner".into(),
             desired: "running".into(),
             root: "/workspace".into(),
+            profile: None,
+            profile_id: None,
+            remote_channel_id: None,
+            organisation_id: None,
+            connection: None,
         };
 
         let inbox = inbox(journal.connection(), &context).unwrap();

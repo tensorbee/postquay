@@ -1,0 +1,1188 @@
+//! SQLite access for the server.
+//!
+//! One dedicated thread owns the single write connection. Requests arrive on a
+//! bounded channel and reply through a `tokio::sync::oneshot`. Readers open a
+//! separate read-only connection per request. WAL, foreign keys and a busy
+//! timeout are set on every connection; the writer uses `synchronous=FULL`.
+
+use crate::server::agents::{self, AssignAgentInput, AssignResult, RenameAgentInput, RenameResult};
+use crate::server::auth::tokens::{self, IssuedCredentials};
+use crate::server::context::{AuthContext, MembershipState, OrgRole};
+use crate::server::error::AuthError;
+use crate::server::events::{AppendedEvent, AttributionSnapshot, EventError, append};
+use crate::server::membership::{
+    self, ChannelMembershipResult, CreateChannelInput, CreateInvitationInput, CreatedInvitation,
+    JoinChannelInput,
+};
+use crate::server::sessions::{self, CreateSessionInput, SessionRecord};
+use crate::server::tenancy::{self, AddMemberInput, MemberRecord};
+use rusqlite::{Connection, OpenFlags};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+use zeroize::Zeroizing;
+
+pub const WRITER_QUEUE_CAPACITY: usize = 64;
+pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+
+#[allow(clippy::large_enum_variant)] // Short-lived requests on a bounded channel; boxing adds no value.
+pub enum WriteRequest {
+    #[allow(dead_code)] // Queued by data routes in F-019 onward; unit tests exercise it.
+    AppendEvent {
+        channel_id: String,
+        kind: String,
+        payload: String,
+        attribution: Option<AttributionSnapshot>,
+        reply: oneshot::Sender<Result<AppendedEvent, EventError>>,
+    },
+    Exchange {
+        input: tokens::ExchangeInput,
+        reply: oneshot::Sender<Result<IssuedCredentials, AuthError>>,
+    },
+    Refresh {
+        refresh_secret: Zeroizing<String>,
+        access_ttl: Duration,
+        refresh_ttl: Duration,
+        reply: oneshot::Sender<Result<IssuedCredentials, AuthError>>,
+    },
+    Logout {
+        refresh_secret: Zeroizing<String>,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    AddMember {
+        context: AuthContext,
+        input: AddMemberInput,
+        reply: oneshot::Sender<Result<MemberRecord, AuthError>>,
+    },
+    PatchMember {
+        context: AuthContext,
+        target_account_id: String,
+        role: Option<OrgRole>,
+        state: Option<MembershipState>,
+        reply: oneshot::Sender<Result<MemberRecord, AuthError>>,
+    },
+    DeleteMember {
+        context: AuthContext,
+        target_account_id: String,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    RevokeDevice {
+        context: AuthContext,
+        device_id: String,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    CreateChannel {
+        context: AuthContext,
+        input: CreateChannelInput,
+        reply: oneshot::Sender<Result<ChannelMembershipResult, AuthError>>,
+    },
+    CreateInvitation {
+        context: AuthContext,
+        channel_id: String,
+        input: CreateInvitationInput,
+        public_origin: String,
+        reply: oneshot::Sender<Result<CreatedInvitation, AuthError>>,
+    },
+    JoinChannel {
+        context: AuthContext,
+        channel_id: String,
+        input: JoinChannelInput,
+        reply: oneshot::Sender<Result<ChannelMembershipResult, AuthError>>,
+    },
+    RedeemInvitation {
+        context: AuthContext,
+        invite_id: String,
+        secret: Zeroizing<String>,
+        reply: oneshot::Sender<Result<ChannelMembershipResult, AuthError>>,
+    },
+    CreateSession {
+        context: AuthContext,
+        input: CreateSessionInput,
+        reply: oneshot::Sender<Result<SessionRecord, AuthError>>,
+    },
+    HeartbeatSession {
+        context: AuthContext,
+        session_id: String,
+        reply: oneshot::Sender<Result<SessionRecord, AuthError>>,
+    },
+    EndSession {
+        context: AuthContext,
+        session_id: String,
+        reply: oneshot::Sender<Result<SessionRecord, AuthError>>,
+    },
+    PatchDevice {
+        context: AuthContext,
+        device_id: String,
+        hostname_label: String,
+        reply: oneshot::Sender<Result<(String, String), AuthError>>,
+    },
+    RenameAgent {
+        context: AuthContext,
+        channel_id: String,
+        agent_id: String,
+        input: RenameAgentInput,
+        reply: oneshot::Sender<Result<RenameResult, AuthError>>,
+    },
+    AssignAgent {
+        context: AuthContext,
+        channel_id: String,
+        agent_id: String,
+        input: AssignAgentInput,
+        reply: oneshot::Sender<Result<AssignResult, AuthError>>,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterError {
+    #[allow(dead_code)] // Produced when a data route finds the bounded queue full.
+    QueueFull,
+    WriterDown,
+    Timeout,
+}
+
+impl WriterError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::WriterDown => "internal_error",
+            Self::Timeout => "shutdown_timeout",
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        matches!(self, Self::QueueFull | Self::WriterDown)
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::QueueFull => "The server write queue is full; retry shortly.",
+            Self::WriterDown => "The server writer is not available.",
+            Self::Timeout => "The server did not finish writing within the shutdown timeout.",
+        }
+    }
+}
+
+/// Open a connection with the non-persistent server pragmas. Journal mode is
+/// left unchanged so a refused database is inspected without being modified.
+pub fn open_plain(path: &Path) -> rusqlite::Result<Connection> {
+    let connection = Connection::open(path)?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    Ok(connection)
+}
+
+/// Switch the database to WAL. This is a persistent header change and is only
+/// applied after the database has been accepted as a Postquay server database.
+pub fn enable_wal(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch("PRAGMA journal_mode = WAL")
+}
+
+/// Open the single writer connection with the server pragmas.
+#[allow(dead_code)] // Used by unit-test fixtures; the serve path migrates before enabling WAL.
+pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
+    let connection = open_plain(path)?;
+    enable_wal(&connection)?;
+    Ok(connection)
+}
+
+/// Open a read-only connection for one request. WAL is a persistent property
+/// of the database file, set by the writer; a read-only connection cannot
+/// change it.
+#[allow(dead_code)] // Read routes arrive in F-019 onward; unit tests exercise readers.
+pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    // WAL is a persistent property set by the writer. A read-only connection
+    // cannot change it, but the statement is a no-op when the file is already
+    // in WAL mode; ignore the failure when it is not.
+    let _ = connection.execute_batch("PRAGMA journal_mode = WAL");
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    connection.pragma_update(None, "query_only", "ON")?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(connection)
+}
+
+/// Handle to the dedicated writer thread.
+pub struct Writer {
+    sender: SyncSender<WriteRequest>,
+    done: std::sync::Mutex<Receiver<()>>,
+    #[allow(dead_code)] // Read by `is_up`; append routes arrive in F-019 onward.
+    up: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    /// Start the writer thread. Returns once the thread is ready to accept
+    /// requests. The readiness flag and clock are injected so server state and
+    /// the writer share them; tests use a fixed clock.
+    pub fn start(
+        connection: Connection,
+        capacity: usize,
+        up: Arc<AtomicBool>,
+        clock: Arc<dyn crate::server::Clock>,
+    ) -> Result<Self, WriterError> {
+        let (sender, receiver) = sync_channel::<WriteRequest>(capacity);
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let thread_up = Arc::clone(&up);
+
+        let join = thread::Builder::new()
+            .name("postquay-server-writer".to_owned())
+            .spawn(move || {
+                let _guard = WriterGuard(Arc::clone(&thread_up));
+                let mut connection = connection;
+                thread_up.store(true, Ordering::SeqCst);
+                let _ = started_tx.send(());
+                while let Ok(request) = receiver.recv() {
+                    match request {
+                        WriteRequest::AppendEvent {
+                            channel_id,
+                            kind,
+                            payload,
+                            attribution,
+                            reply,
+                        } => {
+                            let result = append(
+                                &mut connection,
+                                &channel_id,
+                                &kind,
+                                &payload,
+                                attribution.as_ref(),
+                                clock.as_ref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::Exchange { input, reply } => {
+                            let result = tokens::exchange(&mut connection, &input);
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::Refresh {
+                            refresh_secret,
+                            access_ttl,
+                            refresh_ttl,
+                            reply,
+                        } => {
+                            let result = tokens::refresh(
+                                &mut connection,
+                                &refresh_secret,
+                                clock.now(),
+                                access_ttl,
+                                refresh_ttl,
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::Logout {
+                            refresh_secret,
+                            reply,
+                        } => {
+                            let result =
+                                tokens::logout(&mut connection, &refresh_secret, clock.now());
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::AddMember {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result =
+                                tenancy::add_member(&mut connection, &context, &input, clock.now());
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PatchMember {
+                            context,
+                            target_account_id,
+                            role,
+                            state,
+                            reply,
+                        } => {
+                            let result = tenancy::patch_member(
+                                &mut connection,
+                                &context,
+                                &target_account_id,
+                                role,
+                                state,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::DeleteMember {
+                            context,
+                            target_account_id,
+                            reply,
+                        } => {
+                            let result = tenancy::delete_member(
+                                &mut connection,
+                                &context,
+                                &target_account_id,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::RevokeDevice {
+                            context,
+                            device_id,
+                            reply,
+                        } => {
+                            let result = tenancy::revoke_device(
+                                &mut connection,
+                                &context,
+                                &device_id,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CreateChannel {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = membership::create_channel(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CreateInvitation {
+                            context,
+                            channel_id,
+                            input,
+                            public_origin,
+                            reply,
+                        } => {
+                            let result = membership::create_invitation(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                &input,
+                                &public_origin,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::JoinChannel {
+                            context,
+                            channel_id,
+                            input,
+                            reply,
+                        } => {
+                            let result = membership::join_channel(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::RedeemInvitation {
+                            context,
+                            invite_id,
+                            secret,
+                            reply,
+                        } => {
+                            let result = membership::redeem(
+                                &mut connection,
+                                &context,
+                                &invite_id,
+                                &secret,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CreateSession {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = sessions::create_session(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::HeartbeatSession {
+                            context,
+                            session_id,
+                            reply,
+                        } => {
+                            let result = sessions::heartbeat(
+                                &mut connection,
+                                &context,
+                                &session_id,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::EndSession {
+                            context,
+                            session_id,
+                            reply,
+                        } => {
+                            let result = sessions::end_session(
+                                &mut connection,
+                                &context,
+                                &session_id,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PatchDevice {
+                            context,
+                            device_id,
+                            hostname_label,
+                            reply,
+                        } => {
+                            let result = sessions::patch_device_label(
+                                &mut connection,
+                                &context,
+                                &device_id,
+                                &hostname_label,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::RenameAgent {
+                            context,
+                            channel_id,
+                            agent_id,
+                            input,
+                            reply,
+                        } => {
+                            let result = agents::rename(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                &agent_id,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::AssignAgent {
+                            context,
+                            channel_id,
+                            agent_id,
+                            input,
+                            reply,
+                        } => {
+                            let result = agents::assign(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                &agent_id,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::Shutdown => break,
+                    }
+                }
+                // Bound the shutdown: checkpoint the WAL and truncate it.
+                if let Err(error) = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)") {
+                    tracing::warn!(error = %error, "WAL checkpoint failed during shutdown");
+                }
+                let _ = done_tx.send(());
+            })
+            .map_err(|_| WriterError::WriterDown)?;
+
+        if started_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            return Err(WriterError::WriterDown);
+        }
+
+        Ok(Self {
+            sender,
+            done: std::sync::Mutex::new(done),
+            up,
+            join: Some(join),
+        })
+    }
+
+    #[allow(dead_code)] // Append routes arrive in F-019 onward; unit tests exercise this.
+    pub fn is_up(&self) -> bool {
+        self.up.load(Ordering::SeqCst)
+    }
+
+    /// A cloneable client for the request handlers. The owning `Writer` keeps
+    /// the join handle for a bounded shutdown.
+    pub fn client(&self) -> WriterClient {
+        WriterClient {
+            sender: self.sender.clone(),
+            up: Arc::clone(&self.up),
+        }
+    }
+
+    /// Queue one append. The caller awaits the oneshot for the committed event
+    /// or a retryable head conflict.
+    #[allow(dead_code)] // Append routes arrive in F-019 onward; unit tests exercise this.
+    pub fn try_append(
+        &self,
+        channel_id: String,
+        kind: String,
+        payload: String,
+        attribution: Option<AttributionSnapshot>,
+    ) -> Result<oneshot::Receiver<Result<AppendedEvent, EventError>>, WriterError> {
+        self.client()
+            .try_append(channel_id, kind, payload, attribution)
+    }
+
+    /// Stop accepting writes, checkpoint the WAL and close the connection,
+    /// bounded by `timeout`.
+    pub fn shutdown(mut self, timeout: Duration) -> Result<(), WriterError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.sender.try_send(WriteRequest::Shutdown) {
+                Ok(()) => break,
+                Err(TrySendError::Full(_)) => {
+                    if Instant::now() >= deadline {
+                        return Err(WriterError::Timeout);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(TrySendError::Disconnected(_)) => break,
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let done = self.done.lock().map_err(|_| WriterError::WriterDown)?;
+        match done.recv_timeout(remaining) {
+            Ok(()) => {
+                if let Some(join) = self.join.take() {
+                    let _ = join.join();
+                }
+                Ok(())
+            }
+            Err(_) => Err(WriterError::Timeout),
+        }
+    }
+}
+
+struct WriterGuard(Arc<AtomicBool>);
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Cloneable request handle used by the HTTP handlers. A downed writer fails
+/// closed with a retryable `WriterDown`; a full queue reports `QueueFull`.
+#[derive(Clone)]
+pub struct WriterClient {
+    sender: SyncSender<WriteRequest>,
+    up: Arc<AtomicBool>,
+}
+
+impl WriterClient {
+    /// A disconnected client for route unit tests that never reach the writer.
+    #[cfg(test)]
+    pub fn test_client() -> Self {
+        let (sender, receiver) = sync_channel(1);
+        drop(receiver);
+        Self {
+            sender,
+            up: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub fn is_up(&self) -> bool {
+        self.up.load(Ordering::SeqCst)
+    }
+
+    pub fn try_exchange(
+        &self,
+        input: tokens::ExchangeInput,
+    ) -> Result<oneshot::Receiver<Result<IssuedCredentials, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(&self.sender, WriteRequest::Exchange { input, reply })?;
+        Ok(receiver)
+    }
+
+    pub fn try_refresh(
+        &self,
+        refresh_secret: Zeroizing<String>,
+        access_ttl: Duration,
+        refresh_ttl: Duration,
+    ) -> Result<oneshot::Receiver<Result<IssuedCredentials, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::Refresh {
+                refresh_secret,
+                access_ttl,
+                refresh_ttl,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_logout(
+        &self,
+        refresh_secret: Zeroizing<String>,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::Logout {
+                refresh_secret,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    #[allow(dead_code)] // Append routes arrive in F-020 onward; unit tests exercise this.
+    pub fn try_append(
+        &self,
+        channel_id: String,
+        kind: String,
+        payload: String,
+        attribution: Option<AttributionSnapshot>,
+    ) -> Result<oneshot::Receiver<Result<AppendedEvent, EventError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::AppendEvent {
+                channel_id,
+                kind,
+                payload,
+                attribution,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_add_member(
+        &self,
+        context: AuthContext,
+        input: AddMemberInput,
+    ) -> Result<oneshot::Receiver<Result<MemberRecord, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::AddMember {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_patch_member(
+        &self,
+        context: AuthContext,
+        target_account_id: String,
+        role: Option<OrgRole>,
+        state: Option<MembershipState>,
+    ) -> Result<oneshot::Receiver<Result<MemberRecord, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PatchMember {
+                context,
+                target_account_id,
+                role,
+                state,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_delete_member(
+        &self,
+        context: AuthContext,
+        target_account_id: String,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::DeleteMember {
+                context,
+                target_account_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_revoke_device(
+        &self,
+        context: AuthContext,
+        device_id: String,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::RevokeDevice {
+                context,
+                device_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_create_channel(
+        &self,
+        context: AuthContext,
+        input: CreateChannelInput,
+    ) -> Result<oneshot::Receiver<Result<ChannelMembershipResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CreateChannel {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_create_invitation(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        input: CreateInvitationInput,
+        public_origin: String,
+    ) -> Result<oneshot::Receiver<Result<CreatedInvitation, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CreateInvitation {
+                context,
+                channel_id,
+                input,
+                public_origin,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_join_channel(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        input: JoinChannelInput,
+    ) -> Result<oneshot::Receiver<Result<ChannelMembershipResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::JoinChannel {
+                context,
+                channel_id,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_redeem_invitation(
+        &self,
+        context: AuthContext,
+        invite_id: String,
+        secret: Zeroizing<String>,
+    ) -> Result<oneshot::Receiver<Result<ChannelMembershipResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::RedeemInvitation {
+                context,
+                invite_id,
+                secret,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_create_session(
+        &self,
+        context: AuthContext,
+        input: CreateSessionInput,
+    ) -> Result<oneshot::Receiver<Result<SessionRecord, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CreateSession {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_heartbeat_session(
+        &self,
+        context: AuthContext,
+        session_id: String,
+    ) -> Result<oneshot::Receiver<Result<SessionRecord, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::HeartbeatSession {
+                context,
+                session_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_end_session(
+        &self,
+        context: AuthContext,
+        session_id: String,
+    ) -> Result<oneshot::Receiver<Result<SessionRecord, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::EndSession {
+                context,
+                session_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn try_patch_device(
+        &self,
+        context: AuthContext,
+        device_id: String,
+        hostname_label: String,
+    ) -> Result<oneshot::Receiver<Result<(String, String), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PatchDevice {
+                context,
+                device_id,
+                hostname_label,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_rename_agent(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        agent_id: String,
+        input: RenameAgentInput,
+    ) -> Result<oneshot::Receiver<Result<RenameResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::RenameAgent {
+                context,
+                channel_id,
+                agent_id,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_assign_agent(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        agent_id: String,
+        input: AssignAgentInput,
+    ) -> Result<oneshot::Receiver<Result<AssignResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::AssignAgent {
+                context,
+                channel_id,
+                agent_id,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+}
+
+#[allow(dead_code)] // Append routes arrive in F-020 onward; unit tests exercise this.
+fn send_request(
+    sender: &SyncSender<WriteRequest>,
+    request: WriteRequest,
+) -> Result<(), WriterError> {
+    match sender.try_send(request) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => Err(WriterError::QueueFull),
+        Err(TrySendError::Disconnected(_)) => Err(WriterError::WriterDown),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::test_support;
+    use std::collections::HashSet;
+
+    fn start_writer(connection: Connection) -> Writer {
+        Writer::start(
+            connection,
+            WRITER_QUEUE_CAPACITY,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(test_support::FixedClock::at(0)),
+        )
+        .expect("writer")
+    }
+
+    #[test]
+    fn writer_pragmas_are_set() {
+        let (_directory, path, _connection) = test_support::temp_database();
+        let connection = open_writer(&path).expect("writer");
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode");
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+        let foreign_keys: i64 = connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("foreign keys");
+        assert_eq!(foreign_keys, 1);
+        let busy_timeout: i64 = connection
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .expect("busy timeout");
+        assert_eq!(busy_timeout, BUSY_TIMEOUT.as_millis() as i64);
+        let synchronous: i64 = connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .expect("synchronous");
+        assert_eq!(synchronous, 2);
+    }
+
+    #[test]
+    fn readers_are_read_only() {
+        let (_directory, path, _connection) = test_support::temp_database();
+        let reader = open_reader(&path).expect("reader");
+        let query_only: i64 = reader
+            .query_row("PRAGMA query_only", [], |row| row.get(0))
+            .expect("query only");
+        assert_eq!(query_only, 1);
+        let write = reader.execute(
+            "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, 'x', 'x')",
+            [uuid::Uuid::new_v4().to_string()],
+        );
+        assert!(write.is_err(), "reader must not write");
+    }
+
+    #[test]
+    fn a_reader_sees_committed_events_after_the_writer_commits() {
+        let (_directory, path, connection) = test_support::temp_database();
+        let channel = test_support::fixture_channel(&connection);
+        let writer = start_writer(connection);
+
+        let receiver = writer
+            .try_append(channel.clone(), "status".to_owned(), "{}".to_owned(), None)
+            .expect("queued");
+        let event = receiver.blocking_recv().expect("reply").expect("appended");
+        assert_eq!(event.seq, 1);
+
+        let reader = open_reader(&path).expect("reader");
+        let count: i64 = reader
+            .query_row(
+                "SELECT count(*) FROM events WHERE channel_id = ?1",
+                [&channel],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 1);
+
+        writer.shutdown(Duration::from_secs(5)).expect("shutdown");
+    }
+
+    #[test]
+    fn concurrent_appends_are_serialised_without_gaps() {
+        let (_directory, path, connection) = test_support::temp_database();
+        let channel = test_support::fixture_channel(&connection);
+        let writer = Arc::new(start_writer(connection));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let writer = Arc::clone(&writer);
+            let channel = channel.clone();
+            handles.push(thread::spawn(move || {
+                for _ in 0..25 {
+                    let receiver = writer
+                        .try_append(channel.clone(), "race".to_owned(), "{}".to_owned(), None)
+                        .expect("queued");
+                    receiver.blocking_recv().expect("reply").expect("appended");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread");
+        }
+
+        let writer = Arc::into_inner(writer).expect("sole owner");
+        writer.shutdown(Duration::from_secs(5)).expect("shutdown");
+
+        let connection = open_reader(&path).expect("reader");
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM events WHERE channel_id = ?1",
+                [&channel],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 200);
+        let sequences: Vec<i64> = {
+            let mut statement = connection
+                .prepare("SELECT seq FROM events WHERE channel_id = ?1 ORDER BY seq")
+                .expect("prepare");
+            statement
+                .query_map([&channel], |row| row.get(0))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("collect")
+        };
+        assert_eq!(sequences, (1..=200).collect::<Vec<_>>());
+        let head: i64 = connection
+            .query_row(
+                "SELECT head_seq FROM channels WHERE channel_id = ?1",
+                [&channel],
+                |row| row.get(0),
+            )
+            .expect("head");
+        assert_eq!(head, 200);
+
+        let ids: HashSet<String> = {
+            let mut statement = connection
+                .prepare("SELECT event_id FROM events WHERE channel_id = ?1")
+                .expect("prepare");
+            statement
+                .query_map([&channel], |row| row.get(0))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("collect")
+        };
+        assert_eq!(ids.len(), 200);
+    }
+
+    #[test]
+    fn a_full_queue_maps_to_a_retryable_error() {
+        let (sender, receiver) = sync_channel::<WriteRequest>(1);
+        send_request(&sender, WriteRequest::Shutdown).expect("first request fits");
+        let error = send_request(&sender, WriteRequest::Shutdown).expect_err("queue is full");
+        assert_eq!(error, WriterError::QueueFull);
+        assert!(error.retryable());
+        assert_eq!(error.code(), "queue_full");
+        drop(receiver);
+
+        let error = send_request(&sender, WriteRequest::Shutdown).expect_err("disconnected");
+        assert_eq!(error, WriterError::WriterDown);
+    }
+
+    #[test]
+    fn shutdown_checkpoints_the_wal_and_preserves_events() {
+        let (_directory, path, connection) = test_support::temp_database();
+        let channel = test_support::fixture_channel(&connection);
+        let up = Arc::new(AtomicBool::new(false));
+        let writer = Writer::start(
+            connection,
+            WRITER_QUEUE_CAPACITY,
+            Arc::clone(&up),
+            Arc::new(test_support::FixedClock::at(0)),
+        )
+        .expect("writer");
+        for _ in 0..3 {
+            let receiver = writer
+                .try_append(channel.clone(), "status".to_owned(), "{}".to_owned(), None)
+                .expect("queued");
+            receiver.blocking_recv().expect("reply").expect("appended");
+        }
+        assert!(up.load(Ordering::SeqCst));
+        writer.shutdown(Duration::from_secs(5)).expect("shutdown");
+        assert!(!up.load(Ordering::SeqCst), "writer is down after shutdown");
+
+        let wal = path.with_extension("sqlite3-wal");
+        if let Ok(metadata) = std::fs::metadata(&wal) {
+            assert_eq!(metadata.len(), 0, "checkpoint truncated the WAL");
+        }
+
+        let connection = open_writer(&path).expect("reopen");
+        assert_eq!(test_support::event_count(&connection, &channel), 3);
+        assert_eq!(test_support::head(&connection, &channel), 3);
+    }
+}

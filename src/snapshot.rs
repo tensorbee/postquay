@@ -8,6 +8,7 @@
 //! is never modified.
 
 use crate::domain::ErrorBody;
+use crate::profiles::{self, ProfileRuntime};
 use rusqlite::{Connection, params, params_from_iter};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -22,13 +23,24 @@ const MAX_CHANNEL_BUDGET: usize = 128 * 1024;
 /// Leave room for the response envelope and request metadata.
 const WIRE_RESERVE: usize = 16 * 1024;
 
-pub fn snapshot(connection: &Connection) -> Result<Value, ErrorBody> {
+pub fn snapshot(
+    connection: &Connection,
+    runtime: &ProfileRuntime,
+    state_dir: &std::path::Path,
+) -> Result<Value, ErrorBody> {
+    let local_identity = crate::session::Identity::local(state_dir);
     let channel_count: i64 = count(connection, "channels", None)?;
     let mut statement = connection
         .prepare(
-            "SELECT channel_id, name, generation, desired_state, observed_state
-             FROM channels
-             ORDER BY name, channel_id
+            "SELECT c.channel_id, c.name, c.generation, c.desired_state,
+                    c.observed_state, c.profile_id, p.name, c.remote_channel_id,
+                    p.observed_state, p.account_id, p.device_id,
+                    COALESCE((SELECT MIN(m.visible_from_seq) FROM memberships m
+                              WHERE m.channel_id = c.channel_id), 1)
+             FROM channels c
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
+             ORDER BY (c.profile_id IS NOT NULL), COALESCE(p.name, ''),
+                      c.name, c.channel_id
              LIMIT ?1",
         )
         .map_err(|_| journal_error())?;
@@ -40,6 +52,13 @@ pub fn snapshot(connection: &Connection) -> Result<Value, ErrorBody> {
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, i64>(11)?,
             ))
         })
         .map_err(|_| journal_error())?;
@@ -54,12 +73,58 @@ pub fn snapshot(connection: &Connection) -> Result<Value, ErrorBody> {
         (MAX_MESSAGE_BYTES / included.max(1)).clamp(MIN_CHANNEL_BUDGET, MAX_CHANNEL_BUDGET);
 
     let mut channels = Vec::with_capacity(included);
-    for (channel_id, name, generation, desired, observed) in channel_rows {
+    for (
+        channel_id,
+        name,
+        generation,
+        desired,
+        observed,
+        profile_id,
+        profile,
+        remote_channel_id,
+        profile_observed,
+        profile_account_id,
+        profile_device_id,
+        visible_from_seq,
+    ) in channel_rows
+    {
+        let connection_label = match &profile_id {
+            None => "local",
+            Some(profile_id) => match runtime.by_id(profile_id) {
+                Some(entry) => entry.connection(),
+                None => {
+                    profiles::connection_label(profile_observed.as_deref().unwrap_or("offline"))
+                }
+            },
+        };
         let (bindings, binding_count, bindings_truncated) = bindings(connection, &channel_id)?;
         let threads = threads(connection, &channel_id, budget)?;
+        // A local-only channel uses the fixed local identity. A profile channel
+        // uses that profile's verified account and device; labels stay
+        // `unknown` until the server roster is fetched, and the local identity
+        // is never claimed for a remote membership.
+        let identity = match &profile_id {
+            None => local_identity.clone(),
+            Some(_) => crate::session::Identity::remote(
+                profile_account_id.as_deref(),
+                profile_device_id.as_deref(),
+            ),
+        };
+        let roster = roster(
+            connection,
+            &channel_id,
+            profile_id.as_deref(),
+            connection_label,
+            &identity,
+        )?;
         channels.push(json!({
             "channel_id": channel_id,
             "name": name,
+            "profile": profile,
+            "profile_id": profile_id,
+            "remote_channel_id": remote_channel_id,
+            "connection": connection_label,
+            "visible_from_seq": visible_from_seq,
             "generation": generation,
             "desired": desired,
             "observed": observed,
@@ -70,16 +135,75 @@ pub fn snapshot(connection: &Connection) -> Result<Value, ErrorBody> {
             "message_count": threads.message_count,
             "truncated": threads.truncated,
             "threads": threads.threads,
+            "roster": roster,
         }));
     }
 
+    let profiles =
+        profiles::profile_values(connection, runtime, false).map_err(|_| journal_error())?;
     let mut value = json!({
         "channel_count": channel_count,
         "channels_truncated": channel_count as usize > included,
+        "profiles": profiles,
         "channels": channels,
     });
     enforce_wire_budget(&mut value);
     Ok(value)
+}
+
+/// Local roster rows: one per membership, labelled from the immutable local
+/// membership name. A local-only channel uses the fixed local identity; a
+/// profile channel uses that profile's verified account and device with
+/// `unknown` display labels. The server roster is fetched by `postquay roster`;
+/// the TUI shows the honest local view and never claims a disconnected profile
+/// is live.
+fn roster(
+    connection: &Connection,
+    channel_id: &str,
+    profile_id: Option<&str>,
+    connection_label: &str,
+    identity: &crate::session::Identity,
+) -> Result<Value, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT agent_id, display_name FROM memberships
+             WHERE channel_id = ?1 ORDER BY display_name, agent_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|_| journal_error())?;
+    let (kind, status) = match profile_id {
+        None => ("local", "local"),
+        Some(_) => {
+            let status = if connection_label == "online" {
+                "unknown"
+            } else {
+                "offline"
+            };
+            ("unknown", status)
+        }
+    };
+    let mut roster = Vec::new();
+    for row in rows {
+        let (agent_id, agent) = row.map_err(|_| journal_error())?;
+        roster.push(json!({
+            "agent_id": agent_id,
+            "agent": crate::tui::sanitize(&agent, 32),
+            "kind": kind,
+            "account_id": identity.account_id,
+            "username": identity.username,
+            "hostname": identity.hostname,
+            "device_id": identity.device_id,
+            "session_id": Value::Null,
+            "tool": Value::Null,
+            "status": status,
+            "last_seen": Value::Null,
+        }));
+    }
+    Ok(Value::Array(roster))
 }
 
 fn bindings(connection: &Connection, channel_id: &str) -> Result<(Value, usize, bool), ErrorBody> {
@@ -135,6 +259,12 @@ struct MessageMeta {
     created_at: String,
     requires_response: bool,
     body_bytes: usize,
+    actor_agent_name: String,
+    actor_account_id: String,
+    actor_username: String,
+    actor_device_id: String,
+    actor_hostname: String,
+    actor_session_id: String,
 }
 
 struct Threads {
@@ -158,7 +288,9 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
         .prepare(
             "SELECT m.message_id, m.thread_id, m.parent_id,
                     s.display_name, r.display_name, m.kind, m.subject, m.created_at,
-                    m.requires_response, length(CAST(m.body AS BLOB))
+                    m.requires_response, length(CAST(m.body AS BLOB)),
+                    m.actor_agent_name, m.actor_account_id, m.actor_username,
+                    m.actor_device_id, m.actor_hostname, m.actor_session_id
              FROM messages m
              JOIN events e ON e.channel_id = m.channel_id
                          AND e.kind = 'message_published'
@@ -187,6 +319,12 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
                     created_at: row.get(7)?,
                     requires_response: row.get::<_, i64>(8)? != 0,
                     body_bytes: row.get::<_, i64>(9)? as usize,
+                    actor_agent_name: row.get(10)?,
+                    actor_account_id: row.get(11)?,
+                    actor_username: row.get(12)?,
+                    actor_device_id: row.get(13)?,
+                    actor_hostname: row.get(14)?,
+                    actor_session_id: row.get(15)?,
                 })
             },
         )
@@ -254,6 +392,14 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
                 "body_truncated": body_truncated,
                 "requires_response": meta.requires_response,
                 "created_at": meta.created_at,
+                "attribution": {
+                    "agent": meta.actor_agent_name,
+                    "account_id": meta.actor_account_id,
+                    "username": meta.actor_username,
+                    "device_id": meta.actor_device_id,
+                    "hostname": meta.actor_hostname,
+                    "session_id": meta.actor_session_id,
+                },
             }));
     }
 
@@ -526,7 +672,12 @@ mod tests {
     fn reports_channels_without_inventing_threads() {
         let mut journal = Journal::open_in_memory().unwrap();
         bindings::create_channel(journal.connection_mut(), "cleanroom", "infra").unwrap();
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+        )
+        .unwrap();
         let channel = &value["channels"][0];
         assert_eq!(channel["name"].as_str(), Some("cleanroom"));
         assert_eq!(channel["generation"].as_i64(), Some(1));
@@ -556,13 +707,98 @@ mod tests {
                 )
                 .unwrap();
         }
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+        )
+        .unwrap();
         assert_eq!(
             value["channel_count"].as_u64(),
             Some((MAX_CHANNELS + 5) as u64)
         );
         assert_eq!(value["channels_truncated"].as_bool(), Some(true));
         assert_eq!(value["channels"].as_array().unwrap().len(), MAX_CHANNELS);
+    }
+
+    fn insert_profile(
+        connection: &Connection,
+        name: &str,
+        account_id: &str,
+        device_id: &str,
+    ) -> String {
+        let profile_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO profiles
+                 (profile_id, name, origin, account_id, device_id, desired_state,
+                  observed_state, created_at, updated_at)
+                 VALUES (?1, ?2, 'https://comms.example.test', ?3, ?4,
+                         'signed_in', 'connected', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z')",
+                params![&profile_id, name, account_id, device_id],
+            )
+            .unwrap();
+        profile_id
+    }
+
+    #[test]
+    fn local_channel_roster_is_local_and_never_reads_the_host() {
+        let journal = Journal::open_in_memory().unwrap();
+        let (channel_id, _) = insert_channel(journal.connection(), "local-only");
+        let state = std::path::Path::new("/tmp/postquay-snapshot-test");
+        let value = snapshot(journal.connection(), &ProfileRuntime::empty(), state).unwrap();
+        let row = &value["channels"][0]["roster"][0];
+        assert_eq!(row["account_id"].as_str(), Some("local"));
+        assert_eq!(row["username"].as_str(), Some("local"));
+        assert_eq!(
+            row["hostname"].as_str(),
+            Some("unknown"),
+            "the host name is never read or stored"
+        );
+        assert_eq!(
+            row["device_id"].as_str(),
+            Some(crate::session::local_device_id(state).as_str())
+        );
+        assert_eq!(row["kind"].as_str(), Some("local"));
+        assert_eq!(row["status"].as_str(), Some("local"));
+        assert_eq!(row["session_id"], serde_json::Value::Null);
+        let _ = channel_id;
+    }
+
+    #[test]
+    fn profile_channel_roster_uses_the_profile_identity_never_local() {
+        let journal = Journal::open_in_memory().unwrap();
+        let (channel_id, _) = insert_channel(journal.connection(), "remote");
+        let account_id = "00000000-0000-4000-8000-0000000000a1";
+        let device_id = "00000000-0000-4000-8000-0000000000d1";
+        let profile_id = insert_profile(journal.connection(), "ops", account_id, device_id);
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET profile_id = ?1 WHERE channel_id = ?2",
+                params![&profile_id, &channel_id],
+            )
+            .unwrap();
+
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+        )
+        .unwrap();
+        let row = &value["channels"][0]["roster"][0];
+        assert_eq!(row["account_id"].as_str(), Some(account_id));
+        assert_eq!(row["device_id"].as_str(), Some(device_id));
+        assert_eq!(row["username"].as_str(), Some("unknown"));
+        assert_eq!(row["hostname"].as_str(), Some("unknown"));
+        assert_eq!(
+            row["status"].as_str(),
+            Some("unknown"),
+            "a connected profile has no fetched server roster yet"
+        );
+        assert_ne!(row["account_id"].as_str(), Some("local"));
+        assert_ne!(row["kind"].as_str(), Some("local"));
     }
 
     fn insert_channel(connection: &Connection, name: &str) -> (String, String) {
@@ -657,7 +893,12 @@ mod tests {
                 "short body",
             );
         }
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+        )
+        .unwrap();
         let channel = &value["channels"][0];
         assert_eq!(
             channel["message_count"].as_u64(),
@@ -689,7 +930,12 @@ mod tests {
                 &control,
             );
         }
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+        )
+        .unwrap();
         assert!(value.to_string().len() < crate::ipc::RESPONSE_LIMIT);
         let channels = value["channels"].as_array().unwrap();
         assert_eq!(channels.len(), 3);
@@ -721,7 +967,12 @@ mod tests {
                 );
             }
         }
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+        )
+        .unwrap();
         assert!(value.to_string().len() < crate::ipc::RESPONSE_LIMIT);
         let channels = value["channels"].as_array().unwrap();
         assert_eq!(channels.len(), 2);
@@ -744,7 +995,12 @@ mod tests {
                 insert_binding(journal.connection(), &channel_id, &agent_id, &root);
             }
         }
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+        )
+        .unwrap();
         assert!(value.to_string().len() < crate::ipc::RESPONSE_LIMIT);
         let channels = value["channels"].as_array().unwrap();
         assert_eq!(channels.len(), MAX_CHANNELS);

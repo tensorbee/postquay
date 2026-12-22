@@ -4,6 +4,7 @@
 #[cfg_attr(not(unix), allow(dead_code))]
 mod bindings;
 mod cli;
+mod client;
 mod coordinator;
 mod domain;
 mod ipc;
@@ -13,6 +14,10 @@ mod lifecycle;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod messages;
 mod model;
+mod names;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod profiles;
+mod server;
 mod service;
 mod session;
 mod snapshot;
@@ -20,6 +25,7 @@ mod supervisor;
 mod tui;
 mod ui;
 mod work;
+mod workers;
 
 use std::process::ExitCode;
 

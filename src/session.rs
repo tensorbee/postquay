@@ -27,6 +27,57 @@ const HANDLE_PREFIX: &str = "postquay-session-v1:";
 #[cfg(target_os = "linux")]
 const HANDLE_FD: i32 = 3;
 
+/// Verified send-time identity captured when a session is approved. Local
+/// channels use the fixed labels `local`/`local`/`unknown` plus a deterministic
+/// local device ID, so the OS user and host name are never read or recorded.
+/// Remote profiles use their enrolled account and device (labels stay `unknown`
+/// until the server roster is fetched). The values never come from a request
+/// payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub account_id: String,
+    pub username: String,
+    pub hostname: String,
+    pub device_id: String,
+}
+
+impl Identity {
+    /// The honest local identity for a local-only channel: no environment
+    /// reads, no OS user name and no host name.
+    pub fn local(state_dir: &std::path::Path) -> Self {
+        Self {
+            account_id: "local".to_owned(),
+            username: "local".to_owned(),
+            hostname: "unknown".to_owned(),
+            device_id: local_device_id(state_dir),
+        }
+    }
+
+    /// A remote profile's enrolled identity; display labels are not fetched in
+    /// F-064, so they read `unknown` rather than being inferred.
+    pub fn remote(account_id: Option<&str>, device_id: Option<&str>) -> Self {
+        Self {
+            account_id: account_id.unwrap_or("unknown").to_owned(),
+            username: "unknown".to_owned(),
+            hostname: "unknown".to_owned(),
+            device_id: device_id.unwrap_or("unknown").to_owned(),
+        }
+    }
+}
+
+/// One deterministic UUID-shaped local device ID from the state directory.
+pub fn local_device_id(state_dir: &std::path::Path) -> String {
+    let canonical = state_dir
+        .canonicalize()
+        .unwrap_or_else(|_| state_dir.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string()
+}
+
 #[derive(Clone, Debug)]
 pub struct Grant {
     pub session_id: String,
@@ -37,6 +88,10 @@ pub struct Grant {
     pub generation: i64,
     pub agent_id: String,
     pub agent: String,
+    pub account_id: String,
+    pub username: String,
+    pub hostname: String,
+    pub device_id: String,
     pub root: String,
     pub actions: Vec<String>,
     pub expires_at: Instant,
@@ -70,6 +125,7 @@ impl Sessions {
     pub fn create(
         &mut self,
         context: &Context,
+        identity: &Identity,
         ttl_seconds: u64,
     ) -> Result<(Grant, String), ErrorBody> {
         if !(MIN_TTL_SECONDS..=MAX_TTL_SECONDS).contains(&ttl_seconds) {
@@ -93,6 +149,10 @@ impl Sessions {
             generation: context.generation,
             agent_id: context.agent_id.clone(),
             agent: context.agent.clone(),
+            account_id: identity.account_id.clone(),
+            username: identity.username.clone(),
+            hostname: identity.hostname.clone(),
+            device_id: identity.device_id.clone(),
             root: context.root.clone(),
             actions: ACTIONS.iter().map(|action| (*action).to_owned()).collect(),
             expires_at: Instant::now() + Duration::from_secs(ttl_seconds),
@@ -336,6 +396,15 @@ fn unknown_session() -> ErrorBody {
 mod tests {
     use super::*;
 
+    fn identity() -> Identity {
+        Identity {
+            account_id: "local".into(),
+            username: "synthetic-user".into(),
+            hostname: "synthetic-host".into(),
+            device_id: Uuid::new_v4().to_string(),
+        }
+    }
+
     fn context() -> Context {
         Context {
             channel_id: Uuid::new_v4().to_string(),
@@ -346,13 +415,69 @@ mod tests {
             binding: Uuid::new_v4().to_string(),
             desired: "running".into(),
             root: "/tmp/workspace".into(),
+            profile: None,
+            profile_id: None,
+            remote_channel_id: None,
+            organisation_id: None,
+            connection: None,
         }
+    }
+
+    #[test]
+    fn grants_carry_the_verified_identity() {
+        let mut sessions = Sessions::default();
+        let identity = identity();
+        let (grant, _) = sessions.create(&context(), &identity, 60).expect("session");
+        assert_eq!(grant.account_id, identity.account_id);
+        assert_eq!(grant.username, identity.username);
+        assert_eq!(grant.hostname, identity.hostname);
+        assert_eq!(grant.device_id, identity.device_id);
+        assert!(!grant.session_id.is_empty());
+    }
+
+    #[test]
+    fn local_identity_is_local_and_unknown_without_host_reads() {
+        let state = std::env::temp_dir().join("postquay-local-identity-test");
+        let first = local_device_id(&state);
+        let second = local_device_id(&state);
+        assert_eq!(first, second, "the local device ID is deterministic");
+        assert_eq!(first.len(), 36);
+        assert_eq!(Uuid::parse_str(&first).unwrap().to_string(), first);
+        assert_ne!(
+            first,
+            local_device_id(&std::env::temp_dir().join("postquay-local-identity-other")),
+            "different state directories get different local device IDs"
+        );
+
+        let identity = Identity::local(&state);
+        assert_eq!(identity.account_id, "local");
+        assert_eq!(identity.username, "local");
+        assert_eq!(
+            identity.hostname, "unknown",
+            "a local-only channel never records the host name"
+        );
+        assert_eq!(identity.device_id, first);
+    }
+
+    #[test]
+    fn remote_identity_labels_stay_unknown_until_verified() {
+        let identity = Identity::remote(Some("account-1"), Some("device-1"));
+        assert_eq!(identity.account_id, "account-1");
+        assert_eq!(identity.device_id, "device-1");
+        assert_eq!(identity.username, "unknown");
+        assert_eq!(identity.hostname, "unknown");
+
+        let identity = Identity::remote(None, None);
+        assert_eq!(identity.account_id, "unknown");
+        assert_eq!(identity.device_id, "unknown");
+        assert_eq!(identity.username, "unknown");
+        assert_eq!(identity.hostname, "unknown");
     }
 
     #[test]
     fn capabilities_are_hashed_and_never_stored() {
         let mut sessions = Sessions::default();
-        let (grant, capability) = sessions.create(&context(), 60).unwrap();
+        let (grant, capability) = sessions.create(&context(), &identity(), 60).unwrap();
 
         assert_eq!(sessions.len(), 1);
         assert!(!sessions.grants.contains_key(&capability));
@@ -365,7 +490,7 @@ mod tests {
     #[test]
     fn authorize_requires_the_exact_capability() {
         let mut sessions = Sessions::default();
-        let (_, capability) = sessions.create(&context(), 60).unwrap();
+        let (_, capability) = sessions.create(&context(), &identity(), 60).unwrap();
 
         assert!(sessions.authorize(&capability).is_ok());
         assert_eq!(
@@ -381,7 +506,7 @@ mod tests {
     #[test]
     fn revoke_fails_closed_and_is_idempotent() {
         let mut sessions = Sessions::default();
-        let (grant, capability) = sessions.create(&context(), 60).unwrap();
+        let (grant, capability) = sessions.create(&context(), &identity(), 60).unwrap();
 
         assert!(sessions.revoke(&grant.session_id).unwrap());
         assert!(!sessions.revoke(&grant.session_id).unwrap());
@@ -401,7 +526,7 @@ mod tests {
     #[test]
     fn expiry_and_revoked_cleanup_bound_the_store() {
         let mut sessions = Sessions::default();
-        let (_, capability) = sessions.create(&context(), 60).unwrap();
+        let (_, capability) = sessions.create(&context(), &identity(), 60).unwrap();
         let hash = capability_hash(&capability);
         sessions.grants.get_mut(&hash).unwrap().expires_at =
             Instant::now() - Duration::from_secs(1);
@@ -412,7 +537,7 @@ mod tests {
         );
         assert_eq!(sessions.len(), 0);
 
-        let (grant, capability) = sessions.create(&context(), 60).unwrap();
+        let (grant, capability) = sessions.create(&context(), &identity(), 60).unwrap();
         sessions.revoke(&grant.session_id).unwrap();
         let hash = capability_hash(&capability);
         sessions.grants.get_mut(&hash).unwrap().revoked_at =
@@ -425,17 +550,24 @@ mod tests {
     fn ttl_is_bounded() {
         let mut sessions = Sessions::default();
         assert_eq!(
-            sessions.create(&context(), 0).unwrap_err().code,
-            "invalid_ttl"
-        );
-        assert_eq!(
             sessions
-                .create(&context(), MAX_TTL_SECONDS + 1)
+                .create(&context(), &identity(), 0)
                 .unwrap_err()
                 .code,
             "invalid_ttl"
         );
-        assert!(sessions.create(&context(), MAX_TTL_SECONDS).is_ok());
+        assert_eq!(
+            sessions
+                .create(&context(), &identity(), MAX_TTL_SECONDS + 1)
+                .unwrap_err()
+                .code,
+            "invalid_ttl"
+        );
+        assert!(
+            sessions
+                .create(&context(), &identity(), MAX_TTL_SECONDS)
+                .is_ok()
+        );
     }
 
     #[test]

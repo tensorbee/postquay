@@ -1,16 +1,27 @@
 //! SQLite journal baseline for the durable local inbox.
 //!
-//! The foreground service opens schema 1 with WAL and foreign keys enabled.
-//! Unknown future versions, nonempty unversioned databases and incomplete
-//! version 1 journals are refused before any migration runs.
+//! The foreground service opens the journal with WAL and foreign keys enabled.
+//! Schema 1 holds channels, agents, memberships, bindings, events, messages and
+//! outbox receipts; schema 2 adds the non-secret `profiles` table (F-019);
+//! schema 3 adds the channel profile and remote identity columns, the scoped
+//! name indexes and `memberships.visible_from_seq` (F-022); schema 4 adds the
+//! immutable message attribution snapshot (F-064). Unknown future
+//! versions, nonempty unversioned databases and incomplete journals are refused
+//! before any migration runs. Each migration is one transaction, so a failure
+//! leaves the previous version intact.
 
 use rusqlite::Connection;
 use std::fmt;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 4;
 
-const SCHEMA_SQL: &str = include_str!("schema.sql");
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("schema.sql")),
+    (2, include_str!("schema_002.sql")),
+    (3, include_str!("schema_003.sql")),
+    (4, include_str!("schema_004.sql")),
+];
 
 #[derive(Debug)]
 pub enum JournalError {
@@ -68,16 +79,15 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// Open a journal, install schema 1 on a blank database and refuse any
-    /// schema version newer than this build understands.
+    /// Open a journal, install every pending migration on a blank or older
+    /// database and refuse any schema version newer than this build.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
         let mut connection = Connection::open(path)?;
         let version = read_schema_version(&connection)?;
         validate(&connection, version)?;
         configure(&connection)?;
-        if version == 0 {
-            migrate(&mut connection)?;
-        }
+        migrate(&mut connection, version)?;
+        validate(&connection, SCHEMA_VERSION)?;
         Ok(Self { connection })
     }
 
@@ -86,7 +96,8 @@ impl Journal {
     pub fn open_in_memory() -> Result<Self, JournalError> {
         let mut connection = Connection::open_in_memory()?;
         configure(&connection)?;
-        migrate(&mut connection)?;
+        migrate(&mut connection, 0)?;
+        validate(&connection, SCHEMA_VERSION)?;
         Ok(Self { connection })
     }
 
@@ -105,7 +116,7 @@ impl Journal {
     }
 }
 
-const REQUIRED_TABLES: &[&str] = &[
+const V1_TABLES: &[&str] = &[
     "channels",
     "agents",
     "memberships",
@@ -115,7 +126,32 @@ const REQUIRED_TABLES: &[&str] = &[
     "outbox",
 ];
 
-const REQUIRED_TRIGGERS: &[&str] = &["channels_immutable_id", "channels_generation_monotonic"];
+const V1_TRIGGERS: &[&str] = &["channels_immutable_id", "channels_generation_monotonic"];
+
+const V2_TABLES: &[&str] = &["profiles"];
+
+const V3_CHANNEL_COLUMNS: &[&str] = &[
+    "profile_id",
+    "remote_channel_id",
+    "remote_operation_id",
+    "remote_agent_name",
+    "remote_visibility",
+];
+const V3_MEMBERSHIP_COLUMNS: &[&str] = &["visible_from_seq"];
+const V3_INDEXES: &[&str] = &[
+    "channels_scoped_name",
+    "channels_remote_id",
+    "channels_by_profile",
+];
+
+const V4_MESSAGE_COLUMNS: &[&str] = &[
+    "actor_agent_name",
+    "actor_account_id",
+    "actor_username",
+    "actor_device_id",
+    "actor_hostname",
+    "actor_session_id",
+];
 
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
@@ -131,11 +167,32 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
         if is_nonempty(connection)? {
             return Err(JournalError::UnversionedNonEmpty);
         }
-    } else {
-        let missing = missing_schema_objects(connection)?;
-        if !missing.is_empty() {
-            return Err(JournalError::IncompleteSchema { missing });
+        return Ok(());
+    }
+
+    let mut required: Vec<&'static str> = V1_TABLES.to_vec();
+    if version >= 2 {
+        required.extend_from_slice(V2_TABLES);
+    }
+    let mut missing = missing_schema_objects(connection, &required)?;
+    if version >= 3 {
+        missing.extend(missing_columns(connection, "channels", V3_CHANNEL_COLUMNS)?);
+        missing.extend(missing_columns(
+            connection,
+            "memberships",
+            V3_MEMBERSHIP_COLUMNS,
+        )?);
+        for index in V3_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
         }
+    }
+    if version >= 4 {
+        missing.extend(missing_columns(connection, "messages", V4_MESSAGE_COLUMNS)?);
+    }
+    if !missing.is_empty() {
+        return Err(JournalError::IncompleteSchema { missing });
     }
     Ok(())
 }
@@ -151,19 +208,38 @@ fn is_nonempty(connection: &Connection) -> rusqlite::Result<bool> {
     Ok(application_id != 0)
 }
 
-fn missing_schema_objects(connection: &Connection) -> rusqlite::Result<Vec<&'static str>> {
+fn missing_schema_objects(
+    connection: &Connection,
+    tables: &[&'static str],
+) -> rusqlite::Result<Vec<&'static str>> {
     let mut missing = Vec::new();
-    for table in REQUIRED_TABLES {
+    for table in tables {
         if !object_exists(connection, "table", table)? {
             missing.push(*table);
         }
     }
-    for trigger in REQUIRED_TRIGGERS {
+    for trigger in V1_TRIGGERS {
         if !object_exists(connection, "trigger", trigger)? {
             missing.push(*trigger);
         }
     }
     Ok(missing)
+}
+
+fn missing_columns(
+    connection: &Connection,
+    table: &'static str,
+    expected: &[&'static str],
+) -> rusqlite::Result<Vec<&'static str>> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(expected
+        .iter()
+        .filter(|column| !names.iter().any(|name| name == *column))
+        .copied()
+        .collect())
 }
 
 fn object_exists(connection: &Connection, kind: &str, name: &str) -> rusqlite::Result<bool> {
@@ -188,10 +264,22 @@ fn read_schema_version(connection: &Connection) -> rusqlite::Result<i64> {
     connection.query_row("PRAGMA user_version", [], |row| row.get(0))
 }
 
-fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
+/// Apply every migration newer than `from`, each inside its own transaction.
+fn migrate(connection: &mut Connection, from: i64) -> rusqlite::Result<()> {
+    for (target, sql) in MIGRATIONS {
+        if *target > from {
+            apply_migration(connection, *target, sql)?;
+        }
+    }
+    Ok(())
+}
+
+/// One migration in one transaction: schema objects and `user_version` commit
+/// together or not at all.
+fn apply_migration(connection: &mut Connection, version: i64, sql: &str) -> rusqlite::Result<()> {
     let transaction = connection.transaction()?;
-    transaction.execute_batch(SCHEMA_SQL)?;
-    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    transaction.execute_batch(sql)?;
+    transaction.pragma_update(None, "user_version", version)?;
     transaction.commit()
 }
 
@@ -368,12 +456,12 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(table_count(journal.connection()), 7);
+            assert_eq!(table_count(journal.connection()), 8);
         }
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen migrated database");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-            assert_eq!(table_count(journal.connection()), 7);
+            assert_eq!(table_count(journal.connection()), 8);
         }
         cleanup(&path);
     }
@@ -570,9 +658,7 @@ mod tests {
             connection
                 .execute("CREATE TABLE channels (channel_id TEXT PRIMARY KEY)", [])
                 .unwrap();
-            connection
-                .pragma_update(None, "user_version", SCHEMA_VERSION)
-                .unwrap();
+            connection.pragma_update(None, "user_version", 1).unwrap();
         }
 
         let error = match Journal::open(&path) {
@@ -590,7 +676,7 @@ mod tests {
 
         {
             let connection = Connection::open(&path).unwrap();
-            assert_eq!(read_schema_version(&connection).unwrap(), SCHEMA_VERSION);
+            assert_eq!(read_schema_version(&connection).unwrap(), 1);
             assert_eq!(journal_mode(&connection), "delete");
             assert_eq!(table_count(&connection), 1);
         }
@@ -775,5 +861,380 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn upgrades_a_version_one_journal_to_version_four() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            apply_migration(&mut connection, 1, MIGRATIONS[0].1).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 1);
+        }
+        let journal = Journal::open(&path).expect("upgrade");
+        assert_eq!(journal.schema_version().unwrap(), 4);
+        assert_eq!(table_count(journal.connection()), 8);
+        assert_eq!(count(journal.connection(), "profiles"), 0);
+        assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
+        assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());
+        drop(journal);
+        for _ in 0..2 {
+            let journal = Journal::open(&path).expect("reopen");
+            assert_eq!(journal.schema_version().unwrap(), 4);
+            assert_eq!(count(journal.connection(), "profiles"), 0);
+        }
+        cleanup(&path);
+    }
+
+    /// Build a real schema-2 journal through the checked-in migrations, seed it
+    /// with a local channel, agent, membership and profile, then upgrade.
+    #[test]
+    fn upgrades_a_real_version_two_journal_to_version_three() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            apply_migration(&mut connection, 1, MIGRATIONS[0].1).unwrap();
+            apply_migration(&mut connection, 2, MIGRATIONS[1].1).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 2);
+
+            let channel = uuid();
+            let agent = uuid();
+            insert_channel(&connection, &channel, "cleanroom").unwrap();
+            insert_agent(&connection, &agent, "infra").unwrap();
+            insert_membership(&connection, &channel, &agent, "infra").unwrap();
+            connection
+                .execute(
+                    "INSERT INTO profiles
+                     (profile_id, name, origin, credential_ref, desired_state,
+                      observed_state, created_at, updated_at)
+                     VALUES (?1, 'engineering', 'https://comms.example.test',
+                             ?2, 'signed_in', 'offline', ?3, ?3)",
+                    params![
+                        "00000000-0000-4000-8000-000000000001",
+                        "postquay/00000000-0000-4000-8000-000000000001",
+                        TIMESTAMP
+                    ],
+                )
+                .unwrap();
+        }
+
+        let journal = Journal::open(&path).expect("upgrade");
+        let connection = journal.connection();
+        assert_eq!(journal.schema_version().unwrap(), 4);
+        let (profile_id, remote_channel_id, remote_operation_id): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = connection
+            .query_row(
+                "SELECT profile_id, remote_channel_id, remote_operation_id
+                 FROM channels WHERE name = 'cleanroom'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(profile_id, None, "existing channels stay local");
+        assert_eq!(remote_channel_id, None);
+        assert_eq!(remote_operation_id, None);
+        let visible_from_seq: i64 = connection
+            .query_row(
+                "SELECT visible_from_seq FROM memberships WHERE channel_id = ?1",
+                params![
+                    connection
+                        .query_row("SELECT channel_id FROM channels", [], |row| row
+                            .get::<_, String>(0))
+                        .unwrap()
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            visible_from_seq, 1,
+            "existing memberships keep full history"
+        );
+        assert_eq!(count(connection, "profiles"), 1);
+        assert_eq!(count(connection, "channels"), 1);
+        assert_eq!(count(connection, "memberships"), 1);
+        drop(journal);
+
+        for _ in 0..2 {
+            let journal = Journal::open(&path).expect("reopen");
+            assert_eq!(journal.schema_version().unwrap(), 4);
+            assert_eq!(count(journal.connection(), "channels"), 1);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_three_journal() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            apply_migration(&mut connection, 1, MIGRATIONS[0].1).unwrap();
+            apply_migration(&mut connection, 2, MIGRATIONS[1].1).unwrap();
+            connection.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("incomplete schema 3 must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::IncompleteSchema { missing } => {
+                assert!(missing.contains(&"profile_id"));
+                assert!(missing.contains(&"visible_from_seq"));
+                assert!(missing.contains(&"channels_scoped_name"));
+                assert!(!missing.contains(&"channels"));
+                assert!(!missing.contains(&"profiles"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 3);
+            assert_eq!(table_count(&connection), 8);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_version_three_migration_leaves_version_two_intact() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            apply_migration(&mut connection, 1, MIGRATIONS[0].1).unwrap();
+            apply_migration(&mut connection, 2, MIGRATIONS[1].1).unwrap();
+            let error = apply_migration(
+                &mut connection,
+                3,
+                "ALTER TABLE channels ADD COLUMN profile_id TEXT; CREATE TABLE broken (",
+            )
+            .expect_err("failed migration");
+            assert!(
+                error.to_string().contains("syntax error")
+                    || error.to_string().contains("incomplete")
+            );
+            assert_eq!(read_schema_version(&connection).unwrap(), 2);
+            assert!(!object_exists(&connection, "index", "channels_scoped_name").unwrap());
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_a_version_five_journal() {
+        let path = temp_path();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.pragma_update(None, "user_version", 5).unwrap();
+        }
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("schema 5 must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::UnsupportedSchema { found, supported } => {
+                assert_eq!(found, 5);
+                assert_eq!(supported, SCHEMA_VERSION);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn upgrades_a_version_three_journal_and_defaults_old_rows_to_unknown() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..3] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            let channel = uuid();
+            let agent = uuid();
+            connection
+                .execute(
+                    "INSERT INTO channels
+                     (channel_id, generation, name, desired_state, observed_state,
+                      policy_revision, created_at, updated_at)
+                     VALUES (?1, 1, 'legacy', 'stopped', 'stopped', 0,
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![channel],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO agents (agent_id, display_name, created_at)
+                     VALUES (?1, 'legacy-agent', '2026-01-01T00:00:00Z')",
+                    params![agent],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO memberships (channel_id, agent_id, display_name, joined_at)
+                     VALUES (?1, ?2, 'legacy-agent', '2026-01-01T00:00:00Z')",
+                    params![channel, agent],
+                )
+                .unwrap();
+            let message = uuid();
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      recipient_agent_id, kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'question', 1, '', 'old', '2026-01-01T00:00:00Z')",
+                    params![channel, message, agent],
+                )
+                .unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 3);
+        }
+        let journal = Journal::open(&path).expect("upgrade");
+        assert_eq!(journal.schema_version().unwrap(), 4);
+        for column in V4_MESSAGE_COLUMNS {
+            let value: String = journal
+                .connection()
+                .query_row(&format!("SELECT {column} FROM messages"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(value, "unknown", "{column}");
+        }
+        drop(journal);
+        for _ in 0..2 {
+            let journal = Journal::open(&path).expect("reopen");
+            assert_eq!(journal.schema_version().unwrap(), 4);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_four_journal() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..3] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            connection.pragma_update(None, "user_version", 4).unwrap();
+        }
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("incomplete schema 4 must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::IncompleteSchema { missing } => {
+                assert!(missing.contains(&"actor_agent_name"));
+                assert!(missing.contains(&"actor_session_id"));
+                assert!(!missing.contains(&"messages"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 4);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_version_four_migration_leaves_version_three_intact() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..3] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            let error = apply_migration(
+                &mut connection,
+                4,
+                "ALTER TABLE messages ADD COLUMN actor_agent_name TEXT; CREATE TABLE broken (",
+            )
+            .expect_err("failed migration");
+            assert!(
+                error.to_string().contains("syntax error")
+                    || error.to_string().contains("incomplete")
+            );
+            assert_eq!(read_schema_version(&connection).unwrap(), 3);
+            assert!(
+                !missing_columns(&connection, "messages", &["actor_agent_name"])
+                    .unwrap()
+                    .is_empty(),
+                "the partial column was rolled back"
+            );
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_version_two_migration_leaves_version_one_intact() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            apply_migration(&mut connection, 1, MIGRATIONS[0].1).unwrap();
+            let error = apply_migration(
+                &mut connection,
+                2,
+                "CREATE TABLE partial_profiles (x INTEGER); CREATE TABLE broken (",
+            )
+            .expect_err("failed migration");
+            assert!(
+                error.to_string().contains("syntax error")
+                    || error.to_string().contains("incomplete")
+            );
+            assert_eq!(read_schema_version(&connection).unwrap(), 1);
+            assert!(!object_exists(&connection, "table", "partial_profiles").unwrap());
+            assert!(!object_exists(&connection, "table", "profiles").unwrap());
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_two_journal() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            apply_migration(&mut connection, 1, MIGRATIONS[0].1).unwrap();
+            connection.pragma_update(None, "user_version", 2).unwrap();
+        }
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("incomplete schema 2 must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::IncompleteSchema { missing } => {
+                assert!(missing.contains(&"profiles"));
+                assert!(!missing.contains(&"channels"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 2);
+            assert_eq!(table_count(&connection), 7);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn opening_a_journal_creates_no_profile_sidecar_file() {
+        let directory = std::env::temp_dir().join(format!("postquay-journal-dir-{}", uuid()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("journal.sqlite");
+        let journal = Journal::open(&path).expect("open");
+        assert_eq!(journal.schema_version().unwrap(), 4);
+        drop(journal);
+
+        let names: Vec<String> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        for name in &names {
+            assert!(
+                !name.contains("profile"),
+                "unexpected profile sidecar {name}"
+            );
+        }
+        assert!(!directory.join("profiles.json").exists());
+        assert!(directory.join("journal.sqlite").exists());
+        cleanup(&directory.join("journal.sqlite"));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

@@ -1,0 +1,459 @@
+//! Channel creation, joins and the minimal tenant reads (F-021).
+//!
+//! Every handler takes the `AuthContext` from the tenant extractor. The
+//! organisation always comes from the token; another organisation's channel is
+//! the uniform 404. Caller-supplied identity fields are rejected before any
+//! lookup or write (R12).
+
+use crate::server::AppState;
+use crate::server::context::AuthContext;
+use crate::server::error::AuthError;
+use crate::server::http::writer_error_response;
+use crate::server::membership::{
+    self, ChannelAccess, ChannelMembershipResult, ChannelVisibility, CreateChannelInput,
+    HistoryPolicy, JoinChannelInput, MAX_EVENT_PAGE,
+};
+use crate::server::roster;
+use axum::Json;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+pub async fn create_channel(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let value = match payload {
+        Ok(Json(value)) => value,
+        Err(_) => return AuthError::InvalidPayload.into_response(),
+    };
+    let input = match parse_create_channel(&value) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let receiver = match runtime.writer.try_create_channel(context, input) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(result)) => {
+            let status = if result.replayed {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            };
+            (status, Json(membership_json(&result))).into_response()
+        }
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+pub async fn list_channels(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let database = runtime.database.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        membership::list_channels(&connection, &context)
+    })
+    .await;
+    match result {
+        Ok(Ok(channels)) => Json(json!({
+            "channels": channels.iter().map(access_json).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+pub async fn channel_detail(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let database = runtime.database.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        membership::channel_detail(&connection, &context, &channel_id)
+    })
+    .await;
+    match result {
+        Ok(Ok(channel)) => Json(access_json(&channel)).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+pub async fn roster(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let database = runtime.database.clone();
+    let now = state.clock().now();
+    let result = tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        roster::roster(&connection, &context, &channel_id, now)
+    })
+    .await;
+    match result {
+        Ok(Ok(agents)) => Json(json!({
+            "agents": agents.iter().map(roster_json).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+pub async fn events(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let after_seq = match parse_after_seq(&query) {
+        Ok(after_seq) => after_seq,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let database = runtime.database.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        membership::channel_events(&connection, &context, &channel_id, after_seq)
+    })
+    .await;
+    match result {
+        Ok(Ok(events)) => Json(json!({
+            "events": events
+                .iter()
+                .map(|event| json!({
+                    "seq": event.seq,
+                    "kind": event.kind,
+                    "payload": event.payload,
+                    "attribution": {
+                        "account_id": event.actor_account_id.as_deref().unwrap_or("unknown"),
+                        "username": event.actor_username.as_deref().unwrap_or("unknown"),
+                        "hostname": event.actor_hostname.as_deref().unwrap_or("unknown"),
+                        "device_id": event.actor_device_id.as_deref().unwrap_or("unknown"),
+                        "agent_id": event.actor_agent_id.as_deref().unwrap_or("unknown"),
+                        "agent": event.actor_agent_name.as_deref().unwrap_or("unknown"),
+                        "session_id": event.actor_session_id.as_deref().unwrap_or("unknown"),
+                    },
+                }))
+                .collect::<Vec<_>>(),
+            "limit": MAX_EVENT_PAGE,
+        }))
+        .into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+pub async fn join(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let value = match payload {
+        Ok(Json(value)) => value,
+        Err(_) => return AuthError::InvalidPayload.into_response(),
+    };
+    let input = match parse_join(&value) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let receiver = match runtime.writer.try_join_channel(context, channel_id, input) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(result)) => {
+            let status = if result.replayed {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            };
+            (status, Json(membership_json(&result))).into_response()
+        }
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+/// The public channel fields. No identity field is accepted from the caller.
+pub fn access_json(channel: &ChannelAccess) -> Value {
+    json!({
+        "channel_id": channel.channel_id,
+        "name": channel.name,
+        "display_name": channel.display_name,
+        "generation": channel.generation,
+        "role": channel.role.as_str(),
+        "visibility": channel.visibility.as_str(),
+        "history_policy": channel.history_policy.as_str(),
+        "visible_from_seq": channel.visible_from_seq,
+        "state": channel.state.as_str(),
+    })
+}
+
+pub(crate) fn membership_json(result: &ChannelMembershipResult) -> Value {
+    let mut body = access_json(&result.channel);
+    body["agent_id"] = json!(result.agent_id);
+    body["agent"] = json!(result.agent_name);
+    body["replayed"] = json!(result.replayed);
+    body
+}
+
+fn roster_json(entry: &roster::RosterRow) -> Value {
+    json!({
+        "agent_id": entry.agent_id,
+        "agent": entry.agent,
+        "name": entry.name,
+        "kind": entry.kind,
+        "account_id": entry.account_id,
+        "username": entry.username,
+        "hostname": entry.hostname,
+        "device_id": entry.device_id,
+        "session_id": entry.session_id,
+        "tool": entry.tool,
+        "status": entry.status.as_str(),
+        "last_seen": entry.last_seen,
+        "retired": entry.retired,
+    })
+}
+
+fn parse_create_channel(value: &Value) -> Result<CreateChannelInput, AuthError> {
+    let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
+    let allowed = [
+        "name",
+        "display_name",
+        "visibility",
+        "history_policy",
+        "agent",
+        "operation_id",
+    ];
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(AuthError::InvalidPayload);
+    }
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?;
+    let agent = object
+        .get("agent")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?;
+    let display_name = match object.get("display_name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
+    let visibility = match object.get("visibility") {
+        None | Some(Value::Null) => ChannelVisibility::Private,
+        Some(Value::String(value)) => {
+            ChannelVisibility::parse(value).ok_or(AuthError::InvalidPayload)?
+        }
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
+    let history_policy = match object.get("history_policy") {
+        None | Some(Value::Null) => HistoryPolicy::FromJoin,
+        Some(Value::String(value)) => {
+            HistoryPolicy::parse(value).ok_or(AuthError::InvalidPayload)?
+        }
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
+    let operation_id = match object.get("operation_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
+    let input = CreateChannelInput {
+        name: name.to_owned(),
+        display_name,
+        visibility,
+        history_policy,
+        agent_name: agent.to_owned(),
+        operation_id,
+    };
+    membership::validate_create_input(&input)?;
+    Ok(input)
+}
+
+fn parse_join(value: &Value) -> Result<JoinChannelInput, AuthError> {
+    let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
+    if object.keys().any(|key| key != "agent_name") {
+        return Err(AuthError::InvalidPayload);
+    }
+    let agent_name = object
+        .get("agent_name")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?;
+    if !crate::names::is_valid_short_name(agent_name) {
+        return Err(AuthError::InvalidName);
+    }
+    Ok(JoinChannelInput {
+        agent_name: agent_name.to_owned(),
+    })
+}
+
+fn parse_after_seq(query: &HashMap<String, String>) -> Result<i64, AuthError> {
+    for key in query.keys() {
+        if key != "after_seq" {
+            return Err(AuthError::InvalidRequest);
+        }
+    }
+    match query.get("after_seq") {
+        None => Ok(0),
+        Some(value) => {
+            let after_seq: i64 = value.parse().map_err(|_| AuthError::InvalidRequest)?;
+            if after_seq < 0 {
+                return Err(AuthError::InvalidRequest);
+            }
+            Ok(after_seq)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_channel_refuses_caller_identity_fields() {
+        for body in [
+            json!({"name": "infra", "agent": "infra", "account_id": "forged"}),
+            json!({"name": "infra", "agent": "infra", "device_id": "forged"}),
+            json!({"name": "infra", "agent": "infra", "org_id": "forged"}),
+            json!({"name": "infra", "agent": "infra", "agent_id": "forged"}),
+            json!({"name": "infra", "agent": "infra", "role": "admin"}),
+            json!({"name": "infra", "agent": "infra", "username": "forged"}),
+            json!({"name": "infra", "agent": "infra", "hostname": "forged"}),
+            json!({"name": "infra", "agent": "infra", "sender": "forged"}),
+        ] {
+            assert_eq!(
+                parse_create_channel(&body).unwrap_err(),
+                AuthError::InvalidPayload,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_channel_defaults_to_private_and_from_join() {
+        let input =
+            parse_create_channel(&json!({"name": "infra", "agent": "infra"})).expect("valid");
+        assert_eq!(input.visibility, ChannelVisibility::Private);
+        assert_eq!(input.history_policy, HistoryPolicy::FromJoin);
+        assert_eq!(input.display_name, None);
+        assert_eq!(input.operation_id, None);
+
+        let input = parse_create_channel(&json!({
+            "name": "infra",
+            "display_name": "Infrastructure",
+            "visibility": "team_open",
+            "history_policy": "full",
+            "agent": "infra",
+            "operation_id": "op-1",
+        }))
+        .expect("valid");
+        assert_eq!(input.visibility, ChannelVisibility::TeamOpen);
+        assert_eq!(input.history_policy, HistoryPolicy::Full);
+        assert_eq!(input.display_name.as_deref(), Some("Infrastructure"));
+        assert_eq!(input.operation_id.as_deref(), Some("op-1"));
+    }
+
+    #[test]
+    fn create_channel_rejects_invalid_names_and_values() {
+        for body in [
+            json!({"name": "Infra", "agent": "infra"}),
+            json!({"name": "infra", "agent": "agent name"}),
+            json!({"name": "", "agent": "infra"}),
+            json!({"name": "infra"}),
+            json!({"agent": "infra"}),
+            json!({"name": "infra", "agent": "infra", "display_name": "line\nbreak"}),
+            json!({"name": "infra", "agent": "infra", "display_name": ""}),
+            json!({"name": "infra", "agent": "infra", "visibility": "public"}),
+            json!({"name": "infra", "agent": "infra", "history_policy": "all"}),
+            json!({"name": "infra", "agent": "infra", "operation_id": "line\nbreak"}),
+        ] {
+            let error = parse_create_channel(&body).unwrap_err();
+            assert!(
+                matches!(error, AuthError::InvalidName | AuthError::InvalidPayload),
+                "{body}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_refuses_identity_fields_and_invalid_names() {
+        for body in [
+            json!({"agent_name": "infra", "account_id": "forged"}),
+            json!({"agent_name": "Infra"}),
+            json!({}),
+        ] {
+            assert!(
+                matches!(
+                    parse_join(&body).unwrap_err(),
+                    AuthError::InvalidPayload | AuthError::InvalidName
+                ),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            parse_join(&json!({"agent_name": "infra"})).expect("valid"),
+            JoinChannelInput {
+                agent_name: "infra".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn the_events_page_is_bounded_and_only_accepts_after_seq() {
+        let mut query = HashMap::new();
+        assert_eq!(parse_after_seq(&query).expect("default"), 0);
+        query.insert("after_seq".to_owned(), "12".to_owned());
+        assert_eq!(parse_after_seq(&query).expect("twelve"), 12);
+        for value in ["-1", "many"] {
+            query.insert("after_seq".to_owned(), value.to_owned());
+            assert_eq!(
+                parse_after_seq(&query).unwrap_err(),
+                AuthError::InvalidRequest
+            );
+        }
+        query.clear();
+        query.insert("limit".to_owned(), "10".to_owned());
+        assert_eq!(
+            parse_after_seq(&query).unwrap_err(),
+            AuthError::InvalidRequest
+        );
+    }
+}

@@ -31,25 +31,57 @@ const MAX_FORM_FIELD: usize = 4096;
 pub struct Snapshot {
     pub channel_count: usize,
     pub channels_truncated: bool,
+    pub profiles: Vec<ProfileView>,
     pub channels: Vec<ChannelView>,
     pub paused: bool,
     pub manual_stop: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileView {
+    pub id: String,
+    pub name: String,
+    pub connection: String,
+    pub organisation: Option<String>,
+    pub observed: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelView {
     pub id: String,
     pub name: String,
+    pub profile: Option<String>,
+    pub profile_id: Option<String>,
+    pub remote_channel_id: Option<String>,
+    pub connection: String,
+    pub visible_from_seq: i64,
     pub generation: i64,
     pub desired: String,
     pub observed: String,
     pub binding_count: usize,
     pub bindings_truncated: bool,
     pub bindings: Vec<BindingView>,
+    pub roster: Vec<RosterView>,
     pub thread_count: usize,
     pub message_count: usize,
     pub truncated: bool,
     pub threads: Vec<ThreadView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterView {
+    pub agent_id: String,
+    pub agent: String,
+    pub kind: String,
+    pub account_id: String,
+    pub username: String,
+    pub hostname: String,
+    pub device_id: String,
+    pub session_id: Option<String>,
+    pub tool: Option<String>,
+    pub status: String,
+    pub last_seen: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +114,41 @@ pub struct MessageView {
     pub body_truncated: bool,
     pub requires_response: bool,
     pub created_at: String,
+    pub attribution: Option<AttributionView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributionView {
+    pub agent: String,
+    pub account_id: String,
+    pub username: String,
+    pub hostname: String,
+    pub device_id: String,
+    pub session_id: String,
+}
+
+impl AttributionView {
+    fn from_value(value: &Value) -> Option<Self> {
+        let attribution = value.get("attribution")?;
+        Some(Self {
+            agent: sanitize(attribution.get("agent")?.as_str()?, 32),
+            account_id: sanitize(attribution.get("account_id")?.as_str()?, 64),
+            username: sanitize(attribution.get("username")?.as_str()?, 32),
+            hostname: sanitize(attribution.get("hostname")?.as_str()?, 64),
+            device_id: sanitize(attribution.get("device_id")?.as_str()?, 64),
+            session_id: sanitize(attribution.get("session_id")?.as_str()?, 64),
+        })
+    }
+
+    /// `agent · username@hostname`, bounded and escaped for the terminal.
+    pub fn label(&self) -> String {
+        format!(
+            "{} · {}@{}",
+            fit_text(&self.agent, 32),
+            fit_text(&self.username, 32),
+            fit_text(&self.hostname, 64)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +302,17 @@ impl Snapshot {
         for channel in channels {
             parsed.push(ChannelView::from_value(channel)?);
         }
+        let profiles = data
+            .get("profiles")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(ProfileView::from_value)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
             channel_count: data
                 .get("channel_count")
@@ -244,6 +322,7 @@ impl Snapshot {
                 .get("channels_truncated")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            profiles,
             channels: parsed,
             paused: data.get("paused").and_then(Value::as_bool).unwrap_or(false),
             manual_stop: data
@@ -259,6 +338,37 @@ impl Snapshot {
                 .channels
                 .iter()
                 .any(|channel| channel.truncated || channel.bindings_truncated)
+    }
+}
+
+impl ProfileView {
+    fn from_value(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: text(value, "profile_id")?,
+            name: sanitize(&text(value, "name")?, MAX_FIELD),
+            connection: sanitize(
+                value
+                    .get("connection")
+                    .and_then(Value::as_str)
+                    .unwrap_or("offline"),
+                MAX_FIELD,
+            ),
+            organisation: value
+                .get("organisation_name")
+                .and_then(Value::as_str)
+                .map(|name| sanitize(name, MAX_FIELD)),
+            observed: sanitize(
+                value
+                    .get("observed_state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("offline"),
+                MAX_FIELD,
+            ),
+            last_error: value
+                .get("last_error")
+                .and_then(Value::as_str)
+                .map(|error| sanitize(error, MAX_FIELD)),
+        })
     }
 }
 
@@ -278,9 +388,41 @@ impl ChannelView {
             .iter()
             .map(ThreadView::from_value)
             .collect::<Result<Vec<_>, _>>()?;
+        let roster = value
+            .get("roster")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(RosterView::from_value)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         Ok(Self {
             id: text(value, "channel_id")?,
             name: sanitize(&text(value, "name")?, MAX_FIELD),
+            profile: value
+                .get("profile")
+                .and_then(Value::as_str)
+                .map(|name| sanitize(name, MAX_FIELD)),
+            profile_id: value
+                .get("profile_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            remote_channel_id: value
+                .get("remote_channel_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            connection: sanitize(
+                value
+                    .get("connection")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local"),
+                MAX_FIELD,
+            ),
+            visible_from_seq: value
+                .get("visible_from_seq")
+                .and_then(Value::as_i64)
+                .unwrap_or(1),
             generation: value.get("generation").and_then(Value::as_i64).unwrap_or(0),
             desired: sanitize(&text(value, "desired")?, MAX_FIELD),
             observed: sanitize(&text(value, "observed")?, MAX_FIELD),
@@ -293,6 +435,7 @@ impl ChannelView {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             bindings,
+            roster,
             thread_count: value
                 .get("thread_count")
                 .and_then(Value::as_u64)
@@ -306,6 +449,69 @@ impl ChannelView {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             threads,
+        })
+    }
+}
+
+impl RosterView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            agent_id: value.get("agent_id")?.as_str()?.to_owned(),
+            agent: sanitize(value.get("agent")?.as_str()?, 32),
+            kind: sanitize(
+                value
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                16,
+            ),
+            account_id: sanitize(
+                value
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                64,
+            ),
+            username: sanitize(
+                value
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                32,
+            ),
+            hostname: sanitize(
+                value
+                    .get("hostname")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                64,
+            ),
+            device_id: sanitize(
+                value
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                64,
+            ),
+            session_id: value
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            tool: value
+                .get("tool")
+                .and_then(Value::as_str)
+                .map(|tool| sanitize(tool, 32)),
+            status: sanitize(
+                value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("offline"),
+                16,
+            ),
+            last_seen: value
+                .get("last_seen")
+                .and_then(Value::as_str)
+                .map(|seen| sanitize(seen, 32)),
         })
     }
 }
@@ -386,6 +592,7 @@ impl MessageView {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             created_at: sanitize(&text(value, "created_at")?, MAX_FIELD),
+            attribution: AttributionView::from_value(value),
         })
     }
 }
@@ -415,6 +622,16 @@ fn error_text(value: &Value) -> SnapshotError {
     } else {
         SnapshotError::Other(description)
     }
+}
+
+/// Bound an already-sanitised label with an explicit ellipsis.
+pub fn fit_text(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// Escape terminal controls and bound the visible length of untrusted text.
@@ -488,6 +705,7 @@ pub struct LiveState {
     pub reconcile_after: u64,
     pub too_small: bool,
     pub paused: bool,
+    pub show_roster: bool,
 }
 
 impl LiveState {
@@ -558,6 +776,17 @@ impl LiveState {
         let snapshot = self.snapshot.as_ref()?;
         let id = self.selected_channel.as_ref()?;
         snapshot.channels.iter().find(|channel| &channel.id == id)
+    }
+
+    /// The persistent bar label for the selected channel's profile.
+    pub fn profile_bar(&self) -> String {
+        match self.selected_channel() {
+            Some(channel) => match &channel.profile {
+                Some(name) => format!("profile: {name} · {}", channel.connection),
+                None => "profile: local".to_owned(),
+            },
+            None => "profile: local".to_owned(),
+        }
     }
 
     pub fn selected_thread(&self) -> Option<&ThreadView> {
@@ -863,6 +1092,10 @@ impl LiveState {
             KeyCode::Char('u') | KeyCode::Char('U') => KeyAction::Submit(OperatorAction::Resume),
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => KeyAction::Quit,
             KeyCode::Char('r') | KeyCode::Char('R') => KeyAction::Refresh,
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                self.show_roster = !self.show_roster;
+                KeyAction::Continue
+            }
             _ => KeyAction::Continue,
         }
     }
@@ -1005,9 +1238,9 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
             path,
             channel,
             agent,
-        } => service::bind(path, channel, agent),
-        OperatorAction::StartChannel(name) => service::channel_start(name),
-        OperatorAction::StopChannel(name) => service::channel_stop(name),
+        } => service::bind(path, channel, agent, None),
+        OperatorAction::StartChannel(name) => service::channel_start(name, None),
+        OperatorAction::StopChannel(name) => service::channel_stop(name, None),
         OperatorAction::Pause => service::pause(),
         OperatorAction::Resume => service::resume(),
     };
@@ -1220,6 +1453,7 @@ mod tests {
         Snapshot {
             channel_count,
             channels_truncated: false,
+            profiles: Vec::new(),
             channels,
             paused: false,
             manual_stop: false,
@@ -1241,12 +1475,18 @@ mod tests {
         ChannelView {
             id: id.to_owned(),
             name: name.to_owned(),
+            profile: None,
+            profile_id: None,
+            remote_channel_id: None,
+            connection: "local".into(),
+            visible_from_seq: 1,
             generation: 1,
             desired: "running".into(),
             observed: "running".into(),
             binding_count: bindings.len(),
             bindings_truncated: false,
             bindings,
+            roster: Vec::new(),
             thread_count: threads.len(),
             message_count,
             truncated: false,
@@ -1271,6 +1511,14 @@ mod tests {
                 body_truncated: false,
                 requires_response: true,
                 created_at: "2026-01-01T00:00:00Z".into(),
+                attribution: Some(AttributionView {
+                    agent: "infra".into(),
+                    account_id: "local".into(),
+                    username: "alex".into(),
+                    hostname: "synthetic-host".into(),
+                    device_id: "00000000-0000-4000-8000-000000000001".into(),
+                    session_id: "00000000-0000-4000-8000-000000000002".into(),
+                }),
             }],
         }
     }
@@ -1290,6 +1538,128 @@ mod tests {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn message_rows_show_agent_user_and_host() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel(
+            "c1",
+            "cleanroom",
+            vec![thread("t1", "one")],
+        )]));
+        let screen = text(&render(&state, 120, 30, true));
+        assert!(screen.contains("@infra · alex@synthetic-host"), "{screen}");
+    }
+
+    #[test]
+    fn roster_key_opens_and_closes_a_session_view() {
+        let mut channel = channel("c1", "cleanroom", vec![thread("t1", "one")]);
+        channel.roster = vec![
+            RosterView {
+                agent_id: "a1".into(),
+                agent: "infra".into(),
+                kind: "local".into(),
+                account_id: "local".into(),
+                username: "alex".into(),
+                hostname: "synthetic-host".into(),
+                device_id: "00000000-0000-4000-8000-000000000001".into(),
+                session_id: None,
+                tool: None,
+                status: "local".into(),
+                last_seen: None,
+            },
+            RosterView {
+                agent_id: "a2".into(),
+                agent: "builder".into(),
+                kind: "human".into(),
+                account_id: "account-2".into(),
+                username: "sam".into(),
+                hostname: "remote-host".into(),
+                device_id: "00000000-0000-4000-8000-000000000002".into(),
+                session_id: Some("s2".into()),
+                tool: Some("codex".into()),
+                status: "offline".into(),
+                last_seen: Some("2026-01-01T00:00:00Z".into()),
+            },
+        ];
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel]));
+        state.handle_key(KeyCode::Char('i'));
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("ROSTER · SESSIONS"), "{screen}");
+        assert!(screen.contains("alex@synthetic-host"), "{screen}");
+        assert!(screen.contains("sam@remote-host"), "{screen}");
+        assert!(screen.contains("offline"), "{screen}");
+        assert!(screen.contains("tool codex"), "{screen}");
+        state.handle_key(KeyCode::Char('i'));
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(!screen.contains("ROSTER · SESSIONS"), "{screen}");
+    }
+
+    #[test]
+    fn roster_keeps_two_devices_with_the_same_hostname_separate() {
+        let mut channel = channel("c1", "cleanroom", vec![thread("t1", "one")]);
+        channel.roster = vec![
+            RosterView {
+                agent_id: "a1".into(),
+                agent: "infra · 00000001".into(),
+                kind: "human".into(),
+                account_id: "account-1".into(),
+                username: "alex".into(),
+                hostname: "shared-host".into(),
+                device_id: "00000000-0000-4000-8000-000000000001".into(),
+                session_id: Some("s1".into()),
+                tool: Some("codex".into()),
+                status: "active".into(),
+                last_seen: Some("2026-01-01T00:00:00Z".into()),
+            },
+            RosterView {
+                agent_id: "a2".into(),
+                agent: "infra · 00000002".into(),
+                kind: "human".into(),
+                account_id: "account-1".into(),
+                username: "alex".into(),
+                hostname: "shared-host".into(),
+                device_id: "00000000-0000-4000-8000-000000000002".into(),
+                session_id: Some("s2".into()),
+                tool: Some("claude".into()),
+                status: "stale".into(),
+                last_seen: Some("2026-01-01T00:00:00Z".into()),
+            },
+        ];
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel]));
+        state.handle_key(KeyCode::Char('i'));
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("infra · 00000001"), "{screen}");
+        assert!(screen.contains("infra · 00000002"), "{screen}");
+        assert_eq!(
+            screen.matches("shared-host").count(),
+            2,
+            "both devices stay visible without merging: {screen}"
+        );
+        assert!(screen.contains("stale"), "{screen}");
+    }
+
+    #[test]
+    fn attribution_labels_are_sanitised_and_capped() {
+        let value = serde_json::json!({
+            "attribution": {
+                "agent": "a\u{1b}b",
+                "account_id": "account-1",
+                "username": "al\u{202e}ex",
+                "hostname": "x".repeat(100),
+                "device_id": "device-1",
+                "session_id": "session-1",
+            }
+        });
+        let attribution = AttributionView::from_value(&value).expect("attribution");
+        let label = attribution.label();
+        assert!(!label.contains('\u{1b}'));
+        assert!(!label.contains('\u{202e}'));
+        assert!(label.contains('…'));
+        assert_eq!(attribution.hostname.chars().count(), 65);
     }
 
     #[test]
@@ -1395,11 +1765,48 @@ mod tests {
     }
 
     #[test]
+    fn profiles_group_channels_and_the_bar_names_the_selected_profile() {
+        let mut local = channel("c1", "local", vec![]);
+        local.connection = "local".into();
+        let mut remote = channel("c2", "pilot", vec![]);
+        remote.profile = Some("eng".into());
+        remote.profile_id = Some("p1".into());
+        remote.remote_channel_id = Some("r1".into());
+        remote.connection = "online".into();
+        let mut state = LiveState::default();
+        state.apply(Snapshot {
+            channel_count: 2,
+            channels_truncated: false,
+            profiles: vec![ProfileView {
+                id: "p1".into(),
+                name: "eng".into(),
+                connection: "online".into(),
+                organisation: Some("Engineering".into()),
+                observed: "connected".into(),
+                last_error: None,
+            }],
+            channels: vec![local, remote],
+            paused: false,
+            manual_stop: false,
+        });
+        state.selected_channel = Some("c2".into());
+        let screen = text(&render(&state, 100, 30, true));
+        assert!(screen.contains("LOCAL"), "{screen}");
+        assert!(screen.contains("PROFILE  eng"), "{screen}");
+        assert!(screen.contains("profile: eng · online"), "{screen}");
+        assert_eq!(state.profile_bar(), "profile: eng · online");
+
+        state.selected_channel = Some("c1".into());
+        assert_eq!(state.profile_bar(), "profile: local");
+    }
+
+    #[test]
     fn empty_lists_report_zero_counts() {
         let mut state = LiveState::default();
         state.apply(Snapshot {
             channel_count: 0,
             channels_truncated: false,
+            profiles: Vec::new(),
             channels: vec![],
             paused: false,
             manual_stop: false,
@@ -1454,6 +1861,7 @@ mod tests {
                 body_truncated: false,
                 requires_response: false,
                 created_at: "2026-01-01T00:00:00Z".into(),
+                attribution: None,
             })
             .collect();
         thread.message_count = 10;
@@ -1493,6 +1901,7 @@ mod tests {
                     body_truncated: false,
                     requires_response: false,
                     created_at: "2026-01-01T00:00:00Z".into(),
+                    attribution: None,
                 }
             })
             .collect();
@@ -1517,6 +1926,7 @@ mod tests {
         state.apply(Snapshot {
             channel_count: 1,
             channels_truncated: false,
+            profiles: Vec::new(),
             channels: vec![channel],
             paused: false,
             manual_stop: false,

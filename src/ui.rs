@@ -174,12 +174,12 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
 
     let (navigation, actions) = if area.width >= 100 {
         (
-            "  ↑↓ Channel   ←→ Thread   PgUp/PgDn Messages   Home/End   R Refresh   Q Detach",
+            "  ↑↓ Channel   ←→ Thread   PgUp/PgDn Messages   Home/End   I Roster   R Refresh   Q Detach",
             "  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume",
         )
     } else {
         (
-            "  ↑↓ Ch   ←→ Th   PgUp/PgDn Msgs   Home/End   R Refresh   Q Detach",
+            "  ↑↓ Ch   ←→ Th   PgUp/PgDn Msgs   Home/End   I Roster   R Refresh   Q Detach",
             "  N New   B Bind   S Start   X Stop   P Pause   U Resume",
         )
     };
@@ -203,12 +203,68 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
     };
     controls.push(notice);
     f.render_widget(Paragraph::new(controls).bg(BAR), keys);
+    if state.show_roster {
+        draw_roster(f, state, area);
+    }
     if let Some(form) = &state.form {
         draw_form(f, form, area);
     }
     if !color {
         reset_cells(f);
     }
+}
+
+fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let width = area.width.clamp(1, 92);
+    let rows = state
+        .selected_channel()
+        .map_or(0, |channel| channel.roster.len());
+    let desired_height = (rows as u16).saturating_add(3);
+    let height = desired_height.min(area.height).max(4);
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, popup);
+    let mut lines = Vec::new();
+    match state.selected_channel() {
+        None => lines.push(Line::from("Select a channel first.".fg(MUTED))),
+        Some(channel) if channel.roster.is_empty() => {
+            lines.push(Line::from("No agent sessions in this channel.".fg(MUTED)))
+        }
+        Some(channel) => {
+            for row in &channel.roster {
+                let status_color = match row.status.as_str() {
+                    "active" | "local" => MINT,
+                    "stale" | "unknown" => GOLD,
+                    _ => ROSE,
+                };
+                let mut spans = vec![
+                    tag(format!("@{}", fit(&row.agent, 32)), SKY),
+                    format!("  {}@{}", fit(&row.username, 32), fit(&row.hostname, 64)).fg(TEXT),
+                    format!("  {} · {}", fit(&row.kind, 12), row.status).fg(status_color),
+                ];
+                if let Some(tool) = &row.tool {
+                    spans.push(format!("  tool {}", fit(tool, 24)).fg(MUTED));
+                }
+                if let Some(seen) = &row.last_seen {
+                    spans.push(format!("  seen {}", fit(seen, 24)).fg(MUTED));
+                }
+                lines.push(Line::from(spans));
+            }
+        }
+    }
+    lines.push(Line::from(
+        "I close · labels bounded · full IDs in JSON".fg(MUTED),
+    ));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("ROSTER · SESSIONS".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
 }
 
 fn draw_form(f: &mut Frame, form: &crate::tui::FormState, area: Rect) {
@@ -284,11 +340,13 @@ fn compact_status(state: &crate::tui::LiveState) -> Line<'static> {
 }
 
 fn status_line(state: &crate::tui::LiveState) -> Line<'static> {
+    let profile = state.profile_bar();
     if state.connected {
         if let Some(reason) = &state.overflow_reason {
             return Line::from(vec![
                 tag("● Partial", GOLD),
                 format!("   {reason}").fg(GOLD),
+                format!("   {profile}").fg(MUTED),
             ]);
         }
         let channels = state
@@ -306,18 +364,25 @@ fn status_line(state: &crate::tui::LiveState) -> Line<'static> {
                     "   {channels} channels   local scheduling paused   updated {updated}s ago"
                 )
                 .fg(MUTED),
+                format!("   {profile}").fg(MUTED),
             ]);
         }
         Line::from(vec![
             tag("● Live", MINT),
             format!("   {channels} channels   updated {updated}s ago").fg(MUTED),
+            format!("   {profile}").fg(MUTED),
         ])
     } else if let Some(reason) = &state.stale_reason {
-        Line::from(vec![tag("● STALE", GOLD), format!("   {reason}").fg(GOLD)])
+        Line::from(vec![
+            tag("● STALE", GOLD),
+            format!("   {reason}").fg(GOLD),
+            format!("   {profile}").fg(MUTED),
+        ])
     } else {
         Line::from(vec![
             tag("● Offline", ROSE),
             "   waiting for the local service".fg(MUTED),
+            format!("   {profile}").fg(MUTED),
         ])
     }
 }
@@ -340,7 +405,6 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let Some(snapshot) = &state.snapshot else {
         return;
     };
-    let mut rows = Vec::new();
     let visible = (area.height.saturating_sub(2) / 2).max(1) as usize;
     let selected = state
         .selected_channel
@@ -352,9 +416,24 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 .position(|channel| &channel.id == id)
         })
         .unwrap_or(0);
-    let first = selected.saturating_sub(visible.saturating_sub(1));
-    for channel in snapshot.channels.iter().skip(first).take(visible) {
+    // Group channels under a local or profile header while selection stays
+    // bound to `channel_id`.
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    let mut selected_row = 0usize;
+    let mut previous: Option<Option<String>> = None;
+    for channel in &snapshot.channels {
+        if previous.as_ref() != Some(&channel.profile) {
+            let header = match &channel.profile {
+                Some(name) => format!("PROFILE  {name} · {}", channel.connection),
+                None => "LOCAL".to_owned(),
+            };
+            rows.push(Line::from(header.fg(MUTED)));
+            previous = Some(channel.profile.clone());
+        }
         let active = Some(&channel.id) == state.selected_channel.as_ref();
+        if active {
+            selected_row = rows.len();
+        }
         let mut line = Line::from(vec![
             tag(if active { "› " } else { "  " }, MINT),
             tag(fit(&channel.name, 20), if active { MINT } else { TEXT }),
@@ -374,6 +453,8 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             .fg(MUTED),
         ));
     }
+    let first = selected_row.saturating_sub(visible.saturating_sub(1));
+    let window: Vec<Line<'static>> = rows.into_iter().skip(first).take(visible).collect();
     let title = if snapshot.channels.is_empty() {
         "CHANNELS  0/0".to_owned()
     } else if snapshot.channel_count > snapshot.channels.len() {
@@ -386,7 +467,7 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     } else {
         format!("CHANNELS  {}/{}", selected + 1, snapshot.channels.len())
     };
-    f.render_widget(Paragraph::new(rows).block(card(title, MUTED)), area);
+    f.render_widget(Paragraph::new(window).block(card(title, MUTED)), area);
 }
 
 fn live_detail(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -427,6 +508,14 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
             fit(&channel.observed, 10).fg(TEXT),
         ]),
     ];
+    if let Some(profile) = &channel.profile {
+        lines.push(Line::from(vec![
+            "Profile  ".fg(MUTED),
+            format!("{profile} · {}", channel.connection).fg(TEXT),
+            "   Visible from  ".fg(MUTED),
+            channel.visible_from_seq.to_string().fg(TEXT),
+        ]));
+    }
     if channel.bindings.is_empty() {
         lines.push(Line::from("No workspace bindings.".fg(MUTED)));
     } else {
@@ -540,8 +629,13 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
         for message in &thread.messages {
             let recipient = message.recipient.as_deref().unwrap_or("channel");
+            let sender = message
+                .attribution
+                .as_ref()
+                .map(|attribution| attribution.label())
+                .unwrap_or_else(|| message.sender.clone());
             let mut header = vec![
-                tag(format!("@{}", fit(&message.sender, 16)), SKY),
+                tag(format!("@{}", fit(&sender, 80)), SKY),
                 " → ".fg(MUTED),
                 tag(format!("@{}", fit(recipient, 16)), SKY),
                 format!("   {}", fit(&message.kind, 12)).fg(GOLD),

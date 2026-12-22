@@ -1,0 +1,603 @@
+//! Blocking HTTPS client for the Postquay service.
+//!
+//! `ureq` with rustls. The origin is validated before any call: https, or
+//! loopback http for development. Request bodies and responses carry tokens;
+//! they are never logged. A transport failure maps to a retryable
+//! `service_unavailable`.
+
+use super::ClientError;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Value,
+}
+
+fn agent() -> ureq::Agent {
+    // Do not follow redirects: a compromised origin could otherwise replay a
+    // POST body (ID token, refresh secret or authorization code) to another
+    // host. Callers treat a 3xx response as a failed request.
+    ureq::AgentBuilder::new()
+        .timeout(HTTP_TIMEOUT)
+        .redirects(0)
+        .build()
+}
+
+fn read_body(response: ureq::Response) -> Result<Value, ClientError> {
+    let mut buffer = Vec::new();
+    let limit = (MAX_RESPONSE_BYTES + 1) as u64;
+    use std::io::Read;
+    response
+        .into_reader()
+        .take(limit)
+        .read_to_end(&mut buffer)
+        .map_err(|_| ClientError::InvalidResponse)?;
+    if buffer.len() > MAX_RESPONSE_BYTES {
+        return Err(ClientError::InvalidResponse);
+    }
+    if buffer.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&buffer).map_err(|_| ClientError::InvalidResponse)
+}
+
+fn request(method: &str, url: &str, body: Option<&Value>) -> Result<HttpResponse, ClientError> {
+    let agent = agent();
+    let result = match method {
+        "GET" => agent.get(url).call(),
+        "POST" => {
+            let Some(body) = body else {
+                return Err(ClientError::InvalidResponse);
+            };
+            agent.post(url).send_json(body.clone())
+        }
+        _ => return Err(ClientError::InvalidResponse),
+    };
+    match result {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+pub fn get(url: &str) -> Result<HttpResponse, ClientError> {
+    request("GET", url, None)
+}
+
+pub fn post_json(url: &str, body: &Value) -> Result<HttpResponse, ClientError> {
+    request("POST", url, Some(body))
+}
+
+/// Form-encoded POST used by the OIDC token and device endpoints.
+pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<HttpResponse, ClientError> {
+    let agent = agent();
+    match agent.post(url).send_form(fields) {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+/// `POST /v1/auth/logout` with the refresh secret. The secret is never logged.
+pub fn logout(origin: &str, refresh_secret: &str) -> Result<(), ClientError> {
+    let response = post_json(
+        &format!("{origin}/v1/auth/logout"),
+        &json!({ "refresh_secret": refresh_secret }),
+    )?;
+    match response.status {
+        200 => Ok(()),
+        401 => Err(ClientError::InvalidToken),
+        _ => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+/// Abstraction over logout so the daemon can be tested without a network.
+pub trait AuthHttp: Send + Sync {
+    fn logout(&self, origin: &str, refresh_secret: &str) -> Result<(), ClientError>;
+}
+
+pub struct UreqAuthHttp;
+
+impl AuthHttp for UreqAuthHttp {
+    fn logout(&self, origin: &str, refresh_secret: &str) -> Result<(), ClientError> {
+        logout(origin, refresh_secret)
+    }
+}
+
+/// Server auth configuration from `GET /v1/auth/config`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerAuthConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub device_code: bool,
+}
+
+pub fn fetch_auth_config(origin: &str) -> Result<ServerAuthConfig, ClientError> {
+    let response = get(&format!("{origin}/v1/auth/config"))?;
+    if response.status != 200 {
+        return Err(ClientError::ServiceUnavailable);
+    }
+    serde_json::from_value(response.body).map_err(|_| ClientError::InvalidResponse)
+}
+
+/// Exchange a validated ID token for opaque credentials.
+pub fn exchange(origin: &str, body: &Value) -> Result<HttpResponse, ClientError> {
+    post_json(&format!("{origin}/v1/auth/exchange"), body)
+}
+
+/// Rotate a refresh secret. Retry must not be automatic: a consumed secret is
+/// treated as reuse and revokes the device. Used by client tests and F-023.
+#[allow(dead_code)]
+pub fn refresh(origin: &str, refresh_secret: &str) -> Result<HttpResponse, ClientError> {
+    post_json(
+        &format!("{origin}/v1/auth/refresh"),
+        &json!({ "refresh_secret": refresh_secret }),
+    )
+}
+
+/// Read the authenticated session. Used by client tests and F-023.
+#[allow(dead_code)]
+pub fn session(origin: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
+    let agent = agent();
+    match agent
+        .get(&format!("{origin}/v1/session"))
+        .set("authorization", &format!("Bearer {access_token}"))
+        .call()
+    {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+/// Parse the credential fields from an exchange or refresh response.
+pub struct IssuedCredentials {
+    pub account_id: String,
+    pub username: Option<String>,
+    pub subject: String,
+    pub issuer: String,
+    pub device_id: String,
+    pub hostname_label: String,
+    pub access_token: Zeroizing<String>,
+    pub access_expires_at: String,
+    pub refresh_secret: Zeroizing<String>,
+    pub refresh_expires_at: String,
+    /// The verified organisation pinned by the exchange; never taken from the
+    /// request.
+    pub organisation_id: Option<String>,
+    pub organisation_name: Option<String>,
+}
+
+impl std::fmt::Debug for IssuedCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IssuedCredentials")
+            .field("account_id", &self.account_id)
+            .field("subject", &self.subject)
+            .field("issuer", &self.issuer)
+            .field("device_id", &self.device_id)
+            .field("access_expires_at", &self.access_expires_at)
+            .field("refresh_expires_at", &self.refresh_expires_at)
+            .field("access_token", &"<redacted>")
+            .field("refresh_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+pub fn parse_credentials(body: &Value) -> Result<IssuedCredentials, ClientError> {
+    let account = body.get("account").ok_or(ClientError::InvalidResponse)?;
+    let device = body.get("device").ok_or(ClientError::InvalidResponse)?;
+    let account_id = account
+        .get("account_id")
+        .and_then(Value::as_str)
+        .ok_or(ClientError::InvalidResponse)?
+        .to_owned();
+    let username = account
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let subject = account
+        .get("subject")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+        .ok_or(ClientError::InvalidResponse)?
+        .to_owned();
+    let issuer = account
+        .get("issuer")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+        .ok_or(ClientError::InvalidResponse)?
+        .to_owned();
+    let device_id = device
+        .get("device_id")
+        .and_then(Value::as_str)
+        .ok_or(ClientError::InvalidResponse)?
+        .to_owned();
+    let hostname_label = device
+        .get("hostname_label")
+        .and_then(Value::as_str)
+        .ok_or(ClientError::InvalidResponse)?
+        .to_owned();
+    let access_token = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or(ClientError::InvalidResponse)?;
+    let refresh_secret = body
+        .get("refresh_secret")
+        .and_then(Value::as_str)
+        .ok_or(ClientError::InvalidResponse)?;
+    let access_expires_at = body
+        .get("access_expires_at")
+        .and_then(Value::as_str)
+        .ok_or(ClientError::InvalidResponse)?
+        .to_owned();
+    let refresh_expires_at = body
+        .get("refresh_expires_at")
+        .and_then(Value::as_str)
+        .ok_or(ClientError::InvalidResponse)?
+        .to_owned();
+    let organisation = body.get("organisation");
+    let organisation_id = body
+        .get("organisation_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            organisation
+                .and_then(|value| value.get("org_id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
+    let organisation_name = organisation
+        .and_then(|value| value.get("name"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+        .map(str::to_owned);
+
+    Ok(IssuedCredentials {
+        account_id,
+        username,
+        subject,
+        issuer,
+        device_id,
+        hostname_label,
+        access_token: Zeroizing::new(access_token.to_owned()),
+        access_expires_at,
+        refresh_secret: Zeroizing::new(refresh_secret.to_owned()),
+        refresh_expires_at,
+        organisation_id,
+        organisation_name,
+    })
+}
+
+/// Extract the server error code from a failed response.
+#[allow(dead_code)] // Used by client tests; the CLI maps codes directly.
+pub fn server_error_code(body: &Value) -> Option<&str> {
+    body.get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str)
+}
+
+/// Remote channel and credential operations used by the daemon. The trait keeps
+/// the daemon's journal, isolation and reconciliation paths testable in-process
+/// without a network; the production implementation is blocking `ureq`.
+pub trait RemoteApi: Send + Sync {
+    fn refresh(&self, origin: &str, refresh_secret: &str) -> Result<HttpResponse, ClientError>;
+    fn create_channel(
+        &self,
+        origin: &str,
+        access_token: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError>;
+    fn list_channels(&self, origin: &str, access_token: &str) -> Result<HttpResponse, ClientError>;
+    fn channel_roster(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError>;
+    fn rename_agent(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _agent_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn assign_agent(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _agent_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn patch_device(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _device_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn join_preview(
+        &self,
+        origin: &str,
+        access_token: &str,
+        invite_id: &str,
+        secret: &str,
+    ) -> Result<HttpResponse, ClientError>;
+    fn redeem(
+        &self,
+        origin: &str,
+        access_token: &str,
+        invite_id: &str,
+        secret: &str,
+    ) -> Result<HttpResponse, ClientError>;
+}
+
+fn bearer_get(url: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
+    match agent()
+        .get(url)
+        .set("authorization", &format!("Bearer {access_token}"))
+        .call()
+    {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+fn bearer_patch(url: &str, access_token: &str, body: &Value) -> Result<HttpResponse, ClientError> {
+    match agent()
+        .patch(url)
+        .set("authorization", &format!("Bearer {access_token}"))
+        .send_json(body.clone())
+    {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+fn bearer_post(url: &str, access_token: &str, body: &Value) -> Result<HttpResponse, ClientError> {
+    match agent()
+        .post(url)
+        .set("authorization", &format!("Bearer {access_token}"))
+        .send_json(body.clone())
+    {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+pub struct UreqRemoteApi;
+
+impl RemoteApi for UreqRemoteApi {
+    fn refresh(&self, origin: &str, refresh_secret: &str) -> Result<HttpResponse, ClientError> {
+        refresh(origin, refresh_secret)
+    }
+
+    fn create_channel(
+        &self,
+        origin: &str,
+        access_token: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(&format!("{origin}/v1/channels"), access_token, body)
+    }
+
+    fn list_channels(&self, origin: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
+        bearer_get(&format!("{origin}/v1/channels"), access_token)
+    }
+
+    fn channel_roster(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/channels/{channel_id}/roster"),
+            access_token,
+        )
+    }
+
+    fn rename_agent(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        agent_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/agents/{agent_id}/rename"),
+            access_token,
+            body,
+        )
+    }
+
+    fn assign_agent(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        agent_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/agents/{agent_id}/assign"),
+            access_token,
+            body,
+        )
+    }
+
+    fn patch_device(
+        &self,
+        origin: &str,
+        access_token: &str,
+        device_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_patch(
+            &format!("{origin}/v1/devices/{device_id}"),
+            access_token,
+            body,
+        )
+    }
+
+    fn join_preview(
+        &self,
+        origin: &str,
+        access_token: &str,
+        invite_id: &str,
+        secret: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/join-preview"),
+            access_token,
+            &json!({"invite_id": invite_id, "secret": secret}),
+        )
+    }
+
+    fn redeem(
+        &self,
+        origin: &str,
+        access_token: &str,
+        invite_id: &str,
+        secret: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/invitations/redeem"),
+            access_token,
+            &json!({"invite_id": invite_id, "secret": secret}),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_credentials_and_redacts_debug_output() {
+        let body = json!({
+            "account": {
+                "account_id": "a",
+                "username": "synthetic-user",
+                "subject": "subject-1",
+                "issuer": "https://id.example.test",
+            },
+            "device": {"device_id": "d", "hostname_label": "synthetic-host"},
+            "access_token": "pqa_SECRETACCESS",
+            "access_expires_at": "2026-01-01T00:15:00Z",
+            "refresh_secret": "pqr_SECRETREFRESH",
+            "refresh_expires_at": "2026-01-31T00:00:00Z",
+            "organisation_id": "o",
+            "organisation": {"org_id": "o", "name": "Synthetic A"},
+        });
+        let credentials = parse_credentials(&body).expect("credentials");
+        assert_eq!(credentials.organisation_id.as_deref(), Some("o"));
+        assert_eq!(
+            credentials.organisation_name.as_deref(),
+            Some("Synthetic A")
+        );
+        assert_eq!(credentials.username.as_deref(), Some("synthetic-user"));
+        assert_eq!(credentials.subject, "subject-1");
+        assert_eq!(credentials.issuer, "https://id.example.test");
+        assert_eq!(&*credentials.access_token, "pqa_SECRETACCESS");
+        let debug = format!("{credentials:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("SECRETACCESS"));
+        assert!(!debug.contains("SECRETREFRESH"));
+    }
+
+    #[test]
+    fn refuses_incomplete_credential_responses() {
+        for body in [
+            json!({}),
+            json!({"account": {}, "device": {}}),
+            json!({"account": {"account_id": "a"}, "device": {"device_id": "d"}}),
+        ] {
+            assert_eq!(
+                parse_credentials(&body).unwrap_err(),
+                ClientError::InvalidResponse
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_the_server_error_code_without_echoing_the_body() {
+        let body =
+            json!({"error": {"code": "invalid_token", "retryable": false, "description": "x"}});
+        assert_eq!(server_error_code(&body), Some("invalid_token"));
+        assert_eq!(server_error_code(&json!({})), None);
+    }
+}

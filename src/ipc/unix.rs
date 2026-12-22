@@ -10,6 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener as StdListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[cfg(target_os = "macos")]
 const MAX_SOCKET_PATH: usize = 103;
@@ -35,6 +36,14 @@ impl Connection {
             return Err(Error::InvalidState("message exceeds size limit".into()));
         }
         Ok(buffer)
+    }
+
+    /// Set this connection's read budget. A client raises it only for a
+    /// command the daemon answers after a profile worker finishes; local
+    /// commands keep `IO_TIMEOUT`.
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<()> {
+        self.stream.set_read_timeout(Some(timeout))?;
+        Ok(())
     }
 
     pub fn finish_send(&mut self) -> Result<()> {
@@ -403,6 +412,31 @@ mod tests {
         let response = client.recv(crate::ipc::RESPONSE_LIMIT).unwrap();
         assert_eq!(response, b"response");
         assert_eq!(handle.join().unwrap(), b"request");
+    }
+
+    #[test]
+    fn applies_a_per_connection_read_timeout() {
+        let dir = PrivateDir::new("timeout");
+        let endpoint = dir.path().join("socket");
+        let listener = StdListener::bind(&endpoint).unwrap();
+        let peer = UnixStream::connect(&endpoint).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let mut connection = Connection { stream: server };
+        connection
+            .set_read_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = connection.recv(64).unwrap_err();
+        assert!(
+            matches!(error, Error::Io(ref error) if crate::ipc::is_timeout(error)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            started.elapsed() < IO_TIMEOUT,
+            "the per-connection timeout was not applied: {:?}",
+            started.elapsed()
+        );
+        drop(peer);
     }
 
     #[test]

@@ -1,0 +1,774 @@
+//! Forward-only migrations for the server database.
+//!
+//! The database is identified by `PRAGMA application_id = 0x50515356` ("PQSV")
+//! and versioned by `PRAGMA user_version`. A newer schema, a nonempty database
+//! without a schema version, a foreign application ID and an incomplete schema
+//! are refused without being modified. Each migration runs in one transaction
+//! and sets its version inside that transaction, so a failure leaves the
+//! previous version and no partial objects.
+
+use rusqlite::Connection;
+use std::fmt;
+
+pub const SCHEMA_VERSION: i64 = 5;
+pub const APPLICATION_ID: i64 = 0x5051_5356;
+
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("schema/001_init.sql")),
+    (2, include_str!("schema/002_auth.sql")),
+    (3, include_str!("schema/003_tenancy.sql")),
+    (4, include_str!("schema/004_membership.sql")),
+    (5, include_str!("schema/005_attribution.sql")),
+];
+
+const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
+const V1_INDEXES: &[&str] = &["events_by_kind"];
+const V1_TRIGGERS: &[&str] = &[
+    "events_contiguous",
+    "events_immutable_update",
+    "events_immutable_delete",
+    "channels_head_matches_max",
+];
+
+const V2_TABLES: &[&str] = &[
+    "accounts",
+    "devices",
+    "refresh_credentials",
+    "access_tokens",
+    "exchanged_id_tokens",
+];
+const V2_INDEXES: &[&str] = &[
+    "accounts_by_subject",
+    "devices_by_account",
+    "refresh_by_device",
+    "access_by_device",
+];
+
+const V3_TABLES: &[&str] = &["org_memberships", "device_org_grants", "org_audit"];
+const V3_INDEXES: &[&str] = &[
+    "active_human_admins",
+    "device_org_grant_active",
+    "device_org_grants_by_org",
+    "org_audit_by_org",
+];
+
+const V4_TABLES: &[&str] = &[
+    "channel_agents",
+    "channel_agent_names",
+    "channel_memberships",
+    "invitations",
+];
+const V4_INDEXES: &[&str] = &[
+    "channels_by_org_name",
+    "channels_by_operation",
+    "channel_memberships_by_account",
+    "channel_memberships_by_visible",
+    "pending_invitation_name",
+    "invitations_by_expiry",
+    "invitations_by_channel",
+];
+const V4_CHANNEL_COLUMNS: &[&str] = &[
+    "name",
+    "display_name",
+    "visibility",
+    "history_policy",
+    "created_by",
+    "state",
+    "operation_id",
+    "operation_digest",
+];
+
+const V5_TABLES: &[&str] = &["agent_sessions"];
+const V5_INDEXES: &[&str] = &["agent_sessions_active", "agent_sessions_by_channel"];
+
+#[derive(Debug)]
+#[allow(dead_code)] // Fields are diagnostics for tests and logs; public descriptions stay generic.
+pub enum MigrationError {
+    Sqlite(String),
+    UnversionedNonEmpty,
+    UnsupportedSchema { found: i64 },
+    InvalidSchema { missing: Vec<String> },
+    ForeignDatabase { found: i64 },
+    MigrationFailed { version: i64, message: String },
+}
+
+impl MigrationError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Sqlite(_) => "invalid_schema",
+            Self::UnversionedNonEmpty => "unversioned_nonempty",
+            Self::UnsupportedSchema { .. } => "unsupported_schema",
+            Self::InvalidSchema { .. } => "invalid_schema",
+            Self::ForeignDatabase { .. } => "foreign_database",
+            Self::MigrationFailed { .. } => "migration_failed",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::Sqlite(_) => "The server database could not be opened or read.",
+            Self::UnversionedNonEmpty => {
+                "Refusing to initialise a nonempty database without a Postquay server schema."
+            }
+            Self::UnsupportedSchema { .. } => {
+                "The server database schema is newer than this build supports."
+            }
+            Self::InvalidSchema { .. } => "The server database schema is incomplete or invalid.",
+            Self::ForeignDatabase { .. } => {
+                "The database does not carry the Postquay server application identifier."
+            }
+            Self::MigrationFailed { .. } => {
+                "A server schema migration failed; the database was left unchanged."
+            }
+        }
+    }
+}
+
+impl fmt::Display for MigrationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.description())
+    }
+}
+
+impl std::error::Error for MigrationError {}
+
+impl From<rusqlite::Error> for MigrationError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error.to_string())
+    }
+}
+
+/// Apply every pending migration and validate the resulting schema. Returns
+/// the schema version the server now runs with.
+pub fn run(connection: &mut Connection) -> Result<i64, MigrationError> {
+    let version = read_user_version(connection)?;
+    let application_id = read_application_id(connection)?;
+
+    if version < 0 {
+        return Err(MigrationError::InvalidSchema {
+            missing: vec!["non-negative user_version".to_owned()],
+        });
+    }
+    if version > SCHEMA_VERSION {
+        return Err(MigrationError::UnsupportedSchema { found: version });
+    }
+    if version == 0 {
+        let objects: i64 = connection.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type IN ('table', 'index', 'trigger', 'view')",
+            [],
+            |row| row.get(0),
+        )?;
+        if objects > 0 {
+            return Err(MigrationError::UnversionedNonEmpty);
+        }
+        if application_id != 0 {
+            return Err(MigrationError::ForeignDatabase {
+                found: application_id,
+            });
+        }
+    } else if application_id != APPLICATION_ID {
+        return Err(MigrationError::ForeignDatabase {
+            found: application_id,
+        });
+    }
+
+    // Refuse an incomplete current schema before applying anything. Otherwise
+    // a damaged version-1 database could gain version-2 tables and a bumped
+    // version before the post-migration validation rejects it.
+    validate_objects(connection, version)?;
+
+    for (target, sql) in MIGRATIONS {
+        if *target > version {
+            apply_one(connection, *target, sql)?;
+        }
+    }
+
+    validate(connection, SCHEMA_VERSION)
+}
+
+/// Apply one migration inside a single transaction. The version and (for the
+/// first migration) the application ID are set inside the same transaction so
+/// a failure rolls back both the schema objects and the version.
+pub(crate) fn apply_one(
+    connection: &mut Connection,
+    version: i64,
+    sql: &str,
+) -> Result<(), MigrationError> {
+    let transaction = connection.transaction()?;
+    transaction
+        .execute_batch(sql)
+        .map_err(|error| MigrationError::MigrationFailed {
+            version,
+            message: error.to_string(),
+        })?;
+    transaction
+        .pragma_update(None, "user_version", version)
+        .map_err(|error| MigrationError::MigrationFailed {
+            version,
+            message: error.to_string(),
+        })?;
+    if version == 1 {
+        transaction
+            .pragma_update(None, "application_id", APPLICATION_ID)
+            .map_err(|error| MigrationError::MigrationFailed {
+                version,
+                message: error.to_string(),
+            })?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| MigrationError::MigrationFailed {
+            version,
+            message: error.to_string(),
+        })?;
+    Ok(())
+}
+
+fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError> {
+    let found = read_user_version(connection)?;
+    if found != version {
+        return Err(MigrationError::InvalidSchema {
+            missing: vec![format!("schema version {version}")],
+        });
+    }
+    let application_id = read_application_id(connection)?;
+    if application_id != APPLICATION_ID {
+        return Err(MigrationError::ForeignDatabase {
+            found: application_id,
+        });
+    }
+
+    validate_objects(connection, version)?;
+    Ok(version)
+}
+
+/// Validate the schema objects expected at `version` without touching the
+/// database. Version 0 is an empty database; version 1 requires the F-018
+/// objects; version 2 additionally requires the F-019 objects; version 3
+/// requires the F-020 tenancy objects and the org-scoped credential columns;
+/// version 4 requires the F-021 channel, membership and invitation objects;
+/// version 5 requires F-064's agent session table and its indexes.
+fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
+    if version == 0 {
+        return Ok(());
+    }
+
+    let mut missing = Vec::new();
+    for table in V1_TABLES {
+        if !object_exists(connection, "table", table)? {
+            missing.push(format!("table {table}"));
+        }
+    }
+    for index in V1_INDEXES {
+        if !object_exists(connection, "index", index)? {
+            missing.push(format!("index {index}"));
+        }
+    }
+    for trigger in V1_TRIGGERS {
+        if !object_exists(connection, "trigger", trigger)? {
+            missing.push(format!("trigger {trigger}"));
+        }
+    }
+    if version >= 2 {
+        for table in V2_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V2_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if version >= 3 {
+        for table in V3_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V3_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        for table in ["refresh_credentials", "access_tokens"] {
+            if !column_exists(connection, table, "org_id")? {
+                missing.push(format!("column {table}.org_id"));
+            }
+        }
+    }
+    if version >= 4 {
+        for table in V4_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V4_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        for column in V4_CHANNEL_COLUMNS {
+            if !column_exists(connection, "channels", column)? {
+                missing.push(format!("column channels.{column}"));
+            }
+        }
+    }
+    if version >= 5 {
+        for table in V5_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V5_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(MigrationError::InvalidSchema { missing });
+    }
+    Ok(())
+}
+
+fn object_exists(connection: &Connection, kind: &str, name: &str) -> Result<bool, MigrationError> {
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = ?1 AND name = ?2",
+        rusqlite::params![kind, name],
+        |row| row.get(0),
+    )?;
+    Ok(count == 1)
+}
+
+fn column_exists(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, MigrationError> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn read_user_version(connection: &Connection) -> Result<i64, MigrationError> {
+    Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
+}
+
+fn read_application_id(connection: &Connection) -> Result<i64, MigrationError> {
+    Ok(connection.pragma_query_value(None, "application_id", |row| row.get(0))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::test_support;
+
+    #[test]
+    fn migrates_a_blank_database() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        let version = run(&mut connection).expect("migrated");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
+        assert_eq!(read_application_id(&connection).unwrap(), APPLICATION_ID);
+    }
+
+    #[test]
+    fn reopening_a_migrated_database_is_idempotent() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("first");
+        run(&mut connection).expect("second");
+        assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migrates_a_version_one_database_to_the_current_version() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        apply_one(&mut connection, 1, MIGRATIONS[0].1).expect("schema 1");
+        assert_eq!(read_user_version(&connection).unwrap(), 1);
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
+        for table in V2_TABLES.iter().chain(V3_TABLES.iter()) {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+    }
+
+    #[test]
+    fn migrates_a_version_two_database_and_drops_org_less_credentials() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        apply_one(&mut connection, 1, MIGRATIONS[0].1).expect("schema 1");
+        apply_one(&mut connection, 2, MIGRATIONS[1].1).expect("schema 2");
+        assert_eq!(read_user_version(&connection).unwrap(), 2);
+        connection
+            .execute_batch(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000001', 'https://id.example.test', 'subject-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO devices (device_id, account_id, hostname_label, created_at, updated_at, last_seen_at)
+                 VALUES ('00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000001', 'synthetic-host', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO refresh_credentials (grant_id, device_id, account_id, refresh_hash, issued_at, expires_at)
+                 VALUES ('00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000001', zeroblob(32), '2026-01-01T00:00:00Z', '2026-01-31T00:00:00Z');
+                 INSERT INTO access_tokens (token_hash, account_id, device_id, grant_id, issued_at, expires_at)
+                 VALUES (zeroblob(32), '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000003', '2026-01-01T00:00:00Z', '2026-01-01T00:15:00Z');",
+            )
+            .expect("org-less credentials");
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        for table in ["refresh_credentials", "access_tokens"] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count");
+            assert_eq!(count, 0, "pre-003 credentials are dropped");
+            assert!(
+                column_exists(&connection, table, "org_id").expect("column"),
+                "{table} gains org_id"
+            );
+        }
+        let missing_org = connection.execute(
+            "INSERT INTO refresh_credentials (grant_id, device_id, account_id, refresh_hash, issued_at, expires_at)
+             VALUES ('00000000-0000-4000-8000-000000000004', '00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000001', zeroblob(32), '2026-01-01T00:00:00Z', '2026-01-31T00:00:00Z')",
+            [],
+        );
+        assert!(missing_org.is_err(), "org_id is mandatory");
+    }
+
+    #[test]
+    fn migrates_a_version_three_database_and_keeps_existing_channels() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..3] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 3);
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010', '2026-01-01T00:00:00Z');",
+            )
+            .expect("pre-004 channel");
+
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        for table in V4_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        let (name, visibility, history, state): (String, String, String, String) = connection
+            .query_row(
+                "SELECT name, visibility, history_policy, state
+                 FROM channels WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("upgraded channel");
+        assert_eq!(name, "", "the pre-004 channel keeps an empty name");
+        assert_eq!(visibility, "private");
+        assert_eq!(history, "from_join");
+        assert_eq!(state, "open");
+    }
+
+    #[test]
+    fn migrates_a_version_four_database_and_keeps_membership_rows() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..4] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 4);
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, name, display_name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010', 'infra', 'Infra', '2026-01-01T00:00:00Z');",
+            )
+            .expect("pre-005 channel");
+
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        for table in V5_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        for index in V5_INDEXES {
+            assert!(
+                object_exists(&connection, "index", index).expect("lookup"),
+                "missing {index}"
+            );
+        }
+        let name: String = connection
+            .query_row(
+                "SELECT name FROM channels WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("upgraded channel");
+        assert_eq!(name, "infra", "the pre-005 channel is kept");
+    }
+
+    #[test]
+    fn a_failed_version_five_migration_leaves_version_four_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..4] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            5,
+            "CREATE TABLE partial_sessions (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 4);
+        assert!(!object_exists(&connection, "table", "partial_sessions").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "agent_sessions").expect("lookup"));
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_five_schema() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .execute_batch("DROP INDEX agent_sessions_active")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        match error {
+            MigrationError::InvalidSchema { missing } => {
+                assert!(
+                    missing
+                        .iter()
+                        .any(|item| item.contains("agent_sessions_active"))
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_version_four_migration_leaves_version_three_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..3] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            4,
+            "CREATE TABLE partial_membership (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 3);
+        assert!(!object_exists(&connection, "table", "partial_membership").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "invitations").expect("lookup"));
+    }
+
+    #[test]
+    fn a_failed_version_two_migration_leaves_version_one_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        apply_one(&mut connection, 1, MIGRATIONS[0].1).expect("schema 1");
+        let error = apply_one(
+            &mut connection,
+            2,
+            "CREATE TABLE partial_auth (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 1);
+        assert!(!object_exists(&connection, "table", "partial_auth").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "accounts").expect("lookup"));
+    }
+
+    #[test]
+    fn refuses_a_newer_schema_without_touching_it() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .pragma_update(None, "user_version", 99)
+            .expect("bump");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "unsupported_schema");
+        assert_eq!(read_user_version(&connection).unwrap(), 99);
+    }
+
+    #[test]
+    fn refuses_an_unversioned_nonempty_database() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .execute_batch("CREATE TABLE unrelated (x INTEGER)")
+            .expect("table");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "unversioned_nonempty");
+        assert_eq!(read_user_version(&connection).unwrap(), 0);
+    }
+
+    #[test]
+    fn refuses_a_foreign_application_id() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .pragma_update(None, "application_id", 1234)
+            .expect("foreign");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "foreign_database");
+        assert_eq!(read_application_id(&connection).unwrap(), 1234);
+    }
+
+    #[test]
+    fn refuses_an_empty_database_with_a_foreign_application_id() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "application_id", 1234)
+            .expect("foreign");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "foreign_database");
+        assert_eq!(read_user_version(&connection).unwrap(), 0);
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_one_before_migrating() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        apply_one(&mut connection, 1, MIGRATIONS[0].1).expect("schema 1");
+        connection
+            .execute_batch("DROP TRIGGER events_contiguous")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        assert_eq!(read_user_version(&connection).unwrap(), 1);
+        for table in V2_TABLES {
+            assert!(
+                !object_exists(&connection, "table", table).expect("lookup"),
+                "a refused version-1 database must not gain {table}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_an_incomplete_schema() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .execute_batch("DROP TRIGGER events_contiguous")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        match error {
+            MigrationError::InvalidSchema { missing } => {
+                assert!(
+                    missing
+                        .iter()
+                        .any(|item| item.contains("events_contiguous"))
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_migration_rolls_back_objects_and_version() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        let error = apply_one(
+            &mut connection,
+            2,
+            "CREATE TABLE partial (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 0);
+        assert_eq!(read_application_id(&connection).unwrap(), 0);
+        let objects: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'partial'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(objects, 0);
+    }
+
+    #[test]
+    fn schema_enforces_contiguity_and_immutability() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        let channel = test_support::fixture_channel(&connection);
+
+        test_support::insert_event(&connection, &channel, 1).expect("first event");
+
+        // A gap is refused by the contiguity trigger.
+        let gap = test_support::insert_event(&connection, &channel, 3);
+        assert!(gap.is_err(), "gap must be refused");
+
+        // The head may advance only by one and only to max(seq).
+        let bad_head: rusqlite::Result<usize> = connection.execute(
+            "UPDATE channels SET head_seq = 2 WHERE channel_id = ?1",
+            [&channel],
+        );
+        assert!(bad_head.is_err(), "head must match max(seq)");
+
+        let good_head = connection
+            .execute(
+                "UPDATE channels SET head_seq = 1 WHERE channel_id = ?1",
+                [&channel],
+            )
+            .expect("head advances");
+        assert_eq!(good_head, 1);
+
+        // Events are immutable.
+        let update = connection.execute(
+            "UPDATE events SET payload = '{}' WHERE channel_id = ?1",
+            [&channel],
+        );
+        assert!(update.is_err(), "events must not be updated");
+        let delete = connection.execute("DELETE FROM events WHERE channel_id = ?1", [&channel]);
+        assert!(delete.is_err(), "events must not be deleted");
+    }
+
+    #[test]
+    fn foreign_keys_are_enforced() {
+        let connection = test_support::migrated_connection();
+        let error = connection.execute(
+            "INSERT INTO channels (channel_id, org_id, created_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+                "2026-01-01T00:00:00Z"
+            ],
+        );
+        assert!(error.is_err(), "missing organisation must be refused");
+    }
+
+    #[test]
+    fn refuses_a_database_that_is_not_sqlite() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("server.sqlite3");
+        std::fs::write(&path, b"this is not a sqlite database").expect("write");
+        let mut connection = Connection::open(&path).expect("open");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+    }
+}
