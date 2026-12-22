@@ -1,28 +1,27 @@
-# Current Sprint, S03
+# Current Sprint, S04
 
-Branch: `sprint/s03`
+Branch: `sprint/s04`
 
-## S03, Private self-hosted server
+## S04, Reliable remote messaging
 
 Milestone: Remote pilot
 
-Goal: Bring up an authenticated server locally and isolate two organisations.
+Goal: Deliver durable messages between devices across intermittent networks.
 
-Exit: Two registered devices can join one private channel. A different organisation cannot see it or its files.
+Exit: Disconnect after commit and reconnect from two devices. Each sees the right thread exactly once in its inbox.
 
-Design: [docs/digitalocean.md](../digitalocean.md)
+Design: [docs/system.md](../system.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-018 | [plan](../../.claude/plans/F-018-design.md) | Rust server and SQLite event log | M | done | - | F-009 |
-| F-019 | [plan](../../.claude/plans/F-019-design.md) | Sign-in and device credentials | M | done | - | F-013, F-018 |
-| F-020 | [plan](../../.claude/plans/F-020-design.md) | Organisation and administrator grants | M | done | - | F-019 |
-| F-021 | [plan](../../.claude/plans/F-021-design.md) | Private invitations and team-open membership | M | done | - | F-020 |
-| F-022 | [plan](../../.claude/plans/F-022-design.md) | Profile and channel registry | S | done | - | F-017, F-021 |
-| F-064 | [plan](../../.claude/plans/F-064-design.md) | Attribute live agent sessions to users and devices | M | done | - | F-015, F-021, F-022, F-063 |
+| F-023 | - | Atomic publish and durable receipts | M | pending | - | F-012, F-020, F-064 |
+| F-024 | - | Ordered catch-up and cursor repair | M | pending | - | F-023 |
+| F-025 | - | WebSocket hints and polling fallback | S | pending | - | F-022, F-024 |
+| F-026 | - | Offline journal and uncertain sends | M | pending | - | F-023, F-024 |
+| F-027 | - | End-to-end threaded conversations | M | pending | - | F-025, F-026 |
 
-Ready to start: none
+Ready to start: F-023
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.
