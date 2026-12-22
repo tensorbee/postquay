@@ -22,6 +22,7 @@ mod service;
 mod session;
 mod snapshot;
 mod supervisor;
+mod sync;
 mod tui;
 mod ui;
 mod work;

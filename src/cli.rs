@@ -90,6 +90,14 @@ enum Route {
         profile: Option<String>,
         channel: Option<String>,
     },
+    SyncStatus {
+        profile: Option<String>,
+        channel: Option<String>,
+    },
+    SyncRepair {
+        channel: String,
+        profile: Option<String>,
+    },
     SessionLaunch {
         binding: String,
         ttl_seconds: u64,
@@ -157,6 +165,8 @@ pub fn run(args: Vec<String>) -> ExitCode {
             profile,
         } => bind_command(path, channel, agent, profile),
         Route::Roster { profile, channel } => roster_command(profile, channel),
+        Route::SyncStatus { profile, channel } => sync_status_command(profile, channel),
+        Route::SyncRepair { channel, profile } => sync_repair_command(&channel, profile),
         Route::SessionLaunch {
             binding,
             ttl_seconds,
@@ -215,6 +225,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "channel"
                         | "bind"
                         | "roster"
+                        | "sync"
                         | "session"
                         | "login"
                         | "profile"
@@ -230,6 +241,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "channel" => route_channel(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
         [first, rest @ ..] if first == "roster" => route_roster(rest),
+        [first, rest @ ..] if first == "sync" => route_sync(rest),
         [first, rest @ ..] if first == "session" => route_session(rest),
         [first, rest @ ..] if first == "login" => route_login(rest),
         [first, rest @ ..] if first == "profile" => route_profile(rest),
@@ -435,6 +447,32 @@ fn route_channel(args: &[String]) -> Route {
                     Route::Channel(ChannelCommand::Stop { name, profile })
                 }
             }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn route_sync(args: &[String]) -> Route {
+    let Some(command) = args.first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    match command.as_str() {
+        "status" => match parse_command_args(&args[1..], &["profile", "channel"], &["json"]) {
+            Ok((positionals, values, _)) if positionals.is_empty() => Route::SyncStatus {
+                profile: values.get("profile").cloned(),
+                channel: values.get("channel").cloned(),
+            },
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        "repair" => match parse_command_args(&args[1..], &["profile", "channel"], &["json"]) {
+            Ok((positionals, values, _)) if positionals.is_empty() => match values.get("channel") {
+                Some(channel) => Route::SyncRepair {
+                    channel: channel.clone(),
+                    profile: values.get("profile").cloned(),
+                },
+                None => Route::Failure(ErrorBody::unsupported()),
+            },
             _ => Route::Failure(ErrorBody::unsupported()),
         },
         _ => Route::Failure(ErrorBody::unsupported()),
@@ -861,6 +899,14 @@ fn bind_command(path: String, channel: String, agent: String, profile: Option<St
 
 fn roster_command(profile: Option<String>, channel: Option<String>) -> ExitCode {
     service_result(service::roster(profile.as_deref(), channel.as_deref()))
+}
+
+fn sync_status_command(profile: Option<String>, channel: Option<String>) -> ExitCode {
+    service_result(service::sync_status(profile.as_deref(), channel.as_deref()))
+}
+
+fn sync_repair_command(channel: &str, profile: Option<String>) -> ExitCode {
+    service_result(service::sync_repair(channel, profile.as_deref()))
 }
 
 fn agent_context(session: Option<&str>) -> ExitCode {
@@ -1524,6 +1570,12 @@ Usage:
   postquay roster [--profile NAME] [--channel NAME] --json
                                 List local memberships, or fetch a remote
                                 channel roster and merge local binding counts.
+  postquay sync status [--profile NAME] [--channel NAME] --json
+                                Show each remote channel's cursor, state and
+                                lag from the last fetched page.
+  postquay sync repair --channel NAME [--profile NAME] --json
+                                Force a snapshot rebuild on the next connection;
+                                receipts and read state are preserved.
   postquay device set-label --profile NAME --label LABEL --json
                                 Edit the enrolled device alias (owner or admin).
   postquay agent rename --profile NAME --channel NAME --agent-id UUID
@@ -1568,10 +1620,15 @@ deferred to F-065. The foreground service is available on Unix and Windows.
 Login installation is implemented for Linux systemd user units; macOS and
 Windows login integration is deferred to F-065. Context, send, reply and
 receipt are implemented for local channels and for remote profile channels;
-inbox and thread are local-only, and remote inbox/thread fail
-`unsupported_remote`. Messages are plaintext; a remote send stages an outbox
-row, publishes through the profile worker and records the server sequence, or
-stays `uncertain` after an exhausted receipt lookup and two identical re-posts.
+inbox and thread read the local journal, including remote rows ingested by
+ordered catch-up. Messages are plaintext; a remote send stages an outbox row,
+publishes through the profile worker and records the server sequence, or stays
+`uncertain` after an exhausted receipt lookup and two identical re-posts.
+`sync status` reads each remote channel's cursor, state and lag from the last
+fetched page; `sync repair` rewinds the cursor, preserves receipts and
+schedules a fixed-head snapshot rebuild in the background. An ingested peer is
+stored as `remote_peer`, carries its own account, device and hostname, is never
+bindable (`unknown_agent`) and is never attributed to the local account.
 Roster rows are one per open agent session: agent, account, username, hostname,
 device, session, tool and a server-derived active/stale/offline status. Local
 channels use the fixed identity `local`/`local`/`unknown` plus a deterministic

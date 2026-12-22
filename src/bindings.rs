@@ -209,7 +209,8 @@ pub fn bind_path(
         transaction
             .query_row(
                 "SELECT agent_id FROM memberships
-                 WHERE channel_id = ?1 AND display_name = ?2",
+                 WHERE channel_id = ?1 AND display_name = ?2
+                   AND origin IN ('local','remote_self')",
                 params![&channel_id, agent],
                 |row| row.get::<_, String>(0),
             )
@@ -239,8 +240,9 @@ pub fn bind_path(
                     .map_err(|_| journal_error())?;
                 transaction
                     .execute(
-                        "INSERT INTO memberships (channel_id, agent_id, display_name, joined_at)
-                         VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                        "INSERT INTO memberships
+                         (channel_id, agent_id, display_name, joined_at, origin)
+                         VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'local')",
                         params![&channel_id, &agent_id, agent],
                     )
                     .map_err(|_| journal_error())?;
@@ -404,16 +406,21 @@ fn membership_name(
     channel_id: &str,
     agent_id: &str,
 ) -> Result<String, ErrorBody> {
-    connection
+    let row: Option<(String, String)> = connection
         .query_row(
-            "SELECT display_name FROM memberships
+            "SELECT display_name, origin FROM memberships
              WHERE channel_id = ?1 AND agent_id = ?2",
             params![channel_id, agent_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(|_| journal_error())?
-        .ok_or_else(membership_revoked)
+        .map_err(|_| journal_error())?;
+    match row {
+        // S4-R2: an ingested peer is never bindable or granted a session.
+        Some((_, origin)) if origin == "remote_peer" => Err(ErrorBody::unknown_agent()),
+        Some((name, _)) => Ok(name),
+        None => Err(membership_revoked()),
+    }
 }
 
 struct ContextRow {
@@ -676,8 +683,8 @@ pub fn complete_remote_channel(
     transaction
         .execute(
             "INSERT INTO memberships
-             (channel_id, agent_id, display_name, joined_at, visible_from_seq)
-             VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?4)
+             (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+             VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?4, 'remote_self')
              ON CONFLICT(channel_id, agent_id) DO UPDATE
              SET visible_from_seq = MIN(visible_from_seq, excluded.visible_from_seq)",
             params![channel_id, agent_id, agent_name, visible_from_seq],
@@ -801,8 +808,8 @@ pub fn adopt_remote_channel(
         transaction
             .execute(
                 "INSERT INTO memberships
-                 (channel_id, agent_id, display_name, joined_at, visible_from_seq)
-                 VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?4)
+                 (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+                 VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?4, 'remote_self')
                  ON CONFLICT(channel_id, agent_id) DO NOTHING",
                 params![&channel_id, agent_id, agent_name, visible_from_seq],
             )
@@ -928,7 +935,7 @@ pub fn roster(
         .prepare(
             "SELECT m.agent_id, m.display_name, m.channel_id, c.name,
                     c.profile_id, p.name, m.visible_from_seq,
-                    c.desired_state, c.observed_state,
+                    c.desired_state, c.observed_state, m.origin,
                     (SELECT COUNT(*) FROM bindings b
                      WHERE b.channel_id = m.channel_id AND b.agent_id = m.agent_id)
              FROM memberships m
@@ -951,7 +958,8 @@ pub fn roster(
                 row.get::<_, i64>(6)?,
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
-                row.get::<_, i64>(9)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, i64>(10)?,
             ))
         })
         .map_err(|_| journal_error())?;
@@ -968,10 +976,12 @@ pub fn roster(
             desired,
             observed,
             binding_count,
+            origin,
         ) = row.map_err(|_| journal_error())?;
         memberships.push(json!({
             "agent_id": agent_id,
             "name": name,
+            "origin": origin,
             "channel_id": channel_id,
             "channel": channel,
             "profile": profile,
@@ -1122,4 +1132,116 @@ fn stale_generation() -> ErrorBody {
         false,
         "The channel generation changed. Launch a new approved session.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::Journal;
+    use rusqlite::params;
+
+    const PROFILE_ID: &str = "00000000-0000-4000-8000-0000000000f1";
+    const DEVICE_ID: &str = "00000000-0000-4000-8000-0000000000d1";
+
+    fn remote_channel(journal: &mut Journal) -> String {
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO profiles
+                 (profile_id, name, origin, account_id, device_id, desired_state,
+                  observed_state, created_at, updated_at)
+                 VALUES (?1, 'ops', 'https://comms.example.test', ?2, ?3,
+                         'signed_in', 'connected', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z')",
+                params![
+                    PROFILE_ID,
+                    "00000000-0000-4000-8000-0000000000a1",
+                    DEVICE_ID
+                ],
+            )
+            .unwrap();
+        adopt_remote_channel(
+            journal.connection_mut(),
+            PROFILE_ID,
+            "00000000-0000-4000-8000-0000000000c1",
+            "remote",
+            1,
+            1,
+            Some(("00000000-0000-4000-8000-0000000000a2", "infra")),
+        )
+        .unwrap()
+    }
+
+    fn insert_peer(connection: &Connection, channel_id: &str) -> String {
+        let peer = "00000000-0000-4000-8000-0000000000b1";
+        connection
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'builder', '2026-01-01T00:00:00Z')",
+                params![peer],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO memberships
+                 (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+                 VALUES (?1, ?2, 'builder', '2026-01-01T00:00:00Z', 1, 'remote_peer')",
+                params![channel_id, peer],
+            )
+            .unwrap();
+        peer.to_owned()
+    }
+
+    #[test]
+    fn a_remote_peer_is_never_bindable_or_granted_a_session() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(&mut journal);
+        let peer = insert_peer(journal.connection(), &channel_id);
+        let workspace = tempfile::tempdir().unwrap();
+
+        let error = bind_path(
+            journal.connection_mut(),
+            workspace.path().to_str().unwrap(),
+            "remote",
+            "builder",
+            Some("ops"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "unknown_agent");
+        assert_eq!(error.exit_code(), 3);
+
+        // A binding row that somehow exists for the peer still fails the
+        // session-context gate.
+        let binding_id = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO bindings
+                 (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, '2026-01-01T00:00:00Z')",
+                params![
+                    binding_id,
+                    channel_id,
+                    peer,
+                    workspace.path().to_str().unwrap()
+                ],
+            )
+            .unwrap();
+        let error = match binding_context(journal.connection(), &binding_id) {
+            Ok(_) => panic!("a peer binding must not produce a session context"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "unknown_agent");
+
+        // The profile's own membership stays bindable.
+        let own = bind_path(
+            journal.connection_mut(),
+            workspace.path().to_str().unwrap(),
+            "remote",
+            "infra",
+            Some("ops"),
+        )
+        .expect("own membership binds");
+        assert_eq!(own["agent"].as_str(), Some("infra"));
+    }
 }

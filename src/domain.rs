@@ -335,6 +335,15 @@ impl ErrorBody {
         )
     }
 
+    #[allow(dead_code)] // Used by the exit-code unit test and future callers.
+    pub fn cursor_expired() -> Self {
+        Self::new(
+            "cursor_expired",
+            true,
+            "The catch-up cursor is below the retained floor; the service rebuilds the channel from a snapshot.",
+        )
+    }
+
     pub fn uncertain_outcome() -> Self {
         Self::new(
             "uncertain_outcome",
@@ -482,7 +491,8 @@ impl ErrorBody {
             | "session_limit"
             | "jwks_unavailable"
             | "remote_unavailable"
-            | "profile_offline" => 4,
+            | "profile_offline"
+            | "cursor_expired" => 4,
             "missing_context"
             | "ambiguous_binding"
             | "unknown_binding"

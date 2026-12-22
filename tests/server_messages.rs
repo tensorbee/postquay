@@ -253,24 +253,33 @@ fn publish_replay_conflict_receipt_and_single_commit() {
     assert_eq!(parent_id.as_deref(), Some(message_id.as_str()));
     assert_eq!(recipient.as_deref(), Some(a_agent));
 
-    // One message event per committed message; bodies never enter the payload.
+    // One message event per committed message. Since F-024 the catch-up feed
+    // joins the message record so a client can rebuild without a second call;
+    // the event payload itself still carries only the message ID.
     let (status, events) = get(
         server.address,
         &format!("/v1/channels/{channel_id}/events"),
         Some(&a_token),
     );
     assert_eq!(status, 200, "{events}");
-    let published_events = events["events"]
+    let published: Vec<&Value> = events["events"]
         .as_array()
         .expect("events")
         .iter()
         .filter(|event| event["kind"].as_str() == Some("message_published"))
-        .count();
-    assert_eq!(published_events, 2);
-    assert!(
-        !events.to_string().contains("Can you deploy?"),
-        "message bodies stay out of the event feed"
-    );
+        .collect();
+    assert_eq!(published.len(), 2);
+    for event in &published {
+        let message = event["message"].as_object().expect("joined message");
+        assert!(message["seq"].as_i64().is_some());
+        assert!(message["body"].as_str().is_some());
+        assert_eq!(
+            message["message_id"].as_str(),
+            serde_json::from_str::<Value>(event["payload"].as_str().unwrap())
+                .unwrap()["message_id"]
+                .as_str()
+        );
+    }
 
     let _ = server.stop_gracefully();
 }

@@ -20,6 +20,7 @@ use crate::profiles::{self, ProfileRow, ProfileRuntime, RuntimeProfile};
 use crate::session::{self, Sessions};
 use crate::snapshot;
 use crate::supervisor::{self, SupervisorError};
+use crate::sync::{self, SyncRuntime};
 use crate::workers::{
     PublishRequest, ReconcileOutcome, ReplayOutcome, SESSION_HEARTBEAT, WORKER_POLL,
     WORKER_RESULT_TIMEOUT, WorkerFailure, WorkerIdentity, WorkerOutcome, WorkerRegistry,
@@ -36,6 +37,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
+
+/// The honest catch-up fallback until F-025 hints and adaptive polling land.
+const SYNC_TICK: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -323,6 +327,23 @@ fn run_daemon(
         }
     }
 
+    let mut sync_runtime = SyncRuntime::default();
+    // A running remote channel catches up as soon as the daemon is ready; the
+    // same helper runs on the 30 s tick and after a reconnect.
+    for deferred in background_sync(
+        &journal,
+        &profiles,
+        &mut workers,
+        &mut sync_runtime,
+        MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+    ) {
+        pending.push(PendingRemote {
+            deferred,
+            connection: None,
+            deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+        });
+    }
+
     let result = daemon_loop(
         &mut journal,
         &mut lifecycle,
@@ -334,6 +355,7 @@ fn run_daemon(
         &accept,
         &connection_rx,
         &mut pending,
+        &mut sync_runtime,
     );
     accept.stop(&state);
     workers.stop_all();
@@ -365,8 +387,10 @@ fn daemon_loop(
     accept: &AcceptLoop,
     connection_rx: &Receiver<Connection>,
     pending: &mut Vec<PendingRemote>,
+    sync_runtime: &mut SyncRuntime,
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
+    let mut last_sync_tick = Instant::now();
     loop {
         // The accepting thread is the only place that can fail to accept. If
         // it died, stop instead of serving forever without new clients.
@@ -377,13 +401,25 @@ fn daemon_loop(
         while index < pending.len() {
             if pending[index].deferred.poll() {
                 let entry = pending.remove(index);
-                let envelope = resolve_deferred(entry.deferred, journal, profiles, workers, store);
+                let envelope = resolve_deferred(
+                    entry.deferred,
+                    journal,
+                    profiles,
+                    workers,
+                    store,
+                    sync_runtime,
+                );
                 if let Some(mut connection) = entry.connection {
                     let _ = connection.send(limit_response(envelope).to_string().as_bytes());
                     let _ = connection.flush();
                 }
             } else if Instant::now() >= pending[index].deadline {
                 let entry = pending.remove(index);
+                if let DeferredKind::Sync { channel_id, .. } = &entry.deferred.kind {
+                    // A timed-out catch-up job releases the single-flight slot;
+                    // the next tick retries from the persisted cursor.
+                    sync_runtime.finish(channel_id);
+                }
                 if let Some(mut connection) = entry.connection {
                     let error = remote_timeout(&entry.deferred.kind);
                     let envelope = failure(entry.deferred.request_id.clone(), error);
@@ -393,6 +429,22 @@ fn daemon_loop(
             } else {
                 index += 1;
             }
+        }
+
+        // Continue a channel that has another page or whose refusal backoff
+        // has expired, without waiting for the 30 s baseline tick.
+        for deferred in follow_up_sync(
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
+            MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+        ) {
+            pending.push(PendingRemote {
+                deferred,
+                connection: None,
+                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+            });
         }
 
         if last_heartbeat.elapsed() >= SESSION_HEARTBEAT {
@@ -408,6 +460,23 @@ fn daemon_loop(
             }
         }
 
+        if last_sync_tick.elapsed() >= SYNC_TICK {
+            last_sync_tick = Instant::now();
+            for deferred in background_sync(
+                journal,
+                profiles,
+                workers,
+                sync_runtime,
+                MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+            ) {
+                pending.push(PendingRemote {
+                    deferred,
+                    connection: None,
+                    deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                });
+            }
+        }
+
         match connection_rx.recv_timeout(WORKER_POLL) {
             Ok(mut connection) => {
                 let result = handle_connection(
@@ -419,6 +488,7 @@ fn daemon_loop(
                     profiles,
                     workers,
                     preflight,
+                    sync_runtime,
                 );
                 match result {
                     DispatchResult::Reply(envelope, stop) => {
@@ -663,6 +733,26 @@ pub fn channel_join(profile: &str, invitation: &str) -> Result<Value, ServiceErr
 
 pub fn channel_list() -> Result<Value, ServiceError> {
     request_with("channel_list", json!({}), false)
+}
+
+pub fn sync_status(profile: Option<&str>, channel: Option<&str>) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    if let Some(channel) = channel {
+        fields.insert("channel".into(), json!(channel));
+    }
+    request_with("sync_status", Value::Object(fields), false)
+}
+
+pub fn sync_repair(channel: &str, profile: Option<&str>) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("channel".into(), json!(channel));
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    request_with("sync_repair", Value::Object(fields), false)
 }
 
 pub fn roster(profile: Option<&str>, channel: Option<&str>) -> Result<Value, ServiceError> {
@@ -1265,6 +1355,11 @@ enum DeferredKind {
         operation_id: String,
     },
     Session,
+    Sync {
+        channel_id: String,
+        device_id: String,
+        epoch: u64,
+    },
     ReconcileBackground,
 }
 
@@ -1311,6 +1406,7 @@ fn handle_connection(
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
     preflight: &mut HashMap<String, Preflight>,
+    sync_runtime: &mut SyncRuntime,
 ) -> DispatchResult {
     let buffer = match connection.recv(REQUEST_LIMIT) {
         Ok(buffer) => buffer,
@@ -1331,7 +1427,15 @@ fn handle_connection(
         }
     };
     dispatch_async(
-        &value, journal, lifecycle, sessions, store, profiles, workers, preflight,
+        &value,
+        journal,
+        lifecycle,
+        sessions,
+        store,
+        profiles,
+        workers,
+        preflight,
+        sync_runtime,
     )
 }
 
@@ -1345,6 +1449,7 @@ fn dispatch_async(
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
     preflight: &mut HashMap<String, Preflight>,
+    sync_runtime: &mut SyncRuntime,
 ) -> DispatchResult {
     let request_id = match value.get("request_id").and_then(Value::as_str) {
         Some(id) => match Uuid::parse_str(id) {
@@ -1564,6 +1669,21 @@ fn dispatch_async(
                     )
                 })?;
                 let mut snapshot = snapshot::snapshot(journal.connection(), profiles, &state)?;
+                if let Some(channels) = snapshot.get_mut("channels").and_then(Value::as_array_mut) {
+                    for channel in channels {
+                        let Some(channel_id) = channel.get("channel_id").and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        if let Some(head) = sync_runtime.heads.get(channel_id) {
+                            let last_seq =
+                                channel.get("last_seq").and_then(Value::as_i64).unwrap_or(0);
+                            channel["head_seq"] = json!(head.head_seq);
+                            channel["lag"] = json!((head.head_seq - last_seq).max(0));
+                            channel["last_sync"] = json!(head.last_sync);
+                        }
+                    }
+                }
                 let preferences = lifecycle.preferences();
                 if let Some(object) = snapshot.as_object_mut() {
                     object.insert("paused".into(), json!(preferences.paused));
@@ -1603,11 +1723,18 @@ fn dispatch_async(
             match result {
                 Ok(data) => {
                     let mut background = Vec::new();
-                    if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str)
-                        && let Some(deferred) =
+                    if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str) {
+                        if let Some(deferred) =
                             session_background(journal, profiles, workers, channel_id, true)
-                    {
-                        background.push(deferred);
+                        {
+                            background.push(deferred);
+                        }
+                        if let Ok(Some(target)) = sync::target(journal.connection(), channel_id)
+                            && let Some(deferred) =
+                                submit_sync(journal, profiles, workers, sync_runtime, &target)
+                        {
+                            background.push(deferred);
+                        }
                     }
                     pending_result = Some(DispatchResult::ReplyThenBackground(
                         success(request_id, data),
@@ -1698,6 +1825,60 @@ fn dispatch_async(
                 bindings::roster(journal.connection(), profile.as_deref(), channel.as_deref())
             })();
             (command_result(request_id, result), false)
+        }
+        "sync_status" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "profile", "channel"],
+                )?;
+                let profile = optional_text(value, "profile", 32)?;
+                let channel = optional_text(value, "channel", 32)?;
+                sync::status(
+                    journal.connection(),
+                    profile.as_deref(),
+                    channel.as_deref(),
+                    &sync_runtime.heads,
+                )
+            })();
+            (command_result(request_id, result), false)
+        }
+        "sync_repair" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "channel", "profile"],
+                )?;
+                let channel = field(value, "channel")?;
+                let profile = optional_text(value, "profile", 32)?;
+                let repaired = sync::repair(journal.connection(), channel, profile.as_deref())?;
+                if let Some(id) = repaired.get("channel_id").and_then(Value::as_str) {
+                    sync_runtime.bump_epoch(id);
+                }
+                Ok(repaired)
+            })();
+            match result {
+                Ok(data) => {
+                    let mut background = Vec::new();
+                    if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str)
+                        && let Ok(Some(target)) = sync::target(journal.connection(), channel_id)
+                        && let Some(deferred) =
+                            submit_sync(journal, profiles, workers, sync_runtime, &target)
+                    {
+                        background.push(deferred);
+                    }
+                    pending_result = Some(DispatchResult::ReplyThenBackground(
+                        success(request_id, data),
+                        false,
+                        background,
+                    ));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
         }
         "profile_list" => {
             let result = (|| {
@@ -2089,7 +2270,8 @@ fn dispatch_async(
                 reject_fields(value, &["version", "request_id", "command", "session"])?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "inbox")?;
-                remote_message_guard(journal.connection(), profiles, &context)?;
+                // F-024 ingest stores remote messages in the local journal, so
+                // the inbox is readable even while the profile is offline.
                 let data = messages::inbox(journal.connection(), &context)?;
                 Ok((context_with_session(&context, &grant), data))
             })();
@@ -2104,7 +2286,6 @@ fn dispatch_async(
                 let thread_id = field(value, "thread_id")?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "thread")?;
-                remote_message_guard(journal.connection(), profiles, &context)?;
                 let data = messages::thread(journal.connection(), &context, thread_id)?;
                 Ok((context_with_session(&context, &grant), data))
             })();
@@ -2254,9 +2435,18 @@ fn dispatch(
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
     preflight: &mut HashMap<String, Preflight>,
+    sync_runtime: &mut SyncRuntime,
 ) -> (Envelope, bool) {
     match dispatch_async(
-        value, journal, lifecycle, sessions, store, profiles, workers, preflight,
+        value,
+        journal,
+        lifecycle,
+        sessions,
+        store,
+        profiles,
+        workers,
+        preflight,
+        sync_runtime,
     ) {
         DispatchResult::Reply(envelope, stop) => (envelope, stop),
         DispatchResult::Deferred(deferred) => {
@@ -2265,7 +2455,8 @@ fn dispatch(
             while !deferred.poll() && Instant::now() < deadline {
                 thread::sleep(WORKER_POLL);
             }
-            let envelope = resolve_deferred(deferred, journal, profiles, workers, store);
+            let envelope =
+                resolve_deferred(deferred, journal, profiles, workers, store, sync_runtime);
             (envelope, false)
         }
         DispatchResult::ReplyThenBackground(envelope, stop, background) => {
@@ -2275,7 +2466,7 @@ fn dispatch(
                 while !deferred.poll() && Instant::now() < deadline {
                     thread::sleep(WORKER_POLL);
                 }
-                let _ = resolve_deferred(deferred, journal, profiles, workers, store);
+                let _ = resolve_deferred(deferred, journal, profiles, workers, store, sync_runtime);
             }
             (envelope, stop)
         }
@@ -2991,6 +3182,7 @@ fn resolve_deferred(
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
     store: &dyn CredentialStore,
+    sync_runtime: &mut SyncRuntime,
 ) -> Envelope {
     for pending in &mut deferred.replies {
         if pending.report.is_none() {
@@ -3548,6 +3740,82 @@ fn resolve_deferred(
             // No client is waiting for a background session job.
             success(request_id, json!({"session": "synced"}))
         }
+        DeferredKind::Sync {
+            channel_id,
+            device_id,
+            epoch,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status(
+                journal,
+                profiles,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            sync_runtime.finish(&channel_id);
+            // A repair arrived while this page was in flight. The page was
+            // planned against the old cursor; discard it and let the follow-up
+            // schedule the repaired snapshot instead of clobbering the cursor.
+            if epoch != sync_runtime.epoch(&channel_id) {
+                sync_runtime.continue_with(&channel_id);
+                return success(request_id, json!({"sync": "discarded"}));
+            }
+            let last_sync = report.last_sync.clone().unwrap_or_else(sync::now_text);
+            let result = match report.outcome {
+                WorkerOutcome::EventsPage {
+                    channel_id: _remote_channel_id,
+                    page,
+                } => apply_events_page(
+                    journal,
+                    sync_runtime,
+                    &channel_id,
+                    &device_id,
+                    &page,
+                    &last_sync,
+                ),
+                WorkerOutcome::SnapshotPage {
+                    channel_id: _remote_channel_id,
+                    page,
+                } => apply_snapshot_page(
+                    journal,
+                    sync_runtime,
+                    &channel_id,
+                    &device_id,
+                    &page,
+                    &last_sync,
+                ),
+                WorkerOutcome::Failed(WorkerFailure::ReauthRequired) => {
+                    mark_sync_blocked(journal, &channel_id, &device_id, "reauth_required");
+                    Ok(())
+                }
+                WorkerOutcome::Failed(WorkerFailure::Unavailable) => {
+                    mark_sync_blocked(journal, &channel_id, &device_id, "remote_unavailable");
+                    Ok(())
+                }
+                WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
+                    mark_sync_blocked(journal, &channel_id, &device_id, &code);
+                    Ok(())
+                }
+                WorkerOutcome::Failed(_) => {
+                    mark_sync_blocked(journal, &channel_id, &device_id, "invalid_response");
+                    Ok(())
+                }
+                WorkerOutcome::Panicked => {
+                    mark_sync_blocked(journal, &channel_id, &device_id, "worker_panic");
+                    Ok(())
+                }
+                _ => Err(invalid_remote_response()),
+            };
+            match result {
+                // A background sync has no client waiting; a failure is
+                // recorded on the cursor and retried on the next tick.
+                Ok(()) => success(request_id, json!({"sync": "fetched"})),
+                Err(error) => failure(request_id, error),
+            }
+        }
         DeferredKind::ReconcileBackground => {
             for (profile_id, report) in reports {
                 let _ = apply_worker_status(
@@ -4021,31 +4289,295 @@ fn background_heartbeats(
     jobs
 }
 
-/// Remote reads and sends are unsupported until F-023. A paused profile fails
-/// `reauth_required` first, and a local channel is never affected.
-fn remote_message_guard(
-    connection: &rusqlite::Connection,
-    profiles: &ProfileRuntime,
-    context: &bindings::Context,
+/// Apply one raw events page on the journal thread. The worker owns the
+/// network call; the cursor, event, message and inbox row commit here.
+fn apply_events_page(
+    journal: &mut Journal,
+    sync_runtime: &mut SyncRuntime,
+    channel_id: &str,
+    device_id: &str,
+    page: &crate::workers::RemotePage,
+    last_sync: &str,
 ) -> Result<(), ErrorBody> {
-    let Some((profile_id, _)) = bindings::channel_profile(connection, &context.channel_id)? else {
-        return Ok(());
-    };
-    let status = profiles
-        .by_id(&profile_id)
-        .map(|entry| entry.status.clone())
-        .or_else(|| {
-            profiles::find_by_id(connection, &profile_id)
-                .ok()
-                .flatten()
-                .map(|row| row.observed_state)
-        });
-    match status.as_deref() {
-        Some(profiles::REAUTH_REQUIRED) | Some(profiles::LOCKED) => {
-            Err(ErrorBody::reauth_required())
+    let value: Value = serde_json::from_str(&page.body).map_err(|_| invalid_remote_response())?;
+    match page.status {
+        200 => {
+            let parsed = sync::parse_events_page(&value)?;
+            sync_runtime.record_head(channel_id, parsed.head_seq, last_sync.to_owned());
+            sync_runtime.clear_refusal(channel_id);
+            match sync::ingest_events(journal.connection_mut(), channel_id, device_id, &parsed)? {
+                sync::IngestResult::Advanced { has_more } => {
+                    sync_runtime.clear_gap(channel_id);
+                    if has_more {
+                        sync_runtime.continue_with(channel_id);
+                    }
+                }
+                sync::IngestResult::Duplicate => {
+                    sync_runtime.clear_gap(channel_id);
+                }
+                sync::IngestResult::Gap { .. } => {
+                    // Two honest refetches from the same cursor, then a
+                    // snapshot repair. Never guess the missing sequence.
+                    if sync_runtime.gap_attempt(channel_id) >= 2 {
+                        sync::require_snapshot(journal.connection(), channel_id, device_id, None)?;
+                        sync_runtime.clear_gap(channel_id);
+                    }
+                    sync_runtime.continue_with(channel_id);
+                }
+            }
+            Ok(())
         }
-        _ => Err(ErrorBody::unsupported_remote()),
+        410 => {
+            let retained = value.get("retained_from_seq").and_then(Value::as_i64);
+            sync::require_snapshot(journal.connection(), channel_id, device_id, retained)?;
+            sync_runtime.schedule_retry(channel_id, sync::refusal_backoff(1));
+            Ok(())
+        }
+        409 => refuse_for_repair(
+            journal,
+            sync_runtime,
+            channel_id,
+            device_id,
+            "stale_generation",
+        ),
+        status => {
+            let code = value
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("invalid_response");
+            let _ = status;
+            mark_sync_blocked(journal, channel_id, device_id, code);
+            Ok(())
+        }
     }
+}
+
+fn apply_snapshot_page(
+    journal: &mut Journal,
+    sync_runtime: &mut SyncRuntime,
+    channel_id: &str,
+    device_id: &str,
+    page: &crate::workers::RemotePage,
+    last_sync: &str,
+) -> Result<(), ErrorBody> {
+    let value: Value = serde_json::from_str(&page.body).map_err(|_| invalid_remote_response())?;
+    match page.status {
+        200 => {
+            let parsed = sync::parse_snapshot_page(&value)?;
+            sync_runtime.record_head(channel_id, parsed.snapshot_head, last_sync.to_owned());
+            // A successful snapshot page does not clear a refusal count: only a
+            // successful events page (the tail replay) proves the repair ended.
+            match sync::ingest_snapshot(journal.connection_mut(), channel_id, device_id, &parsed)? {
+                sync::SnapshotResult::Advanced { has_more } => {
+                    sync_runtime.clear_gap(channel_id);
+                    if has_more {
+                        sync_runtime.continue_with(channel_id);
+                    }
+                }
+                sync::SnapshotResult::Complete => {
+                    sync_runtime.clear_gap(channel_id);
+                    // Replay the tail from the pinned head through the events
+                    // route so nothing appended between pages is missed.
+                    sync_runtime.continue_with(channel_id);
+                }
+            }
+            Ok(())
+        }
+        410 => {
+            let retained = value.get("retained_from_seq").and_then(Value::as_i64);
+            sync::require_snapshot(journal.connection(), channel_id, device_id, retained)?;
+            sync_runtime.schedule_retry(channel_id, sync::refusal_backoff(1));
+            Ok(())
+        }
+        409 => refuse_for_repair(
+            journal,
+            sync_runtime,
+            channel_id,
+            device_id,
+            "stale_generation",
+        ),
+        _ => {
+            let code = value
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("invalid_response");
+            mark_sync_blocked(journal, channel_id, device_id, code);
+            Ok(())
+        }
+    }
+}
+
+/// A 409 clears both snapshot pins and retries after a capped backoff. After a
+/// bounded number of consecutive refusals the channel is marked blocked and
+/// only the baseline tick tries again, so a stale local generation cannot spin
+/// against the server.
+fn refuse_for_repair(
+    journal: &mut Journal,
+    sync_runtime: &mut SyncRuntime,
+    channel_id: &str,
+    device_id: &str,
+    code: &str,
+) -> Result<(), ErrorBody> {
+    let count = sync_runtime.note_refusal(channel_id);
+    sync::require_snapshot(journal.connection(), channel_id, device_id, None)?;
+    if count > sync::MAX_CONSECUTIVE_REFUSALS {
+        mark_sync_blocked(journal, channel_id, device_id, code);
+        sync_runtime.stop_follow_up(channel_id);
+    } else {
+        sync_runtime.schedule_retry(channel_id, sync::refusal_backoff(count));
+    }
+    Ok(())
+}
+
+fn mark_sync_blocked(journal: &Journal, channel_id: &str, device_id: &str, error: &str) {
+    if let Ok(Some(cursor)) = sync::cursor(journal.connection(), channel_id, device_id) {
+        let _ = sync::mark_state(
+            journal.connection(),
+            channel_id,
+            device_id,
+            "blocked",
+            Some(error),
+            cursor.last_seq,
+        );
+    }
+}
+
+/// Submit one catch-up job for a target if its profile is signed in and its
+/// worker is running. Single-flight is enforced by `SyncRuntime`.
+fn submit_sync(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+    target: &sync::SyncTarget,
+) -> Option<DeferredRemote> {
+    if sync_runtime.is_inflight(&target.channel_id) {
+        return None;
+    }
+    let row = profiles::find_by_id(journal.connection(), &target.profile_id).ok()??;
+    if row.desired_state != profiles::SIGNED_IN {
+        return None;
+    }
+    if let Some(entry) = profiles.by_id(&target.profile_id)
+        && matches!(
+            entry.status.as_str(),
+            profiles::REAUTH_REQUIRED | profiles::LOCKED
+        )
+    {
+        return None;
+    }
+    if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+        return None;
+    }
+    let request = sync::plan(journal.connection(), target).ok()?;
+
+    let worker_request = match request {
+        sync::SyncRequest::Events { after_seq } => WorkerRequest::FetchEvents {
+            channel_id: target.remote_channel_id.clone(),
+            after_seq,
+        },
+        sync::SyncRequest::Snapshot {
+            snapshot_head,
+            after_seq,
+            generation,
+        } => WorkerRequest::FetchSnapshot {
+            channel_id: target.remote_channel_id.clone(),
+            snapshot_head,
+            after_seq,
+            generation,
+        },
+    };
+    let receiver = workers.submit(&target.profile_id, worker_request)?;
+    sync_runtime.begin(&target.channel_id);
+    Some(DeferredRemote {
+        request_id: domain::request_id(),
+        kind: DeferredKind::Sync {
+            channel_id: target.channel_id.clone(),
+            device_id: target.device_id.clone(),
+            epoch: sync_runtime.epoch(&target.channel_id),
+        },
+        replies: vec![PendingReply {
+            profile_id: target.profile_id.clone(),
+            receiver,
+            report: None,
+        }],
+    })
+}
+
+/// One job per running remote channel, rotated so a large backlog on one
+/// channel cannot starve another.
+fn background_sync(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+    limit: usize,
+) -> Vec<DeferredRemote> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(targets) = sync::running_targets(journal.connection()) else {
+        return Vec::new();
+    };
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let start = sync_runtime.rotation % targets.len();
+    let mut jobs = Vec::new();
+    for offset in 0..targets.len() {
+        if jobs.len() >= limit {
+            break;
+        }
+        let target = &targets[(start + offset) % targets.len()];
+        if let Some(deferred) = submit_sync(journal, profiles, workers, sync_runtime, target) {
+            jobs.push(deferred);
+        }
+    }
+    sync_runtime.rotation = (start + 1) % targets.len();
+    jobs
+}
+
+/// Continue a channel that asked for its next page or a repair. The flag is
+/// cleared before the job is submitted, so a failed submit is retried on the
+/// next tick instead of spinning.
+fn follow_up_sync(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+    limit: usize,
+) -> Vec<DeferredRemote> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let channels = sync_runtime.more.iter().cloned().collect::<Vec<_>>();
+    let mut jobs = Vec::new();
+    for channel_id in channels {
+        if jobs.len() >= limit {
+            break;
+        }
+        if sync_runtime.is_inflight(&channel_id) {
+            continue;
+        }
+        if !sync_runtime.retry_ready(&channel_id) {
+            // A refused channel keeps its follow-up flag and waits out the
+            // capped backoff instead of spinning.
+            continue;
+        }
+        if !sync_runtime.take_more(&channel_id) {
+            continue;
+        }
+        sync_runtime.clear_retry(&channel_id);
+        let Ok(Some(target)) = sync::target(journal.connection(), &channel_id) else {
+            continue;
+        };
+        if let Some(deferred) = submit_sync(journal, profiles, workers, sync_runtime, &target) {
+            jobs.push(deferred);
+        }
+    }
+    jobs
 }
 
 fn profile_invalid() -> ErrorBody {
@@ -4396,6 +4928,7 @@ mod tests {
             &mut runtime,
             &mut workers,
             &mut preflight,
+            &mut SyncRuntime::default(),
         );
         assert_eq!(
             response.error.as_ref().map(|error| error.code),
@@ -4413,6 +4946,7 @@ mod tests {
             &mut runtime,
             &mut workers,
             &mut preflight,
+            &mut SyncRuntime::default(),
         );
         assert!(response.error.is_none(), "{response:?}");
         assert!(preflight.contains_key("engineering"));
@@ -4444,6 +4978,7 @@ mod tests {
             &mut runtime,
             &mut workers,
             &mut preflight,
+            &mut SyncRuntime::default(),
         );
         assert_eq!(
             response.error.as_ref().map(|error| error.code),
@@ -4514,6 +5049,7 @@ mod tests {
             &mut runtime,
             &mut workers,
             &mut preflight,
+            &mut SyncRuntime::default(),
         );
         assert_eq!(
             response.error.as_ref().map(|error| error.code),
@@ -4697,7 +5233,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_message_guard_fails_closed_without_writing() {
+    fn remote_inbox_reads_the_local_journal_without_a_guard() {
         let mut journal = Journal::open_in_memory().expect("journal");
         let row = crate::profiles::upsert_signed_in(
             journal.connection_mut(),
@@ -4715,6 +5251,7 @@ mod tests {
             },
         )
         .expect("profile");
+        let agent_id = "00000000-0000-4000-8000-0000000000a2";
         let remote_channel_id = crate::bindings::adopt_remote_channel(
             journal.connection_mut(),
             &row.profile_id,
@@ -4722,29 +5259,14 @@ mod tests {
             "pilot",
             1,
             5,
-            None,
+            Some((agent_id, "infra")),
         )
         .expect("remote channel");
-        let mut runtime = ProfileRuntime::empty();
-        runtime.insert(RuntimeProfile {
-            profile_id: row.profile_id.clone(),
-            name: row.name.clone(),
-            origin: row.origin.clone(),
-            organisation_id: row.organisation_id.clone(),
-            organisation_name: row.organisation_name.clone(),
-            subject: row.subject.clone(),
-            account_id: row.account_id.clone(),
-            device_id: row.device_id.clone(),
-            credential_ref: row.credential_ref.clone(),
-            status: profiles::CONNECTED.to_owned(),
-            last_sync: None,
-            last_error: None,
-        });
         let remote = bindings::Context {
             channel_id: remote_channel_id,
             channel: "pilot".into(),
             generation: 1,
-            agent_id: String::new(),
+            agent_id: agent_id.to_owned(),
             agent: "infra".into(),
             binding: String::new(),
             desired: "running".into(),
@@ -4755,40 +5277,10 @@ mod tests {
             organisation_id: row.organisation_id.clone(),
             connection: Some("online".into()),
         };
-        assert_eq!(
-            remote_message_guard(journal.connection(), &runtime, &remote)
-                .expect_err("remote reads are unsupported until F-023")
-                .code,
-            "unsupported"
-        );
-        runtime.by_id_mut(&row.profile_id).unwrap().status = profiles::REAUTH_REQUIRED.to_owned();
-        assert_eq!(
-            remote_message_guard(journal.connection(), &runtime, &remote)
-                .expect_err("a paused profile fails reauthentication first")
-                .code,
-            "reauth_required"
-        );
-
-        let local_channel =
-            crate::bindings::create_channel(journal.connection_mut(), "local", "infra")
-                .expect("local channel");
-        let local = bindings::Context {
-            channel_id: local_channel["channel_id"].as_str().unwrap().to_owned(),
-            channel: "local".into(),
-            generation: 1,
-            agent_id: String::new(),
-            agent: "infra".into(),
-            binding: String::new(),
-            desired: "running".into(),
-            root: "/synthetic".into(),
-            profile: None,
-            profile_id: None,
-            remote_channel_id: None,
-            organisation_id: None,
-            connection: None,
-        };
-        remote_message_guard(journal.connection(), &runtime, &local)
-            .expect("local channels are unaffected by remote state");
+        // F-024 ingest stores remote messages locally, so the inbox is a plain
+        // journal read even while the profile is offline.
+        let inbox = messages::inbox(journal.connection(), &remote).expect("inbox");
+        assert_eq!(inbox["count"].as_u64(), Some(0));
     }
 
     #[test]
@@ -4818,6 +5310,7 @@ mod tests {
             &mut runtime,
             &mut workers,
             &mut preflight,
+            &mut SyncRuntime::default(),
         );
         assert!(response.error.is_none(), "{response:?}");
         let data = response.data.expect("data");
@@ -4854,6 +5347,7 @@ mod tests {
             &mut runtime,
             &mut workers,
             &mut preflight,
+            &mut SyncRuntime::default(),
         );
         assert!(response.error.is_none(), "{response:?}");
         let row = profiles::find_by_name(journal.connection(), "engineering")
@@ -4877,6 +5371,7 @@ mod tests {
             &mut runtime,
             &mut workers,
             &mut preflight,
+            &mut SyncRuntime::default(),
         );
         assert!(response.error.is_none(), "{response:?}");
 
@@ -4892,6 +5387,7 @@ mod tests {
             &mut runtime,
             &mut workers,
             &mut preflight,
+            &mut SyncRuntime::default(),
         );
         assert!(response.error.is_none(), "{response:?}");
         let data = response.data.expect("data");
@@ -4914,6 +5410,7 @@ mod tests {
             &mut runtime,
             &mut workers,
             &mut preflight,
+            &mut SyncRuntime::default(),
         );
         assert!(response.error.is_none(), "{response:?}");
         let data = response.data.expect("data");
@@ -5033,6 +5530,7 @@ mod tests {
     #[cfg(unix)]
     mod daemon {
         use super::*;
+        use rusqlite::params;
 
         const PROFILE_A: &str = "00000000-0000-4000-8000-000000000011";
         const PROFILE_B: &str = "00000000-0000-4000-8000-000000000012";
@@ -5143,7 +5641,7 @@ mod tests {
                     organisation_name: Some("Synthetic"),
                     subject: Some("subject-synthetic"),
                     account_id: "account-synthetic",
-                    device_id: "device-synthetic",
+                    device_id: "00000000-0000-4000-8000-0000000000d1",
                     credential_ref: &reference,
                     now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
                 },
@@ -5185,6 +5683,711 @@ mod tests {
             )
             .expect("recipient membership");
             bound["binding_id"].as_str().expect("binding id").to_owned()
+        }
+
+        fn sync_attribution(agent_id: &str, name: &str) -> Value {
+            json!({
+                "account_id": "unknown",
+                "device_id": "unknown",
+                "agent_id": agent_id,
+                "agent": name,
+                "username": "unknown",
+                "hostname": "unknown",
+                "session_id": "unknown",
+            })
+        }
+
+        fn sync_message(
+            seq: i64,
+            message_id: &str,
+            sender_id: &str,
+            sender: &str,
+            recipient_id: &str,
+            recipient: &str,
+            body: &str,
+        ) -> Value {
+            json!({
+                "seq": seq,
+                "message_id": message_id,
+                "thread_id": message_id,
+                "parent_id": null,
+                "sender_agent_id": sender_id,
+                "recipient_agent_id": recipient_id,
+                "sender": sender,
+                "recipient": recipient,
+                "kind": "question",
+                "requires_response": true,
+                "subject": "deploy",
+                "body": body,
+                "created_at": "2026-01-01T00:00:00Z",
+            })
+        }
+
+        fn sync_message_event(seq: i64, message: Value, sender_id: &str, sender: &str) -> Value {
+            json!({
+                "seq": seq,
+                "event_id": Uuid::new_v4().to_string(),
+                "kind": "message_published",
+                "payload": json!({"message_id": message["message_id"]}).to_string(),
+                "created_at": "2026-01-01T00:00:00Z",
+                "attribution": sync_attribution(sender_id, sender),
+                "message": message,
+            })
+        }
+
+        fn sync_event(seq: i64, agent_id: &str, name: &str) -> Value {
+            json!({
+                "seq": seq,
+                "event_id": Uuid::new_v4().to_string(),
+                "kind": "session_started",
+                "payload": "{}",
+                "created_at": "2026-01-01T00:00:00Z",
+                "attribution": sync_attribution(agent_id, name),
+            })
+        }
+
+        fn sync_page(events: Vec<Value>, next: i64, head: i64, has_more: bool) -> Value {
+            json!({
+                "events": events,
+                "next_after_seq": next,
+                "head_seq": head,
+                "generation": 1,
+                "visible_from_seq": 1,
+                "has_more": has_more,
+            })
+        }
+
+        fn sync_snapshot_page(head: i64, messages: Vec<Value>, next: i64, has_more: bool) -> Value {
+            json!({
+                "channel_id": "00000000-0000-4000-8000-0000000000c1",
+                "generation": 1,
+                "snapshot_head": head,
+                "visible_from_seq": 1,
+                "messages": messages,
+                "next_after_seq": next,
+                "has_more": has_more,
+            })
+        }
+
+        struct SyncRemote {
+            events: Mutex<std::collections::VecDeque<Value>>,
+            snapshots: Mutex<std::collections::VecDeque<Value>>,
+            snapshot_calls: AtomicUsize,
+            block_after_first_snapshot: bool,
+            strict: bool,
+            fetch_log: Mutex<Vec<String>>,
+        }
+
+        impl SyncRemote {
+            fn log(&self) -> Vec<String> {
+                self.fetch_log
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone()
+            }
+
+            fn new(
+                events: Vec<Value>,
+                snapshots: Vec<Value>,
+                block_after_first_snapshot: bool,
+                strict: bool,
+            ) -> Self {
+                Self {
+                    events: Mutex::new(events.into()),
+                    snapshots: Mutex::new(snapshots.into()),
+                    snapshot_calls: AtomicUsize::new(0),
+                    block_after_first_snapshot,
+                    strict,
+                    fetch_log: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl RemoteApi for SyncRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(refresh_response())
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the sync test does not create channels")
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                panic!("the sync test does not list channels")
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the sync test does not read rosters")
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the sync test does not preview")
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the sync test does not redeem")
+            }
+            fn fetch_events(
+                &self,
+                _: &str,
+                _: &str,
+                channel_id: &str,
+                after_seq: i64,
+            ) -> Result<HttpResponse, ClientError> {
+                let popped = self
+                    .events
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .pop_front();
+                self.fetch_log
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push(format!(
+                        "fetch_events channel={channel_id} after={after_seq} popped={}",
+                        popped.is_some()
+                    ));
+                let body = popped.unwrap_or_else(|| {
+                    assert!(
+                        !self.strict,
+                        "the strict sync test ran out of event pages (after_seq {after_seq}); log={:?}",
+                        self.fetch_log.lock().unwrap_or_else(|poison| poison.into_inner())
+                    );
+                    sync_page(Vec::new(), after_seq, after_seq, false)
+                });
+                Ok(HttpResponse { status: 200, body })
+            }
+            fn fetch_snapshot(
+                &self,
+                _: &str,
+                _: &str,
+                channel_id: &str,
+                snapshot_head: Option<i64>,
+                after_seq: i64,
+                _generation: Option<i64>,
+            ) -> Result<HttpResponse, ClientError> {
+                self.fetch_log
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push(format!(
+                        "fetch_snapshot channel={channel_id} head={snapshot_head:?} after={after_seq}"
+                    ));
+                let call = self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+                if self.block_after_first_snapshot && call >= 1 {
+                    // Hold the second page so the test can stop the daemon
+                    // after the first page is committed.
+                    thread::sleep(Duration::from_secs(30));
+                }
+                let body = self
+                    .snapshots
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        assert!(
+                            !self.strict,
+                            "the strict sync test ran out of snapshot pages"
+                        );
+                        sync_snapshot_page(
+                            snapshot_head.unwrap_or(after_seq),
+                            Vec::new(),
+                            after_seq,
+                            false,
+                        )
+                    });
+                Ok(HttpResponse { status: 200, body })
+            }
+        }
+
+        fn sync_cursor(
+            state: &Path,
+            channel_id: &str,
+        ) -> (i64, Option<i64>, String, Option<String>) {
+            let journal = Journal::open(state.join(JOURNAL_FILE)).expect("journal");
+            journal
+                .connection()
+                .query_row(
+                    "SELECT last_seq, snapshot_head, state, last_error
+                     FROM sync_cursors WHERE channel_id = ?1",
+                    params![channel_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .expect("cursor")
+        }
+
+        fn wait_for_sync(
+            state: &Path,
+            channel_id: &str,
+            predicate: impl Fn(i64, Option<i64>, &str) -> bool,
+            limit: Duration,
+        ) {
+            let deadline = Instant::now() + limit;
+            loop {
+                let (last_seq, head, state_name, _) = sync_cursor(state, channel_id);
+                if predicate(last_seq, head, &state_name) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the cursor did not reach the expected state: {last_seq}, {head:?}, {state_name}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn seed_sync_channel(state: &Path) -> (String, String) {
+            let mut journal = Journal::open(state.join(JOURNAL_FILE)).expect("journal");
+            let remote_channel_id = "00000000-0000-4000-8000-0000000000c1";
+            let agent_id = "00000000-0000-4000-8000-0000000000a1";
+            let channel_id = bindings::adopt_remote_channel(
+                journal.connection_mut(),
+                PROFILE_A,
+                remote_channel_id,
+                "remote",
+                1,
+                1,
+                Some((agent_id, "infra")),
+            )
+            .expect("remote channel");
+            bindings::set_channel_state(
+                journal.connection(),
+                "remote",
+                Some("engineering"),
+                "running",
+            )
+            .expect("running");
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, remote_seq, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'accepted', 2,
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![
+                        channel_id,
+                        agent_id,
+                        Uuid::new_v4().to_string(),
+                        Uuid::new_v4().to_string()
+                    ],
+                )
+                .expect("outbox receipt");
+            (channel_id, agent_id.to_owned())
+        }
+
+        #[test]
+        fn sync_catch_up_refuses_a_gap_ignores_a_duplicate_and_resumes_a_snapshot() {
+            let directory = tempfile::tempdir().expect("state dir");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            let (channel_id, agent_id) = seed_sync_channel(&state);
+            let peer_id = "00000000-0000-4000-8000-0000000000b1";
+            let message_one = sync_message(
+                1,
+                "00000000-0000-4000-8000-000000000101",
+                peer_id,
+                "builder",
+                &agent_id,
+                "infra",
+                "first",
+            );
+            let message_three = sync_message(
+                3,
+                "00000000-0000-4000-8000-000000000103",
+                peer_id,
+                "builder",
+                &agent_id,
+                "infra",
+                "third",
+            );
+            let message_five = sync_message(
+                5,
+                "00000000-0000-4000-8000-000000000105",
+                peer_id,
+                "builder",
+                &agent_id,
+                "infra",
+                "recovered",
+            );
+
+            // The first page starts at 2 (a gap); the second refetches from the
+            // unchanged cursor. The third advances, and the fourth is a stale
+            // duplicate that must not advance anything.
+            let events = vec![
+                sync_page(vec![sync_event(2, peer_id, "builder")], 2, 5, false),
+                sync_page(
+                    vec![sync_message_event(
+                        1,
+                        message_one.clone(),
+                        peer_id,
+                        "builder",
+                    )],
+                    1,
+                    5,
+                    true,
+                ),
+                sync_page(
+                    vec![
+                        sync_event(2, peer_id, "builder"),
+                        sync_message_event(3, message_three.clone(), peer_id, "builder"),
+                        sync_event(4, peer_id, "builder"),
+                    ],
+                    4,
+                    5,
+                    true,
+                ),
+                sync_page(
+                    vec![
+                        sync_message_event(3, message_three.clone(), peer_id, "builder"),
+                        sync_event(4, peer_id, "builder"),
+                    ],
+                    4,
+                    5,
+                    false,
+                ),
+            ];
+            // Snapshot repair rebuilds from the start and fills the missing
+            // seq 5. The first page is committed, then the worker blocks so the
+            // test can stop the daemon mid-snapshot.
+            let snapshots = vec![
+                sync_snapshot_page(5, vec![message_one.clone()], 1, true),
+                sync_snapshot_page(
+                    5,
+                    vec![message_three.clone(), message_five.clone()],
+                    5,
+                    false,
+                ),
+            ];
+            let remote_impl = Arc::new(SyncRemote::new(events, snapshots.clone(), true, true));
+            let remote: Arc<dyn RemoteApi> = remote_impl.clone();
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store.clone(), auth_http, remote);
+            wait_ready(&state, Duration::from_secs(3));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let (last_seq, head, state_name, _) = sync_cursor(&state, &channel_id);
+                if last_seq == 4 && state_name == "idle" {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the cursor did not reach 4/idle: {last_seq}, {head:?}, {state_name}; log={:?}",
+                    remote_impl.log()
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            let (last_seq, head, state_name, _) = sync_cursor(&state, &channel_id);
+            assert_eq!(last_seq, 4);
+            assert_eq!(head, None);
+            assert_eq!(state_name, "idle");
+
+            // Two inbox rows from seq 1 and 3; the duplicate added nothing.
+            let journal = Journal::open(state.join(JOURNAL_FILE)).expect("journal");
+            let inbox: i64 = journal
+                .connection()
+                .query_row(
+                    "SELECT count(*) FROM messages
+                     WHERE channel_id = ?1 AND recipient_agent_id = ?2",
+                    params![channel_id, agent_id],
+                    |row| row.get(0),
+                )
+                .expect("inbox count");
+            assert_eq!(inbox, 2, "the duplicate page did not duplicate the inbox");
+            drop(journal);
+
+            // Operator repair resets the cursor and rebuilds from the snapshot.
+            let repair = send_request(&state, &{
+                let mut value = request("sync_repair");
+                value["channel"] = json!("remote");
+                value["profile"] = json!("engineering");
+                value
+            })
+            .expect("repair response");
+            assert_eq!(repair["ok"], true, "repair: {repair}");
+
+            wait_for_sync(
+                &state,
+                &channel_id,
+                |last_seq, head, state_name| {
+                    last_seq == 1 && head == Some(5) && state_name == "snapshot"
+                },
+                Duration::from_secs(5),
+            );
+
+            stop_daemon(daemon);
+
+            // Restart with the remaining snapshot page. The daemon resumes the
+            // same pinned head and replays the tail.
+            let remote: Arc<dyn RemoteApi> = Arc::new(SyncRemote::new(
+                Vec::new(),
+                vec![sync_snapshot_page(
+                    5,
+                    vec![message_three.clone(), message_five.clone()],
+                    5,
+                    false,
+                )],
+                false,
+                false,
+            ));
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store, auth_http, remote);
+            wait_ready(&state, Duration::from_secs(3));
+            wait_for_sync(
+                &state,
+                &channel_id,
+                |last_seq, head, state_name| {
+                    last_seq == 5 && head.is_none() && state_name == "idle"
+                },
+                Duration::from_secs(5),
+            );
+
+            let journal = Journal::open(state.join(JOURNAL_FILE)).expect("journal");
+            let inbox: i64 = journal
+                .connection()
+                .query_row(
+                    "SELECT count(*) FROM messages
+                     WHERE channel_id = ?1 AND recipient_agent_id = ?2",
+                    params![channel_id, agent_id],
+                    |row| row.get(0),
+                )
+                .expect("inbox count");
+            assert_eq!(inbox, 3, "exactly one inbox row per message");
+            let receipt: (String, Option<i64>) = journal
+                .connection()
+                .query_row(
+                    "SELECT state, remote_seq FROM outbox WHERE channel_id = ?1",
+                    params![channel_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("receipt");
+            assert_eq!(receipt, ("accepted".to_owned(), Some(2)));
+            drop(journal);
+            stop_daemon(daemon);
+        }
+
+        /// A synthetic remote that refuses catch-up reads with 409 so the
+        /// refusal backoff and bound can be exercised without a network.
+        struct RefusingRemote {
+            event_calls: AtomicUsize,
+            snapshot_calls: AtomicUsize,
+            refuse_events: bool,
+            refuse_snapshot: bool,
+        }
+
+        impl RefusingRemote {
+            fn new(refuse_events: bool, refuse_snapshot: bool) -> Self {
+                Self {
+                    event_calls: AtomicUsize::new(0),
+                    snapshot_calls: AtomicUsize::new(0),
+                    refuse_events,
+                    refuse_snapshot,
+                }
+            }
+
+            fn conflict() -> HttpResponse {
+                HttpResponse {
+                    status: 409,
+                    body: json!({
+                        "error": {
+                            "code": "stale_generation",
+                            "retryable": false,
+                            "description": "synthetic conflict",
+                        }
+                    }),
+                }
+            }
+        }
+
+        impl RemoteApi for RefusingRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(refresh_response())
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the refusing test does not create channels")
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                panic!("the refusing test does not list channels")
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the refusing test does not read rosters")
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the refusing test does not preview")
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the refusing test does not redeem")
+            }
+            fn fetch_events(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                after_seq: i64,
+            ) -> Result<HttpResponse, ClientError> {
+                self.event_calls.fetch_add(1, Ordering::SeqCst);
+                if self.refuse_events {
+                    return Ok(Self::conflict());
+                }
+                Ok(HttpResponse {
+                    status: 200,
+                    body: sync_page(Vec::new(), after_seq, after_seq, false),
+                })
+            }
+            fn fetch_snapshot(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                snapshot_head: Option<i64>,
+                after_seq: i64,
+                _generation: Option<i64>,
+            ) -> Result<HttpResponse, ClientError> {
+                self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+                if self.refuse_snapshot {
+                    return Ok(Self::conflict());
+                }
+                Ok(HttpResponse {
+                    status: 200,
+                    body: sync_snapshot_page(
+                        snapshot_head.unwrap_or(after_seq),
+                        Vec::new(),
+                        after_seq,
+                        false,
+                    ),
+                })
+            }
+        }
+
+        #[test]
+        fn a_repeated_snapshot_conflict_is_bounded_and_blocks() {
+            let directory = tempfile::tempdir().expect("state dir");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            let (channel_id, _) = seed_sync_channel(&state);
+            let remote_impl = Arc::new(RefusingRemote::new(false, true));
+            let remote: Arc<dyn RemoteApi> = remote_impl.clone();
+            let daemon = start_daemon(
+                state.clone(),
+                store,
+                Arc::new(RecordingAuthHttp::default()),
+                remote,
+            );
+            wait_ready(&state, Duration::from_secs(3));
+            let repair = send_request(&state, &{
+                let mut value = request("sync_repair");
+                value["channel"] = json!("remote");
+                value["profile"] = json!("engineering");
+                value
+            })
+            .expect("repair response");
+            assert_eq!(repair["ok"], true, "repair: {repair}");
+            wait_for_sync(
+                &state,
+                &channel_id,
+                |_, _, state_name| state_name == "blocked",
+                Duration::from_secs(10),
+            );
+            let (_, _, state_name, last_error) = sync_cursor(&state, &channel_id);
+            assert_eq!(state_name, "blocked");
+            assert_eq!(last_error.as_deref(), Some("stale_generation"));
+            let calls = remote_impl.snapshot_calls.load(Ordering::SeqCst);
+            assert!(
+                calls <= sync::MAX_CONSECUTIVE_REFUSALS as usize + 1,
+                "a repeated conflict makes a bounded number of requests: {calls}"
+            );
+            stop_daemon(daemon);
+        }
+
+        #[test]
+        fn an_events_conflict_does_not_spin() {
+            let directory = tempfile::tempdir().expect("state dir");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            let (channel_id, _) = seed_sync_channel(&state);
+            let remote_impl = Arc::new(RefusingRemote::new(true, false));
+            let remote: Arc<dyn RemoteApi> = remote_impl.clone();
+            let daemon = start_daemon(
+                state.clone(),
+                store,
+                Arc::new(RecordingAuthHttp::default()),
+                remote,
+            );
+            wait_ready(&state, Duration::from_secs(3));
+            wait_for_sync(
+                &state,
+                &channel_id,
+                |_, _, state_name| state_name == "blocked",
+                Duration::from_secs(10),
+            );
+            let (_, _, state_name, last_error) = sync_cursor(&state, &channel_id);
+            assert_eq!(state_name, "blocked");
+            assert_eq!(last_error.as_deref(), Some("stale_generation"));
+            let calls = remote_impl.event_calls.load(Ordering::SeqCst);
+            assert!(
+                calls <= sync::MAX_CONSECUTIVE_REFUSALS as usize + 1,
+                "an events conflict does not cause a tight loop: {calls}"
+            );
+            stop_daemon(daemon);
         }
 
         #[cfg(target_os = "linux")]

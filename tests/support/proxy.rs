@@ -10,12 +10,15 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a held snapshot request stays open. The test kills the daemon
+/// inside this window; the detached relay thread never blocks process exit.
+const HOLD: Duration = Duration::from_secs(60);
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,12 +26,14 @@ enum Drop {
     None = 0,
     Response = 1,
     Request = 2,
+    Snapshot = 3,
 }
 
 /// A loopback proxy in front of a real server.
 pub struct DroppingProxy {
     address: SocketAddr,
     mode: Arc<AtomicU8>,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl DroppingProxy {
@@ -38,19 +43,26 @@ impl DroppingProxy {
         let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind the proxy listener");
         let address = listener.local_addr().expect("proxy address");
         let mode = Arc::new(AtomicU8::new(Drop::None as u8));
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::clone(&mode);
+        let log = Arc::clone(&requests);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut client) = stream else {
                     continue;
                 };
                 let state = Arc::clone(&state);
+                let log = Arc::clone(&log);
                 thread::spawn(move || {
-                    let _ = relay(&mut client, upstream, &state);
+                    let _ = relay(&mut client, upstream, &state, &log);
                 });
             }
         });
-        Self { address, mode }
+        Self {
+            address,
+            mode,
+            requests,
+        }
     }
 
     pub fn address(&self) -> SocketAddr {
@@ -67,19 +79,58 @@ impl DroppingProxy {
     pub fn drop_next_request(&self) {
         self.mode.store(Drop::Request as u8, Ordering::SeqCst);
     }
+
+    /// Hold the next snapshot page after the first page (one with
+    /// `after_seq > 0`) so a test can kill the daemon mid-rebuild.
+    pub fn hold_next_snapshot_after_first_page(&self) {
+        self.mode.store(Drop::Snapshot as u8, Ordering::SeqCst);
+    }
+
+    /// The request lines the proxy has seen, oldest first.
+    pub fn requests(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    pub fn clear_requests(&self) {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+    }
 }
 
-fn relay(client: &mut TcpStream, upstream: SocketAddr, mode: &AtomicU8) -> std::io::Result<()> {
+fn relay(
+    client: &mut TcpStream,
+    upstream: SocketAddr,
+    mode: &AtomicU8,
+    log: &Mutex<Vec<String>>,
+) -> std::io::Result<()> {
     client.set_read_timeout(Some(IO_TIMEOUT))?;
     client.set_write_timeout(Some(IO_TIMEOUT))?;
     let request = read_request(client)?;
     if request.is_empty() {
         return Ok(());
     }
+    if let Some(line) = request_line(&request) {
+        log.lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(line);
+    }
     let is_publish = is_message_publish(&request);
+    let is_snapshot = is_snapshot_get(&request);
     let drop = mode.load(Ordering::SeqCst);
     if is_publish && drop == Drop::Request as u8 {
         mode.store(Drop::None as u8, Ordering::SeqCst);
+        let _ = client.shutdown(Shutdown::Both);
+        return Ok(());
+    }
+    if is_snapshot && drop == Drop::Snapshot as u8 && snapshot_after_seq(&request) > 0 {
+        // Hold the second snapshot page; the test kills the daemon now.
+        mode.store(Drop::None as u8, Ordering::SeqCst);
+        thread::sleep(HOLD);
         let _ = client.shutdown(Shutdown::Both);
         return Ok(());
     }
@@ -155,11 +206,15 @@ fn content_length(headers: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
+fn request_line(request: &[u8]) -> Option<String> {
+    let end = find(request, b"\r\n")?;
+    Some(String::from_utf8_lossy(&request[..end]).into_owned())
+}
+
 fn is_message_publish(request: &[u8]) -> bool {
-    let Some(end) = find(request, b"\r\n") else {
+    let Some(line) = request_line(request) else {
         return false;
     };
-    let line = String::from_utf8_lossy(&request[..end]);
     let mut parts = line.split_whitespace();
     let Some(method) = parts.next() else {
         return false;
@@ -168,6 +223,39 @@ fn is_message_publish(request: &[u8]) -> bool {
         return false;
     };
     method == "POST" && target.starts_with("/v1/channels/") && target.ends_with("/messages")
+}
+
+fn is_snapshot_get(request: &[u8]) -> bool {
+    let Some(line) = request_line(request) else {
+        return false;
+    };
+    let mut parts = line.split_whitespace();
+    let Some(method) = parts.next() else {
+        return false;
+    };
+    let Some(target) = parts.next() else {
+        return false;
+    };
+    method == "GET" && target.starts_with("/v1/channels/") && target.contains("/snapshot")
+}
+
+fn snapshot_after_seq(request: &[u8]) -> i64 {
+    let Some(line) = request_line(request) else {
+        return 0;
+    };
+    let Some(target) = line.split_whitespace().nth(1) else {
+        return 0;
+    };
+    let Some(query) = target.split_once('?').map(|(_, query)| query) else {
+        return 0;
+    };
+    query
+        .split('&')
+        .find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name == "after_seq").then(|| value.parse().ok()).flatten()
+        })
+        .unwrap_or(0)
 }
 
 /// Ask the upstream server to close after the response so `read_to_end` knows

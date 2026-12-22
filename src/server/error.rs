@@ -94,6 +94,12 @@ pub enum AuthError {
     NoEligibleDevice,
     /// Reassignment was asked to move a channel membership that is not active.
     MembershipRevoked,
+    /// The caller's cursor is below the retained floor; rebuild from a
+    /// snapshot. Dormant until S08 retention exists.
+    CursorExpired {
+        retained_from_seq: i64,
+        head_seq: i64,
+    },
     /// A required server capability (for example `public_origin`) is unset.
     Unavailable,
     Internal,
@@ -143,6 +149,7 @@ impl AuthError {
             Self::NameRetired => "name_retired",
             Self::NoEligibleDevice => "no_eligible_device",
             Self::MembershipRevoked => "membership_revoked",
+            Self::CursorExpired { .. } => "cursor_expired",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal_error",
         }
@@ -185,7 +192,9 @@ impl AuthError {
             | Self::NameRetired
             | Self::NoEligibleDevice
             | Self::MembershipRevoked => StatusCode::CONFLICT,
-            Self::InviteExpired | Self::InviteConsumed => StatusCode::GONE,
+            Self::InviteExpired | Self::InviteConsumed | Self::CursorExpired { .. } => {
+                StatusCode::GONE
+            }
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::JwksUnavailable | Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -193,7 +202,7 @@ impl AuthError {
     }
 
     pub fn retryable(&self) -> bool {
-        matches!(self, Self::JwksUnavailable)
+        matches!(self, Self::JwksUnavailable | Self::CursorExpired { .. })
     }
 
     pub fn description(&self) -> &'static str {
@@ -271,6 +280,9 @@ impl AuthError {
             Self::MembershipRevoked => {
                 "The channel membership is not active; reassignment requires an active membership."
             }
+            Self::CursorExpired { .. } => {
+                "The cursor is below the retained floor; rebuild the channel from a snapshot."
+            }
             Self::Unavailable => "A required server capability is not configured.",
             Self::Internal => "The server could not complete the request.",
         }
@@ -298,6 +310,13 @@ impl IntoResponse for AuthError {
                         .map(|(org_id, name)| json!({"org_id": org_id, "name": name}))
                         .collect::<Vec<_>>()
                 );
+            }
+            Self::CursorExpired {
+                retained_from_seq,
+                head_seq,
+            } => {
+                body["retained_from_seq"] = json!(retained_from_seq);
+                body["head_seq"] = json!(head_seq);
             }
             _ => {}
         }

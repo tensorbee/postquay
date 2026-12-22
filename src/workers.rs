@@ -144,6 +144,16 @@ pub enum WorkerRequest {
         channel_id: String,
         operation_id: String,
     },
+    FetchEvents {
+        channel_id: String,
+        after_seq: i64,
+    },
+    FetchSnapshot {
+        channel_id: String,
+        snapshot_head: Option<i64>,
+        after_seq: i64,
+        generation: Option<i64>,
+    },
     Logout,
 }
 
@@ -230,6 +240,14 @@ pub struct ReconcileOutcome {
     pub channels: Vec<RemoteChannelSummary>,
 }
 
+/// One raw page response. The body is kept as JSON text so the outcome stays
+/// comparable in tests; the service parses it on the journal thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemotePage {
+    pub status: u16,
+    pub body: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerOutcome {
     Created(RemoteCreated),
@@ -253,6 +271,14 @@ pub enum WorkerOutcome {
         seq: i64,
     },
     OperationMissing,
+    EventsPage {
+        channel_id: String,
+        page: RemotePage,
+    },
+    SnapshotPage {
+        channel_id: String,
+        page: RemotePage,
+    },
     LoggedOut,
     Failed(WorkerFailure),
     Panicked,
@@ -711,6 +737,39 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::FetchEvents {
+            channel_id,
+            after_seq,
+        } => match fetch_events(cache, identity, store, remote, &channel_id, after_seq) {
+            Ok(page) => WorkerReport {
+                outcome: WorkerOutcome::EventsPage { channel_id, page },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::FetchSnapshot {
+            channel_id,
+            snapshot_head,
+            after_seq,
+            generation,
+        } => match fetch_snapshot(
+            cache,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            snapshot_head,
+            after_seq,
+            generation,
+        ) {
+            Ok(page) => WorkerReport {
+                outcome: WorkerOutcome::SnapshotPage { channel_id, page },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         WorkerRequest::Logout => match logout(identity, store, auth_http) {
             Ok(()) => WorkerReport {
                 outcome: WorkerOutcome::LoggedOut,
@@ -721,6 +780,56 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+    }
+}
+
+fn fetch_events(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    after_seq: i64,
+) -> Result<RemotePage, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_events(&identity.origin, token, channel_id, after_seq)
+    })?;
+    match response.status {
+        200 | 400 | 404 | 409 | 410 | 503 => Ok(RemotePage {
+            status: response.status,
+            body: response.body.to_string(),
+        }),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_snapshot(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    snapshot_head: Option<i64>,
+    after_seq: i64,
+    generation: Option<i64>,
+) -> Result<RemotePage, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_snapshot(
+            &identity.origin,
+            token,
+            channel_id,
+            snapshot_head,
+            after_seq,
+            generation,
+        )
+    })?;
+    match response.status {
+        200 | 400 | 404 | 409 | 410 | 503 => Ok(RemotePage {
+            status: response.status,
+            body: response.body.to_string(),
+        }),
+        _ => Err(remote_failure(&response)),
     }
 }
 

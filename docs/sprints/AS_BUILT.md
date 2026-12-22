@@ -27,3 +27,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S03 · [F-022 Profile and channel registry](as-built/S03/F-022.md) · 2026-12-22
 - S03 · [F-064 Attribute live agent sessions to users and devices](as-built/S03/F-064.md) · 2026-12-22
 - S04 · [F-023 Atomic publish and durable receipts](as-built/S04/F-023.md) · 2026-12-22
+- S04 · [F-024 Ordered catch-up and cursor repair](as-built/S04/F-024.md) · 2026-12-22

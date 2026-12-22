@@ -25,6 +25,7 @@ pub mod roster;
 pub mod routes;
 pub mod sessions;
 pub mod shutdown;
+pub mod sync;
 pub mod tenancy;
 
 use crate::domain::{self, Envelope, ErrorBody};

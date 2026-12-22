@@ -67,6 +67,9 @@ pub struct ChannelView {
     pub message_count: usize,
     pub truncated: bool,
     pub threads: Vec<ThreadView>,
+    pub sync_state: String,
+    pub last_seq: i64,
+    pub lag: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -448,6 +451,15 @@ impl ChannelView {
                 .get("truncated")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            sync_state: sanitize(
+                value
+                    .get("sync_state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("idle"),
+                16,
+            ),
+            last_seq: value.get("last_seq").and_then(Value::as_i64).unwrap_or(0),
+            lag: value.get("lag").and_then(Value::as_i64),
             threads,
         })
     }
@@ -1491,6 +1503,9 @@ mod tests {
             message_count,
             truncated: false,
             threads,
+            sync_state: "idle".into(),
+            last_seq: 0,
+            lag: None,
         }
     }
 

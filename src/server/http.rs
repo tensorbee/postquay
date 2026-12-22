@@ -64,6 +64,7 @@ pub enum Handler {
     ChannelDetail,
     ChannelRoster,
     ChannelEvents,
+    ChannelSnapshot,
     ChannelJoin,
     CreateInvitation,
     ListChannelInvitations,
@@ -199,6 +200,12 @@ pub const ROUTES: &[RouteSpec] = &[
         handler: Handler::ChannelEvents,
     },
     RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/snapshot",
+        auth: AuthClass::Tenant,
+        handler: Handler::ChannelSnapshot,
+    },
+    RouteSpec {
         method: Method::POST,
         path: "/v1/channels/{channel_id}/join",
         auth: AuthClass::Tenant,
@@ -323,6 +330,7 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::GET, Handler::ChannelDetail) => get(routes::channels::channel_detail),
         (Method::GET, Handler::ChannelRoster) => get(routes::channels::roster),
         (Method::GET, Handler::ChannelEvents) => get(routes::channels::events),
+        (Method::GET, Handler::ChannelSnapshot) => get(routes::channels::snapshot),
         (Method::POST, Handler::ChannelJoin) => post(routes::channels::join),
         (Method::POST, Handler::CreateInvitation) => post(routes::invitations::create_invitation),
         (Method::GET, Handler::ListChannelInvitations) => {
@@ -912,7 +920,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 31);
+        assert_eq!(ROUTES.len(), 32);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -929,6 +937,7 @@ mod tests {
                 | "/v1/channels/{channel_id}"
                 | "/v1/channels/{channel_id}/roster"
                 | "/v1/channels/{channel_id}/events"
+                | "/v1/channels/{channel_id}/snapshot"
                 | "/v1/channels/{channel_id}/join"
                 | "/v1/channels/{channel_id}/invitations"
                 | "/v1/join-preview"

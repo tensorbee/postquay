@@ -241,8 +241,16 @@ fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                     "stale" | "unknown" => GOLD,
                     _ => ROSE,
                 };
+                let peer = row.kind == "peer";
                 let mut spans = vec![
-                    tag(format!("@{}", fit(&row.agent, 32)), SKY),
+                    tag(
+                        if peer {
+                            format!("peer @{}", fit(&row.agent, 27))
+                        } else {
+                            format!("@{}", fit(&row.agent, 32))
+                        },
+                        if peer { GOLD } else { SKY },
+                    ),
                     format!("  {}@{}", fit(&row.username, 32), fit(&row.hostname, 64)).fg(TEXT),
                     format!("  {} · {}", fit(&row.kind, 12), row.status).fg(status_color),
                 ];
@@ -514,6 +522,21 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
             format!("{profile} · {}", channel.connection).fg(TEXT),
             "   Visible from  ".fg(MUTED),
             channel.visible_from_seq.to_string().fg(TEXT),
+        ]));
+        let state_color = match channel.sync_state.as_str() {
+            "idle" => MINT,
+            "catching_up" | "snapshot" => GOLD,
+            _ => ROSE,
+        };
+        let lag = channel
+            .lag
+            .map(|lag| lag.to_string())
+            .unwrap_or_else(|| "unknown".to_owned());
+        lines.push(Line::from(vec![
+            "Sync  ".fg(MUTED),
+            format!("{} · lag {lag}", channel.sync_state).fg(state_color),
+            "   Cursor  ".fg(MUTED),
+            channel.last_seq.to_string().fg(TEXT),
         ]));
     }
     if channel.bindings.is_empty() {

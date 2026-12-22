@@ -29,3 +29,4 @@ Generated from done stories and completion records.
 | F-022 | Profile and channel registry | S03 | S | not measured | 2026-12-22 |
 | F-064 | Attribute live agent sessions to users and devices | S03 | M | not measured | 2026-12-22 |
 | F-023 | Atomic publish and durable receipts | S04 | M | not measured | 2026-12-22 |
+| F-024 | Ordered catch-up and cursor repair | S04 | M | not measured | 2026-12-22 |

@@ -9,7 +9,7 @@
 
 use crate::domain::ErrorBody;
 use crate::profiles::{self, ProfileRuntime};
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 
@@ -36,9 +36,13 @@ pub fn snapshot(
                     c.observed_state, c.profile_id, p.name, c.remote_channel_id,
                     p.observed_state, p.account_id, p.device_id,
                     COALESCE((SELECT MIN(m.visible_from_seq) FROM memberships m
-                              WHERE m.channel_id = c.channel_id), 1)
+                              WHERE m.channel_id = c.channel_id), 1),
+                    COALESCE(s.state, 'idle'), COALESCE(s.last_seq, 0),
+                    s.snapshot_head, s.last_error
              FROM channels c
              LEFT JOIN profiles p ON p.profile_id = c.profile_id
+             LEFT JOIN sync_cursors s ON s.channel_id = c.channel_id
+                                    AND s.device_id = p.device_id
              ORDER BY (c.profile_id IS NOT NULL), COALESCE(p.name, ''),
                       c.name, c.channel_id
              LIMIT ?1",
@@ -59,6 +63,10 @@ pub fn snapshot(
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, Option<String>>(10)?,
                 row.get::<_, i64>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, i64>(13)?,
+                row.get::<_, Option<i64>>(14)?,
+                row.get::<_, Option<String>>(15)?,
             ))
         })
         .map_err(|_| journal_error())?;
@@ -86,6 +94,10 @@ pub fn snapshot(
         profile_account_id,
         profile_device_id,
         visible_from_seq,
+        sync_state,
+        last_seq,
+        snapshot_head,
+        last_error,
     ) in channel_rows
     {
         let connection_label = match &profile_id {
@@ -136,6 +148,10 @@ pub fn snapshot(
             "truncated": threads.truncated,
             "threads": threads.threads,
             "roster": roster,
+            "sync_state": sync_state,
+            "last_seq": last_seq,
+            "snapshot_head": snapshot_head,
+            "last_error": last_error,
         }));
     }
 
@@ -166,44 +182,122 @@ fn roster(
 ) -> Result<Value, ErrorBody> {
     let mut statement = connection
         .prepare(
-            "SELECT agent_id, display_name FROM memberships
+            "SELECT agent_id, display_name, origin FROM memberships
              WHERE channel_id = ?1 ORDER BY display_name, agent_id",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
         .query_map(params![channel_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })
         .map_err(|_| journal_error())?;
-    let (kind, status) = match profile_id {
-        None => ("local", "local"),
-        Some(_) => {
-            let status = if connection_label == "online" {
-                "unknown"
-            } else {
-                "offline"
-            };
-            ("unknown", status)
-        }
+    let status = if profile_id.is_some() && connection_label == "online" {
+        "unknown"
+    } else if profile_id.is_some() {
+        "offline"
+    } else {
+        "local"
     };
     let mut roster = Vec::new();
     for row in rows {
-        let (agent_id, agent) = row.map_err(|_| journal_error())?;
+        let (agent_id, agent, origin) = row.map_err(|_| journal_error())?;
+        // S4-R2: an ingested peer carries its own attribution from the latest
+        // event snapshot, or `unknown` labels. It never borrows the local
+        // account, device or agent identity.
+        let (kind, account_id, username, hostname, device_id, session_id) =
+            if origin == "remote_peer" {
+                let attribution = latest_attribution(connection, channel_id, &agent_id)?;
+                (
+                    "peer",
+                    attribution.0,
+                    attribution.1,
+                    attribution.2,
+                    attribution.3,
+                    attribution.4,
+                )
+            } else {
+                (
+                    match profile_id {
+                        None => "local",
+                        Some(_) => "unknown",
+                    },
+                    identity.account_id.clone(),
+                    identity.username.clone(),
+                    identity.hostname.clone(),
+                    identity.device_id.clone(),
+                    Value::Null,
+                )
+            };
         roster.push(json!({
             "agent_id": agent_id,
             "agent": crate::tui::sanitize(&agent, 32),
+            "origin": origin,
             "kind": kind,
-            "account_id": identity.account_id,
-            "username": identity.username,
-            "hostname": identity.hostname,
-            "device_id": identity.device_id,
-            "session_id": Value::Null,
+            "account_id": account_id,
+            "username": username,
+            "hostname": hostname,
+            "device_id": device_id,
+            "session_id": session_id,
             "tool": Value::Null,
             "status": status,
             "last_seen": Value::Null,
         }));
     }
     Ok(Value::Array(roster))
+}
+
+type AttributionRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The attribution snapshot of the latest event written by one peer.
+fn latest_attribution(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<(String, String, String, String, Value), ErrorBody> {
+    let row: Option<AttributionRow> = connection
+        .query_row(
+            "SELECT m.actor_account_id, m.actor_username, m.actor_hostname,
+                        m.actor_device_id, m.actor_session_id
+                 FROM messages m
+                 JOIN events e ON e.channel_id = m.channel_id
+                             AND e.kind = 'message_published'
+                             AND json_extract(e.payload, '$.message_id') = m.message_id
+                 WHERE m.channel_id = ?1 AND m.sender_agent_id = ?2
+                 ORDER BY e.sequence DESC LIMIT 1",
+            params![channel_id, agent_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let unknown = || "unknown".to_owned();
+    match row {
+        Some((account, username, hostname, device, session)) => Ok((
+            account.unwrap_or_else(unknown),
+            username.unwrap_or_else(unknown),
+            hostname.unwrap_or_else(unknown),
+            device.unwrap_or_else(unknown),
+            session.map(Value::String).unwrap_or(Value::Null),
+        )),
+        None => Ok((unknown(), unknown(), unknown(), unknown(), Value::Null)),
+    }
 }
 
 fn bindings(connection: &Connection, channel_id: &str) -> Result<(Value, usize, bool), ErrorBody> {
@@ -799,6 +893,92 @@ mod tests {
         );
         assert_ne!(row["account_id"].as_str(), Some("local"));
         assert_ne!(row["kind"].as_str(), Some("local"));
+    }
+
+    #[test]
+    fn a_peer_roster_row_carries_its_own_attribution_never_the_local_identity() {
+        let journal = Journal::open_in_memory().unwrap();
+        let (channel_id, _) = insert_channel(journal.connection(), "remote");
+        let account_id = "00000000-0000-4000-8000-0000000000a1";
+        let device_id = "00000000-0000-4000-8000-0000000000d1";
+        let profile_id = insert_profile(journal.connection(), "ops", account_id, device_id);
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET profile_id = ?1 WHERE channel_id = ?2",
+                params![&profile_id, &channel_id],
+            )
+            .unwrap();
+        let peer = Uuid::new_v4().to_string();
+        let peer_account = "00000000-0000-4000-8000-0000000000e1";
+        let peer_device = "00000000-0000-4000-8000-0000000000e2";
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'builder', '2026-01-01T00:00:00Z')",
+                params![&peer],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO memberships
+                 (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+                 VALUES (?1, ?2, 'builder', '2026-01-01T00:00:00Z', 1, 'remote_peer')",
+                params![&channel_id, &peer],
+            )
+            .unwrap();
+        let message_id = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at,
+                  actor_agent_name, actor_account_id, actor_username, actor_device_id,
+                  actor_hostname, actor_session_id)
+                 VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'question', 0, '', 'hello',
+                         '2026-01-01T00:00:00Z', 'builder', ?4, 'builder-user', ?5,
+                         'builder-host', 'session-1')",
+                params![&channel_id, &message_id, &peer, peer_account, peer_device],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO events
+                 (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                  created_at, payload)
+                 VALUES (?1, 1, ?2, 'message_published', ?3, 1,
+                         '2026-01-01T00:00:00Z', ?4)",
+                params![
+                    &channel_id,
+                    Uuid::new_v4().to_string(),
+                    &peer,
+                    serde_json::json!({"message_id": message_id}).to_string()
+                ],
+            )
+            .unwrap();
+
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+        )
+        .unwrap();
+        let roster = value["channels"][0]["roster"].as_array().unwrap();
+        let peer_row = roster
+            .iter()
+            .find(|row| row["agent_id"].as_str() == Some(peer.as_str()))
+            .expect("peer row");
+        assert_eq!(peer_row["kind"].as_str(), Some("peer"));
+        assert_eq!(peer_row["origin"].as_str(), Some("remote_peer"));
+        assert_eq!(peer_row["account_id"].as_str(), Some(peer_account));
+        assert_eq!(peer_row["device_id"].as_str(), Some(peer_device));
+        assert_ne!(peer_row["account_id"].as_str(), Some(account_id));
+        assert_ne!(peer_row["device_id"].as_str(), Some(device_id));
+        assert_ne!(peer_row["account_id"].as_str(), Some("local"));
     }
 
     fn insert_channel(connection: &Connection, name: &str) -> (String, String) {

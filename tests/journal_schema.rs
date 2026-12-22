@@ -1,7 +1,7 @@
-//! Local journal schema 5 migration through the real `postquay service start`
+//! Local journal schema 6 migration through the real `postquay service start`
 //! binary. The detailed migration unit tests live in `src/journal.rs`; this
-//! test proves the checked-in schema-1 fixture upgrades in place to schema 5,
-//! stays at version 5 across restarts and creates no plaintext profile sidecar.
+//! test proves the checked-in schema-1 fixture upgrades in place to schema 6,
+//! stays at version 6 across restarts and creates no plaintext profile sidecar.
 
 use serde_json::Value;
 use std::fs;
@@ -124,7 +124,7 @@ fn profiles_empty(database: &Path) -> bool {
 }
 
 #[test]
-fn upgrades_the_schema_one_fixture_and_keeps_version_five_across_restarts() {
+fn upgrades_the_schema_one_fixture_and_keeps_version_six_across_restarts() {
     let home = home();
     let database = home.join("journal.sqlite");
     fs::copy(fixture(), &database).expect("copy fixture");
@@ -134,14 +134,14 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_five_across_restarts() {
     wait_ready(&home);
     stop(&home, guard);
 
-    assert_eq!(version(&database), 5);
+    assert_eq!(version(&database), 6);
     assert!(profiles_empty(&database));
 
     for _ in 0..2 {
         let guard = start(&home);
         wait_ready(&home);
         stop(&home, guard);
-        assert_eq!(version(&database), 5);
+        assert_eq!(version(&database), 6);
         assert!(profiles_empty(&database));
     }
 
@@ -175,7 +175,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     {
         let connection = rusqlite::Connection::open(&database).expect("open");
         connection
-            .execute_batch("PRAGMA user_version = 6;")
+            .execute_batch("PRAGMA user_version = 7;")
             .expect("version");
     }
     let output = run(&newer, &["service", "start"]);
@@ -186,7 +186,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     );
     assert_eq!(
         version(&database),
-        6,
+        7,
         "the refusal must not modify the database"
     );
     let _ = fs::remove_dir_all(&newer);
@@ -259,4 +259,26 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
         "an incomplete version 3 must be refused without migration"
     );
     let _ = fs::remove_dir_all(&incomplete_three);
+
+    // Version 6 without the sync cursor table or membership origin.
+    let incomplete_six = home();
+    let database = incomplete_six.join("journal.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open");
+        connection
+            .execute_batch("PRAGMA user_version = 6;")
+            .expect("version");
+    }
+    let output = run(&incomplete_six, &["service", "start"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("journal_error")
+    );
+    assert_eq!(
+        version(&database),
+        6,
+        "an incomplete version 6 must be refused without migration"
+    );
+    let _ = fs::remove_dir_all(&incomplete_six);
 }

@@ -216,8 +216,40 @@ pub struct InvitationMetadata {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelEvent {
     pub seq: i64,
+    pub event_id: String,
     pub kind: String,
     pub payload: String,
+    pub created_at: String,
+    pub actor_account_id: Option<String>,
+    pub actor_device_id: Option<String>,
+    pub actor_agent_id: Option<String>,
+    pub actor_session_id: Option<String>,
+    pub actor_username: Option<String>,
+    pub actor_hostname: Option<String>,
+    pub actor_agent_name: Option<String>,
+    /// The joined message for a `message_published` event (F-024).
+    pub message: Option<MessageRecord>,
+}
+
+/// One message joined from server schema 006 for an events or snapshot page.
+/// The attribution columns come from the immutable event snapshot so a client
+/// can rebuild a repaired channel without losing the sender identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageRecord {
+    /// The channel sequence of the `message_published` event.
+    pub seq: i64,
+    pub message_id: String,
+    pub thread_id: String,
+    pub parent_id: Option<String>,
+    pub sender_agent_id: String,
+    pub recipient_agent_id: Option<String>,
+    pub sender: String,
+    pub recipient: Option<String>,
+    pub kind: String,
+    pub requires_response: bool,
+    pub subject: String,
+    pub body: String,
+    pub created_at: String,
     pub actor_account_id: Option<String>,
     pub actor_device_id: Option<String>,
     pub actor_agent_id: Option<String>,
@@ -1223,49 +1255,23 @@ pub fn list_invitations(
 
 /// One bounded page of events the caller may see, ascending. The first
 /// returned sequence is at least `max(after_seq, visible_from_seq)`.
+#[cfg(test)]
 pub fn channel_events(
     connection: &Connection,
     context: &AuthContext,
     channel_id: &str,
     after_seq: i64,
 ) -> Result<Vec<ChannelEvent>, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() {
-        return Err(AuthError::NotFound);
-    }
-    if after_seq < 0 {
-        return Err(AuthError::InvalidRequest);
-    }
-    let membership = require_channel_member_read(connection, context, channel_id)?;
-    let first = after_seq.max(membership.visible_from_seq);
-    let mut statement = connection
-        .prepare(
-            "SELECT seq, kind, payload,
-                    actor_account_id, actor_device_id, actor_agent_id, actor_session_id,
-                    actor_username, actor_hostname, actor_agent_name
-             FROM events
-             WHERE channel_id = ?1 AND seq >= ?2
-             ORDER BY seq LIMIT ?3",
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let rows = statement
-        .query_map(params![channel_id, first, MAX_EVENT_PAGE as i64], |row| {
-            Ok(ChannelEvent {
-                seq: row.get(0)?,
-                kind: row.get(1)?,
-                payload: row.get(2)?,
-                actor_account_id: row.get(3)?,
-                actor_device_id: row.get(4)?,
-                actor_agent_id: row.get(5)?,
-                actor_session_id: row.get(6)?,
-                actor_username: row.get(7)?,
-                actor_hostname: row.get(8)?,
-                actor_agent_name: row.get(9)?,
-            })
-        })
-        .map_err(|_| AuthError::Internal)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| AuthError::Internal)?;
-    Ok(rows)
+    // The ordered page lives in `server::sync` (F-024); this thin wrapper keeps
+    // the older membership unit tests on the same exclusive boundary.
+    crate::server::sync::events_page(
+        connection,
+        context,
+        channel_id,
+        after_seq,
+        crate::server::sync::DEFAULT_RETAINED_FROM_SEQ,
+    )
+    .map(|page| page.events)
 }
 
 fn operation_digest(input: &CreateChannelInput) -> String {
