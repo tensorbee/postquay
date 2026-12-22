@@ -8,9 +8,9 @@
 
 use crate::client::credential::{CredentialStore, StoreStatus};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::time::SystemTime;
-use zeroize::Zeroizing;
 
 pub const SIGNED_IN: &str = "signed_in";
 pub const SIGNED_OUT: &str = "signed_out";
@@ -231,18 +231,41 @@ pub fn set_observed(
 }
 
 /// In-memory runtime state for one signed-in profile. The refresh secret stays
-/// in the credential store; only the short-lived access token is cached here.
-/// Fields are read by unit tests and by F-022/F-023 once remote work starts.
-#[allow(dead_code)]
+/// in the credential store and access tokens stay in the profile's worker
+/// thread; only status is mirrored here so the service thread can render it and
+/// persist it. Workers publish status through channels and never open the
+/// journal.
 pub struct RuntimeProfile {
     pub profile_id: String,
     pub name: String,
     pub origin: String,
     pub organisation_id: Option<String>,
     pub organisation_name: Option<String>,
-    pub access_token: Option<Zeroizing<String>>,
-    pub access_expires_at: Option<String>,
-    pub refresh_present: bool,
+    pub subject: Option<String>,
+    pub account_id: Option<String>,
+    pub device_id: Option<String>,
+    pub credential_ref: Option<String>,
+    /// One of `connected`, `offline`, `reauth_required` or `locked`.
+    pub status: String,
+    pub last_sync: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl RuntimeProfile {
+    /// The profile bar label: online, offline or reauth_required.
+    pub fn connection(&self) -> &'static str {
+        connection_label(&self.status)
+    }
+}
+
+/// Map a stored or runtime status to the profile bar connection label.
+pub fn connection_label(status: &str) -> &'static str {
+    match status {
+        CONNECTED => "online",
+        OFFLINE => "offline",
+        REAUTH_REQUIRED | LOCKED => "reauth_required",
+        _ => "offline",
+    }
 }
 
 /// Profile runtime state held by the service. No sidecar file is used.
@@ -259,7 +282,8 @@ impl ProfileRuntime {
     /// Reload profile rows at service start. Access tokens are gone; refresh
     /// secrets are read from the injected store. When no profile row exists the
     /// store is never probed. A locked or missing store marks rows `locked`
-    /// instead of failing the daemon.
+    /// instead of failing the daemon, and a profile that cannot authenticate
+    /// pauses only its own channels.
     pub fn restore(
         connection: &mut Connection,
         store: &dyn CredentialStore,
@@ -277,14 +301,10 @@ impl ProfileRuntime {
         let mut runtime = Self::empty();
         let status = store.status();
         for row in signed_in {
-            let mut refresh_present = false;
             let (observed, last_error): (&str, Option<&str>) = match status {
                 StoreStatus::Available => match row.credential_ref.as_deref() {
                     Some(reference) => match store.load(reference) {
-                        Ok(_) => {
-                            refresh_present = true;
-                            (OFFLINE, None)
-                        }
+                        Ok(_) => (OFFLINE, None),
                         Err(crate::client::credential::CredentialError::NotFound) => {
                             (REAUTH_REQUIRED, Some("credential_not_found"))
                         }
@@ -304,6 +324,9 @@ impl ProfileRuntime {
                 last_error,
                 now,
             )?;
+            if observed == LOCKED || observed == REAUTH_REQUIRED {
+                pause_profile_channels(connection, &row.profile_id, observed, now)?;
+            }
             runtime.entries.insert(
                 row.profile_id.clone(),
                 RuntimeProfile {
@@ -312,25 +335,31 @@ impl ProfileRuntime {
                     origin: row.origin,
                     organisation_id: row.organisation_id,
                     organisation_name: row.organisation_name,
-                    access_token: None,
-                    access_expires_at: None,
-                    refresh_present,
+                    subject: row.subject,
+                    account_id: row.account_id,
+                    device_id: row.device_id,
+                    credential_ref: row.credential_ref,
+                    status: observed.to_owned(),
+                    last_sync: None,
+                    last_error: last_error.map(str::to_owned),
                 },
             );
         }
         Ok(runtime)
     }
 
-    #[allow(dead_code)] // Read by unit tests and F-022 profile workers.
-    pub fn by_name(&self, name: &str) -> Option<&RuntimeProfile> {
-        self.entries.values().find(|profile| profile.name == name)
+    /// Iterate over the signed-in profiles restored at service start. Used to
+    /// start one worker per profile after readiness.
+    pub fn profiles(&self) -> impl Iterator<Item = &RuntimeProfile> {
+        self.entries.values()
     }
 
-    #[allow(dead_code)] // Read by unit tests and F-022 profile workers.
-    pub fn by_name_mut(&mut self, name: &str) -> Option<&mut RuntimeProfile> {
-        self.entries
-            .values_mut()
-            .find(|profile| profile.name == name)
+    pub fn by_id(&self, profile_id: &str) -> Option<&RuntimeProfile> {
+        self.entries.get(profile_id)
+    }
+
+    pub fn by_id_mut(&mut self, profile_id: &str) -> Option<&mut RuntimeProfile> {
+        self.entries.get_mut(profile_id)
     }
 
     pub fn insert(&mut self, profile: RuntimeProfile) {
@@ -349,15 +378,109 @@ impl ProfileRuntime {
         }
     }
 
-    #[allow(dead_code)] // Read by unit tests and F-022 profile workers.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[allow(dead_code)] // Read by unit tests and F-022 profile workers.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+/// Pause only the channels owned by one profile: desired state is unchanged and
+/// observed state becomes `reauth_required` (or `locked`). Local channels and
+/// every other profile are untouched.
+pub fn pause_profile_channels(
+    connection: &Connection,
+    profile_id: &str,
+    observed: &str,
+    now: SystemTime,
+) -> Result<(), ProfileError> {
+    let now = crate::server::events::rfc3339_utc(now);
+    connection
+        .execute(
+            "UPDATE channels
+             SET observed_state = ?1, last_error = ?2, updated_at = ?3
+             WHERE profile_id = ?4",
+            params![observed, observed, now, profile_id],
+        )
+        .map_err(ProfileError::from)?;
+    Ok(())
+}
+
+/// Clear a reauthentication pause after a successful re-login. Observed state
+/// follows the operator's desired state again; no remote write happens here.
+pub fn resume_profile_channels(
+    connection: &Connection,
+    profile_id: &str,
+    now: SystemTime,
+) -> Result<(), ProfileError> {
+    let now = crate::server::events::rfc3339_utc(now);
+    connection
+        .execute(
+            "UPDATE channels
+             SET observed_state = desired_state, last_error = NULL, updated_at = ?1
+             WHERE profile_id = ?2",
+            params![now, profile_id],
+        )
+        .map_err(ProfileError::from)?;
+    Ok(())
+}
+
+/// Journal rows merged with in-memory runtime state for `profile list` and the
+/// channel list. `all` includes signed-out (logged-out) rows.
+pub fn profile_values(
+    connection: &Connection,
+    runtime: &ProfileRuntime,
+    all: bool,
+) -> Result<Vec<Value>, ProfileError> {
+    let rows = list(connection)?;
+    let mut values = Vec::new();
+    for row in rows {
+        if !all && row.desired_state != SIGNED_IN {
+            continue;
+        }
+        let entry = runtime.by_id(&row.profile_id);
+        let connection_label = match entry {
+            Some(entry) if row.desired_state == SIGNED_IN => entry.connection(),
+            _ => connection_label(&row.observed_state),
+        };
+        let last_sync = entry.and_then(|entry| entry.last_sync.clone());
+        let last_error = entry
+            .and_then(|entry| entry.last_error.clone())
+            .or_else(|| row.last_error.clone());
+        let origin = entry
+            .map(|entry| entry.origin.clone())
+            .unwrap_or(row.origin);
+        let organisation_id = entry
+            .map(|entry| entry.organisation_id.clone())
+            .unwrap_or(row.organisation_id);
+        let organisation_name = entry
+            .map(|entry| entry.organisation_name.clone())
+            .unwrap_or(row.organisation_name);
+        let subject = entry
+            .map(|entry| entry.subject.clone())
+            .unwrap_or(row.subject);
+        let account_id = entry
+            .map(|entry| entry.account_id.clone())
+            .unwrap_or(row.account_id);
+        let device_id = entry
+            .map(|entry| entry.device_id.clone())
+            .unwrap_or(row.device_id);
+        values.push(serde_json::json!({
+            "profile_id": row.profile_id,
+            "name": row.name,
+            "origin": origin,
+            "organisation_id": organisation_id,
+            "organisation_name": organisation_name,
+            "subject": subject,
+            "account_id": account_id,
+            "device_id": device_id,
+            "desired_state": row.desired_state,
+            "observed_state": row.observed_state,
+            "connection": connection_label,
+            "last_sync": last_sync,
+            "last_error": last_error,
+        }));
+    }
+    Ok(values)
 }
 
 fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileRow> {
@@ -383,6 +506,7 @@ mod tests {
     use crate::client::credential::MemoryStore;
     use crate::journal::Journal;
     use std::time::Duration;
+    use zeroize::Zeroizing;
 
     fn journal() -> Journal {
         Journal::open_in_memory().expect("journal")
@@ -450,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_reads_the_refresh_secret_and_loses_access_tokens() {
+    fn restore_marks_the_profile_offline_without_holding_a_token() {
         let mut journal = journal();
         let row =
             upsert_signed_in(journal.connection_mut(), &profile("engineering")).expect("insert");
@@ -465,10 +589,10 @@ mod tests {
             SystemTime::UNIX_EPOCH + Duration::from_secs(3_000),
         )
         .expect("restore");
-        let entry = runtime.by_name("engineering").expect("profile");
-        assert!(entry.refresh_present);
-        assert!(entry.access_token.is_none());
+        let entry = runtime.by_id(&row.profile_id).expect("profile");
+        assert_eq!(entry.status, OFFLINE);
         assert_eq!(entry.origin, "https://comms.example.test");
+        assert_eq!(entry.credential_ref, row.credential_ref);
 
         let restored = find_by_name(journal.connection(), "engineering")
             .unwrap()
@@ -483,8 +607,8 @@ mod tests {
             SystemTime::UNIX_EPOCH + Duration::from_secs(4_000),
         )
         .expect("restore again");
-        assert_eq!(again.len(), 1);
-        assert!(again.by_name("engineering").unwrap().refresh_present);
+        assert_eq!(again.entries.len(), 1);
+        assert_eq!(again.by_id(&row.profile_id).unwrap().status, OFFLINE);
     }
 
     #[test]
@@ -500,8 +624,8 @@ mod tests {
             SystemTime::UNIX_EPOCH + Duration::from_secs(3_000),
         )
         .expect("restore");
-        let entry = runtime.by_name("engineering").expect("profile");
-        assert!(!entry.refresh_present);
+        let entry = runtime.by_id(&row.profile_id).expect("profile");
+        assert_eq!(entry.status, LOCKED);
         let locked = find_by_name(journal.connection(), "engineering")
             .unwrap()
             .unwrap();
@@ -518,7 +642,10 @@ mod tests {
             SystemTime::UNIX_EPOCH + Duration::from_secs(3_100),
         )
         .expect("restore");
-        assert!(!runtime.by_name("engineering").unwrap().refresh_present);
+        assert_eq!(
+            runtime.by_id(&row.profile_id).unwrap().status,
+            REAUTH_REQUIRED
+        );
         let reauth = find_by_name(journal.connection(), "engineering")
             .unwrap()
             .unwrap();
@@ -558,7 +685,7 @@ mod tests {
             SystemTime::UNIX_EPOCH,
         )
         .expect("restore");
-        assert!(runtime.is_empty());
+        assert!(runtime.entries.is_empty());
     }
 
     #[test]
@@ -570,13 +697,145 @@ mod tests {
             origin: "https://comms.example.test".to_owned(),
             organisation_id: None,
             organisation_name: None,
-            access_token: Some(Zeroizing::new("pqa_synthetic".to_owned())),
-            access_expires_at: Some("2026-01-01T00:15:00Z".to_owned()),
-            refresh_present: true,
+            subject: Some("subject-1".to_owned()),
+            account_id: Some("account-1".to_owned()),
+            device_id: Some("device-1".to_owned()),
+            credential_ref: Some("postquay/id".to_owned()),
+            status: CONNECTED.to_owned(),
+            last_sync: None,
+            last_error: None,
         });
-        assert!(runtime.by_name("engineering").is_some());
+        assert!(runtime.by_id("id").is_some());
+        assert_eq!(
+            runtime.by_id("id").map(RuntimeProfile::connection),
+            Some("online")
+        );
         assert!(runtime.remove_by_name("engineering"));
-        assert!(runtime.by_name("engineering").is_none());
-        assert!(runtime.is_empty());
+        assert!(runtime.by_id("id").is_none());
+        assert!(runtime.entries.is_empty());
+    }
+
+    fn insert_profile_channels(connection: &Connection, profile_id: &str, suffix: u8) {
+        for (index, name) in ["remote-a", "remote-b"].iter().enumerate() {
+            let channel_id = format!(
+                "00000000-0000-4000-8000-0000000000{:02x}",
+                suffix * 10 + index as u8
+            );
+            connection
+                .execute(
+                    "INSERT INTO channels
+                     (channel_id, generation, name, desired_state, observed_state,
+                      policy_revision, profile_id, created_at, updated_at)
+                     VALUES (?1, 1, ?2, 'running', 'running', 0, ?3, ?4, ?4)",
+                    params![channel_id, name, profile_id, "2026-01-01T00:00:00Z"],
+                )
+                .expect("insert profile channel");
+        }
+    }
+
+    #[test]
+    fn pausing_one_profile_leaves_local_and_other_profiles_running() {
+        let mut journal = journal();
+        let connection = journal.connection_mut();
+        let engineering = upsert_signed_in(connection, &profile("engineering")).expect("eng");
+        let operations = upsert_signed_in(
+            connection,
+            &NewProfile {
+                profile_id: "00000000-0000-4000-8000-000000000002",
+                name: "ops",
+                ..profile("ops")
+            },
+        )
+        .expect("ops");
+        insert_profile_channels(connection, &engineering.profile_id, 1);
+        insert_profile_channels(connection, &operations.profile_id, 2);
+        connection
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000012', 1, 'local',
+                         'running', 'running', 0, '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .expect("local channel");
+
+        pause_profile_channels(
+            connection,
+            &engineering.profile_id,
+            REAUTH_REQUIRED,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(5_000),
+        )
+        .expect("pause");
+        let observed = |name: &str, profile_id: &str| -> String {
+            connection
+                .query_row(
+                    "SELECT observed_state FROM channels
+                     WHERE name = ?1 AND profile_id = ?2",
+                    params![name, profile_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let local_observed: String = connection
+            .query_row(
+                "SELECT observed_state FROM channels WHERE name = 'local'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(local_observed, "running");
+        for name in ["remote-a", "remote-b"] {
+            assert_eq!(
+                observed(name, &engineering.profile_id),
+                "reauth_required",
+                "{name}"
+            );
+            assert_eq!(observed(name, &operations.profile_id), "running", "{name}");
+        }
+
+        resume_profile_channels(
+            connection,
+            &engineering.profile_id,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(6_000),
+        )
+        .expect("resume");
+        for name in ["remote-a", "remote-b"] {
+            assert_eq!(observed(name, &engineering.profile_id), "running", "{name}");
+        }
+    }
+
+    #[test]
+    fn restore_pauses_channels_when_the_store_is_locked() {
+        let mut journal = journal();
+        let connection = journal.connection_mut();
+        let row = upsert_signed_in(connection, &profile("engineering")).expect("profile");
+        insert_profile_channels(connection, &row.profile_id, 1);
+        let store = MemoryStore::new();
+        store.lock();
+        ProfileRuntime::restore(
+            connection,
+            &store,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(7_000),
+        )
+        .expect("restore");
+        let paused: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM channels WHERE observed_state = 'locked'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(paused, 2);
+    }
+
+    #[test]
+    fn connection_labels_cover_every_runtime_status() {
+        assert_eq!(connection_label(CONNECTED), "online");
+        assert_eq!(connection_label(OFFLINE), "offline");
+        assert_eq!(connection_label(REAUTH_REQUIRED), "reauth_required");
+        assert_eq!(connection_label(LOCKED), "reauth_required");
+        assert_eq!(connection_label("signed_out"), "offline");
     }
 }

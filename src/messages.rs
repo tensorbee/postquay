@@ -710,6 +710,11 @@ mod tests {
             binding: "cleanroom-owner".into(),
             desired: "running".into(),
             root: "/workspace".into(),
+            profile: None,
+            profile_id: None,
+            remote_channel_id: None,
+            organisation_id: None,
+            connection: None,
         };
 
         let inbox = inbox(journal.connection(), &context).unwrap();

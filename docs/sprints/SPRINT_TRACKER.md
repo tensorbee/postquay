@@ -26,3 +26,4 @@ Generated from done stories and completion records.
 | F-019 | Sign-in and device credentials | S03 | M | not measured | 2026-12-21 |
 | F-020 | Organisation and administrator grants | S03 | M | not measured | 2026-12-21 |
 | F-021 | Private invitations and team-open membership | S03 | M | not measured | 2026-12-21 |
+| F-022 | Profile and channel registry | S03 | S | not measured | 2026-12-22 |

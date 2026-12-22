@@ -346,6 +346,11 @@ mod tests {
             binding: Uuid::new_v4().to_string(),
             desired: "running".into(),
             root: "/tmp/workspace".into(),
+            profile: None,
+            profile_id: None,
+            remote_channel_id: None,
+            organisation_id: None,
+            connection: None,
         }
     }
 

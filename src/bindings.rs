@@ -6,7 +6,8 @@
 //! root; there is no ambient directory fallback.
 
 use crate::domain::ErrorBody;
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::profiles::{self, ProfileRuntime};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -22,7 +23,10 @@ pub fn create_channel(
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     let exists: bool = transaction
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM channels WHERE name = ?1)",
+            "SELECT EXISTS(
+                 SELECT 1 FROM channels
+                 WHERE name = ?1 AND profile_id IS NULL
+             )",
             params![channel],
             |row| row.get(0),
         )
@@ -67,49 +71,119 @@ pub fn create_channel(
         "agent_id": agent_id,
         "agent": agent,
         "desired": "stopped",
+        "profile": Value::Null,
+        "profile_id": Value::Null,
+        "remote_channel_id": Value::Null,
     }))
+}
+
+/// A resolved local channel row. `profile_id` is `None` for a local channel.
+pub struct ChannelRef {
+    pub channel_id: String,
+    pub name: String,
+    pub generation: i64,
+    pub desired: String,
+    pub observed: String,
+    pub profile_id: Option<String>,
+    pub profile: Option<String>,
+    pub remote_channel_id: Option<String>,
+}
+
+/// Resolve exactly one channel by name and optional profile. Without a profile
+/// a name present under two profiles fails `ambiguous_channel`; it is never
+/// silently picked.
+pub fn resolve_channel(
+    connection: &Connection,
+    name: &str,
+    profile: Option<&str>,
+) -> Result<ChannelRef, ErrorBody> {
+    if !valid_name(name) {
+        return Err(invalid_name());
+    }
+    let rows = match profile {
+        Some(profile) => {
+            if !crate::client::validate_profile_name(profile) {
+                return Err(invalid_profile());
+            }
+            let mut statement = connection
+                .prepare(
+                    "SELECT c.channel_id, c.name, c.generation, c.desired_state,
+                            c.observed_state, c.profile_id, p.name, c.remote_channel_id
+                     FROM channels c
+                     JOIN profiles p ON p.profile_id = c.profile_id
+                     WHERE c.name = ?1 AND p.name = ?2
+                     ORDER BY c.channel_id",
+                )
+                .map_err(|_| journal_error())?;
+            statement
+                .query_map(params![name, profile], channel_ref_row)
+                .map_err(|_| journal_error())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| journal_error())?
+        }
+        None => {
+            let mut statement = connection
+                .prepare(
+                    "SELECT c.channel_id, c.name, c.generation, c.desired_state,
+                            c.observed_state, c.profile_id, p.name, c.remote_channel_id
+                     FROM channels c
+                     LEFT JOIN profiles p ON p.profile_id = c.profile_id
+                     WHERE c.name = ?1
+                     ORDER BY (c.profile_id IS NOT NULL), COALESCE(p.name, ''), c.channel_id",
+                )
+                .map_err(|_| journal_error())?;
+            statement
+                .query_map(params![name], channel_ref_row)
+                .map_err(|_| journal_error())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| journal_error())?
+        }
+    };
+    match rows.len() {
+        0 => Err(unknown_channel()),
+        1 => Ok(rows.into_iter().next().expect("one channel")),
+        _ => Err(ErrorBody::ambiguous_channel()),
+    }
+}
+
+fn channel_ref_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRef> {
+    Ok(ChannelRef {
+        channel_id: row.get(0)?,
+        name: row.get(1)?,
+        generation: row.get(2)?,
+        desired: row.get(3)?,
+        observed: row.get(4)?,
+        profile_id: row.get(5)?,
+        profile: row.get(6)?,
+        remote_channel_id: row.get(7)?,
+    })
 }
 
 pub fn set_channel_state(
     connection: &Connection,
     channel: &str,
+    profile: Option<&str>,
     desired: &str,
 ) -> Result<Value, ErrorBody> {
-    if !valid_name(channel) {
-        return Err(invalid_name());
-    }
-    let updated = connection
+    let resolved = resolve_channel(connection, channel, profile)?;
+    connection
         .execute(
             "UPDATE channels
              SET desired_state = ?1, observed_state = ?1,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE name = ?2",
-            params![desired, channel],
-        )
-        .map_err(|_| journal_error())?;
-    if updated == 0 {
-        return Err(unknown_channel());
-    }
-    let row = connection
-        .query_row(
-            "SELECT channel_id, generation, name, desired_state
-             FROM channels WHERE name = ?1",
-            params![channel],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            },
+             WHERE channel_id = ?2",
+            params![desired, &resolved.channel_id],
         )
         .map_err(|_| journal_error())?;
     Ok(json!({
-        "channel_id": row.0,
-        "channel": row.2,
-        "generation": row.1,
-        "desired": row.3,
+        "channel_id": resolved.channel_id,
+        "channel": resolved.name,
+        "generation": resolved.generation,
+        "desired": desired,
+        "observed": resolved.observed,
+        "profile": resolved.profile,
+        "profile_id": resolved.profile_id,
+        "remote_channel_id": resolved.remote_channel_id,
     }))
 }
 
@@ -118,60 +192,61 @@ pub fn bind_path(
     path: &str,
     channel: &str,
     agent: &str,
+    profile: Option<&str>,
 ) -> Result<Value, ErrorBody> {
     if !valid_name(channel) || !valid_name(agent) {
         return Err(invalid_name());
     }
     let canonical = canonical_dir(path)?;
     let root = canonical.to_str().ok_or_else(invalid_path)?.to_owned();
+    let resolved = resolve_channel(connection, channel, profile)?;
 
     let transaction = connection.transaction().map_err(|_| journal_error())?;
-    let channel_row = transaction
-        .query_row(
-            "SELECT channel_id, generation, desired_state
-             FROM channels WHERE name = ?1",
-            params![channel],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|_| journal_error())?
-        .ok_or_else(unknown_channel)?;
-    let (channel_id, generation, desired) = channel_row;
-
-    let existing_agent: Option<String> = transaction
-        .query_row(
-            "SELECT agent_id FROM memberships
-             WHERE channel_id = ?1 AND display_name = ?2",
-            params![&channel_id, agent],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|_| journal_error())?;
-    let agent_id = if let Some(agent_id) = existing_agent {
-        agent_id
+    let channel_id = resolved.channel_id;
+    let agent_id = if resolved.profile_id.is_some() {
+        // A remote channel's membership is created by the server (create or
+        // redeem). Binding an unknown agent must fail instead of inventing one.
+        transaction
+            .query_row(
+                "SELECT agent_id FROM memberships
+                 WHERE channel_id = ?1 AND display_name = ?2",
+                params![&channel_id, agent],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| journal_error())?
+            .ok_or_else(ErrorBody::unknown_agent)?
     } else {
-        let agent_id = Uuid::new_v4().to_string();
-        transaction
-            .execute(
-                "INSERT INTO agents (agent_id, display_name, created_at)
-                 VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-                params![&agent_id, agent],
+        let existing_agent: Option<String> = transaction
+            .query_row(
+                "SELECT agent_id FROM memberships
+                 WHERE channel_id = ?1 AND display_name = ?2",
+                params![&channel_id, agent],
+                |row| row.get(0),
             )
+            .optional()
             .map_err(|_| journal_error())?;
-        transaction
-            .execute(
-                "INSERT INTO memberships (channel_id, agent_id, display_name, joined_at)
-                 VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-                params![&channel_id, &agent_id, agent],
-            )
-            .map_err(|_| journal_error())?;
-        agent_id
+        match existing_agent {
+            Some(agent_id) => agent_id,
+            None => {
+                let agent_id = Uuid::new_v4().to_string();
+                transaction
+                    .execute(
+                        "INSERT INTO agents (agent_id, display_name, created_at)
+                         VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                        params![&agent_id, agent],
+                    )
+                    .map_err(|_| journal_error())?;
+                transaction
+                    .execute(
+                        "INSERT INTO memberships (channel_id, agent_id, display_name, joined_at)
+                         VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                        params![&channel_id, &agent_id, agent],
+                    )
+                    .map_err(|_| journal_error())?;
+                agent_id
+            }
+        }
     };
 
     let existing_binding: Option<String> = transaction
@@ -204,12 +279,15 @@ pub fn bind_path(
         "binding_id": binding_id.clone(),
         "binding": binding_id,
         "channel_id": channel_id,
-        "channel": channel,
-        "generation": generation,
+        "channel": resolved.name,
+        "generation": resolved.generation,
         "agent_id": agent_id,
         "agent": agent,
         "root": root,
-        "desired": desired,
+        "desired": resolved.desired,
+        "profile": resolved.profile,
+        "profile_id": resolved.profile_id,
+        "remote_channel_id": resolved.remote_channel_id,
     }))
 }
 
@@ -222,6 +300,11 @@ pub struct Context {
     pub binding: String,
     pub desired: String,
     pub root: String,
+    pub profile: Option<String>,
+    pub profile_id: Option<String>,
+    pub remote_channel_id: Option<String>,
+    pub organisation_id: Option<String>,
+    pub connection: Option<String>,
 }
 
 impl Context {
@@ -235,6 +318,11 @@ impl Context {
             "binding": self.binding,
             "desired": self.desired,
             "root": self.root,
+            "profile": self.profile,
+            "profile_id": self.profile_id,
+            "remote_channel_id": self.remote_channel_id,
+            "organisation_id": self.organisation_id,
+            "connection": self.connection,
         })
     }
 }
@@ -244,33 +332,24 @@ pub fn binding_context(connection: &Connection, binding_id: &str) -> Result<Cont
     let row = connection
         .query_row(
             "SELECT b.binding_id, b.canonical_root, b.enabled, b.channel_id, b.agent_id,
-                    c.name, c.generation, c.desired_state
+                    c.name, c.generation, c.desired_state, c.profile_id, p.name,
+                    c.remote_channel_id, p.organisation_id, p.observed_state
              FROM bindings b
              JOIN channels c ON c.channel_id = b.channel_id
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
              WHERE b.binding_id = ?1",
             params![binding_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)? != 0,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, String>(7)?,
-                ))
-            },
+            context_row,
         )
         .optional()
         .map_err(|_| journal_error())?
         .ok_or_else(unknown_binding)?;
-    if !row.2 {
+    if !row.enabled {
         return Err(binding_disabled());
     }
-    let agent = membership_name(connection, &row.3, &row.4)?;
-    verify_root(&row.1, invalid_path)?;
-    Ok(context_from_row(row, agent))
+    let agent = membership_name(connection, &row.channel_id, &row.agent_id)?;
+    verify_root(&row.root, invalid_path)?;
+    Ok(row.into_context(agent))
 }
 
 /// Revalidate a session grant against current membership, generation,
@@ -286,46 +365,38 @@ pub fn validate_session_context(
     let row = connection
         .query_row(
             "SELECT b.binding_id, b.canonical_root, b.enabled, b.channel_id, b.agent_id,
-                    c.name, c.generation, c.desired_state
+                    c.name, c.generation, c.desired_state, c.profile_id, p.name,
+                    c.remote_channel_id, p.organisation_id, p.observed_state
              FROM bindings b
              JOIN channels c ON c.channel_id = b.channel_id
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
              WHERE b.binding_id = ?1",
             params![&grant.binding_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)? != 0,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, String>(7)?,
-                ))
-            },
+            context_row,
         )
         .optional()
         .map_err(|_| journal_error())?
         .ok_or_else(session_invalid)?;
-    if !row.2 {
+    if !row.enabled {
         return Err(binding_disabled());
     }
-    if row.0 != grant.binding_id
-        || row.1 != grant.root
-        || row.3 != grant.channel_id
-        || row.4 != grant.agent_id
+    if row.binding != grant.binding_id
+        || row.root != grant.root
+        || row.channel_id != grant.channel_id
+        || row.agent_id != grant.agent_id
     {
         return Err(session_invalid());
     }
-    let agent = membership_name(connection, &row.3, &row.4).map_err(|_| membership_revoked())?;
-    if row.6 != grant.generation {
+    let agent = membership_name(connection, &row.channel_id, &row.agent_id)
+        .map_err(|_| membership_revoked())?;
+    if row.generation != grant.generation {
         return Err(stale_generation());
     }
-    if row.7 != "running" {
+    if row.desired != "running" {
         return Err(channel_stopped());
     }
     verify_root(&grant.root, session_invalid)?;
-    Ok(context_from_row(row, agent))
+    Ok(row.into_context(agent))
 }
 
 fn membership_name(
@@ -345,19 +416,61 @@ fn membership_name(
         .ok_or_else(membership_revoked)
 }
 
-fn context_from_row(
-    row: (String, String, bool, String, String, String, i64, String),
-    agent: String,
-) -> Context {
-    Context {
-        channel_id: row.3,
-        channel: row.5,
-        generation: row.6,
-        agent_id: row.4,
-        agent,
-        binding: row.0,
-        desired: row.7,
-        root: row.1,
+struct ContextRow {
+    binding: String,
+    root: String,
+    enabled: bool,
+    channel_id: String,
+    agent_id: String,
+    channel: String,
+    generation: i64,
+    desired: String,
+    profile_id: Option<String>,
+    profile: Option<String>,
+    remote_channel_id: Option<String>,
+    organisation_id: Option<String>,
+    observed: Option<String>,
+}
+
+fn context_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextRow> {
+    Ok(ContextRow {
+        binding: row.get(0)?,
+        root: row.get(1)?,
+        enabled: row.get::<_, i64>(2)? != 0,
+        channel_id: row.get(3)?,
+        agent_id: row.get(4)?,
+        channel: row.get(5)?,
+        generation: row.get(6)?,
+        desired: row.get(7)?,
+        profile_id: row.get(8)?,
+        profile: row.get(9)?,
+        remote_channel_id: row.get(10)?,
+        organisation_id: row.get(11)?,
+        observed: row.get(12)?,
+    })
+}
+
+impl ContextRow {
+    fn into_context(self, agent: String) -> Context {
+        let connection = self
+            .observed
+            .as_deref()
+            .map(crate::profiles::connection_label);
+        Context {
+            channel_id: self.channel_id,
+            channel: self.channel,
+            generation: self.generation,
+            agent_id: self.agent_id,
+            agent,
+            binding: self.binding,
+            desired: self.desired,
+            root: self.root,
+            profile: self.profile,
+            profile_id: self.profile_id,
+            remote_channel_id: self.remote_channel_id,
+            organisation_id: self.organisation_id,
+            connection: connection.map(str::to_owned),
+        }
     }
 }
 
@@ -384,6 +497,470 @@ fn canonical_dir(path: &str) -> Result<PathBuf, ErrorBody> {
 
 fn valid_name(name: &str) -> bool {
     crate::names::is_valid_short_name(name)
+}
+
+/// Insert the local provisioning row before the remote create request. The
+/// operation ID is persisted first so a retry after a lost response replays the
+/// same server operation. A retry for the same name and profile reuses the
+/// pending row; a completed row is a conflict.
+pub fn pending_remote_channel(
+    connection: &mut Connection,
+    name: &str,
+    profile_id: &str,
+    agent: &str,
+    visibility: &str,
+    operation_id: &str,
+) -> Result<Value, ErrorBody> {
+    if !valid_name(name) || !valid_name(agent) {
+        return Err(invalid_name());
+    }
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| journal_error())?;
+    let existing: Option<(String, Option<String>, String)> = transaction
+        .query_row(
+            "SELECT channel_id, remote_channel_id, observed_state
+             FROM channels WHERE profile_id = ?1 AND name = ?2",
+            params![profile_id, name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    if let Some((channel_id, remote_channel_id, observed)) = existing {
+        if remote_channel_id.is_some() || observed != "provisioning" {
+            return Err(channel_exists());
+        }
+        let stored: Option<String> = transaction
+            .query_row(
+                "SELECT remote_operation_id FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| journal_error())?;
+        let operation_id = stored.unwrap_or_else(|| operation_id.to_owned());
+        transaction.commit().map_err(|_| journal_error())?;
+        return Ok(json!({
+            "channel_id": channel_id,
+            "channel": name,
+            "agent": agent,
+            "visibility": visibility,
+            "operation_id": operation_id,
+            "resumed": true,
+        }));
+    }
+
+    let channel_id = Uuid::new_v4().to_string();
+    transaction
+        .execute(
+            "INSERT INTO channels
+             (channel_id, generation, name, desired_state, observed_state,
+              policy_revision, profile_id, remote_operation_id, remote_agent_name,
+              remote_visibility, created_at, updated_at)
+             VALUES (?1, 1, ?2, 'stopped', 'provisioning', 0, ?3, ?4, ?5, ?6,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            params![
+                &channel_id,
+                name,
+                profile_id,
+                operation_id,
+                agent,
+                visibility
+            ],
+        )
+        .map_err(|error| {
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+                channel_exists()
+            } else {
+                journal_error()
+            }
+        })?;
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(json!({
+        "channel_id": channel_id,
+        "channel": name,
+        "agent": agent,
+        "visibility": visibility,
+        "operation_id": operation_id,
+        "resumed": false,
+    }))
+}
+
+/// The persisted provisioning request for crash recovery: name, agent,
+/// visibility and operation ID, replayed unchanged.
+pub struct ProvisioningRow {
+    pub channel_id: String,
+    pub name: String,
+    pub agent: String,
+    pub visibility: String,
+    pub operation_id: Option<String>,
+}
+
+pub fn provisioning_rows(
+    connection: &Connection,
+    profile_id: &str,
+) -> Result<Vec<ProvisioningRow>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT channel_id, name, remote_agent_name, remote_visibility,
+                    remote_operation_id
+             FROM channels
+             WHERE profile_id = ?1 AND remote_channel_id IS NULL
+               AND observed_state = 'provisioning'
+             ORDER BY name",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![profile_id], |row| {
+            Ok(ProvisioningRow {
+                channel_id: row.get(0)?,
+                name: row.get(1)?,
+                agent: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                visibility: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                operation_id: row.get(4)?,
+            })
+        })
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
+/// Finish a provisioning row after the server created the channel: the remote
+/// identity, the returned membership and the visible-from sequence commit in
+/// one local transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn complete_remote_channel(
+    connection: &mut Connection,
+    channel_id: &str,
+    remote_channel_id: &str,
+    agent_id: &str,
+    agent_name: &str,
+    generation: i64,
+    visible_from_seq: i64,
+) -> Result<(), ErrorBody> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| journal_error())?;
+    let updated = transaction
+        .execute(
+            "UPDATE channels
+             SET remote_channel_id = ?1, remote_operation_id = NULL,
+                 generation = MAX(generation, ?2),
+                 observed_state = 'stopped', last_error = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE channel_id = ?3 AND remote_channel_id IS NULL",
+            params![remote_channel_id, generation, channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    if updated == 0 {
+        transaction.commit().map_err(|_| journal_error())?;
+        return Ok(());
+    }
+    let existing_agent: Option<String> = transaction
+        .query_row(
+            "SELECT agent_id FROM agents WHERE agent_id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    if existing_agent.is_none() {
+        transaction
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                params![agent_id, agent_name],
+            )
+            .map_err(|_| journal_error())?;
+    }
+    transaction
+        .execute(
+            "INSERT INTO memberships
+             (channel_id, agent_id, display_name, joined_at, visible_from_seq)
+             VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?4)
+             ON CONFLICT(channel_id, agent_id) DO UPDATE
+             SET visible_from_seq = MIN(visible_from_seq, excluded.visible_from_seq)",
+            params![channel_id, agent_id, agent_name, visible_from_seq],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())
+}
+
+/// Remove a provisioning row after a remote `channel_exists` refusal.
+pub fn delete_pending_channel(connection: &Connection, channel_id: &str) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "DELETE FROM channels WHERE channel_id = ?1 AND remote_channel_id IS NULL",
+            params![channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+pub fn channel_by_remote(
+    connection: &Connection,
+    profile_id: &str,
+    remote_channel_id: &str,
+) -> Result<Option<String>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT channel_id FROM channels
+             WHERE profile_id = ?1 AND remote_channel_id = ?2",
+            params![profile_id, remote_channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+/// The remote channel IDs already recorded for one profile. Reconciliation
+/// passes them to the worker so only new memberships are adopted.
+pub fn remote_ids(connection: &Connection, profile_id: &str) -> Result<Vec<String>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT remote_channel_id FROM channels
+             WHERE profile_id = ?1 AND remote_channel_id IS NOT NULL
+             ORDER BY remote_channel_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![profile_id], |row| row.get::<_, String>(0))
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
+/// Adopt a remote membership with no local row. The channel starts stopped and
+/// offline until the operator starts it; no invitation is consumed again.
+#[allow(clippy::too_many_arguments)]
+pub fn adopt_remote_channel(
+    connection: &mut Connection,
+    profile_id: &str,
+    remote_channel_id: &str,
+    name: &str,
+    generation: i64,
+    visible_from_seq: i64,
+    agent: Option<(&str, &str)>,
+) -> Result<String, ErrorBody> {
+    if let Some(channel_id) = channel_by_remote(connection, profile_id, remote_channel_id)? {
+        return Ok(channel_id);
+    }
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| journal_error())?;
+    let channel_id = Uuid::new_v4().to_string();
+    transaction
+        .execute(
+            "INSERT INTO channels
+             (channel_id, generation, name, desired_state, observed_state,
+              policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'stopped', 'offline', 0, ?4, ?5,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            params![&channel_id, generation, name, profile_id, remote_channel_id],
+        )
+        .map_err(|error| {
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+                channel_exists()
+            } else {
+                journal_error()
+            }
+        })?;
+    if let Some((agent_id, agent_name)) = agent {
+        transaction
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 ON CONFLICT(agent_id) DO NOTHING",
+                params![agent_id, agent_name],
+            )
+            .map_err(|_| journal_error())?;
+        transaction
+            .execute(
+                "INSERT INTO memberships
+                 (channel_id, agent_id, display_name, joined_at, visible_from_seq)
+                 VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?4)
+                 ON CONFLICT(channel_id, agent_id) DO NOTHING",
+                params![&channel_id, agent_id, agent_name, visible_from_seq],
+            )
+            .map_err(|_| journal_error())?;
+    }
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(channel_id)
+}
+
+/// The flat channel registry: local channels first, then profile name and
+/// channel name. The top-level profiles array carries the runtime connection.
+pub fn channel_list(connection: &Connection, runtime: &ProfileRuntime) -> Result<Value, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT c.channel_id, c.name, c.generation, c.desired_state,
+                    c.observed_state, c.profile_id, p.name, c.remote_channel_id,
+                    p.observed_state,
+                    (SELECT COUNT(*) FROM bindings b
+                     WHERE b.channel_id = c.channel_id),
+                    COALESCE((SELECT MIN(m.visible_from_seq) FROM memberships m
+                              WHERE m.channel_id = c.channel_id), 1)
+             FROM channels c
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
+             ORDER BY (c.profile_id IS NOT NULL), COALESCE(p.name, ''),
+                      c.name, c.channel_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, i64>(10)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    let mut channels = Vec::new();
+    for row in rows {
+        let (
+            channel_id,
+            name,
+            generation,
+            desired,
+            observed,
+            profile_id,
+            profile,
+            remote_channel_id,
+            profile_observed,
+            binding_count,
+            visible_from_seq,
+        ) = row.map_err(|_| journal_error())?;
+        let connection_label = match &profile_id {
+            None => "local",
+            Some(profile_id) => match runtime.by_id(profile_id) {
+                Some(entry) => entry.connection(),
+                None => crate::profiles::connection_label(
+                    profile_observed.as_deref().unwrap_or("offline"),
+                ),
+            },
+        };
+        channels.push(json!({
+            "channel_id": channel_id,
+            "name": name,
+            "profile": profile,
+            "profile_id": profile_id,
+            "remote_channel_id": remote_channel_id,
+            "generation": generation,
+            "desired": desired,
+            "observed": observed,
+            "connection": connection_label,
+            "binding_count": binding_count,
+            "visible_from_seq": visible_from_seq,
+        }));
+    }
+    let profiles =
+        profiles::profile_values(connection, runtime, false).map_err(|_| journal_error())?;
+    Ok(json!({
+        "profiles": profiles,
+        "channels": channels,
+    }))
+}
+
+/// Local memberships with their channel and profile context.
+pub fn roster(
+    connection: &Connection,
+    profile: Option<&str>,
+    channel: Option<&str>,
+) -> Result<Value, ErrorBody> {
+    let channel_id = match channel {
+        Some(channel) => Some(resolve_channel(connection, channel, profile)?.channel_id),
+        None => None,
+    };
+    if let Some(profile) = profile
+        && !crate::client::validate_profile_name(profile)
+    {
+        return Err(invalid_profile());
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT m.agent_id, m.display_name, m.channel_id, c.name,
+                    c.profile_id, p.name, m.visible_from_seq,
+                    c.desired_state, c.observed_state,
+                    (SELECT COUNT(*) FROM bindings b
+                     WHERE b.channel_id = m.channel_id AND b.agent_id = m.agent_id)
+             FROM memberships m
+             JOIN channels c ON c.channel_id = m.channel_id
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
+             WHERE (?1 IS NULL OR p.name = ?1)
+               AND (?2 IS NULL OR c.channel_id = ?2)
+             ORDER BY COALESCE(p.name, ''), c.name, m.display_name",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![profile, channel_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, i64>(9)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    let mut memberships = Vec::new();
+    for row in rows {
+        let (
+            agent_id,
+            name,
+            channel_id,
+            channel,
+            profile_id,
+            profile,
+            visible_from_seq,
+            desired,
+            observed,
+            binding_count,
+        ) = row.map_err(|_| journal_error())?;
+        memberships.push(json!({
+            "agent_id": agent_id,
+            "name": name,
+            "channel_id": channel_id,
+            "channel": channel,
+            "profile": profile,
+            "profile_id": profile_id,
+            "visible_from_seq": visible_from_seq,
+            "desired": desired,
+            "observed": observed,
+            "binding_count": binding_count,
+        }));
+    }
+    Ok(json!({"memberships": memberships}))
+}
+
+/// The profile that owns a channel, or `None` for a local channel.
+pub fn channel_profile(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<Option<(String, String)>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT p.profile_id, p.name
+             FROM channels c JOIN profiles p ON p.profile_id = c.profile_id
+             WHERE c.channel_id = ?1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| journal_error())
 }
 
 /// Test-only view of the shared validator so the local and server paths can be
@@ -415,6 +992,14 @@ fn channel_exists() -> ErrorBody {
 
 fn unknown_channel() -> ErrorBody {
     ErrorBody::new("unknown_channel", false, "The channel does not exist.")
+}
+
+fn invalid_profile() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_profile",
+        false,
+        "A profile name must be 1-32 lowercase ASCII letters, digits or interior hyphens and start with a letter.",
+    )
 }
 
 fn invalid_path() -> ErrorBody {

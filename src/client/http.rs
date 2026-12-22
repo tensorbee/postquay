@@ -311,6 +311,143 @@ pub fn server_error_code(body: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// Remote channel and credential operations used by the daemon. The trait keeps
+/// the daemon's journal, isolation and reconciliation paths testable in-process
+/// without a network; the production implementation is blocking `ureq`.
+pub trait RemoteApi: Send + Sync {
+    fn refresh(&self, origin: &str, refresh_secret: &str) -> Result<HttpResponse, ClientError>;
+    fn create_channel(
+        &self,
+        origin: &str,
+        access_token: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError>;
+    fn list_channels(&self, origin: &str, access_token: &str) -> Result<HttpResponse, ClientError>;
+    fn channel_roster(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError>;
+    fn join_preview(
+        &self,
+        origin: &str,
+        access_token: &str,
+        invite_id: &str,
+        secret: &str,
+    ) -> Result<HttpResponse, ClientError>;
+    fn redeem(
+        &self,
+        origin: &str,
+        access_token: &str,
+        invite_id: &str,
+        secret: &str,
+    ) -> Result<HttpResponse, ClientError>;
+}
+
+fn bearer_get(url: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
+    match agent()
+        .get(url)
+        .set("authorization", &format!("Bearer {access_token}"))
+        .call()
+    {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+fn bearer_post(url: &str, access_token: &str, body: &Value) -> Result<HttpResponse, ClientError> {
+    match agent()
+        .post(url)
+        .set("authorization", &format!("Bearer {access_token}"))
+        .send_json(body.clone())
+    {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+pub struct UreqRemoteApi;
+
+impl RemoteApi for UreqRemoteApi {
+    fn refresh(&self, origin: &str, refresh_secret: &str) -> Result<HttpResponse, ClientError> {
+        refresh(origin, refresh_secret)
+    }
+
+    fn create_channel(
+        &self,
+        origin: &str,
+        access_token: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(&format!("{origin}/v1/channels"), access_token, body)
+    }
+
+    fn list_channels(&self, origin: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
+        bearer_get(&format!("{origin}/v1/channels"), access_token)
+    }
+
+    fn channel_roster(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/channels/{channel_id}/roster"),
+            access_token,
+        )
+    }
+
+    fn join_preview(
+        &self,
+        origin: &str,
+        access_token: &str,
+        invite_id: &str,
+        secret: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/join-preview"),
+            access_token,
+            &json!({"invite_id": invite_id, "secret": secret}),
+        )
+    }
+
+    fn redeem(
+        &self,
+        origin: &str,
+        access_token: &str,
+        invite_id: &str,
+        secret: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/invitations/redeem"),
+            access_token,
+            &json!({"invite_id": invite_id, "secret": secret}),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

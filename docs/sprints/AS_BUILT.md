@@ -24,3 +24,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S03 · [F-019 Sign-in and device credentials](as-built/S03/F-019.md) · 2026-12-21
 - S03 · [F-020 Organisation and administrator grants](as-built/S03/F-020.md) · 2026-12-21
 - S03 · [F-021 Private invitations and team-open membership](as-built/S03/F-021.md) · 2026-12-21
+- S03 · [F-022 Profile and channel registry](as-built/S03/F-022.md) · 2026-12-22

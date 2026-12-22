@@ -2,20 +2,23 @@
 //!
 //! The foreground service opens the journal with WAL and foreign keys enabled.
 //! Schema 1 holds channels, agents, memberships, bindings, events, messages and
-//! outbox receipts; schema 2 adds the non-secret `profiles` table (F-019).
-//! Unknown future versions, nonempty unversioned databases and incomplete
-//! journals are refused before any migration runs. Each migration is one
-//! transaction, so a failure leaves the previous version intact.
+//! outbox receipts; schema 2 adds the non-secret `profiles` table (F-019);
+//! schema 3 adds the channel profile and remote identity columns, the scoped
+//! name indexes and `memberships.visible_from_seq` (F-022). Unknown future
+//! versions, nonempty unversioned databases and incomplete journals are refused
+//! before any migration runs. Each migration is one transaction, so a failure
+//! leaves the previous version intact.
 
 use rusqlite::Connection;
 use std::fmt;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
     (2, include_str!("schema_002.sql")),
+    (3, include_str!("schema_003.sql")),
 ];
 
 #[derive(Debug)]
@@ -125,6 +128,20 @@ const V1_TRIGGERS: &[&str] = &["channels_immutable_id", "channels_generation_mon
 
 const V2_TABLES: &[&str] = &["profiles"];
 
+const V3_CHANNEL_COLUMNS: &[&str] = &[
+    "profile_id",
+    "remote_channel_id",
+    "remote_operation_id",
+    "remote_agent_name",
+    "remote_visibility",
+];
+const V3_MEMBERSHIP_COLUMNS: &[&str] = &["visible_from_seq"];
+const V3_INDEXES: &[&str] = &[
+    "channels_scoped_name",
+    "channels_remote_id",
+    "channels_by_profile",
+];
+
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
         return Err(JournalError::InvalidSchema { found: version });
@@ -146,7 +163,20 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version >= 2 {
         required.extend_from_slice(V2_TABLES);
     }
-    let missing = missing_schema_objects(connection, &required)?;
+    let mut missing = missing_schema_objects(connection, &required)?;
+    if version >= 3 {
+        missing.extend(missing_columns(connection, "channels", V3_CHANNEL_COLUMNS)?);
+        missing.extend(missing_columns(
+            connection,
+            "memberships",
+            V3_MEMBERSHIP_COLUMNS,
+        )?);
+        for index in V3_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
+        }
+    }
     if !missing.is_empty() {
         return Err(JournalError::IncompleteSchema { missing });
     }
@@ -180,6 +210,22 @@ fn missing_schema_objects(
         }
     }
     Ok(missing)
+}
+
+fn missing_columns(
+    connection: &Connection,
+    table: &'static str,
+    expected: &[&'static str],
+) -> rusqlite::Result<Vec<&'static str>> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(expected
+        .iter()
+        .filter(|column| !names.iter().any(|name| name == *column))
+        .copied()
+        .collect())
 }
 
 fn object_exists(connection: &Connection, kind: &str, name: &str) -> rusqlite::Result<bool> {
@@ -804,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_a_version_one_journal_to_version_two() {
+    fn upgrades_a_version_one_journal_to_version_three() {
         let path = temp_path();
         {
             let mut connection = Connection::open(&path).unwrap();
@@ -812,15 +858,170 @@ mod tests {
             assert_eq!(read_schema_version(&connection).unwrap(), 1);
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 2);
+        assert_eq!(journal.schema_version().unwrap(), 3);
         assert_eq!(table_count(journal.connection()), 8);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
+        assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 2);
+            assert_eq!(journal.schema_version().unwrap(), 3);
             assert_eq!(count(journal.connection(), "profiles"), 0);
+        }
+        cleanup(&path);
+    }
+
+    /// Build a real schema-2 journal through the checked-in migrations, seed it
+    /// with a local channel, agent, membership and profile, then upgrade.
+    #[test]
+    fn upgrades_a_real_version_two_journal_to_version_three() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            apply_migration(&mut connection, 1, MIGRATIONS[0].1).unwrap();
+            apply_migration(&mut connection, 2, MIGRATIONS[1].1).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 2);
+
+            let channel = uuid();
+            let agent = uuid();
+            insert_channel(&connection, &channel, "cleanroom").unwrap();
+            insert_agent(&connection, &agent, "infra").unwrap();
+            insert_membership(&connection, &channel, &agent, "infra").unwrap();
+            connection
+                .execute(
+                    "INSERT INTO profiles
+                     (profile_id, name, origin, credential_ref, desired_state,
+                      observed_state, created_at, updated_at)
+                     VALUES (?1, 'engineering', 'https://comms.example.test',
+                             ?2, 'signed_in', 'offline', ?3, ?3)",
+                    params![
+                        "00000000-0000-4000-8000-000000000001",
+                        "postquay/00000000-0000-4000-8000-000000000001",
+                        TIMESTAMP
+                    ],
+                )
+                .unwrap();
+        }
+
+        let journal = Journal::open(&path).expect("upgrade");
+        let connection = journal.connection();
+        assert_eq!(journal.schema_version().unwrap(), 3);
+        let (profile_id, remote_channel_id, remote_operation_id): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = connection
+            .query_row(
+                "SELECT profile_id, remote_channel_id, remote_operation_id
+                 FROM channels WHERE name = 'cleanroom'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(profile_id, None, "existing channels stay local");
+        assert_eq!(remote_channel_id, None);
+        assert_eq!(remote_operation_id, None);
+        let visible_from_seq: i64 = connection
+            .query_row(
+                "SELECT visible_from_seq FROM memberships WHERE channel_id = ?1",
+                params![
+                    connection
+                        .query_row("SELECT channel_id FROM channels", [], |row| row
+                            .get::<_, String>(0))
+                        .unwrap()
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            visible_from_seq, 1,
+            "existing memberships keep full history"
+        );
+        assert_eq!(count(connection, "profiles"), 1);
+        assert_eq!(count(connection, "channels"), 1);
+        assert_eq!(count(connection, "memberships"), 1);
+        drop(journal);
+
+        for _ in 0..2 {
+            let journal = Journal::open(&path).expect("reopen");
+            assert_eq!(journal.schema_version().unwrap(), 3);
+            assert_eq!(count(journal.connection(), "channels"), 1);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_three_journal() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            apply_migration(&mut connection, 1, MIGRATIONS[0].1).unwrap();
+            apply_migration(&mut connection, 2, MIGRATIONS[1].1).unwrap();
+            connection.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("incomplete schema 3 must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::IncompleteSchema { missing } => {
+                assert!(missing.contains(&"profile_id"));
+                assert!(missing.contains(&"visible_from_seq"));
+                assert!(missing.contains(&"channels_scoped_name"));
+                assert!(!missing.contains(&"channels"));
+                assert!(!missing.contains(&"profiles"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 3);
+            assert_eq!(table_count(&connection), 8);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_version_three_migration_leaves_version_two_intact() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            apply_migration(&mut connection, 1, MIGRATIONS[0].1).unwrap();
+            apply_migration(&mut connection, 2, MIGRATIONS[1].1).unwrap();
+            let error = apply_migration(
+                &mut connection,
+                3,
+                "ALTER TABLE channels ADD COLUMN profile_id TEXT; CREATE TABLE broken (",
+            )
+            .expect_err("failed migration");
+            assert!(
+                error.to_string().contains("syntax error")
+                    || error.to_string().contains("incomplete")
+            );
+            assert_eq!(read_schema_version(&connection).unwrap(), 2);
+            assert!(!object_exists(&connection, "index", "channels_scoped_name").unwrap());
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_a_version_four_journal() {
+        let path = temp_path();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.pragma_update(None, "user_version", 4).unwrap();
+        }
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("schema 4 must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::UnsupportedSchema { found, supported } => {
+                assert_eq!(found, 4);
+                assert_eq!(supported, SCHEMA_VERSION);
+            }
+            other => panic!("unexpected error: {other}"),
         }
         cleanup(&path);
     }
@@ -876,33 +1077,12 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_three_journal() {
-        let path = temp_path();
-        {
-            let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 3).unwrap();
-        }
-        let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 3 must be refused"),
-            Err(error) => error,
-        };
-        match error {
-            JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 3);
-                assert_eq!(supported, SCHEMA_VERSION);
-            }
-            other => panic!("unexpected error: {other}"),
-        }
-        cleanup(&path);
-    }
-
-    #[test]
     fn opening_a_journal_creates_no_profile_sidecar_file() {
         let directory = std::env::temp_dir().join(format!("postquay-journal-dir-{}", uuid()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("journal.sqlite");
         let journal = Journal::open(&path).expect("open");
-        assert_eq!(journal.schema_version().unwrap(), 2);
+        assert_eq!(journal.schema_version().unwrap(), 3);
         drop(journal);
 
         let names: Vec<String> = std::fs::read_dir(&directory)

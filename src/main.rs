@@ -25,6 +25,7 @@ mod supervisor;
 mod tui;
 mod ui;
 mod work;
+mod workers;
 
 use std::process::ExitCode;
 

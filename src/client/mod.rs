@@ -38,6 +38,7 @@ pub enum ClientError {
     InvalidLoginArgs,
     InvalidResponse,
     InvalidToken,
+    InvalidInvitation,
 }
 
 impl ClientError {
@@ -61,6 +62,7 @@ impl ClientError {
             Self::InvalidLoginArgs => "invalid_login_args",
             Self::InvalidResponse => "invalid_response",
             Self::InvalidToken => "invalid_token",
+            Self::InvalidInvitation => "invalid_invitation",
         }
     }
 
@@ -114,6 +116,7 @@ impl ClientError {
             }
             Self::InvalidResponse => "The service returned an invalid response.",
             Self::InvalidToken => "The credential is invalid or unknown.",
+            Self::InvalidInvitation => "The invitation is malformed.",
         }
     }
 
@@ -193,6 +196,45 @@ pub fn validate_issuer(issuer: &str) -> Result<String, ClientError> {
         _ => return Err(ClientError::InvalidIssuer),
     }
     Ok(issuer.to_owned())
+}
+
+/// A parsed `postquay://<origin>/join/<invite_id>#<secret>` invitation. The
+/// secret is zeroized on drop and never echoed in an error.
+pub struct Invitation {
+    pub origin: String,
+    pub invite_id: String,
+    pub secret: zeroize::Zeroizing<String>,
+}
+
+/// Parse and validate an invitation before any network call: exact scheme,
+/// a valid service origin, a UUID invite ID and one well-formed secret. Any
+/// control character, missing fragment or malformed origin is refused.
+pub fn parse_invitation(text: &str) -> Result<Invitation, ClientError> {
+    if text.is_empty() || text.len() > 512 || text.chars().any(char::is_control) {
+        return Err(ClientError::InvalidInvitation);
+    }
+    let rest = text
+        .strip_prefix("postquay://")
+        .ok_or(ClientError::InvalidInvitation)?;
+    let (origin, rest) = rest
+        .split_once("/join/")
+        .ok_or(ClientError::InvalidInvitation)?;
+    let (invite_id, secret) = rest.split_once('#').ok_or(ClientError::InvalidInvitation)?;
+    if secret.contains('#') || invite_id.is_empty() || secret.is_empty() {
+        return Err(ClientError::InvalidInvitation);
+    }
+    let origin = validate_origin(origin).map_err(|_| ClientError::InvalidInvitation)?;
+    if uuid::Uuid::parse_str(invite_id).is_err() {
+        return Err(ClientError::InvalidInvitation);
+    }
+    if !crate::server::invitations::is_well_formed_secret(secret) {
+        return Err(ClientError::InvalidInvitation);
+    }
+    Ok(Invitation {
+        origin,
+        invite_id: invite_id.to_owned(),
+        secret: zeroize::Zeroizing::new(secret.to_owned()),
+    })
 }
 
 pub fn host_is_loopback(host: Option<&str>) -> bool {
@@ -372,6 +414,34 @@ mod tests {
     }
 
     #[test]
+    fn parses_a_well_formed_invitation_and_rejects_malformed_ones() {
+        let invite_id = "00000000-0000-4000-8000-000000000001";
+        let secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let text = format!("postquay://https://comms.example.test/join/{invite_id}#{secret}");
+        let parsed = parse_invitation(&text).expect("valid invitation");
+        assert_eq!(parsed.origin, "https://comms.example.test");
+        assert_eq!(parsed.invite_id, invite_id);
+        assert_eq!(parsed.secret.as_str(), secret);
+
+        for malformed in [
+            String::new(),
+            format!("https://comms.example.test/join/{invite_id}#{secret}"),
+            format!("postquay://https://comms.example.test/join/{invite_id}"),
+            format!("postquay://https://comms.example.test/join/not-a-uuid#{secret}"),
+            format!("postquay://https://comms.example.test/join/{invite_id}#"),
+            format!("postquay://https://comms.example.test/join/{invite_id}#{secret}#extra"),
+            format!("postquay://http://comms.example.test/join/{invite_id}#{secret}"),
+            format!("postquay://https://comms.example.test/path/join/{invite_id}#{secret}"),
+            format!("postquay://https://comms.example.test/join/{invite_id}#{secret}\u{0007}"),
+        ] {
+            assert!(
+                parse_invitation(&malformed).is_err(),
+                "accepted malformed invitation {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
     fn descriptions_never_contain_secret_material() {
         for error in [
             ClientError::InvalidProfile,
@@ -392,6 +462,7 @@ mod tests {
             ClientError::InvalidLoginArgs,
             ClientError::InvalidResponse,
             ClientError::InvalidToken,
+            ClientError::InvalidInvitation,
         ] {
             for marker in ["pqa_", "pqr_", "Bearer", "code=", "state=", "nonce="] {
                 assert!(!error.description().contains(marker), "{marker}");

@@ -8,6 +8,7 @@
 //! is never modified.
 
 use crate::domain::ErrorBody;
+use crate::profiles::{self, ProfileRuntime};
 use rusqlite::{Connection, params, params_from_iter};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -22,13 +23,19 @@ const MAX_CHANNEL_BUDGET: usize = 128 * 1024;
 /// Leave room for the response envelope and request metadata.
 const WIRE_RESERVE: usize = 16 * 1024;
 
-pub fn snapshot(connection: &Connection) -> Result<Value, ErrorBody> {
+pub fn snapshot(connection: &Connection, runtime: &ProfileRuntime) -> Result<Value, ErrorBody> {
     let channel_count: i64 = count(connection, "channels", None)?;
     let mut statement = connection
         .prepare(
-            "SELECT channel_id, name, generation, desired_state, observed_state
-             FROM channels
-             ORDER BY name, channel_id
+            "SELECT c.channel_id, c.name, c.generation, c.desired_state,
+                    c.observed_state, c.profile_id, p.name, c.remote_channel_id,
+                    p.observed_state,
+                    COALESCE((SELECT MIN(m.visible_from_seq) FROM memberships m
+                              WHERE m.channel_id = c.channel_id), 1)
+             FROM channels c
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
+             ORDER BY (c.profile_id IS NOT NULL), COALESCE(p.name, ''),
+                      c.name, c.channel_id
              LIMIT ?1",
         )
         .map_err(|_| journal_error())?;
@@ -40,6 +47,11 @@ pub fn snapshot(connection: &Connection) -> Result<Value, ErrorBody> {
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, i64>(9)?,
             ))
         })
         .map_err(|_| journal_error())?;
@@ -54,12 +66,38 @@ pub fn snapshot(connection: &Connection) -> Result<Value, ErrorBody> {
         (MAX_MESSAGE_BYTES / included.max(1)).clamp(MIN_CHANNEL_BUDGET, MAX_CHANNEL_BUDGET);
 
     let mut channels = Vec::with_capacity(included);
-    for (channel_id, name, generation, desired, observed) in channel_rows {
+    for (
+        channel_id,
+        name,
+        generation,
+        desired,
+        observed,
+        profile_id,
+        profile,
+        remote_channel_id,
+        profile_observed,
+        visible_from_seq,
+    ) in channel_rows
+    {
+        let connection_label = match &profile_id {
+            None => "local",
+            Some(profile_id) => match runtime.by_id(profile_id) {
+                Some(entry) => entry.connection(),
+                None => {
+                    profiles::connection_label(profile_observed.as_deref().unwrap_or("offline"))
+                }
+            },
+        };
         let (bindings, binding_count, bindings_truncated) = bindings(connection, &channel_id)?;
         let threads = threads(connection, &channel_id, budget)?;
         channels.push(json!({
             "channel_id": channel_id,
             "name": name,
+            "profile": profile,
+            "profile_id": profile_id,
+            "remote_channel_id": remote_channel_id,
+            "connection": connection_label,
+            "visible_from_seq": visible_from_seq,
             "generation": generation,
             "desired": desired,
             "observed": observed,
@@ -73,9 +111,12 @@ pub fn snapshot(connection: &Connection) -> Result<Value, ErrorBody> {
         }));
     }
 
+    let profiles =
+        profiles::profile_values(connection, runtime, false).map_err(|_| journal_error())?;
     let mut value = json!({
         "channel_count": channel_count,
         "channels_truncated": channel_count as usize > included,
+        "profiles": profiles,
         "channels": channels,
     });
     enforce_wire_budget(&mut value);
@@ -526,7 +567,7 @@ mod tests {
     fn reports_channels_without_inventing_threads() {
         let mut journal = Journal::open_in_memory().unwrap();
         bindings::create_channel(journal.connection_mut(), "cleanroom", "infra").unwrap();
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(journal.connection(), &ProfileRuntime::empty()).unwrap();
         let channel = &value["channels"][0];
         assert_eq!(channel["name"].as_str(), Some("cleanroom"));
         assert_eq!(channel["generation"].as_i64(), Some(1));
@@ -556,7 +597,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(journal.connection(), &ProfileRuntime::empty()).unwrap();
         assert_eq!(
             value["channel_count"].as_u64(),
             Some((MAX_CHANNELS + 5) as u64)
@@ -657,7 +698,7 @@ mod tests {
                 "short body",
             );
         }
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(journal.connection(), &ProfileRuntime::empty()).unwrap();
         let channel = &value["channels"][0];
         assert_eq!(
             channel["message_count"].as_u64(),
@@ -689,7 +730,7 @@ mod tests {
                 &control,
             );
         }
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(journal.connection(), &ProfileRuntime::empty()).unwrap();
         assert!(value.to_string().len() < crate::ipc::RESPONSE_LIMIT);
         let channels = value["channels"].as_array().unwrap();
         assert_eq!(channels.len(), 3);
@@ -721,7 +762,7 @@ mod tests {
                 );
             }
         }
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(journal.connection(), &ProfileRuntime::empty()).unwrap();
         assert!(value.to_string().len() < crate::ipc::RESPONSE_LIMIT);
         let channels = value["channels"].as_array().unwrap();
         assert_eq!(channels.len(), 2);
@@ -744,7 +785,7 @@ mod tests {
                 insert_binding(journal.connection(), &channel_id, &agent_id, &root);
             }
         }
-        let value = snapshot(journal.connection()).unwrap();
+        let value = snapshot(journal.connection(), &ProfileRuntime::empty()).unwrap();
         assert!(value.to_string().len() < crate::ipc::RESPONSE_LIMIT);
         let channels = value["channels"].as_array().unwrap();
         assert_eq!(channels.len(), MAX_CHANNELS);

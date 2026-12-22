@@ -9,25 +9,32 @@ use crate::bindings;
 use crate::client::credential::{
     CredentialError, CredentialStore, KeyringStore, StoreStatus, credential_ref,
 };
-use crate::client::http::{AuthHttp, UreqAuthHttp};
+use crate::client::http::{AuthHttp, RemoteApi, UreqAuthHttp, UreqRemoteApi};
 use crate::client::{self, ClientError};
 use crate::domain::{self, Envelope, ErrorBody};
 use crate::ipc::{self, Connection, JOURNAL_FILE, PROTOCOL_VERSION, REQUEST_LIMIT, RESPONSE_LIMIT};
 use crate::journal::Journal;
 use crate::lifecycle::{Lifecycle, LifecycleError, Preferences};
 use crate::messages;
-use crate::profiles::{self, ProfileRuntime, RuntimeProfile};
+use crate::profiles::{self, ProfileRow, ProfileRuntime, RuntimeProfile};
 use crate::session::{self, Sessions};
 use crate::snapshot;
 use crate::supervisor::{self, SupervisorError};
+use crate::workers::{
+    ReconcileOutcome, ReplayOutcome, WORKER_POLL, WORKER_RESULT_TIMEOUT, WorkerFailure,
+    WorkerIdentity, WorkerOutcome, WorkerRegistry, WorkerReport, WorkerRequest, WorkerStatus,
+};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 #[derive(Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -42,6 +49,9 @@ pub enum ServiceError {
     Supervisor(SupervisorError),
     Unavailable,
     PeerRejected,
+    /// The client stopped waiting for a command the daemon defers to a profile
+    /// worker. The worker may still finish the remote operation.
+    ClientTimeout(String),
     Protocol(String),
 }
 
@@ -66,6 +76,10 @@ impl fmt::Display for ServiceError {
             Self::Supervisor(error) => write!(formatter, "local service install error: {error}"),
             Self::Unavailable => write!(formatter, "the local service is not running"),
             Self::PeerRejected => write!(formatter, "the local peer is not the current user"),
+            Self::ClientTimeout(command) => write!(
+                formatter,
+                "the local service did not answer {command} before the remote timeout"
+            ),
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
         }
     }
@@ -214,57 +228,305 @@ fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
         None => unreachable!("start always creates the state directory"),
     };
     let _lock = ipc::acquire_lock(&state)?;
-    let mut lifecycle = Lifecycle::load(&state)?;
+    let lifecycle = Lifecycle::load(&state)?;
 
     if !explicit_start && lifecycle.preferences().manual_stop {
         print_skipped(&state, lifecycle.preferences())?;
         return Ok(());
     }
 
+    let store: Arc<dyn CredentialStore> = Arc::new(KeyringStore);
+    let auth_http: Arc<dyn AuthHttp> = Arc::new(UreqAuthHttp);
+    let remote: Arc<dyn RemoteApi> = Arc::new(UreqRemoteApi);
+    run_daemon(
+        state,
+        lifecycle,
+        explicit_start,
+        store,
+        auth_http,
+        remote,
+        true,
+    )
+}
+
+/// The foreground daemon. Remote network I/O runs on one worker thread per
+/// signed-in profile; this thread only reads requests, writes the journal and
+/// persists the observed profile state. Tests inject the credential store and
+/// the remote API and run the same loop.
+fn run_daemon(
+    state: PathBuf,
+    mut lifecycle: Lifecycle,
+    explicit_start: bool,
+    store: Arc<dyn CredentialStore>,
+    auth_http: Arc<dyn AuthHttp>,
+    remote: Arc<dyn RemoteApi>,
+    announce: bool,
+) -> Result<(), ServiceError> {
     let journal_path = state.join(JOURNAL_FILE);
     ipc::refuse_reparse(&journal_path, "journal file")?;
     let mut journal = Journal::open(&journal_path)?;
     let schema_version = journal.schema_version()?;
-    let store = KeyringStore;
-    let auth_http = UreqAuthHttp;
-    let mut profiles = ProfileRuntime::restore(journal.connection_mut(), &store, SystemTime::now())
-        .map_err(|error| {
-            ServiceError::Protocol(format!("profile restore failed: {}", error.code()))
-        })?;
-    let mut preflight: HashMap<String, Preflight> = HashMap::new();
-    let mut listener = ipc::bind(&state)?;
+    let mut profiles =
+        ProfileRuntime::restore(journal.connection_mut(), store.as_ref(), SystemTime::now())
+            .map_err(|error| {
+                ServiceError::Protocol(format!("profile restore failed: {}", error.code()))
+            })?;
+    let mut workers = WorkerRegistry::new(store.clone(), auth_http, remote);
+    // Start one worker per signed-in profile. A paused profile keeps its
+    // channels paused and gets no worker until it signs in again.
+    for profile in profiles.profiles() {
+        if profile.status == profiles::REAUTH_REQUIRED || profile.status == profiles::LOCKED {
+            continue;
+        }
+        workers.ensure(WorkerIdentity::from_runtime(profile), None);
+    }
+
+    let (connection_tx, connection_rx) = mpsc::channel::<Connection>();
+    let accept = AcceptLoop::start(state.clone(), connection_tx)?;
     if explicit_start && let Err(error) = lifecycle.set_manual_stop(false) {
-        listener.close();
+        accept.stop(&state);
         return Err(error.into());
     }
-    print_ready(schema_version, &state, lifecycle.preferences())?;
-    let mut sessions = Sessions::default();
+    if announce && let Err(error) = print_ready(schema_version, &state, lifecycle.preferences()) {
+        accept.stop(&state);
+        return Err(error);
+    }
 
-    loop {
-        let mut connection = match listener.accept() {
-            Ok(connection) => connection,
-            Err(ipc::Error::PeerRejected | ipc::Error::Disconnected) => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let (response, stop) = handle_connection(
-            &mut connection,
-            &mut journal,
-            &mut lifecycle,
-            &mut sessions,
-            &store,
-            &auth_http,
-            &mut profiles,
-            &mut preflight,
-        );
-        let _ = connection.send(response.to_string().as_bytes());
-        let _ = connection.flush();
-        if stop {
-            break;
+    let mut sessions = Sessions::default();
+    let mut preflight: HashMap<String, Preflight> = HashMap::new();
+    let mut pending: Vec<PendingRemote> = Vec::new();
+    // Reconcile only after readiness, on the workers. Replaying a provisioning
+    // row or refreshing connection status never delays the ready line, and a
+    // worker panic or authentication failure pauses only its own profile.
+    if let Ok(rows) = profiles::list(journal.connection()) {
+        for row in rows {
+            if row.desired_state != profiles::SIGNED_IN {
+                continue;
+            }
+            let paused = profiles
+                .by_id(&row.profile_id)
+                .map(|entry| entry.status.clone())
+                .is_some_and(|status| {
+                    status == profiles::REAUTH_REQUIRED || status == profiles::LOCKED
+                });
+            if paused {
+                continue;
+            }
+            if let Some(deferred) = background_reconcile(&journal, &row, &mut workers) {
+                pending.push(PendingRemote {
+                    deferred,
+                    connection: None,
+                    deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                });
+            }
         }
     }
 
-    listener.close();
+    let result = daemon_loop(
+        &mut journal,
+        &mut lifecycle,
+        &mut sessions,
+        store.as_ref(),
+        &mut profiles,
+        &mut workers,
+        &mut preflight,
+        &accept,
+        &connection_rx,
+        &mut pending,
+    );
+    accept.stop(&state);
+    workers.stop_all();
+    result
+}
+
+/// The number of deferred remote commands one service holds. It bounds the
+/// connections and worker replies a single local user can pin at once.
+const MAX_PENDING_REMOTE: usize = 64;
+
+/// One accepted local connection waiting for a profile worker. The connection
+/// is answered when the worker report arrives, so the accept loop never blocks
+/// on a remote call.
+struct PendingRemote {
+    deferred: DeferredRemote,
+    connection: Option<Connection>,
+    deadline: Instant,
+}
+
+#[allow(clippy::too_many_arguments)] // The injected daemon state is explicit.
+fn daemon_loop(
+    journal: &mut Journal,
+    lifecycle: &mut Lifecycle,
+    sessions: &mut Sessions,
+    store: &dyn CredentialStore,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    preflight: &mut HashMap<String, Preflight>,
+    accept: &AcceptLoop,
+    connection_rx: &Receiver<Connection>,
+    pending: &mut Vec<PendingRemote>,
+) -> Result<(), ServiceError> {
+    loop {
+        // The accepting thread is the only place that can fail to accept. If
+        // it died, stop instead of serving forever without new clients.
+        if let Some(error) = accept.take_failure() {
+            return Err(error.into());
+        }
+        let mut index = 0;
+        while index < pending.len() {
+            if pending[index].deferred.poll() {
+                let entry = pending.remove(index);
+                let envelope = resolve_deferred(entry.deferred, journal, profiles, workers, store);
+                if let Some(mut connection) = entry.connection {
+                    let _ = connection.send(limit_response(envelope).to_string().as_bytes());
+                    let _ = connection.flush();
+                }
+            } else if Instant::now() >= pending[index].deadline {
+                let entry = pending.remove(index);
+                if let Some(mut connection) = entry.connection {
+                    let error = remote_timeout(&entry.deferred.kind);
+                    let envelope = failure(entry.deferred.request_id.clone(), error);
+                    let _ = connection.send(limit_response(envelope).to_string().as_bytes());
+                    let _ = connection.flush();
+                }
+            } else {
+                index += 1;
+            }
+        }
+
+        match connection_rx.recv_timeout(WORKER_POLL) {
+            Ok(mut connection) => {
+                let result = handle_connection(
+                    &mut connection,
+                    journal,
+                    lifecycle,
+                    sessions,
+                    store,
+                    profiles,
+                    workers,
+                    preflight,
+                );
+                match result {
+                    DispatchResult::Reply(envelope, stop) => {
+                        let _ = connection.send(limit_response(envelope).to_string().as_bytes());
+                        let _ = connection.flush();
+                        if stop {
+                            break;
+                        }
+                    }
+                    DispatchResult::Deferred(deferred) => {
+                        if pending.len() >= MAX_PENDING_REMOTE {
+                            // Bound the deferred work one local user can pin.
+                            let envelope = failure(deferred.request_id.clone(), service_busy());
+                            let _ =
+                                connection.send(limit_response(envelope).to_string().as_bytes());
+                            let _ = connection.flush();
+                        } else {
+                            pending.push(PendingRemote {
+                                deferred: *deferred,
+                                connection: Some(connection),
+                                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
     Ok(())
+}
+
+/// The accepting thread only binds, verifies peers and forwards connections.
+/// The service thread owns the journal and answers every request.
+struct AcceptLoop {
+    handle: thread::JoinHandle<()>,
+    shutdown: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<ipc::Error>>>,
+}
+
+impl AcceptLoop {
+    fn start(state: PathBuf, connections: mpsc::Sender<Connection>) -> Result<Self, ServiceError> {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None));
+        let thread_shutdown = Arc::clone(&shutdown);
+        let thread_error = Arc::clone(&error);
+        let handle = thread::Builder::new()
+            .name("postquay-ipc-accept".into())
+            .spawn(move || {
+                let mut listener = match ipc::bind(&state) {
+                    Ok(listener) => {
+                        let _ = ready_tx.send(Ok(()));
+                        listener
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                loop {
+                    if thread_shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok(connection) => {
+                            if connections.send(connection).is_err() {
+                                break;
+                            }
+                        }
+                        Err(ipc::Error::PeerRejected | ipc::Error::Disconnected) => continue,
+                        Err(error) => {
+                            *thread_error
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner()) = Some(error);
+                            break;
+                        }
+                    }
+                }
+                listener.close();
+            })
+            .map_err(|_| ServiceError::Protocol("could not start the IPC accept thread".into()))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = handle.join();
+                return Err(error.into());
+            }
+            Err(_) => {
+                let _ = handle.join();
+                return Err(ServiceError::Protocol(
+                    "the IPC listener stopped during start".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            handle,
+            shutdown,
+            error,
+        })
+    }
+
+    /// Take a fatal accept error recorded by the accepting thread.
+    fn take_failure(&self) -> Option<ipc::Error> {
+        self.error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+    }
+
+    /// Stop the accepting thread and remove the endpoint. A self-connect wakes
+    /// a blocked accept so the thread observes the shutdown flag.
+    fn stop(self, state: &Path) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = ipc::connect(state);
+        let _ = self.handle.join();
+        let _ = self
+            .error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+    }
 }
 
 pub fn status() -> Result<Value, ServiceError> {
@@ -334,20 +596,91 @@ pub fn channel_create(name: &str, agent: &str) -> Result<Value, ServiceError> {
     )
 }
 
-pub fn channel_start(name: &str) -> Result<Value, ServiceError> {
-    request_with("channel_start", json!({"channel": name}), false)
-}
-
-pub fn channel_stop(name: &str) -> Result<Value, ServiceError> {
-    request_with("channel_stop", json!({"channel": name}), false)
-}
-
-pub fn bind(path: &str, channel: &str, agent: &str) -> Result<Value, ServiceError> {
+pub fn channel_create_remote(
+    name: &str,
+    profile: &str,
+    agent: &str,
+    team_open: bool,
+) -> Result<Value, ServiceError> {
     request_with(
-        "bind",
-        json!({"path": path, "channel": channel, "agent": agent}),
+        "channel_create_remote",
+        json!({
+            "channel": name,
+            "profile": profile,
+            "agent": agent,
+            "team_open": team_open,
+        }),
         false,
     )
+}
+
+pub fn channel_join_preview(profile: &str, invitation: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "channel_join_preview",
+        json!({"profile": profile, "invitation": invitation}),
+        false,
+    )
+}
+
+pub fn channel_join(profile: &str, invitation: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "channel_join",
+        json!({"profile": profile, "invitation": invitation}),
+        false,
+    )
+}
+
+pub fn channel_list() -> Result<Value, ServiceError> {
+    request_with("channel_list", json!({}), false)
+}
+
+pub fn roster(profile: Option<&str>, channel: Option<&str>) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    if let Some(channel) = channel {
+        fields.insert("channel".into(), json!(channel));
+    }
+    request_with("roster", Value::Object(fields), false)
+}
+
+pub fn profile_list(all: bool) -> Result<Value, ServiceError> {
+    request_with("profile_list", json!({"all": all}), false)
+}
+
+pub fn channel_start(name: &str, profile: Option<&str>) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("channel".into(), json!(name));
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    request_with("channel_start", Value::Object(fields), false)
+}
+
+pub fn channel_stop(name: &str, profile: Option<&str>) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("channel".into(), json!(name));
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    request_with("channel_stop", Value::Object(fields), false)
+}
+
+pub fn bind(
+    path: &str,
+    channel: &str,
+    agent: &str,
+    profile: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("path".into(), json!(path));
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("agent".into(), json!(agent));
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    request_with("bind", Value::Object(fields), false)
 }
 
 pub fn session_launch(binding_id: &str, ttl_seconds: u64) -> Result<Value, ServiceError> {
@@ -600,10 +933,51 @@ fn print_skipped(state: &Path, preferences: Preferences) -> Result<(), ServiceEr
     Ok(())
 }
 
+/// Commands the daemon answers only after a profile worker finishes. They get
+/// the longer client budget; every other command keeps `ipc::IO_TIMEOUT` so a
+/// stuck local service still fails fast.
+fn client_read_timeout(command: &str) -> Duration {
+    match command {
+        "channel_create_remote"
+        | "channel_join_preview"
+        | "channel_join"
+        | "channel_list"
+        | "profile_logout" => ipc::DEFERRED_READ_TIMEOUT,
+        _ => ipc::IO_TIMEOUT,
+    }
+}
+
 fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Value, ServiceError> {
-    let request_id = domain::request_id();
     let path = state_dir()?;
-    let state = match ipc::ensure_state_dir(&path, false)? {
+    request_at(&path, command, fields, allow_stopped)
+}
+
+/// Send one request to the service at `path` and wait for its response with
+/// the budget its command needs.
+fn request_at(
+    path: &Path,
+    command: &str,
+    fields: Value,
+    allow_stopped: bool,
+) -> Result<Value, ServiceError> {
+    request_at_with(
+        path,
+        command,
+        fields,
+        allow_stopped,
+        client_read_timeout(command),
+    )
+}
+
+fn request_at_with(
+    path: &Path,
+    command: &str,
+    fields: Value,
+    allow_stopped: bool,
+    read_timeout: Duration,
+) -> Result<Value, ServiceError> {
+    let request_id = domain::request_id();
+    let state = match ipc::ensure_state_dir(path, false)? {
         Some(path) => path,
         None => {
             return if allow_stopped {
@@ -624,6 +998,7 @@ fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Val
         }
         Err(error) => return Err(error.into()),
     };
+    connection.set_read_timeout(read_timeout)?;
 
     let mut object = fields
         .as_object()
@@ -640,7 +1015,15 @@ fn request_with(command: &str, fields: Value, allow_stopped: bool) -> Result<Val
     connection.send(text.as_bytes())?;
     connection.finish_send()?;
 
-    let buffer = connection.recv(RESPONSE_LIMIT)?;
+    let buffer = match connection.recv(RESPONSE_LIMIT) {
+        Ok(buffer) => buffer,
+        // The daemon may still finish this remote operation on its worker, so
+        // the CLI reports a background outcome instead of a bare I/O error.
+        Err(ipc::Error::Io(error)) if ipc::is_timeout(&error) => {
+            return Err(ServiceError::ClientTimeout(command.to_owned()));
+        }
+        Err(error) => return Err(error.into()),
+    };
     // The response has been read; confirm it so the Windows server can
     // disconnect without discarding buffered pipe data.
     let _ = connection.acknowledge();
@@ -741,6 +1124,68 @@ struct LoginDevice {
     hostname_label: String,
 }
 
+/// A remote command handed to a profile worker. The service thread keeps the
+/// journal and the client connection; the worker owns the network call.
+struct DeferredRemote {
+    request_id: String,
+    kind: DeferredKind,
+    replies: Vec<PendingReply>,
+}
+
+struct PendingReply {
+    profile_id: String,
+    receiver: Receiver<WorkerReport>,
+    report: Option<WorkerReport>,
+}
+
+enum DeferredKind {
+    Create {
+        row: ProfileRow,
+        channel_id: String,
+        channel: String,
+    },
+    JoinPreview,
+    Join {
+        row: ProfileRow,
+    },
+    ChannelList,
+    Logout {
+        row: ProfileRow,
+    },
+    ReconcileBackground,
+}
+
+impl DeferredRemote {
+    /// Collect finished worker reports. Returns true when every submitted job
+    /// has answered, so the caller can resolve the command.
+    fn poll(&mut self) -> bool {
+        for pending in &mut self.replies {
+            if pending.report.is_some() {
+                continue;
+            }
+            match pending.receiver.try_recv() {
+                Ok(report) => pending.report = Some(report),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    pending.report = Some(WorkerReport {
+                        outcome: WorkerOutcome::Panicked,
+                        status: WorkerStatus::ReauthRequired {
+                            error: "worker_unavailable".to_owned(),
+                        },
+                        last_sync: None,
+                    });
+                }
+            }
+        }
+        self.replies.iter().all(|pending| pending.report.is_some())
+    }
+}
+
+enum DispatchResult {
+    Reply(Envelope, bool),
+    Deferred(Box<DeferredRemote>),
+}
+
 #[allow(clippy::too_many_arguments)] // The injected runtime state is passed explicitly; grouping hides the daemon wiring.
 fn handle_connection(
     connection: &mut Connection,
@@ -748,48 +1193,61 @@ fn handle_connection(
     lifecycle: &mut Lifecycle,
     sessions: &mut Sessions,
     store: &dyn CredentialStore,
-    auth_http: &dyn AuthHttp,
     profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
     preflight: &mut HashMap<String, Preflight>,
-) -> (Envelope, bool) {
+) -> DispatchResult {
     let buffer = match connection.recv(REQUEST_LIMIT) {
         Ok(buffer) => buffer,
         Err(ipc::Error::InvalidState(_)) => {
-            return (failure(domain::request_id(), request_too_large()), false);
+            return DispatchResult::Reply(
+                failure(domain::request_id(), request_too_large()),
+                false,
+            );
         }
-        Err(_) => return (failure(domain::request_id(), invalid_request()), false),
+        Err(_) => {
+            return DispatchResult::Reply(failure(domain::request_id(), invalid_request()), false);
+        }
     };
     let value: Value = match serde_json::from_slice(&buffer) {
         Ok(value) => value,
-        Err(_) => return (failure(domain::request_id(), invalid_request()), false),
+        Err(_) => {
+            return DispatchResult::Reply(failure(domain::request_id(), invalid_request()), false);
+        }
     };
-    let (response, stop) = dispatch(
-        &value, journal, lifecycle, sessions, store, auth_http, profiles, preflight,
-    );
-    (limit_response(response), stop)
+    dispatch_async(
+        &value, journal, lifecycle, sessions, store, profiles, workers, preflight,
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // Mirrors handle_connection; the injected state is explicit.
-fn dispatch(
+fn dispatch_async(
     value: &Value,
     journal: &mut Journal,
     lifecycle: &mut Lifecycle,
     sessions: &mut Sessions,
     store: &dyn CredentialStore,
-    auth_http: &dyn AuthHttp,
     profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
     preflight: &mut HashMap<String, Preflight>,
-) -> (Envelope, bool) {
+) -> DispatchResult {
     let request_id = match value.get("request_id").and_then(Value::as_str) {
         Some(id) => match Uuid::parse_str(id) {
             Ok(uuid) => uuid.to_string(),
-            Err(_) => return (failure(domain::request_id(), invalid_request()), false),
+            Err(_) => {
+                return DispatchResult::Reply(
+                    failure(domain::request_id(), invalid_request()),
+                    false,
+                );
+            }
         },
-        None => return (failure(domain::request_id(), invalid_request()), false),
+        None => {
+            return DispatchResult::Reply(failure(domain::request_id(), invalid_request()), false);
+        }
     };
 
     if value.get("version").and_then(Value::as_u64) != Some(PROTOCOL_VERSION) {
-        return (
+        return DispatchResult::Reply(
             failure(
                 request_id,
                 ErrorBody::new(
@@ -804,7 +1262,7 @@ fn dispatch(
 
     let command = match value.get("command").and_then(Value::as_str) {
         Some(command) => command,
-        None => return (failure(request_id, invalid_request()), false),
+        None => return DispatchResult::Reply(failure(request_id, invalid_request()), false),
     };
 
     let agent_command = matches!(
@@ -812,18 +1270,22 @@ fn dispatch(
         "context" | "send" | "reply" | "inbox" | "thread" | "receipt"
     );
     if !agent_command && value.get("session").is_some() {
-        return (failure(request_id, ErrorBody::operator_forbidden()), false);
+        return DispatchResult::Reply(failure(request_id, ErrorBody::operator_forbidden()), false);
     }
     let session_token = value
         .get("session")
         .and_then(Value::as_str)
         .map(str::to_owned);
     if agent_command && session_token.is_none() {
-        return (failure(request_id, ErrorBody::session_required()), false);
+        return DispatchResult::Reply(failure(request_id, ErrorBody::session_required()), false);
     }
     let session_token = session_token.unwrap_or_default();
 
-    match command {
+    if let Some(result) = remote_command(command, value, &request_id, journal, profiles, workers) {
+        return result;
+    }
+
+    let (envelope, stop) = match command {
         "status" => match journal.schema_version() {
             Ok(schema_version) => {
                 let preferences = lifecycle.preferences();
@@ -954,7 +1416,7 @@ fn dispatch(
         "snapshot" => {
             let result = (|| {
                 reject_fields(value, &["version", "request_id", "command"])?;
-                let mut snapshot = snapshot::snapshot(journal.connection())?;
+                let mut snapshot = snapshot::snapshot(journal.connection(), profiles)?;
                 let preferences = lifecycle.preferences();
                 if let Some(object) = snapshot.as_object_mut() {
                     object.insert("paused".into(), json!(preferences.paused));
@@ -966,6 +1428,10 @@ fn dispatch(
         }
         "channel_create" => {
             let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "channel", "agent"],
+                )?;
                 let channel = field(value, "channel")?;
                 let agent = field(value, "agent")?;
                 bindings::create_channel(journal.connection_mut(), channel, agent)
@@ -973,23 +1439,90 @@ fn dispatch(
             (command_result(request_id, result), false)
         }
         "channel_start" => {
-            let result = field(value, "channel").and_then(|channel| {
-                bindings::set_channel_state(journal.connection(), channel, "running")
-            });
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "channel", "profile"],
+                )?;
+                let channel = field(value, "channel")?;
+                let profile = optional_text(value, "profile", 32)?;
+                bindings::set_channel_state(
+                    journal.connection(),
+                    channel,
+                    profile.as_deref(),
+                    "running",
+                )
+            })();
             (command_result(request_id, result), false)
         }
         "channel_stop" => {
-            let result = field(value, "channel").and_then(|channel| {
-                bindings::set_channel_state(journal.connection(), channel, "stopped")
-            });
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "channel", "profile"],
+                )?;
+                let channel = field(value, "channel")?;
+                let profile = optional_text(value, "profile", 32)?;
+                bindings::set_channel_state(
+                    journal.connection(),
+                    channel,
+                    profile.as_deref(),
+                    "stopped",
+                )
+            })();
             (command_result(request_id, result), false)
         }
         "bind" => {
             let result = (|| {
+                reject_fields(
+                    value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "path",
+                        "channel",
+                        "agent",
+                        "profile",
+                    ],
+                )?;
                 let path = field(value, "path")?;
                 let channel = field(value, "channel")?;
                 let agent = field(value, "agent")?;
-                bindings::bind_path(journal.connection_mut(), path, channel, agent)
+                let profile = optional_text(value, "profile", 32)?;
+                bindings::bind_path(
+                    journal.connection_mut(),
+                    path,
+                    channel,
+                    agent,
+                    profile.as_deref(),
+                )
+            })();
+            (command_result(request_id, result), false)
+        }
+        "roster" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "profile", "channel"],
+                )?;
+                let profile = optional_text(value, "profile", 32)?;
+                let channel = optional_text(value, "channel", 32)?;
+                bindings::roster(journal.connection(), profile.as_deref(), channel.as_deref())
+            })();
+            (command_result(request_id, result), false)
+        }
+        "profile_list" => {
+            let result = (|| {
+                reject_fields(value, &["version", "request_id", "command", "all"])?;
+                let all = match value.get("all") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(_) => return Err(invalid_request()),
+                };
+                let values = profiles::profile_values(journal.connection(), profiles, all)
+                    .map_err(profile_error_body)?;
+                Ok(json!({"profiles": values}))
             })();
             (command_result(request_id, result), false)
         }
@@ -1122,22 +1655,10 @@ fn dispatch(
                 };
                 let reference = credential_ref(&profile_id);
                 if store.store(&reference, refresh_secret).is_err() {
-                    // The exchange already happened; revoke it so a credential
-                    // we cannot store does not linger server-side. If revocation
-                    // also fails, say so rather than implying the grant is gone.
-                    let revoked = matches!(
-                        auth_http.logout(&origin, refresh_secret),
-                        Ok(()) | Err(ClientError::InvalidToken)
-                    );
-                    return Err(if revoked {
-                        ClientError::CredentialStoreUnavailable.to_error_body()
-                    } else {
-                        ErrorBody::new(
-                            "credential_store_unavailable",
-                            false,
-                            "The OS credential store is unavailable and the server grant could not be revoked; sign in again after fixing the store.",
-                        )
-                    });
+                    // The exchange already happened; the CLI revokes it when
+                    // this command fails. The daemon performs no remote I/O on
+                    // the service thread.
+                    return Err(ClientError::CredentialStoreUnavailable.to_error_body());
                 }
                 let new_profile = profiles::NewProfile {
                     profile_id: &profile_id,
@@ -1155,7 +1676,6 @@ fn dispatch(
                     Ok(row) => row,
                     Err(error) => {
                         let _ = store.delete(&reference);
-                        let _ = auth_http.logout(&origin, refresh_secret);
                         return Err(profile_error_body(error));
                     }
                 };
@@ -1165,10 +1685,29 @@ fn dispatch(
                     origin: row.origin.clone(),
                     organisation_id: row.organisation_id.clone(),
                     organisation_name: row.organisation_name.clone(),
-                    access_token: Some(Zeroizing::new(access_token.to_owned())),
-                    access_expires_at: Some(access_expires_at),
-                    refresh_present: true,
+                    subject: row.subject.clone(),
+                    account_id: row.account_id.clone(),
+                    device_id: row.device_id.clone(),
+                    credential_ref: row.credential_ref.clone(),
+                    status: profiles::CONNECTED.to_owned(),
+                    last_sync: None,
+                    last_error: None,
                 });
+                // Re-login reactivates the same profile id and unpauses only its
+                // channels; other profiles and local channels were never paused.
+                profiles::resume_profile_channels(
+                    journal.connection(),
+                    &row.profile_id,
+                    SystemTime::now(),
+                )
+                .map_err(profile_error_body)?;
+                // Restart the profile worker with the fresh access token. The
+                // worker owns all network I/O and the token stays in its memory.
+                workers.stop(&row.profile_id);
+                workers.ensure(
+                    WorkerIdentity::from_row(&row),
+                    Some(access_token.to_owned()),
+                );
                 preflight.remove(profile);
                 Ok(json!({
                     "profile": row.name,
@@ -1187,62 +1726,6 @@ fn dispatch(
                     "organisation_id": row.organisation_id,
                     "organisation_name": row.organisation_name,
                     "observed_state": row.observed_state,
-                }))
-            })();
-            (command_result(request_id, result), false)
-        }
-        "profile_logout" => {
-            let result = (|| {
-                reject_fields(value, &["version", "request_id", "command", "profile"])?;
-                let profile = field(value, "profile")?;
-                if !client::validate_profile_name(profile) {
-                    return Err(ClientError::InvalidProfile.to_error_body());
-                }
-                let row = profiles::find_by_name(journal.connection(), profile)
-                    .map_err(profile_error_body)?
-                    .ok_or_else(|| ClientError::InvalidProfile.to_error_body())?;
-                if row.desired_state != profiles::SIGNED_IN {
-                    return Ok(json!({
-                        "profile": row.name,
-                        "logged_out": true,
-                        "state": profiles::LOGGED_OUT,
-                    }));
-                }
-
-                let reference = row.credential_ref.clone().unwrap_or_default();
-                match store.load(&reference) {
-                    Ok(secret) => {
-                        match auth_http.logout(&row.origin, &secret) {
-                            Ok(()) | Err(ClientError::InvalidToken) => {}
-                            Err(ClientError::ServiceUnavailable) => {
-                                return Err(ClientError::ServiceUnavailable.to_error_body());
-                            }
-                            Err(error) => return Err(error.to_error_body()),
-                        }
-                        if store.delete(&reference).is_err() {
-                            return Err(ClientError::CredentialStoreUnavailable.to_error_body());
-                        }
-                    }
-                    Err(CredentialError::NotFound) => {}
-                    Err(CredentialError::Unavailable) => {
-                        return Err(ClientError::CredentialStoreUnavailable.to_error_body());
-                    }
-                }
-
-                profiles::set_observed(
-                    journal.connection(),
-                    &row.profile_id,
-                    profiles::SIGNED_OUT,
-                    profiles::LOGGED_OUT,
-                    None,
-                    SystemTime::now(),
-                )
-                .map_err(profile_error_body)?;
-                profiles.remove_by_name(profile);
-                Ok(json!({
-                    "profile": row.name,
-                    "logged_out": true,
-                    "state": profiles::LOGGED_OUT,
                 }))
             })();
             (command_result(request_id, result), false)
@@ -1278,6 +1761,7 @@ fn dispatch(
                 )?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "send")?;
+                remote_message_guard(journal.connection(), profiles, &context)?;
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
@@ -1304,6 +1788,7 @@ fn dispatch(
                 )?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "reply")?;
+                remote_message_guard(journal.connection(), profiles, &context)?;
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
@@ -1317,6 +1802,7 @@ fn dispatch(
                 reject_fields(value, &["version", "request_id", "command", "session"])?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "inbox")?;
+                remote_message_guard(journal.connection(), profiles, &context)?;
                 let data = messages::inbox(journal.connection(), &context)?;
                 Ok((context_with_session(&context, &grant), data))
             })();
@@ -1331,6 +1817,7 @@ fn dispatch(
                 let thread_id = field(value, "thread_id")?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "thread")?;
+                remote_message_guard(journal.connection(), profiles, &context)?;
                 let data = messages::thread(journal.connection(), &context, thread_id)?;
                 Ok((context_with_session(&context, &grant), data))
             })();
@@ -1367,7 +1854,1091 @@ fn dispatch(
             ),
             false,
         ),
+    };
+    DispatchResult::Reply(envelope, stop)
+}
+
+fn parse_invitation(text: &str) -> Result<client::Invitation, ErrorBody> {
+    client::parse_invitation(text).map_err(|error| error.to_error_body())
+}
+
+/// Dispatch the remote commands to a profile worker. Local commands are handled
+/// on the service thread; these return either a deferred result (the accept loop
+/// continues while the worker performs network I/O) or an immediate validation
+/// failure.
+#[allow(clippy::too_many_arguments)]
+fn remote_command(
+    command: &str,
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> Option<DispatchResult> {
+    match command {
+        "channel_create_remote" => Some(channel_create_remote_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "channel_join_preview" => Some(channel_join_preview_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "channel_join" => Some(channel_join_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "channel_list" => Some(channel_list_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "profile_logout" => Some(profile_logout_command(value, request_id, journal, workers)),
+        _ => None,
     }
+}
+
+/// Synchronous dispatch for unit tests. The daemon uses `dispatch_async` and
+/// answers deferred commands from the accept loop.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch(
+    value: &Value,
+    journal: &mut Journal,
+    lifecycle: &mut Lifecycle,
+    sessions: &mut Sessions,
+    store: &dyn CredentialStore,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    preflight: &mut HashMap<String, Preflight>,
+) -> (Envelope, bool) {
+    match dispatch_async(
+        value, journal, lifecycle, sessions, store, profiles, workers, preflight,
+    ) {
+        DispatchResult::Reply(envelope, stop) => (envelope, stop),
+        DispatchResult::Deferred(deferred) => {
+            let mut deferred = *deferred;
+            let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
+            while !deferred.poll() && Instant::now() < deadline {
+                thread::sleep(WORKER_POLL);
+            }
+            let envelope = resolve_deferred(deferred, journal, profiles, workers, store);
+            (envelope, false)
+        }
+    }
+}
+
+fn channel_create_remote_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "channel",
+                "profile",
+                "agent",
+                "team_open",
+            ],
+        )?;
+        let channel = field(value, "channel")?;
+        let profile = field(value, "profile")?;
+        let agent = field(value, "agent")?;
+        let team_open = match value.get("team_open") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(invalid_request()),
+        };
+        if !crate::names::is_valid_short_name(channel) || !crate::names::is_valid_short_name(agent)
+        {
+            return Err(invalid_name());
+        }
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let visibility = if team_open { "team_open" } else { "private" };
+        let operation_id = Uuid::new_v4().to_string();
+        // Persist the provisioning request before any network call. A retry
+        // after a lost response reuses this exact operation ID and body.
+        let pending = bindings::pending_remote_channel(
+            journal.connection_mut(),
+            channel,
+            &row.profile_id,
+            agent,
+            visibility,
+            &operation_id,
+        )?;
+        let operation_id = pending
+            .get("operation_id")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid_remote_response)?
+            .to_owned();
+        let channel_id = pending
+            .get("channel_id")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid_remote_response)?
+            .to_owned();
+        let body = json!({
+            "name": channel,
+            "visibility": visibility,
+            "agent": agent,
+            "operation_id": operation_id,
+        });
+        let receiver = workers
+            .submit(&row.profile_id, WorkerRequest::CreateChannel { body })
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let profile_id = row.profile_id.clone();
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Create {
+                row,
+                channel_id,
+                channel: channel.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn channel_join_preview_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "profile", "invitation"],
+        )?;
+        let profile = field(value, "profile")?;
+        let invitation = parse_invitation(field(value, "invitation")?)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        check_invitation_origin(&row, &invitation)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::JoinPreview {
+                    invite_id: invitation.invite_id,
+                    secret: invitation.secret,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::JoinPreview,
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn channel_join_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "profile", "invitation"],
+        )?;
+        let profile = field(value, "profile")?;
+        let invitation = parse_invitation(field(value, "invitation")?)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        check_invitation_origin(&row, &invitation)?;
+        // The worker previews without consuming and refuses a different
+        // organisation before the redeem request is sent.
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::Join {
+                    invite_id: invitation.invite_id,
+                    secret: invitation.secret,
+                    expected_organisation: row.organisation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let profile_id = row.profile_id.clone();
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Join { row },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn channel_list_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DispatchResult, ErrorBody> {
+        reject_fields(value, &["version", "request_id", "command"])?;
+        let rows = profiles::list(journal.connection()).map_err(profile_error_body)?;
+        let mut replies = Vec::new();
+        for row in rows {
+            if row.desired_state != profiles::SIGNED_IN {
+                continue;
+            }
+            let paused = profiles
+                .by_id(&row.profile_id)
+                .map(|entry| entry.status.clone())
+                .is_some_and(|status| {
+                    status == profiles::REAUTH_REQUIRED || status == profiles::LOCKED
+                });
+            if paused {
+                continue;
+            }
+            let identity = WorkerIdentity::from_row(&row);
+            if !workers.ensure(identity, None) {
+                continue;
+            }
+            let replay = replay_requests(journal, &row.profile_id)?;
+            let known = bindings::remote_ids(journal.connection(), &row.profile_id)?;
+            if let Some(receiver) = workers.submit(
+                &row.profile_id,
+                WorkerRequest::Reconcile {
+                    full: true,
+                    replay,
+                    known_remote_ids: known,
+                },
+            ) {
+                replies.push(PendingReply {
+                    profile_id: row.profile_id,
+                    receiver,
+                    report: None,
+                });
+            }
+        }
+        if replies.is_empty() {
+            let data = bindings::channel_list(journal.connection(), profiles)?;
+            return Ok(DispatchResult::Reply(
+                success(request_id.to_owned(), data),
+                false,
+            ));
+        }
+        Ok(DispatchResult::Deferred(Box::new(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::ChannelList,
+            replies,
+        })))
+    })();
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn profile_logout_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DispatchResult, ErrorBody> {
+        reject_fields(value, &["version", "request_id", "command", "profile"])?;
+        let profile = field(value, "profile")?;
+        if !client::validate_profile_name(profile) {
+            return Err(ClientError::InvalidProfile.to_error_body());
+        }
+        let row = profiles::find_by_name(journal.connection(), profile)
+            .map_err(profile_error_body)?
+            .ok_or_else(|| ClientError::InvalidProfile.to_error_body())?;
+        if row.desired_state != profiles::SIGNED_IN {
+            return Ok(DispatchResult::Reply(
+                success(
+                    request_id.to_owned(),
+                    json!({
+                        "profile": row.name,
+                        "logged_out": true,
+                        "state": profiles::LOGGED_OUT,
+                    }),
+                ),
+                false,
+            ));
+        }
+        let identity = WorkerIdentity::from_row(&row);
+        if !workers.ensure(identity, None) {
+            return Err(ErrorBody::profile_offline());
+        }
+        // Logout authenticates with the refresh secret, so it works after
+        // access-token expiry. The worker revokes; the service thread deletes
+        // the secret and writes the journal.
+        let receiver = workers
+            .submit(&row.profile_id, WorkerRequest::Logout)
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let profile_id = row.profile_id.clone();
+        Ok(DispatchResult::Deferred(Box::new(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Logout { row },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })))
+    })();
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Start the post-readiness reconciliation job for one restored profile.
+fn background_reconcile(
+    journal: &Journal,
+    row: &ProfileRow,
+    workers: &mut WorkerRegistry,
+) -> Option<DeferredRemote> {
+    let identity = WorkerIdentity::from_row(row);
+    if !workers.ensure(identity, None) {
+        return None;
+    }
+    let replay = replay_requests(journal, &row.profile_id).ok()?;
+    let known = bindings::remote_ids(journal.connection(), &row.profile_id).ok()?;
+    let receiver = workers.submit(
+        &row.profile_id,
+        WorkerRequest::Reconcile {
+            full: false,
+            replay,
+            known_remote_ids: known,
+        },
+    )?;
+    Some(DeferredRemote {
+        request_id: domain::request_id(),
+        kind: DeferredKind::ReconcileBackground,
+        replies: vec![PendingReply {
+            profile_id: row.profile_id.clone(),
+            receiver,
+            report: None,
+        }],
+    })
+}
+
+/// Rebuild the replay bodies for persisted provisioning rows. The service
+/// thread reads the journal; the worker only sends the exact stored request.
+fn replay_requests(
+    journal: &Journal,
+    profile_id: &str,
+) -> Result<Vec<crate::workers::ReplayRequest>, ErrorBody> {
+    Ok(
+        bindings::provisioning_rows(journal.connection(), profile_id)?
+            .into_iter()
+            .filter_map(|row| {
+                let operation_id = row.operation_id?;
+                Some(crate::workers::ReplayRequest {
+                    channel_id: row.channel_id,
+                    body: json!({
+                        "name": row.name,
+                        "visibility": row.visibility,
+                        "agent": row.agent,
+                        "operation_id": operation_id,
+                    }),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Apply one worker report to the profile runtime and the journal. Only the
+/// service thread writes the journal. A stale report for a profile that is no
+/// longer signed in is ignored.
+fn apply_worker_status(
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    profile_id: &str,
+    status: &WorkerStatus,
+    last_sync: Option<&str>,
+) -> Result<(), ErrorBody> {
+    let Some(row) =
+        profiles::find_by_id(journal.connection(), profile_id).map_err(profile_error_body)?
+    else {
+        return Ok(());
+    };
+    if row.desired_state != profiles::SIGNED_IN {
+        return Ok(());
+    }
+    match status {
+        WorkerStatus::Connected => {
+            set_profile_connected(journal, profiles, profile_id, last_sync)?;
+            Ok(())
+        }
+        WorkerStatus::Offline { error } => {
+            set_profile_offline(journal, profiles, profile_id, error)
+        }
+        WorkerStatus::ReauthRequired { error } => {
+            mark_profile_reauth(journal, profiles, profile_id, error)
+        }
+        WorkerStatus::Locked => mark_profile_locked(journal, profiles, profile_id),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RemoteFailureClass {
+    /// A user-issued remote command: an unreachable origin is retryable
+    /// `service_unavailable` (exit 4), as F-019 documents for an unreachable
+    /// server.
+    Command,
+    /// A background or list reconciliation: report `remote_unavailable`.
+    Reconcile,
+}
+
+fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> ErrorBody {
+    match failure {
+        WorkerFailure::Unavailable => match class {
+            RemoteFailureClass::Command => ErrorBody::new(
+                "service_unavailable",
+                true,
+                "The remote service is unreachable; retry when it is available.",
+            ),
+            RemoteFailureClass::Reconcile => ErrorBody::remote_unavailable(),
+        },
+        WorkerFailure::ReauthRequired | WorkerFailure::MissingSecret => {
+            ErrorBody::reauth_required()
+        }
+        WorkerFailure::Locked => credential_store_unavailable(),
+        WorkerFailure::Remote(code) => ErrorBody::invite_error(code),
+        WorkerFailure::InvalidResponse => invalid_remote_response(),
+        WorkerFailure::OrgMismatch => ErrorBody::profile_org_mismatch(),
+    }
+}
+
+/// Apply the replay and adoption parts of a reconciliation outcome. Returns
+/// whether several remote channels share a name without a local row.
+fn apply_reconcile(
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    profile_id: &str,
+    outcome: &ReconcileOutcome,
+) -> Result<bool, ErrorBody> {
+    for replay in &outcome.replay {
+        match replay {
+            ReplayOutcome::Created { channel_id, remote } => {
+                bindings::complete_remote_channel(
+                    journal.connection_mut(),
+                    channel_id,
+                    &remote.channel_id,
+                    &remote.agent_id,
+                    &remote.agent_name,
+                    remote.generation,
+                    remote.visible_from_seq,
+                )?;
+            }
+            ReplayOutcome::Conflict { channel_id } => {
+                bindings::delete_pending_channel(journal.connection(), channel_id)?;
+            }
+            ReplayOutcome::Failed { error, .. } => {
+                // Keep the provisioning row and its operation ID for a later
+                // retry; record the last error on the profile.
+                if let Some(entry) = profiles.by_id_mut(profile_id) {
+                    entry.last_error = Some(error.clone());
+                }
+            }
+        }
+    }
+
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    for channel in &outcome.channels {
+        *names.entry(channel.name.as_str()).or_default() += 1;
+    }
+    let mut ambiguous = false;
+    for channel in &outcome.channels {
+        if channel.known {
+            continue;
+        }
+        if names.get(channel.name.as_str()).copied().unwrap_or(0) > 1 {
+            // Several remote channels share a name; never auto-select.
+            ambiguous = true;
+            if let Some(entry) = profiles.by_id_mut(profile_id) {
+                entry.last_error = Some("ambiguous_remote_channel".to_owned());
+            }
+            continue;
+        }
+        bindings::adopt_remote_channel(
+            journal.connection_mut(),
+            profile_id,
+            &channel.remote_channel_id,
+            &channel.name,
+            channel.generation,
+            channel.visible_from_seq,
+            channel
+                .agent
+                .as_ref()
+                .map(|(agent_id, agent_name)| (agent_id.as_str(), agent_name.as_str())),
+        )?;
+    }
+    Ok(ambiguous)
+}
+
+/// Turn the worker reports for one deferred command into a response envelope.
+/// Every journal write happens here, on the service thread.
+fn resolve_deferred(
+    mut deferred: DeferredRemote,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    store: &dyn CredentialStore,
+) -> Envelope {
+    for pending in &mut deferred.replies {
+        if pending.report.is_none() {
+            pending.report = Some(WorkerReport {
+                outcome: WorkerOutcome::Panicked,
+                status: WorkerStatus::ReauthRequired {
+                    error: "worker_unavailable".to_owned(),
+                },
+                last_sync: None,
+            });
+        }
+    }
+    let mut reports: Vec<(String, WorkerReport)> = deferred
+        .replies
+        .into_iter()
+        .map(|pending| (pending.profile_id, pending.report.expect("polled")))
+        .collect();
+    let request_id = deferred.request_id;
+
+    match deferred.kind {
+        DeferredKind::Create {
+            row,
+            channel_id,
+            channel,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status(
+                journal,
+                profiles,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::Created(created) => {
+                    match bindings::complete_remote_channel(
+                        journal.connection_mut(),
+                        &channel_id,
+                        &created.channel_id,
+                        &created.agent_id,
+                        &created.agent_name,
+                        created.generation,
+                        created.visible_from_seq,
+                    ) {
+                        Ok(()) => success(
+                            request_id,
+                            json!({
+                                "channel_id": channel_id,
+                                "channel": channel,
+                                "profile": row.name,
+                                "profile_id": row.profile_id,
+                                "remote_channel_id": created.channel_id,
+                                "generation": created.generation,
+                                "desired": "stopped",
+                                "observed": "stopped",
+                                "agent_id": created.agent_id,
+                                "agent": created.agent_name,
+                                "visible_from_seq": created.visible_from_seq,
+                                "replayed": created.replayed,
+                            }),
+                        ),
+                        Err(error) => failure(request_id, error),
+                    }
+                }
+                WorkerOutcome::Failed(WorkerFailure::Remote(code))
+                    if matches!(code.as_str(), "channel_exists" | "operation_conflict") =>
+                {
+                    // The server refused without a matching membership; roll
+                    // the pending local row back.
+                    let _ = bindings::delete_pending_channel(journal.connection(), &channel_id);
+                    failure(request_id, ErrorBody::channel_create_conflict())
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::JoinPreview => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status(
+                journal,
+                profiles,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::Preview(preview) => success(
+                    request_id,
+                    json!({
+                        "origin": preview.origin,
+                        "organisation_id": preview.org_id,
+                        "organisation_name": preview.org_name,
+                        "channel_id": preview.channel_id,
+                        "channel": preview.channel_name,
+                        "display_name": preview.display_name,
+                        "inviter_account_id": preview.inviter_account_id,
+                        "agent": preview.offered_agent,
+                        "history_policy": preview.history_policy,
+                        "visible_from_seq": preview.visible_from_seq,
+                    }),
+                ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::Join { row } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status(
+                journal,
+                profiles,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::Joined(membership) => {
+                    match complete_join(journal, &row, &membership) {
+                        Ok(()) => success(
+                            request_id,
+                            json!({
+                                "channel_id": membership.channel_id,
+                                "channel": membership.name,
+                                "profile": row.name,
+                                "profile_id": row.profile_id,
+                                "remote_channel_id": membership.channel_id,
+                                "generation": membership.generation,
+                                "desired": "stopped",
+                                "observed": "offline",
+                                "agent_id": membership.agent_id,
+                                "agent": membership.agent_name,
+                                "visible_from_seq": membership.visible_from_seq,
+                                "history_policy": membership.history_policy,
+                            }),
+                        ),
+                        Err(error) => failure(request_id, error),
+                    }
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::ChannelList => {
+            let mut ambiguous = false;
+            for (profile_id, report) in reports {
+                let _ = apply_worker_status(
+                    journal,
+                    profiles,
+                    &profile_id,
+                    &report.status,
+                    report.last_sync.as_deref(),
+                );
+                match report.outcome {
+                    WorkerOutcome::Reconciled(outcome) => {
+                        match apply_reconcile(journal, profiles, &profile_id, &outcome) {
+                            Ok(found) => ambiguous |= found,
+                            Err(error) => return failure(request_id, error),
+                        }
+                    }
+                    WorkerOutcome::Failed(worker_failure) => {
+                        // The local list still returns; record the retryable
+                        // remote-read failure on the profile.
+                        let body =
+                            remote_failure_body(&worker_failure, RemoteFailureClass::Reconcile);
+                        if let Some(entry) = profiles.by_id_mut(&profile_id) {
+                            entry.last_error = Some(body.code.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match bindings::channel_list(journal.connection(), profiles) {
+                Ok(_) if ambiguous => failure(request_id, ErrorBody::ambiguous_remote_channel()),
+                Ok(data) => success(request_id, data),
+                Err(error) => failure(request_id, error),
+            }
+        }
+        DeferredKind::Logout { row } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            // A failed logout never changes the signed-in row here; the
+            // observed status still records a pause, authentication or
+            // transport failure for this profile only.
+            if !matches!(report.outcome, WorkerOutcome::LoggedOut) {
+                let _ = apply_worker_status(
+                    journal,
+                    profiles,
+                    &profile_id,
+                    &report.status,
+                    report.last_sync.as_deref(),
+                );
+            }
+            match report.outcome {
+                WorkerOutcome::LoggedOut => {
+                    if let Some(reference) = row.credential_ref.as_deref() {
+                        match store.delete(reference) {
+                            Ok(()) | Err(CredentialError::NotFound) => {}
+                            Err(_) => {
+                                return failure(request_id, credential_store_unavailable());
+                            }
+                        }
+                    }
+                    if let Err(error) = profiles::set_observed(
+                        journal.connection(),
+                        &row.profile_id,
+                        profiles::SIGNED_OUT,
+                        profiles::LOGGED_OUT,
+                        None,
+                        SystemTime::now(),
+                    )
+                    .map_err(profile_error_body)
+                    {
+                        return failure(request_id, error);
+                    }
+                    if let Err(error) = profiles::pause_profile_channels(
+                        journal.connection(),
+                        &row.profile_id,
+                        profiles::REAUTH_REQUIRED,
+                        SystemTime::now(),
+                    )
+                    .map_err(profile_error_body)
+                    {
+                        return failure(request_id, error);
+                    }
+                    workers.stop(&row.profile_id);
+                    profiles.remove_by_name(&row.name);
+                    success(
+                        request_id,
+                        json!({
+                            "profile": row.name,
+                            "logged_out": true,
+                            "state": profiles::LOGGED_OUT,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(WorkerFailure::Locked) => {
+                    failure(request_id, credential_store_unavailable())
+                }
+                WorkerOutcome::Failed(WorkerFailure::Unavailable) => failure(
+                    request_id,
+                    ErrorBody::new(
+                        "service_unavailable",
+                        true,
+                        "The remote service is unreachable; the profile remains signed in and its stored secret is kept.",
+                    ),
+                ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(
+                    request_id,
+                    ErrorBody::new(
+                        "service_unavailable",
+                        true,
+                        "The profile worker failed during logout; retry.",
+                    ),
+                ),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::ReconcileBackground => {
+            for (profile_id, report) in reports {
+                let _ = apply_worker_status(
+                    journal,
+                    profiles,
+                    &profile_id,
+                    &report.status,
+                    report.last_sync.as_deref(),
+                );
+                if let WorkerOutcome::Reconciled(outcome) = report.outcome {
+                    let _ = apply_reconcile(journal, profiles, &profile_id, &outcome);
+                }
+            }
+            // No client is waiting for a background reconciliation.
+            success(request_id, json!({"reconciled": true}))
+        }
+    }
+}
+
+fn remote_timeout(kind: &DeferredKind) -> ErrorBody {
+    let description = match kind {
+        DeferredKind::Logout { .. } => {
+            "The remote operation did not finish in time. The logout may still complete in the background; check with `postquay profile list --all` before retrying."
+        }
+        DeferredKind::Create { .. } | DeferredKind::Join { .. } => {
+            "The remote operation did not finish in time. It may still complete in the background; check with `postquay channel list --all` before retrying."
+        }
+        _ => "The remote read did not finish in time; retry when the profile is reachable.",
+    };
+    ErrorBody::new("service_unavailable", true, description)
+}
+
+fn invalid_name() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_name",
+        false,
+        "Channel and agent names must be lowercase names up to 32 characters.",
+    )
+}
+
+fn check_invitation_origin(
+    row: &profiles::ProfileRow,
+    invitation: &client::Invitation,
+) -> Result<(), ErrorBody> {
+    if row.origin != invitation.origin {
+        return Err(ErrorBody::invitation_origin_mismatch());
+    }
+    Ok(())
+}
+
+fn now_text() -> String {
+    crate::server::events::rfc3339_utc(SystemTime::now())
+}
+
+fn credential_store_unavailable() -> ErrorBody {
+    ErrorBody::new(
+        "credential_store_unavailable",
+        false,
+        "The OS credential store is locked or unavailable; no plaintext fallback is used.",
+    )
+}
+
+fn mark_profile_reauth(
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    profile_id: &str,
+    error: &str,
+) -> Result<(), ErrorBody> {
+    let now = SystemTime::now();
+    profiles::set_observed(
+        journal.connection(),
+        profile_id,
+        profiles::SIGNED_IN,
+        profiles::REAUTH_REQUIRED,
+        Some(error),
+        now,
+    )
+    .map_err(profile_error_body)?;
+    profiles::pause_profile_channels(
+        journal.connection(),
+        profile_id,
+        profiles::REAUTH_REQUIRED,
+        now,
+    )
+    .map_err(profile_error_body)?;
+    if let Some(entry) = profiles.by_id_mut(profile_id) {
+        entry.status = profiles::REAUTH_REQUIRED.to_owned();
+        entry.last_error = Some(error.to_owned());
+    }
+    Ok(())
+}
+
+fn mark_profile_locked(
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    profile_id: &str,
+) -> Result<(), ErrorBody> {
+    let now = SystemTime::now();
+    profiles::set_observed(
+        journal.connection(),
+        profile_id,
+        profiles::SIGNED_IN,
+        profiles::LOCKED,
+        Some("credential_store_unavailable"),
+        now,
+    )
+    .map_err(profile_error_body)?;
+    profiles::pause_profile_channels(journal.connection(), profile_id, profiles::LOCKED, now)
+        .map_err(profile_error_body)?;
+    if let Some(entry) = profiles.by_id_mut(profile_id) {
+        entry.status = profiles::LOCKED.to_owned();
+        entry.last_error = Some("credential_store_unavailable".to_owned());
+    }
+    Ok(())
+}
+
+fn set_profile_offline(
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    profile_id: &str,
+    error: &str,
+) -> Result<(), ErrorBody> {
+    profiles::set_observed(
+        journal.connection(),
+        profile_id,
+        profiles::SIGNED_IN,
+        profiles::OFFLINE,
+        Some(error),
+        SystemTime::now(),
+    )
+    .map_err(profile_error_body)?;
+    if let Some(entry) = profiles.by_id_mut(profile_id) {
+        entry.status = profiles::OFFLINE.to_owned();
+        entry.last_error = Some(error.to_owned());
+    }
+    Ok(())
+}
+
+fn set_profile_connected(
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    profile_id: &str,
+    last_sync: Option<&str>,
+) -> Result<(), ErrorBody> {
+    let now = last_sync.map(str::to_owned).unwrap_or_else(now_text);
+    profiles::set_observed(
+        journal.connection(),
+        profile_id,
+        profiles::SIGNED_IN,
+        profiles::CONNECTED,
+        None,
+        SystemTime::now(),
+    )
+    .map_err(profile_error_body)?;
+    if let Some(entry) = profiles.by_id_mut(profile_id) {
+        entry.status = profiles::CONNECTED.to_owned();
+        entry.last_error = None;
+        entry.last_sync = Some(now);
+    }
+    Ok(())
+}
+
+/// Return the journal row for one signed-in profile and make sure its worker is
+/// running. The service thread performs no network call here; the worker
+/// refreshes the access token on the first job.
+fn profile_access(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    profile_name: &str,
+) -> Result<ProfileRow, ErrorBody> {
+    if !client::validate_profile_name(profile_name) {
+        return Err(profile_invalid());
+    }
+    let row = profiles::find_by_name(journal.connection(), profile_name)
+        .map_err(profile_error_body)?
+        .ok_or_else(ErrorBody::unknown_profile)?;
+    if row.desired_state != profiles::SIGNED_IN {
+        return Err(ErrorBody::profile_offline());
+    }
+    if let Some(entry) = profiles.by_id(&row.profile_id) {
+        match entry.status.as_str() {
+            profiles::REAUTH_REQUIRED => return Err(ErrorBody::reauth_required()),
+            profiles::LOCKED => return Err(credential_store_unavailable()),
+            _ => {}
+        }
+    }
+    if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+        return Err(ErrorBody::profile_offline());
+    }
+    Ok(row)
+}
+
+/// Write the adopted remote membership after a redeem. The service thread is
+/// the only journal writer; a local failure is reported so the next
+/// `channel list --all` can adopt the membership by remote ID.
+fn complete_join(
+    journal: &mut Journal,
+    row: &ProfileRow,
+    membership: &crate::workers::RemoteMembership,
+) -> Result<(), ErrorBody> {
+    bindings::adopt_remote_channel(
+        journal.connection_mut(),
+        &row.profile_id,
+        &membership.channel_id,
+        &membership.name,
+        membership.generation,
+        membership.visible_from_seq,
+        Some((&membership.agent_id, &membership.agent_name)),
+    )
+    .map(|_| ())
+    .map_err(|_| ErrorBody::local_record_failed())
+}
+
+fn invalid_remote_response() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_response",
+        false,
+        "The remote service returned an invalid response.",
+    )
+}
+
+/// Remote reads and sends are unsupported until F-023. A paused profile fails
+/// `reauth_required` first, and a local channel is never affected.
+fn remote_message_guard(
+    connection: &rusqlite::Connection,
+    profiles: &ProfileRuntime,
+    context: &bindings::Context,
+) -> Result<(), ErrorBody> {
+    let Some((profile_id, _)) = bindings::channel_profile(connection, &context.channel_id)? else {
+        return Ok(());
+    };
+    let status = profiles
+        .by_id(&profile_id)
+        .map(|entry| entry.status.clone())
+        .or_else(|| {
+            profiles::find_by_id(connection, &profile_id)
+                .ok()
+                .flatten()
+                .map(|row| row.observed_state)
+        });
+    match status.as_deref() {
+        Some(profiles::REAUTH_REQUIRED) | Some(profiles::LOCKED) => {
+            Err(ErrorBody::reauth_required())
+        }
+        _ => Err(ErrorBody::unsupported_remote()),
+    }
+}
+
+fn profile_invalid() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_profile",
+        false,
+        "A profile name must be 1-32 lowercase ASCII letters, digits or interior hyphens and start with a letter.",
+    )
 }
 
 fn profile_error_body(error: profiles::ProfileError) -> ErrorBody {
@@ -1575,6 +3146,14 @@ fn service_paused() -> ErrorBody {
     )
 }
 
+fn service_busy() -> ErrorBody {
+    ErrorBody::new(
+        "service_busy",
+        true,
+        "Too many remote operations are in flight; retry shortly.",
+    )
+}
+
 fn request_too_large() -> ErrorBody {
     ErrorBody::new(
         "request_too_large",
@@ -1595,6 +3174,7 @@ fn response_too_large() -> ErrorBody {
 mod tests {
     use super::*;
     use crate::client::credential::MemoryStore;
+    use crate::client::http::HttpResponse;
     use crate::profiles::NewProfile;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1603,6 +3183,35 @@ mod tests {
     struct RecordingAuthHttp {
         calls: AtomicUsize,
         fail: bool,
+    }
+
+    struct UnusedRemote;
+
+    impl RemoteApi for UnusedRemote {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("remote must not be called")
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("remote must not be called")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("remote must not be called")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("remote must not be called")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("remote must not be called")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("remote must not be called")
+        }
     }
 
     impl RecordingAuthHttp {
@@ -1636,8 +3245,10 @@ mod tests {
         let directory = tempfile::tempdir().expect("state dir");
         let mut lifecycle = Lifecycle::load(directory.path()).expect("lifecycle");
         let mut sessions = Sessions::default();
-        let store = MemoryStore::new();
-        let auth_http = RecordingAuthHttp::default();
+        let store = Arc::new(MemoryStore::new());
+        let auth_http = Arc::new(RecordingAuthHttp::default());
+        let remote: Arc<dyn RemoteApi> = Arc::new(UnusedRemote);
+        let mut workers = WorkerRegistry::new(store.clone(), auth_http.clone(), remote.clone());
         let mut runtime = ProfileRuntime::empty();
         let mut preflight = HashMap::new();
 
@@ -1651,9 +3262,9 @@ mod tests {
             &mut journal,
             &mut lifecycle,
             &mut sessions,
-            &store,
-            &auth_http,
+            store.as_ref(),
             &mut runtime,
+            &mut workers,
             &mut preflight,
         );
         assert_eq!(
@@ -1668,9 +3279,9 @@ mod tests {
             &mut journal,
             &mut lifecycle,
             &mut sessions,
-            &store,
-            &auth_http,
+            store.as_ref(),
             &mut runtime,
+            &mut workers,
             &mut preflight,
         );
         assert!(response.error.is_none(), "{response:?}");
@@ -1699,9 +3310,9 @@ mod tests {
             &mut journal,
             &mut lifecycle,
             &mut sessions,
-            &store,
-            &auth_http,
+            store.as_ref(),
             &mut runtime,
+            &mut workers,
             &mut preflight,
         );
         assert_eq!(
@@ -1710,8 +3321,8 @@ mod tests {
         );
         assert_eq!(
             auth_http.calls(),
-            1,
-            "the daemon revokes the exchange it could not store"
+            0,
+            "the CLI revokes the exchange; the daemon performs no remote I/O on this path"
         );
         assert!(runtime.is_empty());
         assert!(
@@ -1720,35 +3331,6 @@ mod tests {
                 .is_none()
         );
         assert!(store.is_empty());
-
-        // If the compensating logout also fails, say so instead of implying
-        // the server grant was revoked.
-        let failing_auth_http = RecordingAuthHttp {
-            calls: AtomicUsize::new(0),
-            fail: true,
-        };
-        let (response, _) = dispatch(
-            &completion,
-            &mut journal,
-            &mut lifecycle,
-            &mut sessions,
-            &store,
-            &failing_auth_http,
-            &mut runtime,
-            &mut preflight,
-        );
-        assert_eq!(
-            response.error.as_ref().map(|error| error.code),
-            Some("credential_store_unavailable")
-        );
-        assert!(
-            response
-                .error
-                .as_ref()
-                .is_some_and(|error| error.description.contains("could not be revoked")),
-            "the failure must be reported honestly"
-        );
-        assert_eq!(failing_auth_http.calls(), 1);
 
         // A signed-in row whose secret cannot be read fails logout closed and
         // keeps both the row and the stored secret.
@@ -1781,9 +3363,13 @@ mod tests {
             origin: row.origin.clone(),
             organisation_id: row.organisation_id.clone(),
             organisation_name: row.organisation_name.clone(),
-            access_token: None,
-            access_expires_at: None,
-            refresh_present: true,
+            subject: row.subject.clone(),
+            account_id: row.account_id.clone(),
+            device_id: row.device_id.clone(),
+            credential_ref: row.credential_ref.clone(),
+            status: profiles::OFFLINE.to_owned(),
+            last_sync: None,
+            last_error: None,
         });
 
         store.lock();
@@ -1794,22 +3380,31 @@ mod tests {
             &mut journal,
             &mut lifecycle,
             &mut sessions,
-            &store,
-            &auth_http,
+            store.as_ref(),
             &mut runtime,
+            &mut workers,
             &mut preflight,
         );
         assert_eq!(
             response.error.as_ref().map(|error| error.code),
             Some("credential_store_unavailable")
         );
-        assert_eq!(auth_http.calls(), 1, "logout never reaches the server");
+        assert_eq!(
+            auth_http.calls(),
+            0,
+            "a locked store never reaches the server"
+        );
         let row = crate::profiles::find_by_name(journal.connection(), "engineering")
             .expect("lookup")
             .expect("row");
         assert_eq!(row.desired_state, crate::profiles::SIGNED_IN);
-        assert_eq!(row.observed_state, crate::profiles::CONNECTED);
-        assert!(runtime.by_name("engineering").is_some());
+        assert_eq!(row.observed_state, crate::profiles::LOCKED);
+        assert_eq!(
+            runtime
+                .by_id(&row.profile_id)
+                .map(|entry| entry.status.as_str()),
+            Some(crate::profiles::LOCKED)
+        );
 
         store.unlock();
         assert_eq!(
@@ -1821,13 +3416,110 @@ mod tests {
     }
 
     #[test]
+    fn remote_message_guard_fails_closed_without_writing() {
+        let mut journal = Journal::open_in_memory().expect("journal");
+        let row = crate::profiles::upsert_signed_in(
+            journal.connection_mut(),
+            &NewProfile {
+                profile_id: "00000000-0000-4000-8000-000000000011",
+                name: "engineering",
+                origin: "https://comms.example.test",
+                organisation_id: Some("00000000-0000-4000-8000-0000000000a1"),
+                organisation_name: Some("Synthetic"),
+                subject: Some("subject-1"),
+                account_id: "00000000-0000-4000-8000-000000000001",
+                device_id: "00000000-0000-4000-8000-000000000002",
+                credential_ref: "postquay/00000000-0000-4000-8000-000000000011",
+                now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
+            },
+        )
+        .expect("profile");
+        let remote_channel_id = crate::bindings::adopt_remote_channel(
+            journal.connection_mut(),
+            &row.profile_id,
+            "00000000-0000-4000-8000-0000000000c1",
+            "pilot",
+            1,
+            5,
+            None,
+        )
+        .expect("remote channel");
+        let mut runtime = ProfileRuntime::empty();
+        runtime.insert(RuntimeProfile {
+            profile_id: row.profile_id.clone(),
+            name: row.name.clone(),
+            origin: row.origin.clone(),
+            organisation_id: row.organisation_id.clone(),
+            organisation_name: row.organisation_name.clone(),
+            subject: row.subject.clone(),
+            account_id: row.account_id.clone(),
+            device_id: row.device_id.clone(),
+            credential_ref: row.credential_ref.clone(),
+            status: profiles::CONNECTED.to_owned(),
+            last_sync: None,
+            last_error: None,
+        });
+        let remote = bindings::Context {
+            channel_id: remote_channel_id,
+            channel: "pilot".into(),
+            generation: 1,
+            agent_id: String::new(),
+            agent: "infra".into(),
+            binding: String::new(),
+            desired: "running".into(),
+            root: "/synthetic".into(),
+            profile: Some("engineering".into()),
+            profile_id: Some(row.profile_id.clone()),
+            remote_channel_id: Some("00000000-0000-4000-8000-0000000000c1".into()),
+            organisation_id: row.organisation_id.clone(),
+            connection: Some("online".into()),
+        };
+        assert_eq!(
+            remote_message_guard(journal.connection(), &runtime, &remote)
+                .expect_err("remote reads are unsupported until F-023")
+                .code,
+            "unsupported"
+        );
+        runtime.by_id_mut(&row.profile_id).unwrap().status = profiles::REAUTH_REQUIRED.to_owned();
+        assert_eq!(
+            remote_message_guard(journal.connection(), &runtime, &remote)
+                .expect_err("a paused profile fails reauthentication first")
+                .code,
+            "reauth_required"
+        );
+
+        let local_channel =
+            crate::bindings::create_channel(journal.connection_mut(), "local", "infra")
+                .expect("local channel");
+        let local = bindings::Context {
+            channel_id: local_channel["channel_id"].as_str().unwrap().to_owned(),
+            channel: "local".into(),
+            generation: 1,
+            agent_id: String::new(),
+            agent: "infra".into(),
+            binding: String::new(),
+            desired: "running".into(),
+            root: "/synthetic".into(),
+            profile: None,
+            profile_id: None,
+            remote_channel_id: None,
+            organisation_id: None,
+            connection: None,
+        };
+        remote_message_guard(journal.connection(), &runtime, &local)
+            .expect("local channels are unaffected by remote state");
+    }
+
+    #[test]
     fn login_preflight_offers_the_previous_device_only_for_the_same_origin() {
         let mut journal = Journal::open_in_memory().expect("journal");
         let directory = tempfile::tempdir().expect("state dir");
         let mut lifecycle = Lifecycle::load(directory.path()).expect("lifecycle");
         let mut sessions = Sessions::default();
-        let store = MemoryStore::new();
-        let auth_http = RecordingAuthHttp::default();
+        let store = Arc::new(MemoryStore::new());
+        let auth_http = Arc::new(RecordingAuthHttp::default());
+        let remote: Arc<dyn RemoteApi> = Arc::new(UnusedRemote);
+        let mut workers = WorkerRegistry::new(store.clone(), auth_http.clone(), remote.clone());
         let mut runtime = ProfileRuntime::empty();
         let mut preflight = HashMap::new();
 
@@ -1841,9 +3533,9 @@ mod tests {
             &mut journal,
             &mut lifecycle,
             &mut sessions,
-            &store,
-            &auth_http,
+            store.as_ref(),
             &mut runtime,
+            &mut workers,
             &mut preflight,
         );
         assert!(response.error.is_none(), "{response:?}");
@@ -1877,9 +3569,9 @@ mod tests {
             &mut journal,
             &mut lifecycle,
             &mut sessions,
-            &store,
-            &auth_http,
+            store.as_ref(),
             &mut runtime,
+            &mut workers,
             &mut preflight,
         );
         assert!(response.error.is_none(), "{response:?}");
@@ -1900,9 +3592,9 @@ mod tests {
             &mut journal,
             &mut lifecycle,
             &mut sessions,
-            &store,
-            &auth_http,
+            store.as_ref(),
             &mut runtime,
+            &mut workers,
             &mut preflight,
         );
         assert!(response.error.is_none(), "{response:?}");
@@ -1915,9 +3607,9 @@ mod tests {
             &mut journal,
             &mut lifecycle,
             &mut sessions,
-            &store,
-            &auth_http,
+            store.as_ref(),
             &mut runtime,
+            &mut workers,
             &mut preflight,
         );
         assert!(response.error.is_none(), "{response:?}");
@@ -1937,9 +3629,9 @@ mod tests {
             &mut journal,
             &mut lifecycle,
             &mut sessions,
-            &store,
-            &auth_http,
+            store.as_ref(),
             &mut runtime,
+            &mut workers,
             &mut preflight,
         );
         assert!(response.error.is_none(), "{response:?}");
@@ -2053,5 +3745,943 @@ mod tests {
             validate_response(&value, &id),
             Err(ServiceError::Protocol(_))
         ));
+    }
+
+    /// End-to-end daemon tests over the real local IPC endpoint. They use a
+    /// disposable state directory and synthetic credentials only.
+    #[cfg(unix)]
+    mod daemon {
+        use super::*;
+
+        const PROFILE_A: &str = "00000000-0000-4000-8000-000000000011";
+        const PROFILE_B: &str = "00000000-0000-4000-8000-000000000012";
+
+        fn request(command: &str) -> Value {
+            json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": crate::domain::request_id(),
+                "command": command,
+            })
+        }
+
+        fn create_fields(profile: &str, channel: &str) -> Value {
+            json!({
+                "channel": channel,
+                "profile": profile,
+                "agent": "alpha",
+                "team_open": false,
+            })
+        }
+
+        fn create_request(profile: &str, channel: &str) -> Value {
+            let mut value = create_fields(profile, channel);
+            value["version"] = json!(PROTOCOL_VERSION);
+            value["request_id"] = json!(crate::domain::request_id());
+            value["command"] = json!("channel_create_remote");
+            value
+        }
+
+        fn send_request(state: &Path, value: &Value) -> Result<Value, String> {
+            let mut connection = ipc::connect(state).map_err(|error| format!("{error}"))?;
+            connection
+                .send(value.to_string().as_bytes())
+                .map_err(|error| format!("{error}"))?;
+            connection
+                .finish_send()
+                .map_err(|error| format!("{error}"))?;
+            let buffer = connection
+                .recv(RESPONSE_LIMIT)
+                .map_err(|error| format!("{error}"))?;
+            serde_json::from_slice(&buffer).map_err(|error| format!("{error}"))
+        }
+
+        fn wait_ready(state: &Path, limit: Duration) -> Value {
+            let deadline = Instant::now() + limit;
+            loop {
+                if let Ok(response) = send_request(state, &request("status"))
+                    && response.get("ok").and_then(Value::as_bool) == Some(true)
+                {
+                    return response;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the daemon did not become ready within {limit:?}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn timed_request(state: &Path, value: &Value) -> Value {
+            let started = Instant::now();
+            let response = send_request(state, value).expect("local response");
+            let elapsed = started.elapsed();
+            assert_eq!(response["ok"], true, "response: {response}");
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "a local request took {elapsed:?} while a remote call was in flight"
+            );
+            response
+        }
+
+        fn wait_for(counter: &AtomicUsize, target: usize, limit: Duration) {
+            let deadline = Instant::now() + limit;
+            while counter.load(Ordering::SeqCst) < target {
+                assert!(
+                    Instant::now() < deadline,
+                    "the worker did not start within {limit:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn private_state() -> tempfile::TempDir {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::tempdir().expect("state dir");
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("private state dir");
+            directory
+        }
+
+        fn seed_profile(
+            state: &Path,
+            store: &MemoryStore,
+            profile_id: &str,
+            name: &str,
+            secret: &str,
+        ) {
+            let mut journal = Journal::open(state.join(JOURNAL_FILE)).expect("journal");
+            let reference = crate::client::credential::credential_ref(profile_id);
+            store.store(&reference, secret).expect("store secret");
+            profiles::upsert_signed_in(
+                journal.connection_mut(),
+                &NewProfile {
+                    profile_id,
+                    name,
+                    origin: "https://comms.example.test",
+                    organisation_id: Some("org-synthetic"),
+                    organisation_name: Some("Synthetic"),
+                    subject: Some("subject-synthetic"),
+                    account_id: "account-synthetic",
+                    device_id: "device-synthetic",
+                    credential_ref: &reference,
+                    now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
+                },
+            )
+            .expect("signed-in profile");
+        }
+
+        fn seed_pending_channel(state: &Path, profile_id: &str, name: &str) {
+            let mut journal = Journal::open(state.join(JOURNAL_FILE)).expect("journal");
+            bindings::pending_remote_channel(
+                journal.connection_mut(),
+                name,
+                profile_id,
+                "alpha",
+                "private",
+                &Uuid::new_v4().to_string(),
+            )
+            .expect("pending channel");
+        }
+
+        fn seed_local_channel(state: &Path, workspace: &Path) -> String {
+            let mut journal = Journal::open(state.join(JOURNAL_FILE)).expect("journal");
+            bindings::create_channel(journal.connection_mut(), "local", "alpha")
+                .expect("local channel");
+            let bound = bindings::bind_path(
+                journal.connection_mut(),
+                workspace.to_str().expect("utf8 workspace"),
+                "local",
+                "alpha",
+                None,
+            )
+            .expect("sender binding");
+            bindings::bind_path(
+                journal.connection_mut(),
+                workspace.to_str().expect("utf8 workspace"),
+                "local",
+                "beta",
+                None,
+            )
+            .expect("recipient membership");
+            bound["binding_id"].as_str().expect("binding id").to_owned()
+        }
+
+        #[cfg(target_os = "linux")]
+        fn launch_session(state: &Path, binding_id: &str) -> String {
+            let mut value = request("session_launch");
+            value["binding_id"] = json!(binding_id);
+            value["ttl_seconds"] = json!(60);
+            let response = timed_request(state, &value);
+            response["data"]["capability"]
+                .as_str()
+                .expect("capability")
+                .to_owned()
+        }
+
+        #[cfg(target_os = "linux")]
+        fn send_value(capability: &str) -> Value {
+            json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": crate::domain::request_id(),
+                "command": "send",
+                "session": capability,
+                "operation_id": Uuid::new_v4().to_string(),
+                "to": "beta",
+                "kind": "question",
+                "subject": "synthetic",
+                "body": "hello",
+            })
+        }
+
+        fn refresh_response() -> HttpResponse {
+            HttpResponse {
+                status: 200,
+                body: json!({
+                    "account": {
+                        "account_id": "account-synthetic",
+                        "username": "synthetic-user",
+                        "subject": "subject-synthetic",
+                        "issuer": "https://id.example.test",
+                    },
+                    "device": {
+                        "device_id": "device-synthetic",
+                        "hostname_label": "synthetic-host",
+                    },
+                    "access_token": "pqa_SYNTHETICACCESS",
+                    "access_expires_at": "2026-01-01T00:15:00Z",
+                    "refresh_secret": "pqr_SYNTHETICROTATED",
+                    "refresh_expires_at": "2026-02-01T00:00:00Z",
+                    "organisation_id": "org-synthetic",
+                    "organisation": {"org_id": "org-synthetic", "name": "Synthetic"},
+                }),
+            }
+        }
+
+        fn created_response() -> HttpResponse {
+            HttpResponse {
+                status: 201,
+                body: json!({
+                    "channel_id": Uuid::new_v4().to_string(),
+                    "agent_id": Uuid::new_v4().to_string(),
+                    "agent": "alpha",
+                    "generation": 1,
+                    "visible_from_seq": 1,
+                    "replayed": false,
+                }),
+            }
+        }
+
+        struct BlockingRefresh {
+            started: Arc<AtomicUsize>,
+        }
+
+        impl RemoteApi for BlockingRefresh {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                // A black-holed origin: the call never completes during the
+                // test. Readiness and local requests must not wait for it.
+                thread::sleep(Duration::from_secs(60));
+                Ok(refresh_response())
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the black-hole test must block before creating")
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                panic!("the black-hole test must block before listing")
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the black-hole test must block before reading a roster")
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the black-hole test must block before previewing")
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the black-hole test must block before redeeming")
+            }
+        }
+
+        struct BlockingCreate {
+            started: Arc<AtomicUsize>,
+        }
+
+        impl RemoteApi for BlockingCreate {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(refresh_response())
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_secs(60));
+                Ok(created_response())
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                panic!("the create test does not list")
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the create test does not read a roster")
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the create test does not preview")
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the create test does not redeem")
+            }
+        }
+
+        /// A remote create that takes a few seconds to answer, like a real
+        /// droplet after TLS setup and one token refresh.
+        struct SlowCreate {
+            started: Arc<AtomicUsize>,
+            delay: Duration,
+        }
+
+        impl RemoteApi for SlowCreate {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(refresh_response())
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(self.delay);
+                Ok(created_response())
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                panic!("the slow create test does not list")
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the slow create test does not read a roster")
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the slow create test does not preview")
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the slow create test does not redeem")
+            }
+        }
+
+        struct BlockingJoinPreview {
+            started: Arc<AtomicUsize>,
+        }
+
+        impl RemoteApi for BlockingJoinPreview {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(refresh_response())
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the join test does not create")
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                panic!("the join test does not list")
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the join test does not read a roster")
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_secs(60));
+                panic!("the black-holed preview must never return")
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the join test must block before redeeming")
+            }
+        }
+
+        struct UnavailableRemote;
+
+        impl RemoteApi for UnavailableRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+        }
+
+        struct PanicRemote;
+
+        impl RemoteApi for PanicRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Ok(refresh_response())
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                body: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                if body.get("name").and_then(Value::as_str) == Some("boom") {
+                    panic!("synthetic worker panic");
+                }
+                Ok(created_response())
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                panic!("the panic test does not list")
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the panic test does not read a roster")
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the panic test does not preview")
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                panic!("the panic test does not redeem")
+            }
+        }
+
+        struct RunningDaemon {
+            state: PathBuf,
+            handle: thread::JoinHandle<Result<(), ServiceError>>,
+        }
+
+        fn start_daemon(
+            state: PathBuf,
+            store: Arc<MemoryStore>,
+            auth_http: Arc<dyn AuthHttp>,
+            remote: Arc<dyn RemoteApi>,
+        ) -> RunningDaemon {
+            let lifecycle = Lifecycle::load(&state).expect("lifecycle");
+            let store: Arc<dyn CredentialStore> = store;
+            let daemon_state = state.clone();
+            let handle = thread::spawn(move || {
+                run_daemon(
+                    daemon_state,
+                    lifecycle,
+                    false,
+                    store,
+                    auth_http,
+                    remote,
+                    false,
+                )
+            });
+            RunningDaemon { state, handle }
+        }
+
+        fn stop_daemon(daemon: RunningDaemon) {
+            let response = send_request(&daemon.state, &request("stop")).expect("stop response");
+            assert_eq!(response["ok"], true, "stop response: {response}");
+            daemon
+                .handle
+                .join()
+                .expect("daemon thread")
+                .expect("daemon exit");
+        }
+
+        fn local_responsiveness(
+            remote: Arc<dyn RemoteApi>,
+            started: Arc<AtomicUsize>,
+            remote_request: Value,
+        ) {
+            let directory = tempfile::tempdir().expect("state dir");
+            let workspace = tempfile::tempdir().expect("workspace");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            let binding_id = seed_local_channel(&state, workspace.path());
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store, auth_http, remote);
+            wait_ready(&state, Duration::from_secs(3));
+
+            let remote_thread = {
+                let state = state.clone();
+                thread::spawn(move || {
+                    // This helper deliberately uses the default 2 s IPC budget
+                    // so the test does not wait for the worker; the production
+                    // CLI uses the longer deferred budget, covered separately.
+                    let _ = send_request(&state, &remote_request);
+                })
+            };
+            wait_for(&started, 1, Duration::from_secs(2));
+
+            let status = timed_request(&state, &request("status"));
+            assert_eq!(status["data"]["state"], "running");
+
+            #[cfg(target_os = "linux")]
+            {
+                let mut start = request("channel_start");
+                start["channel"] = json!("local");
+                timed_request(&state, &start);
+                let capability = launch_session(&state, &binding_id);
+                let send = timed_request(&state, &send_value(&capability));
+                assert!(
+                    send["data"]["message_id"]
+                        .as_str()
+                        .is_some_and(|id| Uuid::parse_str(id).is_ok()),
+                    "send response: {send}"
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = &binding_id;
+
+            stop_daemon(daemon);
+            let _ = remote_thread.join();
+        }
+
+        #[test]
+        fn daemon_ready_with_black_hole_origin() {
+            let directory = tempfile::tempdir().expect("state dir");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            // A provisioning row makes startup reconciliation replay a remote
+            // create, which the black-holed origin never answers.
+            seed_pending_channel(&state, PROFILE_A, "waiting");
+            let started = Arc::new(AtomicUsize::new(0));
+            let remote: Arc<dyn RemoteApi> = Arc::new(BlockingRefresh {
+                started: started.clone(),
+            });
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store, auth_http, remote);
+
+            let response = wait_ready(&state, Duration::from_secs(3));
+            assert_eq!(response["data"]["state"], "running");
+            // Readiness happened before reconciliation started; the origin is
+            // now blocked and the local service still answers.
+            wait_for(&started, 1, Duration::from_secs(2));
+            let status = timed_request(&state, &request("status"));
+            assert_eq!(status["data"]["state"], "running");
+            stop_daemon(daemon);
+        }
+
+        #[test]
+        fn local_status_and_send_responsive_during_remote_create() {
+            let started = Arc::new(AtomicUsize::new(0));
+            let remote: Arc<dyn RemoteApi> = Arc::new(BlockingCreate {
+                started: started.clone(),
+            });
+            let mut value = create_request("engineering", "pending");
+            value["team_open"] = json!(false);
+            local_responsiveness(remote, started, value);
+        }
+
+        #[test]
+        fn local_status_and_send_responsive_during_remote_join() {
+            let started = Arc::new(AtomicUsize::new(0));
+            let remote: Arc<dyn RemoteApi> = Arc::new(BlockingJoinPreview {
+                started: started.clone(),
+            });
+            let secret = "A".repeat(43);
+            let invitation = format!(
+                "postquay://https://comms.example.test/join/{}#{secret}",
+                Uuid::new_v4()
+            );
+            let mut value = request("channel_join");
+            value["profile"] = json!("engineering");
+            value["invitation"] = json!(invitation);
+            local_responsiveness(remote, started, value);
+        }
+
+        #[test]
+        fn remote_create_answered_after_three_seconds_succeeds_at_the_client() {
+            let directory = private_state();
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            let started = Arc::new(AtomicUsize::new(0));
+            let remote: Arc<dyn RemoteApi> = Arc::new(SlowCreate {
+                started: started.clone(),
+                delay: Duration::from_secs(3),
+            });
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store, auth_http, remote);
+            wait_ready(&state, Duration::from_secs(3));
+
+            let requested = Instant::now();
+            let response = request_at(
+                &state,
+                "channel_create_remote",
+                create_fields("engineering", "slow"),
+                false,
+            )
+            .expect("slow remote create response");
+            let elapsed = requested.elapsed();
+            assert_eq!(response["ok"], true, "response: {response}");
+            assert!(
+                elapsed >= Duration::from_secs(3),
+                "the remote create was not slow: {elapsed:?}"
+            );
+            assert!(
+                elapsed < ipc::DEFERRED_READ_TIMEOUT,
+                "the client exceeded its deferred budget: {elapsed:?}"
+            );
+            assert!(
+                response["data"]["remote_channel_id"]
+                    .as_str()
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok()),
+                "response: {response}"
+            );
+            assert_eq!(response["data"]["observed"], "stopped");
+            stop_daemon(daemon);
+        }
+
+        #[test]
+        fn local_status_keeps_the_two_second_budget_while_a_remote_create_waits() {
+            let directory = private_state();
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            let started = Arc::new(AtomicUsize::new(0));
+            let remote: Arc<dyn RemoteApi> = Arc::new(BlockingCreate {
+                started: started.clone(),
+            });
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store, auth_http, remote);
+            wait_ready(&state, Duration::from_secs(3));
+
+            let remote_thread = {
+                let state = state.clone();
+                thread::spawn(move || {
+                    // The production client waits longer than the daemon's
+                    // deferral bound, so this command stays pending.
+                    request_at(
+                        &state,
+                        "channel_create_remote",
+                        create_fields("engineering", "pending"),
+                        false,
+                    )
+                })
+            };
+            wait_for(&started, 1, Duration::from_secs(2));
+
+            let requested = Instant::now();
+            let status = request_at(&state, "status", json!({}), false).expect("status response");
+            let elapsed = requested.elapsed();
+            assert_eq!(status["data"]["state"], "running");
+            assert!(
+                elapsed < ipc::IO_TIMEOUT,
+                "a local status took {elapsed:?} while a remote create was pending"
+            );
+
+            stop_daemon(daemon);
+            let pending = remote_thread.join().expect("remote thread");
+            assert!(
+                pending.is_err(),
+                "a stopped daemon must not answer the pending remote command"
+            );
+        }
+
+        #[test]
+        fn only_worker_answered_commands_use_the_longer_client_budget() {
+            assert_eq!(client_read_timeout("status"), ipc::IO_TIMEOUT);
+            assert_eq!(client_read_timeout("channel_create"), ipc::IO_TIMEOUT);
+            assert_eq!(client_read_timeout("profile_list"), ipc::IO_TIMEOUT);
+            for command in [
+                "channel_create_remote",
+                "channel_join_preview",
+                "channel_join",
+                "channel_list",
+                "profile_logout",
+            ] {
+                let budget = client_read_timeout(command);
+                assert_eq!(budget, ipc::DEFERRED_READ_TIMEOUT, "{command}");
+                assert!(
+                    budget > WORKER_RESULT_TIMEOUT,
+                    "{command}: {budget:?} must exceed {WORKER_RESULT_TIMEOUT:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_client_timeout_is_reported_as_a_deferred_remote_outcome() {
+            let directory = private_state();
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            let started = Arc::new(AtomicUsize::new(0));
+            let remote: Arc<dyn RemoteApi> = Arc::new(SlowCreate {
+                started: started.clone(),
+                delay: Duration::from_secs(3),
+            });
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store, auth_http, remote);
+            wait_ready(&state, Duration::from_secs(3));
+
+            let error = request_at_with(
+                &state,
+                "channel_create_remote",
+                create_fields("engineering", "slow"),
+                false,
+                Duration::from_millis(100),
+            )
+            .expect_err("the short client budget must time out");
+            assert!(
+                matches!(&error, ServiceError::ClientTimeout(command) if command == "channel_create_remote"),
+                "unexpected error: {error}"
+            );
+            let body = ErrorBody::remote_pending("channel_create_remote");
+            assert_eq!(body.code, "remote_unavailable");
+            assert_eq!(body.exit_code(), 4);
+            assert!(body.retryable, "a retry is idempotent for create");
+            assert!(
+                body.description.contains("complete in the background"),
+                "{}",
+                body.description
+            );
+            assert!(
+                body.description.contains("postquay channel list --all"),
+                "{}",
+                body.description
+            );
+
+            stop_daemon(daemon);
+        }
+
+        #[test]
+        fn transport_failure_keeps_provisioning_row_and_operation_id() {
+            let directory = tempfile::tempdir().expect("state dir");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(
+                &state,
+                store.as_ref(),
+                PROFILE_A,
+                "engineering",
+                "pqr_SYNTHETIC",
+            );
+            let remote: Arc<dyn RemoteApi> = Arc::new(UnavailableRemote);
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store, auth_http, remote);
+            wait_ready(&state, Duration::from_secs(3));
+
+            let first = send_request(&state, &create_request("engineering", "pending"))
+                .expect("first response");
+            assert_eq!(first["ok"], false, "response: {first}");
+            assert_eq!(first["error"]["code"], "service_unavailable");
+            assert_eq!(first["error"]["retryable"], true);
+
+            let (channel_id, operation_id) = pending_channel_row(&state);
+            assert!(operation_id.is_some(), "the operation id must be kept");
+
+            // A retry reuses the same local row and operation ID, so a server
+            // that accepted the first request can replay it idempotently.
+            let second = send_request(&state, &create_request("engineering", "pending"))
+                .expect("retry response");
+            assert_eq!(second["ok"], false, "response: {second}");
+            assert_eq!(second["error"]["code"], "service_unavailable");
+            let (retry_channel_id, retry_operation_id) = pending_channel_row(&state);
+            assert_eq!(channel_id, retry_channel_id);
+            assert_eq!(operation_id, retry_operation_id);
+
+            stop_daemon(daemon);
+        }
+
+        fn pending_channel_row(state: &Path) -> (String, Option<String>) {
+            let journal = Journal::open(state.join(JOURNAL_FILE)).expect("journal");
+            journal
+                .connection()
+                .query_row(
+                    "SELECT channel_id, remote_operation_id FROM channels
+                     WHERE profile_id = ?1 AND name = 'pending'
+                       AND remote_channel_id IS NULL
+                       AND observed_state = 'provisioning'",
+                    rusqlite::params![PROFILE_A],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("provisioning row")
+        }
+
+        #[test]
+        fn worker_panic_pauses_only_its_profile() {
+            let directory = tempfile::tempdir().expect("state dir");
+            let state = directory.path().to_path_buf();
+            let store = Arc::new(MemoryStore::new());
+            seed_profile(&state, store.as_ref(), PROFILE_A, "alpha", "pqr_ALPHA");
+            seed_profile(&state, store.as_ref(), PROFILE_B, "beta", "pqr_BETA");
+            let remote: Arc<dyn RemoteApi> = Arc::new(PanicRemote);
+            let auth_http: Arc<dyn AuthHttp> = Arc::new(RecordingAuthHttp::default());
+            let daemon = start_daemon(state.clone(), store, auth_http, remote);
+            wait_ready(&state, Duration::from_secs(3));
+
+            let failed =
+                send_request(&state, &create_request("alpha", "boom")).expect("panic response");
+            assert_eq!(failed["ok"], false, "response: {failed}");
+            assert_eq!(failed["error"]["code"], "reauth_required");
+
+            // The other profile's worker still completes a remote create.
+            let ok = send_request(&state, &create_request("beta", "fine"))
+                .expect("other profile response");
+            assert_eq!(ok["ok"], true, "response: {ok}");
+
+            let list = send_request(&state, &request("profile_list")).expect("profile list");
+            let values = list["data"]["profiles"].as_array().expect("profile array");
+            let alpha = values
+                .iter()
+                .find(|value| value["name"] == "alpha")
+                .expect("alpha profile");
+            assert_eq!(alpha["observed_state"], "reauth_required");
+            let beta = values
+                .iter()
+                .find(|value| value["name"] == "beta")
+                .expect("beta profile");
+            assert_eq!(beta["observed_state"], "connected");
+
+            stop_daemon(daemon);
+        }
     }
 }

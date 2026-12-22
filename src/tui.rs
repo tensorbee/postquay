@@ -31,15 +31,31 @@ const MAX_FORM_FIELD: usize = 4096;
 pub struct Snapshot {
     pub channel_count: usize,
     pub channels_truncated: bool,
+    pub profiles: Vec<ProfileView>,
     pub channels: Vec<ChannelView>,
     pub paused: bool,
     pub manual_stop: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileView {
+    pub id: String,
+    pub name: String,
+    pub connection: String,
+    pub organisation: Option<String>,
+    pub observed: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelView {
     pub id: String,
     pub name: String,
+    pub profile: Option<String>,
+    pub profile_id: Option<String>,
+    pub remote_channel_id: Option<String>,
+    pub connection: String,
+    pub visible_from_seq: i64,
     pub generation: i64,
     pub desired: String,
     pub observed: String,
@@ -235,6 +251,17 @@ impl Snapshot {
         for channel in channels {
             parsed.push(ChannelView::from_value(channel)?);
         }
+        let profiles = data
+            .get("profiles")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(ProfileView::from_value)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
             channel_count: data
                 .get("channel_count")
@@ -244,6 +271,7 @@ impl Snapshot {
                 .get("channels_truncated")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            profiles,
             channels: parsed,
             paused: data.get("paused").and_then(Value::as_bool).unwrap_or(false),
             manual_stop: data
@@ -259,6 +287,37 @@ impl Snapshot {
                 .channels
                 .iter()
                 .any(|channel| channel.truncated || channel.bindings_truncated)
+    }
+}
+
+impl ProfileView {
+    fn from_value(value: &Value) -> Result<Self, String> {
+        Ok(Self {
+            id: text(value, "profile_id")?,
+            name: sanitize(&text(value, "name")?, MAX_FIELD),
+            connection: sanitize(
+                value
+                    .get("connection")
+                    .and_then(Value::as_str)
+                    .unwrap_or("offline"),
+                MAX_FIELD,
+            ),
+            organisation: value
+                .get("organisation_name")
+                .and_then(Value::as_str)
+                .map(|name| sanitize(name, MAX_FIELD)),
+            observed: sanitize(
+                value
+                    .get("observed_state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("offline"),
+                MAX_FIELD,
+            ),
+            last_error: value
+                .get("last_error")
+                .and_then(Value::as_str)
+                .map(|error| sanitize(error, MAX_FIELD)),
+        })
     }
 }
 
@@ -281,6 +340,29 @@ impl ChannelView {
         Ok(Self {
             id: text(value, "channel_id")?,
             name: sanitize(&text(value, "name")?, MAX_FIELD),
+            profile: value
+                .get("profile")
+                .and_then(Value::as_str)
+                .map(|name| sanitize(name, MAX_FIELD)),
+            profile_id: value
+                .get("profile_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            remote_channel_id: value
+                .get("remote_channel_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            connection: sanitize(
+                value
+                    .get("connection")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local"),
+                MAX_FIELD,
+            ),
+            visible_from_seq: value
+                .get("visible_from_seq")
+                .and_then(Value::as_i64)
+                .unwrap_or(1),
             generation: value.get("generation").and_then(Value::as_i64).unwrap_or(0),
             desired: sanitize(&text(value, "desired")?, MAX_FIELD),
             observed: sanitize(&text(value, "observed")?, MAX_FIELD),
@@ -558,6 +640,17 @@ impl LiveState {
         let snapshot = self.snapshot.as_ref()?;
         let id = self.selected_channel.as_ref()?;
         snapshot.channels.iter().find(|channel| &channel.id == id)
+    }
+
+    /// The persistent bar label for the selected channel's profile.
+    pub fn profile_bar(&self) -> String {
+        match self.selected_channel() {
+            Some(channel) => match &channel.profile {
+                Some(name) => format!("profile: {name} · {}", channel.connection),
+                None => "profile: local".to_owned(),
+            },
+            None => "profile: local".to_owned(),
+        }
     }
 
     pub fn selected_thread(&self) -> Option<&ThreadView> {
@@ -1005,9 +1098,9 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
             path,
             channel,
             agent,
-        } => service::bind(path, channel, agent),
-        OperatorAction::StartChannel(name) => service::channel_start(name),
-        OperatorAction::StopChannel(name) => service::channel_stop(name),
+        } => service::bind(path, channel, agent, None),
+        OperatorAction::StartChannel(name) => service::channel_start(name, None),
+        OperatorAction::StopChannel(name) => service::channel_stop(name, None),
         OperatorAction::Pause => service::pause(),
         OperatorAction::Resume => service::resume(),
     };
@@ -1220,6 +1313,7 @@ mod tests {
         Snapshot {
             channel_count,
             channels_truncated: false,
+            profiles: Vec::new(),
             channels,
             paused: false,
             manual_stop: false,
@@ -1241,6 +1335,11 @@ mod tests {
         ChannelView {
             id: id.to_owned(),
             name: name.to_owned(),
+            profile: None,
+            profile_id: None,
+            remote_channel_id: None,
+            connection: "local".into(),
+            visible_from_seq: 1,
             generation: 1,
             desired: "running".into(),
             observed: "running".into(),
@@ -1395,11 +1494,48 @@ mod tests {
     }
 
     #[test]
+    fn profiles_group_channels_and_the_bar_names_the_selected_profile() {
+        let mut local = channel("c1", "local", vec![]);
+        local.connection = "local".into();
+        let mut remote = channel("c2", "pilot", vec![]);
+        remote.profile = Some("eng".into());
+        remote.profile_id = Some("p1".into());
+        remote.remote_channel_id = Some("r1".into());
+        remote.connection = "online".into();
+        let mut state = LiveState::default();
+        state.apply(Snapshot {
+            channel_count: 2,
+            channels_truncated: false,
+            profiles: vec![ProfileView {
+                id: "p1".into(),
+                name: "eng".into(),
+                connection: "online".into(),
+                organisation: Some("Engineering".into()),
+                observed: "connected".into(),
+                last_error: None,
+            }],
+            channels: vec![local, remote],
+            paused: false,
+            manual_stop: false,
+        });
+        state.selected_channel = Some("c2".into());
+        let screen = text(&render(&state, 100, 30, true));
+        assert!(screen.contains("LOCAL"), "{screen}");
+        assert!(screen.contains("PROFILE  eng"), "{screen}");
+        assert!(screen.contains("profile: eng · online"), "{screen}");
+        assert_eq!(state.profile_bar(), "profile: eng · online");
+
+        state.selected_channel = Some("c1".into());
+        assert_eq!(state.profile_bar(), "profile: local");
+    }
+
+    #[test]
     fn empty_lists_report_zero_counts() {
         let mut state = LiveState::default();
         state.apply(Snapshot {
             channel_count: 0,
             channels_truncated: false,
+            profiles: Vec::new(),
             channels: vec![],
             paused: false,
             manual_stop: false,
@@ -1517,6 +1653,7 @@ mod tests {
         state.apply(Snapshot {
             channel_count: 1,
             channels_truncated: false,
+            profiles: Vec::new(),
             channels: vec![channel],
             paused: false,
             manual_stop: false,

@@ -284,11 +284,13 @@ fn compact_status(state: &crate::tui::LiveState) -> Line<'static> {
 }
 
 fn status_line(state: &crate::tui::LiveState) -> Line<'static> {
+    let profile = state.profile_bar();
     if state.connected {
         if let Some(reason) = &state.overflow_reason {
             return Line::from(vec![
                 tag("● Partial", GOLD),
                 format!("   {reason}").fg(GOLD),
+                format!("   {profile}").fg(MUTED),
             ]);
         }
         let channels = state
@@ -306,18 +308,25 @@ fn status_line(state: &crate::tui::LiveState) -> Line<'static> {
                     "   {channels} channels   local scheduling paused   updated {updated}s ago"
                 )
                 .fg(MUTED),
+                format!("   {profile}").fg(MUTED),
             ]);
         }
         Line::from(vec![
             tag("● Live", MINT),
             format!("   {channels} channels   updated {updated}s ago").fg(MUTED),
+            format!("   {profile}").fg(MUTED),
         ])
     } else if let Some(reason) = &state.stale_reason {
-        Line::from(vec![tag("● STALE", GOLD), format!("   {reason}").fg(GOLD)])
+        Line::from(vec![
+            tag("● STALE", GOLD),
+            format!("   {reason}").fg(GOLD),
+            format!("   {profile}").fg(MUTED),
+        ])
     } else {
         Line::from(vec![
             tag("● Offline", ROSE),
             "   waiting for the local service".fg(MUTED),
+            format!("   {profile}").fg(MUTED),
         ])
     }
 }
@@ -340,7 +349,6 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let Some(snapshot) = &state.snapshot else {
         return;
     };
-    let mut rows = Vec::new();
     let visible = (area.height.saturating_sub(2) / 2).max(1) as usize;
     let selected = state
         .selected_channel
@@ -352,9 +360,24 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 .position(|channel| &channel.id == id)
         })
         .unwrap_or(0);
-    let first = selected.saturating_sub(visible.saturating_sub(1));
-    for channel in snapshot.channels.iter().skip(first).take(visible) {
+    // Group channels under a local or profile header while selection stays
+    // bound to `channel_id`.
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    let mut selected_row = 0usize;
+    let mut previous: Option<Option<String>> = None;
+    for channel in &snapshot.channels {
+        if previous.as_ref() != Some(&channel.profile) {
+            let header = match &channel.profile {
+                Some(name) => format!("PROFILE  {name} · {}", channel.connection),
+                None => "LOCAL".to_owned(),
+            };
+            rows.push(Line::from(header.fg(MUTED)));
+            previous = Some(channel.profile.clone());
+        }
         let active = Some(&channel.id) == state.selected_channel.as_ref();
+        if active {
+            selected_row = rows.len();
+        }
         let mut line = Line::from(vec![
             tag(if active { "› " } else { "  " }, MINT),
             tag(fit(&channel.name, 20), if active { MINT } else { TEXT }),
@@ -374,6 +397,8 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             .fg(MUTED),
         ));
     }
+    let first = selected_row.saturating_sub(visible.saturating_sub(1));
+    let window: Vec<Line<'static>> = rows.into_iter().skip(first).take(visible).collect();
     let title = if snapshot.channels.is_empty() {
         "CHANNELS  0/0".to_owned()
     } else if snapshot.channel_count > snapshot.channels.len() {
@@ -386,7 +411,7 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     } else {
         format!("CHANNELS  {}/{}", selected + 1, snapshot.channels.len())
     };
-    f.render_widget(Paragraph::new(rows).block(card(title, MUTED)), area);
+    f.render_widget(Paragraph::new(window).block(card(title, MUTED)), area);
 }
 
 fn live_detail(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -427,6 +452,14 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
             fit(&channel.observed, 10).fg(TEXT),
         ]),
     ];
+    if let Some(profile) = &channel.profile {
+        lines.push(Line::from(vec![
+            "Profile  ".fg(MUTED),
+            format!("{profile} · {}", channel.connection).fg(TEXT),
+            "   Visible from  ".fg(MUTED),
+            channel.visible_from_seq.to_string().fg(TEXT),
+        ]));
+    }
     if channel.bindings.is_empty() {
         lines.push(Line::from("No workspace bindings.".fg(MUTED)));
     } else {

@@ -10,12 +10,14 @@ use crate::supervisor;
 use crate::ui;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use uuid::Uuid;
 
 const MAX_STDIN: usize = 128 * 1024;
+const MAX_INVITATION: usize = 512;
 const RESERVED_FIELDS: &[&str] = &[
     "version",
     "request_id",
@@ -42,9 +44,26 @@ enum ServiceCommand {
 }
 
 enum ChannelCommand {
-    Create { name: String, agent: String },
-    Start(String),
-    Stop(String),
+    Create {
+        name: String,
+        agent: String,
+        profile: Option<String>,
+        team_open: bool,
+    },
+    Join {
+        profile: String,
+        stdin: bool,
+        yes: bool,
+    },
+    ListAll,
+    Start {
+        name: String,
+        profile: Option<String>,
+    },
+    Stop {
+        name: String,
+        profile: Option<String>,
+    },
 }
 
 enum Route {
@@ -65,6 +84,11 @@ enum Route {
         path: String,
         channel: String,
         agent: String,
+        profile: Option<String>,
+    },
+    Roster {
+        profile: Option<String>,
+        channel: Option<String>,
     },
     SessionLaunch {
         binding: String,
@@ -75,6 +99,9 @@ enum Route {
     SessionRevoke(String),
     Login(LoginOptions),
     ProfileLogout(String),
+    ProfileList {
+        all: bool,
+    },
     Failure(ErrorBody),
 }
 
@@ -109,7 +136,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
             path,
             channel,
             agent,
-        } => bind_command(path, channel, agent),
+            profile,
+        } => bind_command(path, channel, agent, profile),
+        Route::Roster { profile, channel } => roster_command(profile, channel),
         Route::SessionLaunch {
             binding,
             ttl_seconds,
@@ -119,6 +148,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::SessionRevoke(session_id) => session_revoke(&session_id),
         Route::Login(options) => login(options),
         Route::ProfileLogout(profile) => profile_logout(profile),
+        Route::ProfileList { all } => service_result(service::profile_list(all)),
         Route::Failure(error) => failure(error),
     }
 }
@@ -137,6 +167,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "serve"
                         | "channel"
                         | "bind"
+                        | "roster"
                         | "session"
                         | "login"
                         | "profile"
@@ -151,6 +182,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "serve" => route_serve(rest),
         [first, rest @ ..] if first == "channel" => route_channel(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
+        [first, rest @ ..] if first == "roster" => route_roster(rest),
         [first, rest @ ..] if first == "session" => route_session(rest),
         [first, rest @ ..] if first == "login" => route_login(rest),
         [first, rest @ ..] if first == "profile" => route_profile(rest),
@@ -257,40 +289,137 @@ fn route_profile(args: &[String]) -> Route {
         [command, flag, profile] if command == "logout" && flag == "--profile" => {
             Route::ProfileLogout(profile.clone())
         }
+        [command, ..] if command == "list" => {
+            match parse_command_args(&args[1..], &[], &["all", "json"]) {
+                Ok((positionals, _, switches)) if positionals.is_empty() => Route::ProfileList {
+                    all: switches.contains("all"),
+                },
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
         [] => Route::Failure(ErrorBody::missing_command()),
         _ => Route::Failure(ErrorBody::unsupported()),
     }
 }
 
+type ParsedArgs = (Vec<String>, HashMap<String, String>, HashSet<String>);
+
+/// Parse `--flag VALUE` pairs, `--switch` booleans and positional words. Any
+/// unknown flag or a value flag without a value fails closed.
+fn parse_command_args(
+    args: &[String],
+    value_flags: &[&str],
+    switch_flags: &[&str],
+) -> Result<ParsedArgs, ErrorBody> {
+    let mut positionals = Vec::new();
+    let mut values = HashMap::new();
+    let mut switches = HashSet::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if let Some(flag) = arg.strip_prefix("--") {
+            if value_flags.contains(&flag) {
+                index += 1;
+                let value = args.get(index).ok_or_else(ErrorBody::unsupported)?;
+                values.insert(flag.to_owned(), value.clone());
+            } else if switch_flags.contains(&flag) {
+                switches.insert(flag.to_owned());
+            } else {
+                return Err(ErrorBody::unsupported());
+            }
+        } else {
+            positionals.push(arg.clone());
+        }
+        index += 1;
+    }
+    Ok((positionals, values, switches))
+}
+
 fn route_channel(args: &[String]) -> Route {
-    match args {
-        [command, name, flag, agent] if command == "create" && flag == "--agent" => {
-            Route::Channel(ChannelCommand::Create {
-                name: name.clone(),
-                agent: agent.clone(),
-            })
+    let Some(command) = args.first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    match command.as_str() {
+        "create" => {
+            match parse_command_args(&args[1..], &["agent", "profile"], &["team-open", "json"]) {
+                Ok((positionals, mut values, switches)) if positionals.len() == 1 => {
+                    let Some(agent) = values.remove("agent") else {
+                        return Route::Failure(ErrorBody::unsupported());
+                    };
+                    Route::Channel(ChannelCommand::Create {
+                        name: positionals[0].clone(),
+                        agent,
+                        profile: values.remove("profile"),
+                        team_open: switches.contains("team-open"),
+                    })
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
         }
-        [command, name] if command == "start" => {
-            Route::Channel(ChannelCommand::Start(name.clone()))
-        }
-        [command, name] if command == "stop" => Route::Channel(ChannelCommand::Stop(name.clone())),
-        [] => Route::Failure(ErrorBody::missing_command()),
+        "join" => match parse_command_args(&args[1..], &["profile"], &["stdin", "yes", "json"]) {
+            Ok((positionals, mut values, switches)) if positionals.is_empty() => {
+                let Some(profile) = values.remove("profile") else {
+                    return Route::Failure(ErrorBody::unsupported());
+                };
+                Route::Channel(ChannelCommand::Join {
+                    profile,
+                    stdin: switches.contains("stdin"),
+                    yes: switches.contains("yes"),
+                })
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        "list" => match parse_command_args(&args[1..], &[], &["all", "json"]) {
+            Ok((positionals, _, switches))
+                if positionals.is_empty() && switches.contains("all") =>
+            {
+                Route::Channel(ChannelCommand::ListAll)
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        "start" | "stop" => match parse_command_args(&args[1..], &["profile"], &["json"]) {
+            Ok((positionals, mut values, _)) if positionals.len() == 1 => {
+                let name = positionals[0].clone();
+                let profile = values.remove("profile");
+                if command == "start" {
+                    Route::Channel(ChannelCommand::Start { name, profile })
+                } else {
+                    Route::Channel(ChannelCommand::Stop { name, profile })
+                }
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
         _ => Route::Failure(ErrorBody::unsupported()),
     }
 }
 
 fn route_bind(args: &[String]) -> Route {
-    match args {
-        [path, channel_flag, channel, agent_flag, agent]
-            if channel_flag == "--channel" && agent_flag == "--agent" =>
-        {
+    if args.is_empty() {
+        return Route::Failure(ErrorBody::missing_command());
+    }
+    match parse_command_args(args, &["channel", "agent", "profile"], &["json"]) {
+        Ok((positionals, mut values, _)) if positionals.len() == 1 => {
+            let (Some(channel), Some(agent)) = (values.remove("channel"), values.remove("agent"))
+            else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
             Route::Bind {
-                path: path.clone(),
-                channel: channel.clone(),
-                agent: agent.clone(),
+                path: positionals[0].clone(),
+                channel,
+                agent,
+                profile: values.remove("profile"),
             }
         }
-        [] => Route::Failure(ErrorBody::missing_command()),
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn route_roster(args: &[String]) -> Route {
+    match parse_command_args(args, &["profile", "channel"], &["json"]) {
+        Ok((positionals, mut values, _)) if positionals.is_empty() => Route::Roster {
+            profile: values.remove("profile"),
+            channel: values.remove("channel"),
+        },
         _ => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -418,19 +547,164 @@ fn service_command(command: ServiceCommand) -> ExitCode {
 
 fn channel_command(command: ChannelCommand) -> ExitCode {
     match command {
-        ChannelCommand::Create { name, agent } => {
-            service_result(service::channel_create(&name, &agent))
+        ChannelCommand::Create {
+            name,
+            agent,
+            profile,
+            team_open,
+        } => match profile {
+            Some(profile) => service_result(service::channel_create_remote(
+                &name, &profile, &agent, team_open,
+            )),
+            None => service_result(service::channel_create(&name, &agent)),
+        },
+        ChannelCommand::Join {
+            profile,
+            stdin,
+            yes,
+        } => channel_join(&profile, stdin, yes),
+        ChannelCommand::ListAll => service_result(service::channel_list()),
+        ChannelCommand::Start { name, profile } => {
+            service_result(service::channel_start(&name, profile.as_deref()))
         }
-        ChannelCommand::Start(name) => service_result(service::channel_start(&name)),
-        ChannelCommand::Stop(name) => service_result(service::channel_stop(&name)),
+        ChannelCommand::Stop { name, profile } => {
+            service_result(service::channel_stop(&name, profile.as_deref()))
+        }
     }
 }
 
-fn bind_command(path: String, channel: String, agent: String) -> ExitCode {
+/// Read one bounded invitation. On a terminal it is masked; with `--stdin` one
+/// line is read from a non-terminal. The secret is never echoed back.
+fn read_invitation(from_stdin: bool) -> Result<String, ErrorBody> {
+    if from_stdin {
+        let mut line = String::new();
+        let mut input = io::stdin().take(MAX_INVITATION as u64 + 2);
+        input
+            .read_to_string(&mut line)
+            .map_err(|_| ErrorBody::invalid_payload())?;
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return Err(ErrorBody::invitation_required());
+        }
+        if trimmed.len() > MAX_INVITATION || trimmed.contains('\n') || trimmed.contains('\r') {
+            return Err(ErrorBody::input_too_large());
+        }
+        return Ok(trimmed.to_owned());
+    }
+    if !io::stdin().is_terminal() {
+        return Err(ErrorBody::invitation_required());
+    }
+    eprint!("Invitation (input is hidden): ");
+    if io::stderr().flush().is_err() {
+        return Err(ErrorBody::invitation_required());
+    }
+    let line = read_masked_line().map_err(|_| ErrorBody::invitation_required())?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err(ErrorBody::invitation_required());
+    }
+    if trimmed.len() > MAX_INVITATION {
+        return Err(ErrorBody::input_too_large());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Read one line from a terminal without echo so an invitation secret never
+/// appears in the scrollback or logs.
+fn read_masked_line() -> io::Result<String> {
+    crossterm::terminal::enable_raw_mode()?;
+    let mut line = String::new();
+    let outcome = loop {
+        match event::read()? {
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                match key.code {
+                    KeyCode::Enter => break Ok(()),
+                    KeyCode::Esc => break Err(()),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        break Err(());
+                    }
+                    KeyCode::Backspace => {
+                        line.pop();
+                    }
+                    KeyCode::Char(character) if line.len() < MAX_INVITATION => {
+                        line.push(character);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    };
+    let _ = crossterm::terminal::disable_raw_mode();
+    eprintln!();
+    match outcome {
+        Ok(()) => Ok(line),
+        Err(()) => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
+    }
+}
+
+fn channel_join(profile: &str, from_stdin: bool, yes: bool) -> ExitCode {
+    let invitation = match read_invitation(from_stdin) {
+        Ok(invitation) => invitation,
+        Err(error) => return failure(error),
+    };
+    let preview = match service::channel_join_preview(profile, &invitation) {
+        Ok(value) => value,
+        Err(error) => return service_failure(error),
+    };
+    if preview.get("ok").and_then(Value::as_bool) != Some(true) {
+        return print_service_value(&preview);
+    }
+    let data = preview.get("data").cloned().unwrap_or(Value::Null);
+    let field = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned()
+    };
+    eprintln!(
+        "Join {} ({}) on {} at {} as agent {}.",
+        field("channel"),
+        field("display_name"),
+        field("organisation_name"),
+        field("origin"),
+        field("agent")
+    );
+    eprintln!(
+        "History policy: {}; visible from sequence {}.",
+        field("history_policy"),
+        data.get("visible_from_seq")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+    );
+    if !yes {
+        if from_stdin || !io::stdin().is_terminal() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        eprint!("Join this channel? [y/N] ");
+        if io::stderr().flush().is_err() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_err() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+    }
+    service_result(service::channel_join(profile, &invitation))
+}
+
+fn bind_command(path: String, channel: String, agent: String, profile: Option<String>) -> ExitCode {
     match absolute_path(&path) {
-        Ok(path) => service_result(service::bind(&path, &channel, &agent)),
+        Ok(path) => service_result(service::bind(&path, &channel, &agent, profile.as_deref())),
         Err(error) => failure(error),
     }
+}
+
+fn roster_command(profile: Option<String>, channel: Option<String>) -> ExitCode {
+    service_result(service::roster(profile.as_deref(), channel.as_deref()))
 }
 
 fn agent_context(session: Option<&str>) -> ExitCode {
@@ -741,6 +1015,34 @@ fn auth_server_error(body: &Value) -> ErrorBody {
         .and_then(Value::as_str)
         .unwrap_or_default();
     match code {
+        "organisation_required" => {
+            let organisations = body
+                .get("organisations")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let id = item.get("org_id").and_then(Value::as_str)?;
+                            let name = item.get("name").and_then(Value::as_str)?;
+                            Some((id.to_owned(), name.to_owned()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            ErrorBody::organisation_required(&organisations)
+        }
+        "org_membership_required" => {
+            let issuer = body
+                .get("issuer")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let subject = body
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            ErrorBody::org_membership_required(issuer, subject)
+        }
         "invalid_token" => {
             ErrorBody::new("invalid_token", false, "The identity token was rejected.")
         }
@@ -839,16 +1141,39 @@ fn print_service_value(value: &serde_json::Value) -> ExitCode {
 
 fn service_exit_code(code: &str) -> u8 {
     match code {
-        "missing_context" | "ambiguous_binding" | "unknown_binding" => 3,
-        "channel_stopped"
+        "service_unavailable"
+        | "channel_stopped"
         | "binding_disabled"
-        | "service_unavailable"
+        | "service_paused"
+        | "session_limit"
         | "credential_store_unavailable"
         | "jwks_unavailable"
-        | "service_paused"
-        | "session_limit" => 4,
-        "session_required" | "session_invalid" | "session_expired" | "session_revoked"
-        | "membership_revoked" | "action_not_allowed" | "operator_forbidden" => 5,
+        | "remote_unavailable"
+        | "profile_offline" => 4,
+        "missing_context"
+        | "ambiguous_binding"
+        | "unknown_binding"
+        | "unknown_profile"
+        | "ambiguous_channel"
+        | "ambiguous_remote_channel"
+        | "unknown_agent"
+        | "invite_not_found"
+        | "not_found" => 3,
+        "session_required"
+        | "session_invalid"
+        | "session_expired"
+        | "session_revoked"
+        | "membership_revoked"
+        | "action_not_allowed"
+        | "operator_forbidden"
+        | "reauth_required"
+        | "invitation_origin_mismatch"
+        | "invite_wrong_account"
+        | "org_membership_required"
+        | "account_disabled"
+        | "device_revoked"
+        | "grant_revoked"
+        | "forbidden" => 5,
         "stale_generation" => 6,
         _ => 2,
     }
@@ -926,6 +1251,7 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
         service::ServiceError::Io(_) => {
             ErrorBody::new("io_error", false, "Local service I/O failed.")
         }
+        service::ServiceError::ClientTimeout(command) => ErrorBody::remote_pending(&command),
         service::ServiceError::Unavailable => ErrorBody::new(
             "service_unavailable",
             true,
@@ -1019,14 +1345,24 @@ Usage:
   postquay login --profile NAME --origin URL [--organisation ID]
                 [--device-code] [--yes]
                                 Sign in through the configured identity provider.
+  postquay profile list [--all]
+                                List saved profiles and their connection state.
   postquay profile logout --profile NAME
                                 Sign out a saved profile and delete its credential.
-  postquay channel create NAME --agent AGENT
-                                Create a local channel and its first agent.
-  postquay channel start NAME   Mark a local channel running.
-  postquay channel stop NAME    Mark a local channel stopped.
-  postquay bind PATH --channel NAME --agent AGENT
+  postquay channel create NAME --agent AGENT [--profile NAME] [--team-open]
+                                Create a local channel, or a remote channel when
+                                --profile is given.
+  postquay channel join --profile NAME [--stdin] [--yes]
+                                Preview and redeem a masked invitation.
+  postquay channel list --all   List local and remote channels by profile.
+  postquay channel start NAME [--profile NAME]
+                                Mark a channel running.
+  postquay channel stop NAME [--profile NAME]
+                                Mark a channel stopped.
+  postquay bind PATH --channel NAME --agent AGENT [--profile NAME]
                                 Bind a workspace root to a channel and agent.
+  postquay roster [--profile NAME] [--channel NAME] --json
+                                List local memberships with binding counts.
   postquay session launch --binding BINDING_UUID [--ttl SECONDS] -- PROGRAM ARGS
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
@@ -1061,16 +1397,22 @@ Login installation is implemented for Linux systemd user units; macOS and
 Windows login integration is deferred to F-065. Local context, send, reply,
 inbox, thread and receipt are implemented; other agent commands fail closed
 until the agent API exists. Messages are synthetic, plaintext and local only.
+Named profiles share one journal: `profile list` shows the verified origin,
+organisation, account, device and connection state; remote channels are created
+and joined through a selected profile. A 401, failed refresh or locked credential
+store pauses only that profile's channels, while local channels and other
+profiles keep running; re-login resumes them. Remote inbox, thread, send and
+reply fail `unsupported` until F-023.
 Only `postquay demo` opens sample data. `postquay serve --config PATH` runs
 the private self-hosted server. It binds loopback only unless
 allow_non_loopback is set, prints one JSON readiness line after migrations and
 the writer are up, and exposes public health routes plus the auth routes
-(/v1/auth/config, /v1/auth/exchange, /v1/auth/refresh, /v1/auth/logout) and the
-authenticated GET /v1/session. Sign-in uses the configured OIDC issuer with
-browser PKCE or the device code flow; tokens are opaque and only hashes are
-stored server-side. Refresh secrets live in the OS credential store, never in
-a plaintext file. TLS termination, organisation membership, tenant isolation
-and remote data routes are not implemented yet (F-020 onward). Native server
+(/v1/auth/config, /v1/auth/exchange, /v1/auth/refresh, /v1/auth/logout), the
+authenticated GET /v1/session, and organisation-scoped channel, invitation and
+membership routes. Sign-in uses the configured OIDC issuer with browser PKCE or
+the device code flow; tokens are opaque and only hashes are stored server-side.
+Refresh secrets live in the OS credential store, never in a plaintext file.
+TLS termination, remote delivery and files remain future stories. Native server
 acceptance is Linux-only for now; macOS and Windows are cross-checked with
 Clippy and their native acceptance is deferred.
 `postquay tui` reads bounded
@@ -1145,6 +1487,32 @@ mod tests {
             Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
             _ => panic!("expected operator_forbidden"),
         }
+    }
+
+    #[test]
+    fn a_client_timeout_explains_background_completion_and_how_to_check() {
+        let create = service_error_body(service::ServiceError::ClientTimeout(
+            "channel_create_remote".into(),
+        ));
+        assert_eq!(create.code, "remote_unavailable");
+        assert_eq!(create.exit_code(), 4);
+        assert!(create.description.contains("complete in the background"));
+        assert!(create.description.contains("postquay channel list --all"));
+
+        let logout = service_error_body(service::ServiceError::ClientTimeout(
+            "profile_logout".into(),
+        ));
+        assert_eq!(logout.code, "remote_unavailable");
+        assert_eq!(logout.exit_code(), 4);
+        assert!(logout.description.contains("complete in the background"));
+        assert!(logout.description.contains("postquay profile list --all"));
+
+        // A remote read has nothing to finish in the background.
+        let list = service_error_body(service::ServiceError::ClientTimeout("channel_list".into()));
+        assert_eq!(list.code, "remote_unavailable");
+        assert_eq!(list.exit_code(), 4);
+        assert!(!list.description.contains("complete in the background"));
+        assert!(list.description.contains("retry"));
     }
 
     #[test]

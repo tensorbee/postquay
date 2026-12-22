@@ -224,17 +224,255 @@ impl ErrorBody {
         )
     }
 
+    pub fn unknown_profile() -> Self {
+        Self::new("unknown_profile", false, "The profile does not exist.")
+    }
+
+    pub fn ambiguous_channel() -> Self {
+        Self::new(
+            "ambiguous_channel",
+            false,
+            "The channel name exists under more than one profile. Pass --profile.",
+        )
+    }
+
+    pub fn ambiguous_remote_channel() -> Self {
+        Self::new(
+            "ambiguous_remote_channel",
+            false,
+            "Several remote channels match this local provisioning row; an operator must resolve it.",
+        )
+    }
+
+    pub fn unknown_agent() -> Self {
+        Self::new(
+            "unknown_agent",
+            false,
+            "That agent is not a member of the remote channel.",
+        )
+    }
+
+    pub fn reauth_required() -> Self {
+        Self::new(
+            "reauth_required",
+            false,
+            "This profile must sign in again before remote work continues.",
+        )
+    }
+
+    pub fn remote_unavailable() -> Self {
+        Self::new(
+            "remote_unavailable",
+            true,
+            "The remote service is unreachable; retry when it is available.",
+        )
+    }
+
+    /// The local client stopped waiting before the daemon answered a command
+    /// that a profile worker performs. A write may still finish, so the
+    /// description names the command that shows the settled state; a read is
+    /// simply retried.
+    pub fn remote_pending(command: &str) -> Self {
+        let description = match command {
+            "profile_logout" => {
+                "The local service did not answer within its remote timeout. The logout may still complete in the background; check with `postquay profile list --all` before retrying."
+            }
+            "channel_create_remote" | "channel_join" => {
+                "The local service did not answer within its remote timeout. The remote operation may still complete in the background; check with `postquay channel list --all` before retrying."
+            }
+            _ => {
+                "The local service did not answer the remote read within its timeout; retry when the profile is reachable."
+            }
+        };
+        Self::new("remote_unavailable", true, description)
+    }
+
+    pub fn profile_offline() -> Self {
+        Self::new(
+            "profile_offline",
+            true,
+            "The profile is offline; retry when it reconnects.",
+        )
+    }
+
+    pub fn invitation_origin_mismatch() -> Self {
+        Self::new(
+            "invitation_origin_mismatch",
+            false,
+            "The invitation belongs to a different service origin than the selected profile.",
+        )
+    }
+
+    pub fn profile_org_mismatch() -> Self {
+        Self::new(
+            "profile_org_mismatch",
+            false,
+            "The invitation belongs to a different organisation than the selected profile.",
+        )
+    }
+
+    pub fn local_record_failed() -> Self {
+        Self::new(
+            "local_record_failed",
+            false,
+            "The remote membership was created but the local journal write failed; refresh the channel list to adopt it.",
+        )
+    }
+
+    pub fn channel_create_conflict() -> Self {
+        Self::new(
+            "channel_create_conflict",
+            false,
+            "The remote channel already exists without a matching membership for this profile.",
+        )
+    }
+
+    pub fn unsupported_remote() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "Remote message operations are not available until F-023.",
+        )
+    }
+
+    pub fn invitation_required() -> Self {
+        Self::new(
+            "invitation_required",
+            false,
+            "channel join reads a masked invitation on a terminal or one bounded line from --stdin.",
+        )
+    }
+
+    pub fn organisation_required(organisations: &[(String, String)]) -> Self {
+        let listed = organisations
+            .iter()
+            .map(|(id, name)| format!("{name} ({id})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Self::new(
+            "organisation_required",
+            false,
+            format!(
+                "The account belongs to several organisations; select one with --organisation. Eligible: {listed}"
+            ),
+        )
+    }
+
+    pub fn org_membership_required(issuer: &str, subject: &str) -> Self {
+        Self::new(
+            "org_membership_required",
+            false,
+            format!(
+                "The account has no active organisation membership. Ask an administrator to add issuer {issuer} subject {subject}."
+            ),
+        )
+    }
+
+    pub fn invite_error(code: &str) -> Self {
+        let (retryable, description) = match code {
+            "invite_expired" => (false, "The invitation expired."),
+            "invite_consumed" => (false, "The invitation was already consumed."),
+            "channel_not_open" => (false, "The channel does not accept this join."),
+            "agent_name_taken" => (false, "That agent name is already used in the channel."),
+            "invite_exists" => (
+                false,
+                "Another pending invitation already reserves that name.",
+            ),
+            "channel_exists" => (false, "A channel with that name already exists."),
+            "invalid_name" => (false, "The channel or agent name is invalid."),
+            "invite_wrong_account" => (false, "The invitation is bound to a different account."),
+            "org_membership_required" => {
+                (false, "The account has no active organisation membership.")
+            }
+            "invite_not_found" => (false, "The invitation was not found."),
+            "not_found" => (false, "The requested resource was not found."),
+            "invalid_token" | "token_expired" | "device_revoked" | "grant_revoked" => (
+                false,
+                "The profile credential is no longer valid; sign in again.",
+            ),
+            "account_disabled" | "forbidden" => (
+                false,
+                "The account is not permitted to perform this operation.",
+            ),
+            "operation_conflict" => (
+                false,
+                "The operation ID was reused with a different request.",
+            ),
+            "invalid_payload" | "invalid_request" => {
+                (false, "The remote service rejected the request payload.")
+            }
+            "unavailable" | "jwks_unavailable" | "internal_error" => (
+                true,
+                "The remote service is temporarily unavailable; retry.",
+            ),
+            _ => (false, "The remote service returned an unexpected error."),
+        };
+        let static_code: &'static str = match code {
+            "invite_expired" => "invite_expired",
+            "invite_consumed" => "invite_consumed",
+            "channel_not_open" => "channel_not_open",
+            "agent_name_taken" => "agent_name_taken",
+            "invite_exists" => "invite_exists",
+            "channel_exists" => "channel_exists",
+            "invalid_name" => "invalid_name",
+            "invite_wrong_account" => "invite_wrong_account",
+            "org_membership_required" => "org_membership_required",
+            "invite_not_found" => "invite_not_found",
+            "not_found" => "not_found",
+            "invalid_token" => "invalid_token",
+            "token_expired" => "token_expired",
+            "device_revoked" => "device_revoked",
+            "grant_revoked" => "grant_revoked",
+            "account_disabled" => "account_disabled",
+            "forbidden" => "forbidden",
+            "operation_conflict" => "operation_conflict",
+            "invalid_payload" => "invalid_payload",
+            "invalid_request" => "invalid_request",
+            "unavailable" => "unavailable",
+            "jwks_unavailable" => "jwks_unavailable",
+            "internal_error" => "internal_error",
+            _ => "remote_error",
+        };
+        Self::new(static_code, retryable, description)
+    }
+
     /// Suggested process status from the documented exit codes.
     pub fn exit_code(&self) -> u8 {
         match self.code {
             "service_unavailable"
+            | "service_busy"
             | "channel_stopped"
             | "binding_disabled"
             | "service_paused"
-            | "session_limit" => 4,
-            "missing_context" | "ambiguous_binding" | "unknown_binding" => 3,
-            "session_required" | "session_invalid" | "session_expired" | "session_revoked"
-            | "membership_revoked" | "action_not_allowed" | "operator_forbidden" => 5,
+            | "session_limit"
+            | "credential_store_unavailable"
+            | "jwks_unavailable"
+            | "remote_unavailable"
+            | "profile_offline" => 4,
+            "missing_context"
+            | "ambiguous_binding"
+            | "unknown_binding"
+            | "unknown_profile"
+            | "ambiguous_channel"
+            | "ambiguous_remote_channel"
+            | "unknown_agent"
+            | "invite_not_found"
+            | "not_found" => 3,
+            "session_required"
+            | "session_invalid"
+            | "session_expired"
+            | "session_revoked"
+            | "membership_revoked"
+            | "action_not_allowed"
+            | "operator_forbidden"
+            | "reauth_required"
+            | "invitation_origin_mismatch"
+            | "invite_wrong_account"
+            | "org_membership_required"
+            | "account_disabled"
+            | "device_revoked"
+            | "grant_revoked"
+            | "forbidden" => 5,
             "stale_generation" => 6,
             _ => 2,
         }

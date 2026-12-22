@@ -11,7 +11,14 @@ use std::time::Duration;
 pub const PROTOCOL_VERSION: u64 = 1;
 pub const REQUEST_LIMIT: usize = 256 * 1024;
 pub const RESPONSE_LIMIT: usize = 1024 * 1024;
+/// Default client and server read/write budget for one local request. A local
+/// command answers within it.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Client read budget for a command the daemon answers only after a profile
+/// worker finishes. It is longer than `workers::WORKER_RESULT_TIMEOUT` (75 s),
+/// which itself covers one 30 s HTTP call plus one refresh round trip, so the
+/// daemon's own timeout answer normally reaches the client first.
+pub const DEFERRED_READ_TIMEOUT: Duration = Duration::from_secs(80);
 pub const LOCK_FILE: &str = "service.lock";
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const SOCKET_FILE: &str = "service.sock";
@@ -58,6 +65,15 @@ impl From<io::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// True when a local read failed because its budget expired. Unix reports
+/// `WouldBlock` for a socket read timeout; Windows reports `TimedOut`.
+pub fn is_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -89,6 +105,10 @@ mod unsupported {
 
         pub fn recv(&mut self, _limit: usize) -> Result<Vec<u8>> {
             Err(Error::InvalidState("local IPC is unsupported".into()))
+        }
+
+        pub fn set_read_timeout(&mut self, _timeout: Duration) -> Result<()> {
+            Ok(())
         }
 
         pub fn finish_send(&mut self) -> Result<()> {
@@ -141,6 +161,18 @@ pub use unsupported::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognises_both_socket_and_pipe_timeout_kinds() {
+        assert!(is_timeout(&io::Error::from(io::ErrorKind::TimedOut)));
+        assert!(is_timeout(&io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "socket read timeout"
+        )));
+        assert!(!is_timeout(&io::Error::from(
+            io::ErrorKind::ConnectionReset
+        )));
+    }
 
     #[test]
     fn errors_do_not_expose_paths() {

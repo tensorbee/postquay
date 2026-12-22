@@ -9,7 +9,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Authorization::*;
 use windows_sys::Win32::Security::*;
@@ -28,7 +28,16 @@ const ACK_LIMIT: usize = 8;
 pub struct Connection {
     handle: HANDLE,
     server: bool,
+    /// Read budget for one response. Local commands keep `IO_TIMEOUT`; a
+    /// client raises it for a command answered by a profile worker.
+    read_timeout: Duration,
 }
+
+// SAFETY: a `Connection` only owns a pipe handle, a role flag and a read
+// budget. Handles may be used from another thread once the accepting thread
+// hands the connection to the service thread; the service thread performs every
+// read, write and close.
+unsafe impl Send for Connection {}
 
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -51,7 +60,7 @@ impl Connection {
 
     pub fn recv(&mut self, limit: usize) -> Result<Vec<u8>> {
         let mut buffer = vec![0u8; limit + 1];
-        match overlapped_read(self.handle, &mut buffer) {
+        match overlapped_read(self.handle, &mut buffer, self.read_timeout) {
             Ok(read) => {
                 if read > limit {
                     return Err(Error::InvalidState("message exceeds size limit".into()));
@@ -64,6 +73,14 @@ impl Connection {
             }
             Err(error) => Err(Error::Io(error)),
         }
+    }
+
+    /// Set this connection's read budget. A client raises it only for a
+    /// command the daemon answers after a profile worker finishes; local
+    /// commands keep `IO_TIMEOUT`.
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<()> {
+        self.read_timeout = timeout;
+        Ok(())
     }
 
     pub fn finish_send(&mut self) -> Result<()> {
@@ -86,7 +103,7 @@ impl Connection {
             return Ok(());
         }
         let mut buffer = [0u8; ACK_LIMIT];
-        match overlapped_read(self.handle, &mut buffer) {
+        match overlapped_read(self.handle, &mut buffer, self.read_timeout) {
             Ok(_) => Ok(()),
             Err(error)
                 if matches!(
@@ -134,6 +151,7 @@ impl Listener {
         Ok(Connection {
             handle,
             server: true,
+            read_timeout: IO_TIMEOUT,
         })
     }
 
@@ -195,6 +213,7 @@ pub fn connect(state: &Path) -> Result<Connection> {
             return Ok(Connection {
                 handle,
                 server: false,
+                read_timeout: IO_TIMEOUT,
             });
         }
         let error = unsafe { GetLastError() };
@@ -355,6 +374,12 @@ fn short_hash(value: &[u8]) -> String {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Convert a wait budget into the millisecond count Windows accepts. Zero would
+/// mean an infinite wait, so clamp to at least 1 ms.
+fn millis(timeout: Duration) -> u32 {
+    timeout.as_millis().clamp(1, u32::MAX as u128) as u32
 }
 
 fn wide_path(path: &Path) -> Vec<u16> {
@@ -718,7 +743,7 @@ unsafe fn verify_peer_sid(handle: HANDLE, server: bool) -> io::Result<()> {
     }
 }
 
-fn overlapped_read(handle: HANDLE, buffer: &mut [u8]) -> io::Result<usize> {
+fn overlapped_read(handle: HANDLE, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
     unsafe {
         let event = CreateEventW(ptr::null(), 1, 0, ptr::null());
         if event.is_null() {
@@ -740,7 +765,7 @@ fn overlapped_read(handle: HANDLE, buffer: &mut [u8]) -> io::Result<usize> {
             let error = GetLastError();
             if error != ERROR_IO_PENDING {
                 Err(io::Error::from_raw_os_error(error as i32))
-            } else if WaitForSingleObject(event, IO_TIMEOUT.as_millis() as u32) != WAIT_OBJECT_0 {
+            } else if WaitForSingleObject(event, millis(timeout)) != WAIT_OBJECT_0 {
                 drain_overlapped(handle, &mut overlapped);
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -784,7 +809,7 @@ fn overlapped_write(handle: HANDLE, data: &[u8]) -> io::Result<()> {
             let error = GetLastError();
             if error != ERROR_IO_PENDING {
                 Err(io::Error::from_raw_os_error(error as i32))
-            } else if WaitForSingleObject(event, IO_TIMEOUT.as_millis() as u32) != WAIT_OBJECT_0 {
+            } else if WaitForSingleObject(event, millis(IO_TIMEOUT)) != WAIT_OBJECT_0 {
                 drain_overlapped(handle, &mut overlapped);
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -819,6 +844,14 @@ fn overlapped_write(handle: HANDLE, data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_read_budgets_to_milliseconds() {
+        assert_eq!(millis(Duration::from_secs(2)), 2_000);
+        assert_eq!(millis(Duration::from_secs(80)), 80_000);
+        // Zero would wait forever; a zero budget is clamped to one millisecond.
+        assert_eq!(millis(Duration::ZERO), 1);
+    }
 
     #[test]
     fn rejects_a_different_user_sid() {
