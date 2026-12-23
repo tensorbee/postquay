@@ -95,6 +95,13 @@ pub enum Handler {
     ReleaseLease,
     RecordEffect,
     ResolveEffect,
+    CoordinatorRead,
+    CoordinatorRequest,
+    CoordinatorRelease,
+    CoordinatorGrant,
+    CoordinatorPolicy,
+    CoordinatorLease,
+    CoordinatorAcknowledge,
 }
 
 #[derive(Debug, Clone)]
@@ -337,6 +344,48 @@ pub const ROUTES: &[RouteSpec] = &[
         handler: Handler::MessageReceipt,
     },
     RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/coordination",
+        auth: AuthClass::Tenant,
+        handler: Handler::CoordinatorRead,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/coordination/request",
+        auth: AuthClass::Tenant,
+        handler: Handler::CoordinatorRequest,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/coordination/release",
+        auth: AuthClass::Tenant,
+        handler: Handler::CoordinatorRelease,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/coordination/grant",
+        auth: AuthClass::Tenant,
+        handler: Handler::CoordinatorGrant,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/coordination/policy",
+        auth: AuthClass::Tenant,
+        handler: Handler::CoordinatorPolicy,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/coordination/lease",
+        auth: AuthClass::Tenant,
+        handler: Handler::CoordinatorLease,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/coordination/acknowledge",
+        auth: AuthClass::Tenant,
+        handler: Handler::CoordinatorAcknowledge,
+    },
+    RouteSpec {
         method: Method::POST,
         path: "/v1/channels/{channel_id}/uploads",
         auth: AuthClass::Tenant,
@@ -476,6 +525,13 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::ReleaseLease) => post(routes::claims::release),
         (Method::POST, Handler::RecordEffect) => post(routes::claims::record_effect),
         (Method::POST, Handler::ResolveEffect) => post(routes::claims::resolve_effect),
+        (Method::GET, Handler::CoordinatorRead) => get(routes::coordination::read),
+        (Method::POST, Handler::CoordinatorRequest) => post(routes::coordination::request),
+        (Method::POST, Handler::CoordinatorRelease) => post(routes::coordination::release),
+        (Method::POST, Handler::CoordinatorGrant) => post(routes::coordination::grant),
+        (Method::POST, Handler::CoordinatorPolicy) => post(routes::coordination::policy),
+        (Method::POST, Handler::CoordinatorLease) => post(routes::coordination::lease),
+        (Method::POST, Handler::CoordinatorAcknowledge) => post(routes::coordination::acknowledge),
         (Method::POST, Handler::CreateUpload) => post(routes::uploads::create_upload),
         (Method::PATCH, Handler::UploadChunk) => patch(routes::uploads::upload_chunk),
         (Method::GET, Handler::UploadStatus) => get(routes::uploads::upload_status),
@@ -1060,7 +1116,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 44);
+        assert_eq!(ROUTES.len(), 51);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1096,6 +1152,13 @@ mod tests {
                 | "/v1/channels/{channel_id}/leases/{lease_id}/effects"
                 | "/v1/channels/{channel_id}/effects/{effect_id}/resolve"
                 | "/v1/operations/{operation_id}"
+                | "/v1/channels/{channel_id}/coordination"
+                | "/v1/channels/{channel_id}/coordination/request"
+                | "/v1/channels/{channel_id}/coordination/release"
+                | "/v1/channels/{channel_id}/coordination/grant"
+                | "/v1/channels/{channel_id}/coordination/policy"
+                | "/v1/channels/{channel_id}/coordination/lease"
+                | "/v1/channels/{channel_id}/coordination/acknowledge"
                 | "/v1/channels/{channel_id}/uploads"
                 | "/v1/uploads/{upload_id}"
                 | "/v1/uploads/{upload_id}/complete"

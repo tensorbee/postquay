@@ -15,6 +15,7 @@
 //! `operation_conflict`. Old events keep their attribution snapshot.
 
 use crate::server::context::AuthContext;
+use crate::server::coordination;
 use crate::server::error::AuthError;
 use crate::server::events::{append_in_transaction, rfc3339_utc};
 use crate::server::membership::{self, append_error, constraint_contains, require_active_member};
@@ -376,6 +377,7 @@ pub fn assign(
             params![now_text, channel.channel_id, agent_id],
         )
         .map_err(|_| AuthError::Internal)?;
+    coordination::end_leases_for_agent(&transaction, &channel.channel_id, agent_id)?;
 
     let attribution = sessions::attribution_for(&transaction, context, &channel.channel_id)?;
     let payload = serde_json::json!({

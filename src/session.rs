@@ -33,6 +33,10 @@ pub const ACTIONS: &[&str] = &[
     "release",
     "effect_record",
     "effect_resolve",
+    "coordination",
+    "transition",
+    "coordination_grant",
+    "coordination_policy",
 ];
 
 const REVOKED_GRACE_SECONDS: u64 = 60;

@@ -10,7 +10,7 @@
 use rusqlite::Connection;
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -22,6 +22,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (6, include_str!("schema/006_messages.sql")),
     (7, include_str!("schema/007_uploads.sql")),
     (8, include_str!("schema/008_claims.sql")),
+    (9, include_str!("schema/009_coordination.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -108,6 +109,19 @@ const V8_INDEXES: &[&str] = &[
     "claims_by_message",
     "claim_effects_by_message",
     "mutation_receipts_by_account",
+];
+
+const V9_TABLES: &[&str] = &[
+    "channel_coordinators",
+    "coordinator_leases",
+    "notice_receipts",
+];
+const V9_INDEXES: &[&str] = &[
+    "coordinator_leases_one_active",
+    "coordinator_leases_by_channel",
+    "coordinator_leases_by_session",
+    "notice_receipts_by_recipient",
+    "notice_receipts_undelivered",
 ];
 
 #[derive(Debug)]
@@ -280,7 +294,8 @@ fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError
 /// requires F-023's messages, receipts and immutability triggers; version 7
 /// requires F-029's uploads, blobs and committed attachment objects; version 8
 /// requires F-033's work ownership, claims, fencing, effects and shared
-/// mutation receipts.
+/// mutation receipts; version 9 requires F-034's channel coordinator row, role
+/// lease and notice receipts.
 fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
     if version == 0 {
         return Ok(());
@@ -396,6 +411,18 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             }
         }
         for index in V8_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if version >= 9 {
+        for table in V9_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V9_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(format!("index {index}"));
             }
@@ -929,7 +956,7 @@ mod tests {
 
         let version = run(&mut connection).expect("upgrade");
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(read_user_version(&connection).unwrap(), 8);
+        assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
         for table in V8_TABLES {
             assert!(
                 object_exists(&connection, "table", table).expect("lookup"),
@@ -976,8 +1003,208 @@ mod tests {
             assert_eq!(count, 0, "{table} starts empty");
         }
         assert!(
-            !object_exists(&connection, "table", "channel_coordinators").expect("lookup"),
-            "server 009 belongs to F-034"
+            object_exists(&connection, "table", "channel_coordinators").expect("lookup"),
+            "server 009 belongs to F-034 and is applied by the upgrade"
+        );
+        assert!(
+            !object_exists(&connection, "table", "transition_previews").expect("lookup"),
+            "server 010 belongs to F-035"
+        );
+    }
+
+    #[test]
+    fn migrates_a_version_eight_database_and_backfills_coordinator_rows() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..8] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 8);
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, name, display_name, state, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010',
+                         'infra', 'Infra', 'open', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, name, display_name, state, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000021', '00000000-0000-4000-8000-000000000010',
+                         'old', 'Old', 'archived', '2026-01-01T00:00:00Z');",
+            )
+            .expect("pre-009 channels");
+
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(read_user_version(&connection).unwrap(), 9);
+        for table in V9_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        for index in V9_INDEXES {
+            assert!(
+                object_exists(&connection, "index", index).expect("lookup"),
+                "missing {index}"
+            );
+        }
+        let rows: Vec<(String, Option<String>, i64, i64, i64)> = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT channel_id, holder_agent_id, revision, self_request, lease_fencing
+                     FROM channel_coordinators ORDER BY channel_id",
+                )
+                .expect("prepare");
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows")
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "00000000-0000-4000-8000-000000000020".to_owned(),
+                    None,
+                    0,
+                    1,
+                    0
+                ),
+                (
+                    "00000000-0000-4000-8000-000000000021".to_owned(),
+                    None,
+                    0,
+                    1,
+                    0
+                ),
+            ],
+            "every channel, including an archived one, starts vacant at revision 0 with self_request 1 and no lease fencing"
+        );
+        for table in ["coordinator_leases", "notice_receipts"] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count");
+            assert_eq!(count, 0, "{table} starts empty");
+        }
+        assert!(
+            !object_exists(&connection, "table", "transition_previews").expect("lookup"),
+            "server 010 remains unused by F-034"
+        );
+    }
+
+    #[test]
+    fn a_failed_version_nine_migration_leaves_version_eight_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..8] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            9,
+            "CREATE TABLE partial_coordinators (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 8);
+        assert!(!object_exists(&connection, "table", "partial_coordinators").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "channel_coordinators").expect("lookup"));
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_nine_schema() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .execute_batch("DROP INDEX coordinator_leases_one_active")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        match error {
+            MigrationError::InvalidSchema { missing } => {
+                assert!(
+                    missing
+                        .iter()
+                        .any(|item| item.contains("coordinator_leases_one_active"))
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schema_nine_backstops_one_active_coordinator_lease() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        let channel = test_support::fixture_channel(&connection);
+        let account = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'subject-1', 'alex', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![account],
+            )
+            .expect("account");
+        let agent = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', '2026-01-01T00:00:00Z')",
+                rusqlite::params![agent, channel, account],
+            )
+            .expect("agent");
+        let device = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO devices (device_id, account_id, hostname_label, created_at, updated_at, last_seen_at)
+                 VALUES (?1, ?2, 'synthetic-host', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![device, account],
+            )
+            .expect("device");
+        let org: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                rusqlite::params![channel],
+                |row| row.get(0),
+            )
+            .expect("org");
+        let session = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO agent_sessions
+                 (session_id, org_id, channel_id, agent_id, account_id, device_id,
+                  hostname_label, tool_label, started_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'synthetic-host', NULL,
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![session, org, channel, agent, account, device],
+            )
+            .expect("session");
+        let lease = |id: &str| {
+            connection.execute(
+                "INSERT INTO coordinator_leases
+                 (channel_id, lease_id, holder_agent_id, session_id, device_id, fencing,
+                  granted_at, expires_at, renewed_at, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:05:00Z', NULL, 'active')",
+                rusqlite::params![channel, id, agent, session, device],
+            )
+        };
+        lease(&Uuid::new_v4().to_string()).expect("first active lease");
+        assert!(
+            lease(&Uuid::new_v4().to_string()).is_err(),
+            "one active role lease per channel"
         );
     }
 

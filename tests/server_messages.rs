@@ -863,6 +863,115 @@ fn committed_messages_and_receipts_survive_a_restart() {
     let _ = server.stop_gracefully();
 }
 
+#[test]
+fn an_events_page_marks_only_the_callers_notices_delivered() {
+    let issuer = TestIssuer::start();
+    let server = start(&issuer);
+    let a = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let a_token = access(&a);
+    add_member(&server, &issuer, &a_token, "subject-b");
+    let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    let b_token = access(&b);
+    let b_account = account(&b);
+
+    let channel = create_channel(&server, &a_token);
+    let channel_id = channel["channel_id"].as_str().expect("channel id");
+    let a_agent = channel["agent_id"].as_str().expect("agent id");
+    create_session(&server, &a_token, channel_id, a_agent);
+
+    let (status, invitation) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/invitations"),
+        &json!({"intended_account_id": b_account, "agent_name": "builder"}),
+        Some(&a_token),
+    );
+    assert_eq!(status, 201, "{invitation}");
+    let invite = invitation["invite"].as_str().expect("invite");
+    let rest = invite.strip_prefix("postquay://").expect("invite scheme");
+    let (_origin, rest) = rest.split_once("/join/").expect("join path");
+    let (invite_id, secret) = rest.split_once('#').expect("invite id and secret");
+    let (status, redeemed) = post(
+        server.address,
+        "/v1/invitations/redeem",
+        &json!({"invite_id": invite_id, "secret": secret}),
+        Some(&b_token),
+    );
+    assert_eq!(status, 200, "{redeemed}");
+    let b_agent = redeemed["agent_id"].as_str().expect("agent").to_owned();
+    let b_session = create_session(&server, &b_token, channel_id, &b_agent);
+    let b_session_id = b_session["session_id"].as_str().expect("session id");
+
+    let (status, requested) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/coordination/request"),
+        &json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "session_id": b_session_id,
+            "revision": 0,
+        }),
+        Some(&b_token),
+    );
+    assert_eq!(status, 201, "{requested}");
+
+    let (status, page) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/events"),
+        Some(&b_token),
+    );
+    assert_eq!(status, 200, "{page}");
+    assert!(page["head_seq"].as_i64().is_some());
+
+    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let receipts = |recipient: &str| -> Vec<Option<String>> {
+        let mut statement = connection
+            .prepare(
+                "SELECT delivered_at FROM notice_receipts
+                 WHERE channel_id = ?1 AND recipient_agent_id = ?2
+                 ORDER BY event_id",
+            )
+            .expect("prepare");
+        statement
+            .query_map(rusqlite::params![channel_id, recipient], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    let member_before = receipts(&b_agent);
+    assert!(
+        member_before.iter().all(Option::is_some),
+        "the caller's receipt is delivered"
+    );
+    let admin_before = receipts(a_agent);
+    assert!(
+        admin_before.iter().all(Option::is_none),
+        "another account's receipt is untouched"
+    );
+
+    // A page with no undelivered receipt submits no write and leaves every
+    // timestamp unchanged (S6-R7).
+    let (status, _) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/events"),
+        Some(&b_token),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(receipts(&b_agent), member_before);
+    assert_eq!(receipts(a_agent), admin_before);
+
+    let (status, _) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/events"),
+        Some(&a_token),
+    );
+    assert_eq!(status, 200);
+    assert!(
+        receipts(a_agent).iter().all(Option::is_some),
+        "the admin's own page marks the admin's receipt"
+    );
+
+    let _ = server.stop_gracefully();
+}
+
 /// The real-server acceptance demonstration for ruling S4-R1: a real `postquay
 /// serve` behind a TCP proxy that drops the first publish response (or the
 /// request), driven through the production daemon, client and worker path. It

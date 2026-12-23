@@ -12,6 +12,11 @@ use crate::server::claims::{
     EffectResolveOutcome, ReleaseInput, ReleaseOutcome, RenewInput, RenewOutcome,
 };
 use crate::server::context::{AuthContext, MembershipState, OrgRole};
+use crate::server::coordination::{
+    self, AcknowledgeInput, AcknowledgeOutcome, GrantInput, GrantOutcome, LeaseInput, LeaseOutcome,
+    PolicyInput, PolicyOutcome, ReleaseInput as CoordinatorReleaseInput,
+    ReleaseOutcome as CoordinatorReleaseOutcome, RequestInput, RequestOutcome,
+};
 use crate::server::error::AuthError;
 use crate::server::events::{AppendedEvent, AttributionSnapshot, EventError, append};
 use crate::server::membership::{
@@ -215,6 +220,49 @@ pub enum WriteRequest {
         context: AuthContext,
         input: EffectResolveInput,
         reply: oneshot::Sender<Result<EffectResolveOutcome, AuthError>>,
+    },
+    /// Request a vacant channel coordinator role (F-034).
+    CoordinatorRequest {
+        context: AuthContext,
+        input: RequestInput,
+        reply: oneshot::Sender<Result<RequestOutcome, AuthError>>,
+    },
+    /// Release the caller's coordinator role (F-034).
+    CoordinatorRelease {
+        context: AuthContext,
+        input: CoordinatorReleaseInput,
+        reply: oneshot::Sender<Result<CoordinatorReleaseOutcome, AuthError>>,
+    },
+    /// Fill a vacant coordinator role by an admin grant (F-034).
+    CoordinatorGrant {
+        context: AuthContext,
+        input: GrantInput,
+        reply: oneshot::Sender<Result<GrantOutcome, AuthError>>,
+    },
+    /// Change the per-channel vacant-role policy (F-034).
+    CoordinatorPolicy {
+        context: AuthContext,
+        input: PolicyInput,
+        reply: oneshot::Sender<Result<PolicyOutcome, AuthError>>,
+    },
+    /// Acquire the session-bound role lease (F-034).
+    CoordinatorLease {
+        context: AuthContext,
+        input: LeaseInput,
+        reply: oneshot::Sender<Result<LeaseOutcome, AuthError>>,
+    },
+    /// Acknowledge one notice receipt (F-034).
+    CoordinatorAcknowledge {
+        context: AuthContext,
+        input: AcknowledgeInput,
+        reply: oneshot::Sender<Result<AcknowledgeOutcome, AuthError>>,
+    },
+    /// Mark the caller's undelivered notice receipts as delivered (F-034).
+    MarkNoticesDelivered {
+        context: AuthContext,
+        channel_id: String,
+        up_to_seq: i64,
+        reply: oneshot::Sender<Result<u64, AuthError>>,
     },
     Shutdown,
 }
@@ -708,6 +756,105 @@ impl Writer {
                                 &mut connection,
                                 &context,
                                 &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CoordinatorRequest {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = coordination::request(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CoordinatorRelease {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = coordination::release(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CoordinatorGrant {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = coordination::grant(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CoordinatorPolicy {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = coordination::policy(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CoordinatorLease {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = coordination::lease(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CoordinatorAcknowledge {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = coordination::acknowledge(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::MarkNoticesDelivered {
+                            context,
+                            channel_id,
+                            up_to_seq,
+                            reply,
+                        } => {
+                            let result = coordination::mark_notices_delivered(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                up_to_seq,
                                 clock.now(),
                             );
                             let _ = reply.send(result);
@@ -1453,6 +1600,148 @@ impl WriterClient {
             WriteRequest::ResolveEffect {
                 context,
                 input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_coordinator_request(
+        &self,
+        context: AuthContext,
+        input: RequestInput,
+    ) -> Result<oneshot::Receiver<Result<RequestOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CoordinatorRequest {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_coordinator_release(
+        &self,
+        context: AuthContext,
+        input: CoordinatorReleaseInput,
+    ) -> Result<oneshot::Receiver<Result<CoordinatorReleaseOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CoordinatorRelease {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_coordinator_grant(
+        &self,
+        context: AuthContext,
+        input: GrantInput,
+    ) -> Result<oneshot::Receiver<Result<GrantOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CoordinatorGrant {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_coordinator_policy(
+        &self,
+        context: AuthContext,
+        input: PolicyInput,
+    ) -> Result<oneshot::Receiver<Result<PolicyOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CoordinatorPolicy {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_coordinator_lease(
+        &self,
+        context: AuthContext,
+        input: LeaseInput,
+    ) -> Result<oneshot::Receiver<Result<LeaseOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CoordinatorLease {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_coordinator_acknowledge(
+        &self,
+        context: AuthContext,
+        input: AcknowledgeInput,
+    ) -> Result<oneshot::Receiver<Result<AcknowledgeOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CoordinatorAcknowledge {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_mark_notices_delivered(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        up_to_seq: i64,
+    ) -> Result<oneshot::Receiver<Result<u64, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::MarkNoticesDelivered {
+                context,
+                channel_id,
+                up_to_seq,
                 reply,
             },
         )?;

@@ -10,6 +10,7 @@
 
 use crate::names::is_valid_short_name;
 use crate::server::context::AuthContext;
+use crate::server::coordination;
 use crate::server::error::AuthError;
 use crate::server::events::{AttributionSnapshot, append_in_transaction, rfc3339_utc};
 use crate::server::membership::{
@@ -425,6 +426,9 @@ pub fn heartbeat(
             params![now_text, session_id],
         )
         .map_err(|_| AuthError::Internal)?;
+    // S6-R3: the role lease expires at `last_seen + 300 s`, so the heartbeat
+    // extends it in the same transaction as the session timestamp.
+    coordination::extend_lease_for_session(&transaction, session_id, &now_text)?;
     transaction
         .execute(
             "UPDATE devices SET last_seen_at = ?1 WHERE device_id = ?2",
@@ -469,6 +473,8 @@ pub fn end_session(
             params![now_text, session_id],
         )
         .map_err(|_| AuthError::Internal)?;
+    // A role lease is session-bound; ending the session ends the lease.
+    coordination::end_lease_for_session(&transaction, &record.session_id)?;
     let agent_name = current_agent_name(&transaction, &record.channel_id, &record.agent_id)?;
     let attribution = AttributionSnapshot {
         account_id: record.account_id.clone(),

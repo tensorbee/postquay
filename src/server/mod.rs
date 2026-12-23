@@ -14,6 +14,7 @@ pub mod check;
 pub mod claims;
 pub mod config;
 pub mod context;
+pub mod coordination;
 pub mod db;
 pub mod error;
 pub mod events;

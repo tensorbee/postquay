@@ -154,6 +154,19 @@ pub enum AuthError {
     },
     /// An effect phase or resolution transition is not allowed.
     InvalidEffectState,
+    /// A vacant coordinator role requires an admin grant (S6-R6).
+    GrantRequired,
+    /// Another agent holds the channel coordinator role.
+    CoordinatorHeld {
+        holder_agent_id: String,
+        revision: i64,
+    },
+    /// The coordinator revision in the request is not the current revision.
+    StaleRevision,
+    /// The presented role lease or fencing is not the acting device's lease.
+    CoordinatorLeaseConflict,
+    /// The caller is not the channel coordinator for this action.
+    NotCoordinator,
     Internal,
 }
 
@@ -223,6 +236,11 @@ impl AuthError {
             Self::LeaseExpired => "lease_expired",
             Self::EffectUncertain { .. } => "effect_uncertain",
             Self::InvalidEffectState => "invalid_effect_state",
+            Self::GrantRequired => "grant_required",
+            Self::CoordinatorHeld { .. } => "coordinator_held",
+            Self::StaleRevision => "stale_revision",
+            Self::CoordinatorLeaseConflict => "coordinator_lease_conflict",
+            Self::NotCoordinator => "not_coordinator",
             Self::Internal => "internal_error",
         }
     }
@@ -248,7 +266,9 @@ impl AuthError {
             | Self::AccountDisabled
             | Self::Forbidden
             | Self::InviteWrongAccount
-            | Self::NotRequester => StatusCode::FORBIDDEN,
+            | Self::NotRequester
+            | Self::GrantRequired
+            | Self::NotCoordinator => StatusCode::FORBIDDEN,
             Self::NotFound | Self::AccountNotFound | Self::InviteNotFound => StatusCode::NOT_FOUND,
             Self::MemberExists
             | Self::LastAdmin
@@ -272,7 +292,10 @@ impl AuthError {
             | Self::LeaseSuperseded
             | Self::LeaseExpired
             | Self::EffectUncertain { .. }
-            | Self::InvalidEffectState => StatusCode::CONFLICT,
+            | Self::InvalidEffectState
+            | Self::CoordinatorHeld { .. }
+            | Self::StaleRevision
+            | Self::CoordinatorLeaseConflict => StatusCode::CONFLICT,
             Self::UploadSizeMismatch | Self::UploadDigestMismatch | Self::InvalidAttachmentName => {
                 StatusCode::BAD_REQUEST
             }
@@ -425,6 +448,19 @@ impl AuthError {
                 "An unresolved external effect holds this work for review."
             }
             Self::InvalidEffectState => "The effect phase or resolution transition is not allowed.",
+            Self::GrantRequired => {
+                "The channel requires an admin grant before a coordinator can be requested."
+            }
+            Self::CoordinatorHeld { .. } => {
+                "Another agent already holds the channel coordinator role."
+            }
+            Self::StaleRevision => {
+                "The coordinator revision is stale; refresh the channel and retry."
+            }
+            Self::CoordinatorLeaseConflict => {
+                "The role lease belongs to another session or device of this agent."
+            }
+            Self::NotCoordinator => "The caller is not the channel coordinator.",
             Self::Internal => "The server could not complete the request.",
         }
     }
@@ -475,6 +511,13 @@ impl IntoResponse for AuthError {
             } => {
                 body["effect_id"] = json!(effect_id);
                 body["effect_ref"] = json!(effect_ref);
+            }
+            Self::CoordinatorHeld {
+                holder_agent_id,
+                revision,
+            } => {
+                body["holder_agent_id"] = json!(holder_agent_id);
+                body["revision"] = json!(revision);
             }
             _ => {}
         }

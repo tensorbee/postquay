@@ -539,6 +539,26 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Read the bounded coordination view (F-034).
+    fn coordination_read(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// One coordinator mutation. `action` is one of the six fixed route words.
+    fn coordination_action(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _action: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn reserve_upload(
         &self,
         _origin: &str,
@@ -1062,6 +1082,33 @@ impl RemoteApi for UreqRemoteApi {
     ) -> Result<HttpResponse, ClientError> {
         bearer_post(
             &format!("{origin}/v1/channels/{channel_id}/effects/{effect_id}/resolve"),
+            access_token,
+            body,
+        )
+    }
+
+    fn coordination_read(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/channels/{channel_id}/coordination"),
+            access_token,
+        )
+    }
+
+    fn coordination_action(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        action: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/coordination/{action}"),
             access_token,
             body,
         )

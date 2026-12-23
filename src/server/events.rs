@@ -19,6 +19,8 @@ const APPEND_ATTEMPTS: u32 = 3;
 pub const CHANNEL_CREATED: &str = "channel_created";
 pub const MEMBER_JOINED: &str = "member_joined";
 pub const INVITATION_CREATED: &str = "invitation_created";
+/// F-034: one committed channel coordinator change, with IDs and integers only.
+pub const COORDINATOR_CHANGED: &str = "coordinator_changed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributionSnapshot {

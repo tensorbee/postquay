@@ -32,6 +32,8 @@ pub const AGENT_OPERATIONS: &[&str] = &[
     "renew",
     "release",
     "effect",
+    "coordination",
+    "transition",
     "send",
     "reply",
     "resolve",
@@ -364,6 +366,16 @@ impl ErrorBody {
         )
     }
 
+    /// Coordination exists only on remote profile channels. A local channel
+    /// fails closed rather than simulating a server role.
+    pub fn unsupported_coordination() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "Coordination is available only on remote profile channels.",
+        )
+    }
+
     #[allow(dead_code)] // Used by the exit-code unit test and future callers.
     pub fn cursor_expired() -> Self {
         Self::new(
@@ -558,6 +570,23 @@ impl ErrorBody {
                 false,
                 "The effect phase or resolution transition is not allowed.",
             ),
+            "grant_required" => (
+                false,
+                "The channel requires an admin grant before a coordinator can be requested.",
+            ),
+            "coordinator_held" => (
+                false,
+                "Another agent already holds the channel coordinator role.",
+            ),
+            "stale_revision" => (
+                false,
+                "The coordinator revision is stale; refresh the channel and retry.",
+            ),
+            "coordinator_lease_conflict" => (
+                false,
+                "The role lease belongs to another session or device of this agent.",
+            ),
+            "not_coordinator" => (false, "The caller is not the channel coordinator."),
             "insufficient_storage" => (
                 true,
                 "The server does not have enough free space for this upload.",
@@ -678,13 +707,18 @@ impl ErrorBody {
             | "session_closed"
             | "profile_logged_out"
             | "forbidden"
-            | "not_requester" => 5,
+            | "not_requester"
+            | "grant_required"
+            | "not_coordinator" => 5,
             "stale_generation" | "operation_conflict" | "upload_offset_mismatch" => 6,
             "claim_held"
             | "lease_superseded"
             | "lease_expired"
             | "effect_uncertain"
-            | "invalid_effect_state" => 6,
+            | "invalid_effect_state"
+            | "coordinator_held"
+            | "stale_revision"
+            | "coordinator_lease_conflict" => 6,
             "uncertain_outcome" => 7,
             "channel_not_open"
             | "invalid_recipient"

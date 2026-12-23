@@ -4,6 +4,7 @@
 pub mod admin;
 pub mod channels;
 pub mod claims;
+pub mod coordination;
 pub mod invitations;
 pub mod messages;
 pub mod org;

@@ -198,6 +198,42 @@ pub enum WorkerRequest {
         operation_id: String,
         resolution: String,
     },
+    /// Read the bounded coordination view (F-034).
+    CoordinationRead {
+        channel_id: String,
+    },
+    /// Request the vacant coordinator role (F-034).
+    CoordinationRequest {
+        channel_id: String,
+        agent_id: String,
+        operation_id: String,
+    },
+    /// Release the caller's coordinator role (F-034).
+    CoordinationRelease {
+        channel_id: String,
+        agent_id: String,
+        operation_id: String,
+    },
+    /// Acknowledge one notice receipt (F-034).
+    CoordinationAcknowledge {
+        channel_id: String,
+        agent_id: String,
+        event_id: String,
+        operation_id: String,
+    },
+    /// Fill a vacant coordinator role by an admin grant (F-034).
+    CoordinationGrant {
+        channel_id: String,
+        agent_id: String,
+        target_agent_id: String,
+        operation_id: String,
+    },
+    /// Change the per-channel vacant-role policy (F-034).
+    CoordinationPolicy {
+        channel_id: String,
+        operation_id: String,
+        self_request: i64,
+    },
     /// Reserve one manifest entry on the server (F-029).
     ReserveUpload {
         channel_id: String,
@@ -529,6 +565,10 @@ pub enum WorkerOutcome {
         resolution: String,
         resolved_at: String,
     },
+    /// The bounded coordination view (F-034).
+    Coordination(Value),
+    /// One committed coordinator mutation (F-034).
+    CoordinatorTransition(Value),
     UploadReserved {
         upload_id: String,
         offset: u64,
@@ -1591,6 +1631,132 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::CoordinationRead { channel_id } => {
+            match coordination_read(cache, identity, store, remote, &channel_id) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::Coordination(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::CoordinationRequest {
+            channel_id,
+            agent_id,
+            operation_id,
+        } => match coordination_transition(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            "request",
+            &operation_id,
+            None,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::CoordinatorTransition(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CoordinationRelease {
+            channel_id,
+            agent_id,
+            operation_id,
+        } => match coordination_transition(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            "release",
+            &operation_id,
+            None,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::CoordinatorTransition(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CoordinationAcknowledge {
+            channel_id,
+            agent_id,
+            event_id,
+            operation_id,
+        } => match coordination_transition(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            "acknowledge",
+            &operation_id,
+            Some(&event_id),
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::CoordinatorTransition(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CoordinationGrant {
+            channel_id,
+            agent_id,
+            target_agent_id,
+            operation_id,
+        } => match coordination_grant(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &target_agent_id,
+            &operation_id,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::CoordinatorTransition(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CoordinationPolicy {
+            channel_id,
+            operation_id,
+            self_request,
+        } => match remote_body(cache, identity, store, remote, |token| {
+            remote.coordination_action(
+                &identity.origin,
+                token,
+                &channel_id,
+                "policy",
+                &serde_json::json!({
+                    "operation_id": operation_id,
+                    "self_request": self_request,
+                }),
+            )
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::CoordinatorTransition(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         WorkerRequest::ReserveUpload {
             channel_id,
             agent_id,
@@ -2204,6 +2370,136 @@ where
         return Err(remote_failure(&response));
     }
     Ok(response.body)
+}
+
+/// Read the bounded coordination view (F-034).
+fn coordination_read(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+) -> Result<Value, WorkerFailure> {
+    remote_body(cache, identity, store, remote, |token| {
+        remote.coordination_read(&identity.origin, token, channel_id)
+    })
+}
+
+/// Read the current revision (and lease or receipt) before one transition. The
+/// server remains the authority; the read only supplies the revision the
+/// caller must present.
+#[allow(clippy::too_many_arguments)]
+fn coordination_transition(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    action: &str,
+    operation_id: &str,
+    event_id: Option<&str>,
+) -> Result<Value, WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let state = coordination_read(cache, identity, store, remote, channel_id)?;
+    let revision = state
+        .pointer("/coordinator/revision")
+        .and_then(Value::as_i64)
+        .ok_or(WorkerFailure::InvalidResponse)?;
+    let body = match action {
+        "request" => serde_json::json!({
+            "operation_id": operation_id,
+            "session_id": session_id,
+            "revision": revision,
+        }),
+        "release" => {
+            let holder = state
+                .pointer("/coordinator/holder_agent_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| WorkerFailure::Remote("not_coordinator".to_owned()))?;
+            let lease = state
+                .get("lease")
+                .filter(|lease| !lease.is_null())
+                .ok_or_else(|| WorkerFailure::Remote("lease_superseded".to_owned()))?;
+            let lease_id = lease
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .ok_or(WorkerFailure::InvalidResponse)?;
+            let fencing = lease
+                .get("fencing")
+                .and_then(Value::as_i64)
+                .ok_or(WorkerFailure::InvalidResponse)?;
+            serde_json::json!({
+                "operation_id": operation_id,
+                "session_id": session_id,
+                "holder_agent_id": holder,
+                "revision": revision,
+                "lease_id": lease_id,
+                "fencing": fencing,
+            })
+        }
+        "acknowledge" => {
+            let event_id = event_id.ok_or(WorkerFailure::InvalidResponse)?;
+            let receipts = state
+                .get("receipts")
+                .and_then(Value::as_array)
+                .ok_or(WorkerFailure::InvalidResponse)?;
+            let receipt = receipts
+                .iter()
+                .find(|receipt| receipt.get("event_id").and_then(Value::as_str) == Some(event_id))
+                .ok_or_else(|| WorkerFailure::Remote("not_found".to_owned()))?;
+            let revision = receipt
+                .get("revision")
+                .and_then(Value::as_i64)
+                .ok_or(WorkerFailure::InvalidResponse)?;
+            serde_json::json!({
+                "operation_id": operation_id,
+                "event_id": event_id,
+                "revision": revision,
+                "session_id": session_id,
+            })
+        }
+        _ => return Err(WorkerFailure::InvalidResponse),
+    };
+    remote_body(cache, identity, store, remote, |token| {
+        remote.coordination_action(&identity.origin, token, channel_id, action, &body)
+    })
+}
+
+/// Read the current revision before an admin grant; the server checks the
+/// target and authority.
+#[allow(clippy::too_many_arguments)]
+fn coordination_grant(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    target_agent_id: &str,
+    operation_id: &str,
+) -> Result<Value, WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let state = coordination_read(cache, identity, store, remote, channel_id)?;
+    let revision = state
+        .pointer("/coordinator/revision")
+        .and_then(Value::as_i64)
+        .ok_or(WorkerFailure::InvalidResponse)?;
+    let body = serde_json::json!({
+        "operation_id": operation_id,
+        "session_id": session_id,
+        "target_agent_id": target_agent_id,
+        "revision": revision,
+    });
+    remote_body(cache, identity, store, remote, |token| {
+        remote.coordination_action(&identity.origin, token, channel_id, "grant", &body)
+    })
 }
 
 /// Find this profile's agent in a remote channel roster. The account ID comes

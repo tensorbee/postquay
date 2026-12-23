@@ -96,6 +96,10 @@ enum Route {
     AgentRelease(String),
     AgentEffectRecord,
     AgentEffectResolve,
+    AgentCoordination,
+    AgentCoordinationGrant(String),
+    AgentCoordinationPolicy(bool),
+    AgentTransition(String, Option<String>),
     AgentOther,
     Service(ServiceCommand),
     Serve {
@@ -193,6 +197,16 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentRelease(lease_id) => agent_release(session.as_deref(), &lease_id),
         Route::AgentEffectRecord => agent_effect(session.as_deref(), "effect_record"),
         Route::AgentEffectResolve => agent_effect(session.as_deref(), "effect_resolve"),
+        Route::AgentCoordination => agent_coordination(session.as_deref()),
+        Route::AgentCoordinationGrant(agent_id) => {
+            agent_coordination_grant(session.as_deref(), &agent_id)
+        }
+        Route::AgentCoordinationPolicy(enabled) => {
+            agent_coordination_policy(session.as_deref(), enabled)
+        }
+        Route::AgentTransition(action, event_id) => {
+            agent_transition(session.as_deref(), &action, event_id.as_deref())
+        }
         Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
         Route::Serve { config, check } => {
@@ -926,6 +940,37 @@ fn route_agent(args: &[String]) -> Route {
             }
             _ => Route::Failure(ErrorBody::stdin_required()),
         },
+        "coordination" if exact(args, &["coordination", "--json"]) => Route::AgentCoordination,
+        "coordination" if args.len() == 4 && args[1] == "grant" && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[2]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentCoordinationGrant(args[2].clone())
+        }
+        "coordination"
+            if args.len() == 5
+                && args[1] == "policy"
+                && args[2] == "--self-request"
+                && args[4] == "--json" =>
+        {
+            match args[3].as_str() {
+                "on" => Route::AgentCoordinationPolicy(true),
+                "off" => Route::AgentCoordinationPolicy(false),
+                _ => Route::Failure(ErrorBody::invalid_payload()),
+            }
+        }
+        "transition" if exact(args, &["transition", "request", "--json"]) => {
+            Route::AgentTransition("request".to_owned(), None)
+        }
+        "transition" if exact(args, &["transition", "release", "--json"]) => {
+            Route::AgentTransition("release".to_owned(), None)
+        }
+        "transition" if args.len() == 4 && args[1] == "acknowledge" && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[2]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentTransition("acknowledge".to_owned(), Some(args[2].clone()))
+        }
         "send" | "reply" => match parse_message_args(args) {
             Ok(attachments) if operation == "send" => Route::AgentSend(attachments),
             Ok(attachments) => Route::AgentReply(attachments),
@@ -1349,6 +1394,34 @@ fn agent_effect(session: Option<&str>, command: &str) -> ExitCode {
         _ => service::effect_record(session, payload),
     };
     service_result(result)
+}
+
+fn agent_coordination(session: Option<&str>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::coordination(session))
+}
+
+fn agent_coordination_grant(session: Option<&str>, target_agent_id: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::coordination_grant(session, target_agent_id))
+}
+
+fn agent_coordination_policy(session: Option<&str>, self_request: bool) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::coordination_policy(session, self_request))
+}
+
+fn agent_transition(session: Option<&str>, action: &str, event_id: Option<&str>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::transition(session, action, event_id))
 }
 
 fn session_launch(
@@ -1776,13 +1849,18 @@ fn service_exit_code(code: &str) -> u8 {
         | "session_closed"
         | "profile_logged_out"
         | "forbidden"
-        | "not_requester" => 5,
+        | "not_requester"
+        | "grant_required"
+        | "not_coordinator" => 5,
         "stale_generation" | "operation_conflict" => 6,
         "claim_held"
         | "lease_superseded"
         | "lease_expired"
         | "effect_uncertain"
-        | "invalid_effect_state" => 6,
+        | "invalid_effect_state"
+        | "coordinator_held"
+        | "stale_revision"
+        | "coordinator_lease_conflict" => 6,
         "uncertain_outcome" => 7,
         "channel_not_open"
         | "invalid_recipient"
@@ -2048,6 +2126,26 @@ Usage:
                                 remote lease.
   postquay agent effect resolve --stdin --json
                                 Resolve an uncertain external effect.
+  postquay agent coordination --json
+                                Read the bounded coordinator view: holder, role
+                                revision, lease, eligible members, assignments,
+                                receipts and permissions. A local channel
+                                returns unsupported.
+  postquay agent coordination grant AGENT_ID --json
+                                Fill a vacant coordinator role as a channel or
+                                organisation admin.
+  postquay agent coordination policy --self-request on|off --json
+                                Set the vacant-role policy; a policy change
+                                never advances the role revision.
+  postquay agent transition request --json
+                                Request the vacant coordinator role using the
+                                current revision.
+  postquay agent transition release --json
+                                Release the coordinator role with the acting
+                                device's live lease.
+  postquay agent transition acknowledge EVENT_ID --json
+                                Acknowledge one notice receipt without changing
+                                current authority.
   postquay agent inbox --json   List messages addressed to this agent.
   postquay agent thread ID --json
                                 Read a thread this agent participates in.
