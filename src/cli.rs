@@ -100,6 +100,22 @@ enum Route {
     AgentCoordinationGrant(String),
     AgentCoordinationPolicy(bool),
     AgentTransition(String, Option<String>),
+    AgentTransitionPreview,
+    AgentTransitionApply,
+    CoordinationDutyCreate {
+        profile: String,
+        channel: String,
+        name: String,
+        holder: Option<String>,
+    },
+    CoordinationOverride {
+        profile: String,
+        channel: String,
+        preview_id: String,
+        reason: String,
+        confirm: String,
+        reconcile_required: bool,
+    },
     AgentOther,
     Service(ServiceCommand),
     Serve {
@@ -207,6 +223,34 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentTransition(action, event_id) => {
             agent_transition(session.as_deref(), &action, event_id.as_deref())
         }
+        Route::AgentTransitionPreview => agent_transition_preview(session.as_deref()),
+        Route::AgentTransitionApply => agent_transition_apply(session.as_deref()),
+        Route::CoordinationDutyCreate {
+            profile,
+            channel,
+            name,
+            holder,
+        } => service_result(service::coordination_duty_create(
+            &profile,
+            &channel,
+            &name,
+            holder.as_deref(),
+        )),
+        Route::CoordinationOverride {
+            profile,
+            channel,
+            preview_id,
+            reason,
+            confirm,
+            reconcile_required,
+        } => service_result(service::coordination_override(
+            &profile,
+            &channel,
+            &preview_id,
+            &reason,
+            &confirm,
+            reconcile_required,
+        )),
         Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
         Route::Serve { config, check } => {
@@ -298,6 +342,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "profile"
                         | "queue"
                         | "backup"
+                        | "coordination"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -317,6 +362,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "profile" => route_profile(rest),
         [first, rest @ ..] if first == "device" => route_device(rest),
         [first, rest @ ..] if first == "queue" => route_queue(rest),
+        [first, rest @ ..] if first == "coordination" => route_coordination(rest),
         [_, ..] => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -372,6 +418,135 @@ fn route_queue(args: &[String]) -> Route {
                 Route::QueueDiscard(operation_id.clone())
             } else {
                 Route::QueueResubmit(operation_id.clone())
+            }
+        }
+        [] => Route::Failure(ErrorBody::missing_command()),
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn route_coordination(args: &[String]) -> Route {
+    match args {
+        [
+            duty,
+            create,
+            profile_flag,
+            profile,
+            channel_flag,
+            channel,
+            name_flag,
+            name,
+            json,
+        ] if duty.as_str() == "duty"
+            && create.as_str() == "create"
+            && profile_flag.as_str() == "--profile"
+            && channel_flag.as_str() == "--channel"
+            && name_flag.as_str() == "--name"
+            && json.as_str() == "--json" =>
+        {
+            Route::CoordinationDutyCreate {
+                profile: profile.clone(),
+                channel: channel.clone(),
+                name: name.clone(),
+                holder: None,
+            }
+        }
+        [
+            duty,
+            create,
+            profile_flag,
+            profile,
+            channel_flag,
+            channel,
+            name_flag,
+            name,
+            holder_flag,
+            holder,
+            json,
+        ] if duty.as_str() == "duty"
+            && create.as_str() == "create"
+            && profile_flag.as_str() == "--profile"
+            && channel_flag.as_str() == "--channel"
+            && name_flag.as_str() == "--name"
+            && holder_flag.as_str() == "--holder"
+            && json.as_str() == "--json" =>
+        {
+            if Uuid::parse_str(holder).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::CoordinationDutyCreate {
+                profile: profile.clone(),
+                channel: channel.clone(),
+                name: name.clone(),
+                holder: Some(holder.clone()),
+            }
+        }
+        [
+            command,
+            profile_flag,
+            profile,
+            channel_flag,
+            channel,
+            preview_flag,
+            preview,
+            reason_flag,
+            reason,
+            confirm_flag,
+            confirm,
+            json,
+        ] if command.as_str() == "override"
+            && profile_flag.as_str() == "--profile"
+            && channel_flag.as_str() == "--channel"
+            && preview_flag.as_str() == "--preview"
+            && reason_flag.as_str() == "--reason"
+            && confirm_flag.as_str() == "--confirm"
+            && json.as_str() == "--json" =>
+        {
+            if Uuid::parse_str(preview).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::CoordinationOverride {
+                profile: profile.clone(),
+                channel: channel.clone(),
+                preview_id: preview.clone(),
+                reason: reason.clone(),
+                confirm: confirm.clone(),
+                reconcile_required: false,
+            }
+        }
+        [
+            command,
+            profile_flag,
+            profile,
+            channel_flag,
+            channel,
+            preview_flag,
+            preview,
+            reason_flag,
+            reason,
+            confirm_flag,
+            confirm,
+            reconcile_flag,
+            json,
+        ] if command.as_str() == "override"
+            && profile_flag.as_str() == "--profile"
+            && channel_flag.as_str() == "--channel"
+            && preview_flag.as_str() == "--preview"
+            && reason_flag.as_str() == "--reason"
+            && confirm_flag.as_str() == "--confirm"
+            && reconcile_flag.as_str() == "--reconcile-required"
+            && json.as_str() == "--json" =>
+        {
+            if Uuid::parse_str(preview).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::CoordinationOverride {
+                profile: profile.clone(),
+                channel: channel.clone(),
+                preview_id: preview.clone(),
+                reason: reason.clone(),
+                confirm: confirm.clone(),
+                reconcile_required: true,
             }
         }
         [] => Route::Failure(ErrorBody::missing_command()),
@@ -959,6 +1134,12 @@ fn route_agent(args: &[String]) -> Route {
                 _ => Route::Failure(ErrorBody::invalid_payload()),
             }
         }
+        "transition-preview" if exact(args, &["transition-preview", "--stdin", "--json"]) => {
+            Route::AgentTransitionPreview
+        }
+        "transition" if exact(args, &["transition", "--stdin", "--json"]) => {
+            Route::AgentTransitionApply
+        }
         "transition" if exact(args, &["transition", "request", "--json"]) => {
             Route::AgentTransition("request".to_owned(), None)
         }
@@ -1422,6 +1603,28 @@ fn agent_transition(session: Option<&str>, action: &str, event_id: Option<&str>)
         return failure(ErrorBody::session_required());
     };
     service_result(service::transition(session, action, event_id))
+}
+
+fn agent_transition_preview(session: Option<&str>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    service_result(service::transition_preview(session, payload))
+}
+
+fn agent_transition_apply(session: Option<&str>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    service_result(service::transition_apply(session, payload))
 }
 
 fn session_launch(
@@ -2146,6 +2349,24 @@ Usage:
   postquay agent transition acknowledge EVENT_ID --json
                                 Acknowledge one notice receipt without changing
                                 current authority.
+  postquay agent transition-preview --stdin --json
+                                Create an expiring, actor-bound transfer preview
+                                over exact work, duty and coordinator items.
+                                The body carries action, target_agent_id,
+                                work_ids, duty_ids, include_coordinator,
+                                handover_ref and proposal_id as needed.
+  postquay agent transition --stdin --json
+                                Apply one preview: offer, request, accept,
+                                decline or cancel. Offer and request create a
+                                pending proposal; accept is side-specific.
+  postquay coordination duty create --profile NAME --channel NAME --name NAME [--holder AGENT_ID] --json
+                                Create one named duty as a channel or
+                                organisation admin.
+  postquay coordination override --profile NAME --channel NAME --preview PREVIEW_ID --reason REASON --confirm PHRASE [--reconcile-required] --json
+                                Apply an audited operator override. The phrase
+                                is OVERRIDE followed by the first 8 characters
+                                of the channel UUID; never available to an
+                                agent session.
   postquay agent inbox --json   List messages addressed to this agent.
   postquay agent thread ID --json
                                 Read a thread this agent participates in.

@@ -167,6 +167,28 @@ pub enum AuthError {
     CoordinatorLeaseConflict,
     /// The caller is not the channel coordinator for this action.
     NotCoordinator,
+    /// A preview is unknown, expired, consumed or bound to stale revisions.
+    StalePreview {
+        reason: &'static str,
+    },
+    /// A proposal is past expiry or already resolved.
+    ProposalClosed {
+        reason: &'static str,
+    },
+    /// A work or duty transfer needs a committed status handover reference.
+    HandoverRequired,
+    /// An operator override phrase is missing or wrong.
+    ConfirmationRequired,
+    /// An operator-only route was called inside an approved agent session.
+    OperatorForbidden,
+    /// An active duty with the same folded name already exists.
+    DutyExists,
+    /// The target membership is not active.
+    SuccessorRevoked,
+    /// The coordinator role is vacant; use a request or an admin grant.
+    CoordinatorVacant,
+    /// A duty name is empty, over 64 characters or contains control characters.
+    InvalidDutyName,
     Internal,
 }
 
@@ -241,6 +263,15 @@ impl AuthError {
             Self::StaleRevision => "stale_revision",
             Self::CoordinatorLeaseConflict => "coordinator_lease_conflict",
             Self::NotCoordinator => "not_coordinator",
+            Self::StalePreview { .. } => "stale_preview",
+            Self::ProposalClosed { .. } => "proposal_closed",
+            Self::HandoverRequired => "handover_required",
+            Self::ConfirmationRequired => "confirmation_required",
+            Self::OperatorForbidden => "operator_forbidden",
+            Self::DutyExists => "duty_exists",
+            Self::SuccessorRevoked => "successor_revoked",
+            Self::CoordinatorVacant => "coordinator_vacant",
+            Self::InvalidDutyName => "invalid_name",
             Self::Internal => "internal_error",
         }
     }
@@ -268,7 +299,8 @@ impl AuthError {
             | Self::InviteWrongAccount
             | Self::NotRequester
             | Self::GrantRequired
-            | Self::NotCoordinator => StatusCode::FORBIDDEN,
+            | Self::NotCoordinator
+            | Self::OperatorForbidden => StatusCode::FORBIDDEN,
             Self::NotFound | Self::AccountNotFound | Self::InviteNotFound => StatusCode::NOT_FOUND,
             Self::MemberExists
             | Self::LastAdmin
@@ -295,7 +327,13 @@ impl AuthError {
             | Self::InvalidEffectState
             | Self::CoordinatorHeld { .. }
             | Self::StaleRevision
-            | Self::CoordinatorLeaseConflict => StatusCode::CONFLICT,
+            | Self::CoordinatorLeaseConflict
+            | Self::StalePreview { .. }
+            | Self::ProposalClosed { .. }
+            | Self::HandoverRequired
+            | Self::DutyExists
+            | Self::SuccessorRevoked
+            | Self::CoordinatorVacant => StatusCode::CONFLICT,
             Self::UploadSizeMismatch | Self::UploadDigestMismatch | Self::InvalidAttachmentName => {
                 StatusCode::BAD_REQUEST
             }
@@ -309,6 +347,7 @@ impl AuthError {
             | Self::InviteConsumed
             | Self::CursorExpired { .. } => StatusCode::GONE,
             Self::PayloadTooLarge | Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::ConfirmationRequired | Self::InvalidDutyName => StatusCode::BAD_REQUEST,
             Self::JwksUnavailable | Self::Unavailable | Self::InsufficientStorage => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -461,6 +500,31 @@ impl AuthError {
                 "The role lease belongs to another session or device of this agent."
             }
             Self::NotCoordinator => "The caller is not the channel coordinator.",
+            Self::StalePreview { .. } => {
+                "The transfer preview is unknown, expired, consumed or bound to stale revisions."
+            }
+            Self::ProposalClosed { .. } => "The transfer proposal is expired or already resolved.",
+            Self::HandoverRequired => {
+                "A work or duty transfer needs a committed status handover reference."
+            }
+            Self::ConfirmationRequired => {
+                "The operator override requires the exact confirmation phrase."
+            }
+            Self::OperatorForbidden => {
+                "This operator-only route is not available inside an approved agent session."
+            }
+            Self::DutyExists => {
+                "An active duty with the same folded name already exists in this channel."
+            }
+            Self::SuccessorRevoked => {
+                "The selected successor is not an active member of this channel."
+            }
+            Self::CoordinatorVacant => {
+                "The coordinator role is vacant; request it or use an admin grant."
+            }
+            Self::InvalidDutyName => {
+                "Duty names must be 1 to 64 characters without control characters."
+            }
             Self::Internal => "The server could not complete the request.",
         }
     }
@@ -518,6 +582,9 @@ impl IntoResponse for AuthError {
             } => {
                 body["holder_agent_id"] = json!(holder_agent_id);
                 body["revision"] = json!(revision);
+            }
+            Self::StalePreview { reason } | Self::ProposalClosed { reason } => {
+                body["reason"] = json!(reason);
             }
             _ => {}
         }
@@ -658,6 +725,45 @@ mod tests {
             StatusCode::CONFLICT
         );
         assert_eq!(AuthError::InvalidEffectState.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            AuthError::StalePreview {
+                reason: "revision_changed"
+            }
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            AuthError::ProposalClosed { reason: "expired" }.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(AuthError::HandoverRequired.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            AuthError::ConfirmationRequired.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(AuthError::OperatorForbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(AuthError::DutyExists.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::SuccessorRevoked.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::CoordinatorVacant.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::InvalidDutyName.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            AuthError::StalePreview { reason: "consumed" }.code(),
+            "stale_preview"
+        );
+        assert_eq!(
+            AuthError::ProposalClosed { reason: "expired" }.code(),
+            "proposal_closed"
+        );
+        assert_eq!(AuthError::HandoverRequired.code(), "handover_required");
+        assert_eq!(
+            AuthError::ConfirmationRequired.code(),
+            "confirmation_required"
+        );
+        assert_eq!(AuthError::OperatorForbidden.code(), "operator_forbidden");
+        assert_eq!(AuthError::DutyExists.code(), "duty_exists");
+        assert_eq!(AuthError::SuccessorRevoked.code(), "successor_revoked");
+        assert_eq!(AuthError::CoordinatorVacant.code(), "coordinator_vacant");
+        assert_eq!(AuthError::InvalidDutyName.code(), "invalid_name");
         assert!(AuthError::InsufficientStorage.retryable());
         assert!(AuthError::JwksUnavailable.retryable());
         assert!(!AuthError::InvalidToken.retryable());
@@ -753,6 +859,17 @@ mod tests {
                 effect_ref: "job-1".to_owned(),
             },
             AuthError::InvalidEffectState,
+            AuthError::StalePreview {
+                reason: "revision_changed",
+            },
+            AuthError::ProposalClosed { reason: "expired" },
+            AuthError::HandoverRequired,
+            AuthError::ConfirmationRequired,
+            AuthError::OperatorForbidden,
+            AuthError::DutyExists,
+            AuthError::SuccessorRevoked,
+            AuthError::CoordinatorVacant,
+            AuthError::InvalidDutyName,
             AuthError::Internal,
         ] {
             let description = error.description();

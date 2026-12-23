@@ -180,10 +180,10 @@ struct CoordinatorRow {
     self_request: i64,
 }
 
-struct SessionRow {
-    agent_id: String,
-    device_id: String,
-    last_seen: String,
+pub(crate) struct SessionRow {
+    pub(crate) agent_id: String,
+    pub(crate) device_id: String,
+    pub(crate) last_seen: String,
 }
 
 struct LeaseRow {
@@ -275,7 +275,7 @@ pub fn validate_acknowledge_input(input: &AcknowledgeInput) -> Result<(), AuthEr
 
 /// SHA-256 over NUL-separated submitted fields. It never covers the operation
 /// ID (that is the receipt key) and never covers caller identity.
-fn digest(parts: &[&str]) -> String {
+pub(crate) fn digest(parts: &[&str]) -> String {
     let mut hasher = Sha256::new();
     for (index, part) in parts.iter().enumerate() {
         if index > 0 {
@@ -339,7 +339,7 @@ fn acknowledge_digest(input: &AcknowledgeInput) -> String {
 
 /// The account-keyed receipt lookup. A stored receipt with a different digest is
 /// `operation_conflict` and writes nothing.
-fn stored_receipt(
+pub(crate) fn stored_receipt(
     transaction: &Transaction<'_>,
     channel_id: &str,
     account_id: &str,
@@ -363,7 +363,7 @@ fn stored_receipt(
 }
 
 #[allow(clippy::too_many_arguments)] // The receipt columns are explicit.
-fn write_receipt(
+pub(crate) fn write_receipt(
     transaction: &Transaction<'_>,
     channel_id: &str,
     account_id: &str,
@@ -428,7 +428,7 @@ fn load_coordinator(
 /// Validate one open session and return its agent, device and last heartbeat.
 /// The session must belong to this caller's account, device and channel; the
 /// agent must still be active with an active channel membership.
-fn open_session(
+pub(crate) fn open_session(
     transaction: &Transaction<'_>,
     context: &AuthContext,
     channel_id: &str,
@@ -490,7 +490,7 @@ fn open_session(
     })
 }
 
-fn caller_is_admin(
+pub(crate) fn caller_is_admin(
     transaction: &Transaction<'_>,
     context: &AuthContext,
     channel_id: &str,
@@ -722,7 +722,7 @@ fn publish_after_commit(
     }
 }
 
-fn resolve_open_channel(
+pub(crate) fn resolve_open_channel(
     transaction: &Transaction<'_>,
     context: &AuthContext,
     channel_id: &str,
@@ -1608,6 +1608,13 @@ pub fn coordination_view(
         }
     }
 
+    let transitions = crate::server::transitions::read_state(
+        connection,
+        channel_id,
+        caller_agent.as_deref(),
+        now,
+    )?;
+
     let mut assignments = Vec::new();
     {
         let mut statement = connection
@@ -1627,12 +1634,16 @@ pub fn coordination_view(
             .map_err(|_| AuthError::Internal)?;
         for row in rows {
             let (work_id, holder_agent_id, revision) = row.map_err(|_| AuthError::Internal)?;
+            let reconcile_required = crate::server::transitions::reconcile_required_for_work(
+                connection, channel_id, &work_id,
+            )?;
             bounded_push(
                 &mut assignments,
                 json!({
                     "work_id": work_id,
                     "holder_agent_id": holder_agent_id,
                     "revision": revision,
+                    "reconcile_required": reconcile_required,
                 }),
                 &mut used,
             );
@@ -1724,6 +1735,8 @@ pub fn coordination_view(
         "can_grant": admin,
         "can_set_policy": admin,
         "can_acknowledge": has_unacknowledged,
+        "can_offer": transitions["permissions"]["can_offer"].as_bool().unwrap_or(false),
+        "can_accept": transitions["permissions"]["can_accept"].as_bool().unwrap_or(false),
     });
 
     Ok(json!({
@@ -1741,7 +1754,8 @@ pub fn coordination_view(
         })),
         "eligible_members": eligible,
         "assignments": assignments,
-        "pending_proposals": Vec::<Value>::new(),
+        "pending_proposals": transitions["pending_proposals"].clone(),
+        "duties": transitions["duties"].clone(),
         "receipts": receipts,
         "uncertain_effects": uncertain_effects,
         "permissions": permissions,

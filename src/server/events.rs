@@ -21,6 +21,11 @@ pub const MEMBER_JOINED: &str = "member_joined";
 pub const INVITATION_CREATED: &str = "invitation_created";
 /// F-034: one committed channel coordinator change, with IDs and integers only.
 pub const COORDINATOR_CHANGED: &str = "coordinator_changed";
+/// F-035: one proposal closed by expiry on a mutating route.
+pub const PROPOSAL_CLOSED: &str = "proposal_closed";
+/// F-036 appends this at commit; F-035 derives `reconcile_required` from the
+/// latest such event for a work item (S6-R8).
+pub const WORK_TRANSFERRED: &str = "work_transferred";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributionSnapshot {

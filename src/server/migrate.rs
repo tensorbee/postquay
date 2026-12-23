@@ -10,7 +10,7 @@
 use rusqlite::Connection;
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -23,6 +23,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (7, include_str!("schema/007_uploads.sql")),
     (8, include_str!("schema/008_claims.sql")),
     (9, include_str!("schema/009_coordination.sql")),
+    (10, include_str!("schema/010_transitions.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -122,6 +123,24 @@ const V9_INDEXES: &[&str] = &[
     "coordinator_leases_by_session",
     "notice_receipts_by_recipient",
     "notice_receipts_undelivered",
+];
+
+const V10_TABLES: &[&str] = &[
+    "transition_previews",
+    "transfer_proposals",
+    "proposal_items",
+    "proposal_approvals",
+    "named_duties",
+    "override_audit",
+];
+const V10_INDEXES: &[&str] = &[
+    "transition_previews_by_actor",
+    "transition_previews_by_expiry",
+    "transfer_proposals_by_channel",
+    "transfer_proposals_by_target",
+    "named_duties_unique_active",
+    "named_duties_by_channel",
+    "override_audit_by_channel",
 ];
 
 #[derive(Debug)]
@@ -295,7 +314,9 @@ fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError
 /// requires F-029's uploads, blobs and committed attachment objects; version 8
 /// requires F-033's work ownership, claims, fencing, effects and shared
 /// mutation receipts; version 9 requires F-034's channel coordinator row, role
-/// lease and notice receipts.
+/// lease and notice receipts; version 10 requires F-035's transition previews,
+/// transfer proposals, side-specific approvals, named duties and override
+/// audit.
 fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
     if version == 0 {
         return Ok(());
@@ -423,6 +444,18 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             }
         }
         for index in V9_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+    }
+    if version >= 10 {
+        for table in V10_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V10_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(format!("index {index}"));
             }
@@ -1007,8 +1040,8 @@ mod tests {
             "server 009 belongs to F-034 and is applied by the upgrade"
         );
         assert!(
-            !object_exists(&connection, "table", "transition_previews").expect("lookup"),
-            "server 010 belongs to F-035"
+            object_exists(&connection, "table", "transition_previews").expect("lookup"),
+            "server 010 belongs to F-035 and is applied by the same upgrade"
         );
     }
 
@@ -1037,7 +1070,7 @@ mod tests {
 
         let version = run(&mut connection).expect("upgrade");
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(read_user_version(&connection).unwrap(), 9);
+        assert_eq!(read_user_version(&connection).unwrap(), 10);
         for table in V9_TABLES {
             assert!(
                 object_exists(&connection, "table", table).expect("lookup"),
@@ -1099,10 +1132,111 @@ mod tests {
                 .expect("count");
             assert_eq!(count, 0, "{table} starts empty");
         }
-        assert!(
-            !object_exists(&connection, "table", "transition_previews").expect("lookup"),
-            "server 010 remains unused by F-034"
+        for table in V10_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+            let count: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count");
+            assert_eq!(count, 0, "{table} starts empty after the upgrade");
+        }
+    }
+
+    #[test]
+    fn migrates_a_version_nine_database_and_adds_transition_tables() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..9] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 9);
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, name, display_name, state, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010',
+                         'infra', 'Infra', 'open', '2026-01-01T00:00:00Z');
+                 INSERT INTO channel_coordinators
+                     (channel_id, holder_agent_id, revision, self_request, lease_fencing, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', NULL, 4, 0, 7,
+                         '2026-01-02T00:00:00Z');",
+            )
+            .expect("pre-010 channel");
+
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(read_user_version(&connection).unwrap(), 10);
+        for table in V10_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        for index in V10_INDEXES {
+            assert!(
+                object_exists(&connection, "index", index).expect("lookup"),
+                "missing {index}"
+            );
+        }
+        for table in [
+            "transition_previews",
+            "transfer_proposals",
+            "proposal_items",
+            "proposal_approvals",
+            "named_duties",
+            "override_audit",
+        ] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count");
+            assert_eq!(count, 0, "{table} starts empty");
+        }
+        let coordinator: i64 = connection
+            .query_row("SELECT count(*) FROM channel_coordinators", [], |row| {
+                row.get(0)
+            })
+            .expect("coordinator count");
+        assert_eq!(coordinator, 1, "F-034 data is preserved by the upgrade");
+        let preserved: (i64, i64, i64) = connection
+            .query_row(
+                "SELECT revision, self_request, lease_fencing FROM channel_coordinators
+                 WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("coordinator row");
+        assert_eq!(
+            preserved,
+            (4, 0, 7),
+            "the upgrade never resets an F-034 role revision, policy or lease fencing"
         );
+    }
+
+    #[test]
+    fn a_failed_version_ten_migration_leaves_version_nine_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..9] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            10,
+            "CREATE TABLE partial_transitions (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 9);
+        assert!(!object_exists(&connection, "table", "partial_transitions").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "transition_previews").expect("lookup"));
     }
 
     #[test]

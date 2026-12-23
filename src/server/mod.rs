@@ -16,6 +16,7 @@ pub mod config;
 pub mod context;
 pub mod coordination;
 pub mod db;
+pub mod duties;
 pub mod error;
 pub mod events;
 pub mod fs;
@@ -31,6 +32,7 @@ pub mod shutdown;
 pub mod stream;
 pub mod sync;
 pub mod tenancy;
+pub mod transitions;
 pub mod uploads;
 pub mod work;
 

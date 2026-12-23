@@ -40,3 +40,4 @@ Generated from done stories and completion records.
 | F-032 | Off-host backup and restore drill | S05 | M | not measured | 2026-12-23 |
 | F-033 | Exclusive work claims | S06 | M | not measured | 2026-12-23 |
 | F-034 | Optional channel coordinator | S06 | M | not measured | 2026-12-23 |
+| F-035 | Transfer proposals and consent | S06 | M | not measured | 2026-12-23 |

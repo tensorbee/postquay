@@ -1246,6 +1246,66 @@ pub fn coordination_policy(session: &str, self_request: bool) -> Result<Value, S
     )
 }
 
+/// Create one expiring transfer preview (F-035). The worker injects the bound
+/// session; the payload carries only the selected scope.
+pub fn transition_preview(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("transition_preview", Value::Object(fields), false)
+}
+
+/// Apply one preview (F-035).
+pub fn transition_apply(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("transition_apply", Value::Object(fields), false)
+}
+
+/// Create one named duty (F-035). Operator-only; never available to an agent
+/// session.
+pub fn coordination_duty_create(
+    profile: &str,
+    channel: &str,
+    name: &str,
+    holder_agent_id: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = json!({
+        "profile": profile,
+        "channel": channel,
+        "name": name,
+        "operation_id": Uuid::new_v4().to_string(),
+    });
+    if let Some(holder) = holder_agent_id {
+        fields["holder_agent_id"] = json!(holder);
+    }
+    request_with("coordination_duty_create", fields, false)
+}
+
+/// Apply an operator override (F-035). Operator-only; never available to an
+/// agent session.
+pub fn coordination_override(
+    profile: &str,
+    channel: &str,
+    preview_id: &str,
+    reason: &str,
+    confirm: &str,
+    reconcile_required: bool,
+) -> Result<Value, ServiceError> {
+    request_with(
+        "coordination_override",
+        json!({
+            "profile": profile,
+            "channel": channel,
+            "preview_id": preview_id,
+            "reason": reason,
+            "confirm": confirm,
+            "reconcile_required": reconcile_required,
+            "operation_id": Uuid::new_v4().to_string(),
+        }),
+        false,
+    )
+}
+
 /// Explicit hydration of one remote attachment (F-030). A verified row answers
 /// without a network call; a remote or corrupt row starts a download.
 pub fn attachment(session: &str, message_id: &str, file_id: i64) -> Result<Value, ServiceError> {
@@ -1490,6 +1550,10 @@ fn client_read_timeout(command: &str) -> Duration {
         | "transition"
         | "coordination_grant"
         | "coordination_policy"
+        | "transition_preview"
+        | "transition_apply"
+        | "coordination_duty_create"
+        | "coordination_override"
         | "queue_resubmit" => ipc::DEFERRED_READ_TIMEOUT,
         _ => ipc::IO_TIMEOUT,
     }
@@ -1763,6 +1827,39 @@ enum DeferredKind {
         channel_id: String,
         channel: String,
         action: String,
+    },
+    /// One expiring transfer preview (F-035).
+    TransitionPreview {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        action: String,
+    },
+    /// One applied preview (F-035).
+    TransitionApply {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        action: String,
+        operation_id: String,
+    },
+    /// One created duty (F-035).
+    DutyCreate {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        operation_id: String,
+    },
+    /// One applied operator override (F-035).
+    CoordinatorOverride {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        operation_id: String,
     },
     /// One receipt reconciliation pass for a profile's queued and uncertain
     /// rows. It never blocks a client; the service applies the outcomes.
@@ -3947,6 +4044,8 @@ fn dispatch_async(
             | "transition"
             | "coordination_grant"
             | "coordination_policy"
+            | "transition_preview"
+            | "transition_apply"
     );
     if !agent_command && value.get("session").is_some() {
         return DispatchResult::Reply(failure(request_id, ErrorBody::operator_forbidden()), false);
@@ -5329,6 +5428,30 @@ fn remote_command(
             sessions,
             session_token,
         )),
+        "transition_preview" => Some(transition_preview_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "transition_apply" => Some(transition_apply_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "coordination_duty_create" => Some(coordination_duty_create_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "coordination_override" => Some(coordination_override_command(
+            value, request_id, journal, profiles, workers,
+        )),
         "channel_create_remote" => Some(channel_create_remote_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -6621,6 +6744,444 @@ fn coordination_policy_command(
             },
             replies: vec![PendingReply {
                 profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn uuid_array(value: &Value, name: &str) -> Result<Vec<String>, ErrorBody> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let text = item.as_str().ok_or_else(invalid_request)?;
+                if Uuid::parse_str(text).is_err() {
+                    return Err(invalid_request());
+                }
+                values.push(text.to_owned());
+            }
+            Ok(values)
+        }
+        Some(_) => Err(invalid_request()),
+    }
+}
+
+fn optional_flag(value: &Value, name: &str) -> Result<bool, ErrorBody> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(invalid_request()),
+    }
+}
+
+fn agent_transition_action(action: &str) -> Result<(), ErrorBody> {
+    if matches!(
+        action,
+        "offer" | "request" | "accept" | "decline" | "cancel"
+    ) {
+        return Ok(());
+    }
+    if action == "override" {
+        return Err(ErrorBody::new(
+            "operator_forbidden",
+            false,
+            "The operator override is not available to an agent session; use `coordination override`.",
+        ));
+    }
+    Err(invalid_request())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transition_preview_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "action",
+                "target_agent_id",
+                "work_ids",
+                "duty_ids",
+                "include_coordinator",
+                "handover_ref",
+                "reconcile_required",
+                "proposal_id",
+            ],
+        )?;
+        let action = field(value, "action")?;
+        agent_transition_action(action)?;
+        let target = optional_uuid(value, "target_agent_id")?;
+        let work_ids = uuid_array(value, "work_ids")?;
+        let duty_ids = uuid_array(value, "duty_ids")?;
+        let include_coordinator = optional_flag(value, "include_coordinator")?;
+        let handover_ref = optional_uuid(value, "handover_ref")?;
+        let reconcile_required = optional_flag(value, "reconcile_required")?;
+        let proposal_id = optional_uuid(value, "proposal_id")?;
+        if work_ids.len() + duty_ids.len() > 50 {
+            return Err(invalid_request());
+        }
+        match action {
+            "offer" | "request" => {
+                if target.is_none()
+                    || proposal_id.is_some()
+                    || reconcile_required
+                    || (work_ids.is_empty() && duty_ids.is_empty() && !include_coordinator)
+                {
+                    return Err(invalid_request());
+                }
+            }
+            "accept" | "decline" | "cancel" => {
+                if proposal_id.is_none()
+                    || target.is_some()
+                    || include_coordinator
+                    || !work_ids.is_empty()
+                    || !duty_ids.is_empty()
+                    || handover_ref.is_some()
+                    || reconcile_required
+                {
+                    return Err(invalid_request());
+                }
+            }
+            _ => return Err(invalid_request()),
+        }
+        let (context, _grant) = authorize_session(sessions, session_token, journal, "transition")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_transitions)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_transitions)?;
+        let mut body = json!({"action": action});
+        if let Some(target) = target {
+            body["target_agent_id"] = json!(target);
+        }
+        if !work_ids.is_empty() {
+            body["work_ids"] = json!(work_ids);
+        }
+        if !duty_ids.is_empty() {
+            body["duty_ids"] = json!(duty_ids);
+        }
+        if include_coordinator {
+            body["include_coordinator"] = json!(true);
+        }
+        if let Some(handover_ref) = handover_ref {
+            body["handover_ref"] = json!(handover_ref);
+        }
+        if let Some(proposal_id) = proposal_id {
+            body["proposal_id"] = json!(proposal_id);
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::TransitionPreview {
+                    channel_id: remote_channel_id,
+                    agent_id: context.agent_id.clone(),
+                    body,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::TransitionPreview {
+                profile: profiles
+                    .by_id(&profile_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_default(),
+                profile_id: profile_id.clone(),
+                channel_id: context.channel_id,
+                channel: context.channel,
+                action: action.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transition_apply_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "preview_id",
+                "action",
+                "proposal_id",
+                "lease_id",
+                "fencing",
+            ],
+        )?;
+        let preview_id = field(value, "preview_id")?;
+        if Uuid::parse_str(preview_id).is_err() {
+            return Err(invalid_request());
+        }
+        let action = field(value, "action")?;
+        agent_transition_action(action)?;
+        let proposal_id = optional_uuid(value, "proposal_id")?;
+        let lease_id = optional_uuid(value, "lease_id")?;
+        let fencing = match value.get("fencing") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_i64().ok_or_else(invalid_request)?),
+        };
+        match action {
+            "offer" | "request" => {
+                if proposal_id.is_some() || lease_id.is_some() || fencing.is_some() {
+                    return Err(invalid_request());
+                }
+            }
+            "accept" | "decline" | "cancel" => {
+                if proposal_id.is_none() {
+                    return Err(invalid_request());
+                }
+                if lease_id.is_some() != fencing.is_some()
+                    || fencing.is_some_and(|fencing| fencing < 1)
+                {
+                    return Err(invalid_request());
+                }
+            }
+            _ => return Err(invalid_request()),
+        }
+        let (context, _grant) = authorize_session(sessions, session_token, journal, "transition")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_transitions)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_transitions)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let mut body = json!({"action": action, "preview_id": preview_id});
+        if let Some(proposal_id) = proposal_id {
+            body["proposal_id"] = json!(proposal_id);
+        }
+        if let (Some(lease_id), Some(fencing)) = (lease_id, fencing) {
+            body["lease_id"] = json!(lease_id);
+            body["fencing"] = json!(fencing);
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::TransitionApply {
+                    channel_id: remote_channel_id,
+                    agent_id: context.agent_id.clone(),
+                    body,
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::TransitionApply {
+                profile: profiles
+                    .by_id(&profile_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_default(),
+                profile_id: profile_id.clone(),
+                channel_id: context.channel_id,
+                channel: context.channel,
+                action: action.to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn coordination_duty_create_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "name",
+                "holder_agent_id",
+                "operation_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let name = field(value, "name")?;
+        let operation_id = field(value, "operation_id")?;
+        if Uuid::parse_str(operation_id).is_err() {
+            return Err(invalid_request());
+        }
+        let chars = name.chars().count();
+        if !(1..=64).contains(&chars) || name.chars().any(char::is_control) {
+            return Err(ErrorBody::new(
+                "invalid_name",
+                false,
+                "Duty names must be 1 to 64 characters without control characters.",
+            ));
+        }
+        let holder_agent_id = optional_uuid(value, "holder_agent_id")?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let resolved = bindings::resolve_channel(journal.connection(), channel, Some(profile))?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let mut body = json!({"operation_id": operation_id, "name": name});
+        if let Some(holder) = holder_agent_id {
+            body["holder_agent_id"] = json!(holder);
+        }
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::DutyCreate {
+                    channel_id: remote_channel_id,
+                    body,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::DutyCreate {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id.clone(),
+                channel: resolved.name.clone(),
+                operation_id: operation_id.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn coordination_override_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "preview_id",
+                "reason",
+                "confirm",
+                "reconcile_required",
+                "operation_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let preview_id = field(value, "preview_id")?;
+        let reason = field(value, "reason")?;
+        let confirm = field(value, "confirm")?;
+        let reconcile_required = optional_flag(value, "reconcile_required")?;
+        let operation_id = field(value, "operation_id")?;
+        if Uuid::parse_str(preview_id).is_err() || Uuid::parse_str(operation_id).is_err() {
+            return Err(invalid_request());
+        }
+        let reason_chars = reason.chars().count();
+        if !(1..=512).contains(&reason_chars) || reason.chars().any(char::is_control) {
+            return Err(invalid_request());
+        }
+        if confirm.is_empty() || confirm.len() > 64 {
+            return Err(invalid_request());
+        }
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let resolved = bindings::resolve_channel(journal.connection(), channel, Some(profile))?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let body = json!({
+            "operation_id": operation_id,
+            "preview_id": preview_id,
+            "reason": reason,
+            "confirm": confirm,
+            "reconcile_required": reconcile_required,
+        });
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::CoordinatorOverride {
+                    channel_id: remote_channel_id,
+                    body,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::CoordinatorOverride {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id.clone(),
+                channel: resolved.name.clone(),
+                operation_id: operation_id.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
                 receiver,
                 report: None,
             }],
@@ -8171,6 +8732,156 @@ fn resolve_deferred(
                         object.insert("profile".into(), json!(profile));
                         object.insert("profile_id".into(), json!(deferred_profile_id));
                         object.insert("action".into(), json!(action));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::TransitionPreview {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            action,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::TransitionPreview(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("action".into(), json!(action));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::TransitionApply {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            action,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::TransitionApplied(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("action".into(), json!(action));
+                        object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::DutyCreate {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::DutyCreated(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::CoordinatorOverride {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::CoordinatorOverridden(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("operation_id".into(), json!(operation_id));
                     }
                     success(request_id, body)
                 }
@@ -15459,6 +16170,10 @@ mod tests {
                 "reply",
                 "receipt",
                 "queue_resubmit",
+                "transition_preview",
+                "transition_apply",
+                "coordination_duty_create",
+                "coordination_override",
             ] {
                 let budget = client_read_timeout(command);
                 assert_eq!(budget, ipc::DEFERRED_READ_TIMEOUT, "{command}");

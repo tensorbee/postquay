@@ -234,6 +234,29 @@ pub enum WorkerRequest {
         operation_id: String,
         self_request: i64,
     },
+    /// One expiring transfer preview (F-035).
+    TransitionPreview {
+        channel_id: String,
+        agent_id: String,
+        body: Value,
+    },
+    /// Apply one preview: offer, request, accept, decline or cancel (F-035).
+    TransitionApply {
+        channel_id: String,
+        agent_id: String,
+        body: Value,
+        operation_id: String,
+    },
+    /// Create one named duty (F-035).
+    DutyCreate {
+        channel_id: String,
+        body: Value,
+    },
+    /// Apply an operator override (F-035).
+    CoordinatorOverride {
+        channel_id: String,
+        body: Value,
+    },
     /// Reserve one manifest entry on the server (F-029).
     ReserveUpload {
         channel_id: String,
@@ -569,6 +592,14 @@ pub enum WorkerOutcome {
     Coordination(Value),
     /// One committed coordinator mutation (F-034).
     CoordinatorTransition(Value),
+    /// One expiring transfer preview (F-035).
+    TransitionPreview(Value),
+    /// One applied transfer preview (F-035).
+    TransitionApplied(Value),
+    /// One created duty (F-035).
+    DutyCreated(Value),
+    /// One applied operator override (F-035).
+    CoordinatorOverridden(Value),
     UploadReserved {
         upload_id: String,
         offset: u64,
@@ -1757,6 +1788,74 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::TransitionPreview {
+            channel_id,
+            agent_id,
+            body,
+        } => match transition_preview(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            body,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::TransitionPreview(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::TransitionApply {
+            channel_id,
+            agent_id,
+            body,
+            operation_id,
+        } => match transition_apply(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            body,
+            &operation_id,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::TransitionApplied(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::DutyCreate { channel_id, body } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.duty_create(&identity.origin, token, &channel_id, &body)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::DutyCreated(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::CoordinatorOverride { channel_id, body } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.transition_override(&identity.origin, token, &channel_id, &body)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::CoordinatorOverridden(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::ReserveUpload {
             channel_id,
             agent_id,
@@ -2499,6 +2598,52 @@ fn coordination_grant(
     });
     remote_body(cache, identity, store, remote, |token| {
         remote.coordination_action(&identity.origin, token, channel_id, "grant", &body)
+    })
+}
+
+/// One expiring transfer preview. The worker injects the session ID it just
+/// ensured; the service never supplies an identity the session does not bind.
+#[allow(clippy::too_many_arguments)]
+fn transition_preview(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    mut body: Value,
+) -> Result<Value, WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    body["session_id"] = serde_json::json!(session_id);
+    remote_body(cache, identity, store, remote, |token| {
+        remote.transition_preview(&identity.origin, token, channel_id, &body)
+    })
+}
+
+/// Apply one preview. The worker injects the session and the operation ID so a
+/// lost response can be recovered through `GET /v1/operations/{operation_id}`.
+#[allow(clippy::too_many_arguments)]
+fn transition_apply(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    mut body: Value,
+    operation_id: &str,
+) -> Result<Value, WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    body["session_id"] = serde_json::json!(session_id);
+    body["operation_id"] = serde_json::json!(operation_id);
+    remote_body(cache, identity, store, remote, |token| {
+        remote.transition_apply(&identity.origin, token, channel_id, &body)
     })
 }
 

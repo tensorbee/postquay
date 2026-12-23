@@ -579,6 +579,9 @@ fn race_release_grant_delayed_ack_policy_and_no_admin_access() {
     assert_eq!(view["permissions"]["can_grant"].as_bool(), Some(false));
     assert_eq!(view["permissions"]["can_request"].as_bool(), Some(false));
     assert_eq!(view["pending_proposals"].as_array().map(Vec::len), Some(0));
+    assert_eq!(view["duties"].as_array().map(Vec::len), Some(0));
+    assert_eq!(view["permissions"]["can_offer"].as_bool(), Some(true));
+    assert_eq!(view["permissions"]["can_accept"].as_bool(), Some(false));
 
     // One agent on two devices: the second device cannot present the lease.
     let (status, conflict) = acquire_lease(

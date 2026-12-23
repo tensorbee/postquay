@@ -102,6 +102,10 @@ pub enum Handler {
     CoordinatorPolicy,
     CoordinatorLease,
     CoordinatorAcknowledge,
+    TransitionPreview,
+    TransitionApply,
+    DutyCreate,
+    CoordinatorOverride,
 }
 
 #[derive(Debug, Clone)]
@@ -387,6 +391,30 @@ pub const ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: Method::POST,
+        path: "/v1/channels/{channel_id}/transitions/preview",
+        auth: AuthClass::Tenant,
+        handler: Handler::TransitionPreview,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/transitions",
+        auth: AuthClass::Tenant,
+        handler: Handler::TransitionApply,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/transitions/override",
+        auth: AuthClass::Tenant,
+        handler: Handler::CoordinatorOverride,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/duties",
+        auth: AuthClass::Tenant,
+        handler: Handler::DutyCreate,
+    },
+    RouteSpec {
+        method: Method::POST,
         path: "/v1/channels/{channel_id}/uploads",
         auth: AuthClass::Tenant,
         handler: Handler::CreateUpload,
@@ -532,6 +560,12 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::CoordinatorPolicy) => post(routes::coordination::policy),
         (Method::POST, Handler::CoordinatorLease) => post(routes::coordination::lease),
         (Method::POST, Handler::CoordinatorAcknowledge) => post(routes::coordination::acknowledge),
+        (Method::POST, Handler::TransitionPreview) => post(routes::transitions::preview),
+        (Method::POST, Handler::TransitionApply) => post(routes::transitions::apply),
+        (Method::POST, Handler::DutyCreate) => post(routes::transitions::create_duty),
+        (Method::POST, Handler::CoordinatorOverride) => {
+            post(routes::transitions::override_proposal)
+        }
         (Method::POST, Handler::CreateUpload) => post(routes::uploads::create_upload),
         (Method::PATCH, Handler::UploadChunk) => patch(routes::uploads::upload_chunk),
         (Method::GET, Handler::UploadStatus) => get(routes::uploads::upload_status),
@@ -1116,7 +1150,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 51);
+        assert_eq!(ROUTES.len(), 55);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1159,6 +1193,10 @@ mod tests {
                 | "/v1/channels/{channel_id}/coordination/policy"
                 | "/v1/channels/{channel_id}/coordination/lease"
                 | "/v1/channels/{channel_id}/coordination/acknowledge"
+                | "/v1/channels/{channel_id}/transitions/preview"
+                | "/v1/channels/{channel_id}/transitions"
+                | "/v1/channels/{channel_id}/transitions/override"
+                | "/v1/channels/{channel_id}/duties"
                 | "/v1/channels/{channel_id}/uploads"
                 | "/v1/uploads/{upload_id}"
                 | "/v1/uploads/{upload_id}/complete"

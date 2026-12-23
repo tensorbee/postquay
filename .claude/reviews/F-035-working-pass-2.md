@@ -1,0 +1,18 @@
+# F-035 working review, pass 2 (Claude microscope)
+
+Reviewed: the working tree on `sprint/s06` over `9fa927e` (F-035 diff plus the new files `src/server/transitions.rs`, `src/server/duties.rs`, `src/server/routes/transitions.rs`, `src/server/schema/010_transitions.sql`, `tests/server_transitions.rs`, `tests/transitions.rs`), against `.claude/plans/F-035-design.md`, S6-R1, R3, R6 and R8, and docs/coordination.md.
+
+Confirmed sound: previews are actor-bound, expire after 15 minutes and are consumed by offer, request and override in the same transaction; consent is side-specific and the initiating side is preapproved; a third party gets `forbidden`; a revoked successor is refused for every accepting caller; pending and approved proposals never move ownership, revisions or claims; expiry is derived on read and written only by the next mutation; the override is admin-only, phrase-confirmed, audited, refused inside an agent session and still needs the incoming accept; the work-or-duty handover rule is a preview warning that F-036 enforces with `handover_required`, and the override's `reconcile_required` exception is stored and reported; duties are admin-only and unique after NFC and lowercase folding; the override reason is never logged or exposed by the read route.
+
+## Findings
+
+1. **Medium: accepting a proposal never compares the proposal's expected revisions.** An accept goes through a fresh `accept` preview whose items come from `load_proposal_items` followed by `reload_item`, which returns the *current* revision and discards `proposal_items.expected_revision`. `apply` then compares the preview's snapshot against the current state, which always matches. So if a work item, duty or the coordinator role changed after the proposal was created (released, granted, reassigned, or moved by another proposal), the accept still records a side and can set `approved` on a stale scope. `proposal_outgoing` also derives the outgoing side from *current* holders, so a new holder who never saw the proposal becomes its outgoing approver. This breaks "a stale preview" and the bound-scope rule ("A preview must bind the exact items and their revisions, or an approved scope could widen silently").
+   Fix: in the accept/decline/cancel preview branch and again in `apply` for `accept`, compare each item's current revision with its `expected_revision`; on any mismatch refuse the accept with 409 `stale_preview {reason: "revision_changed"}` and write nothing (decline and cancel may still close the proposal). Derive the outgoing side from the holders recorded at proposal creation, or refuse when they differ. Tests: create a proposal for a work item, change that item's revision (for example through a coordinator grant on a coordinator-only proposal, or a direct work revision bump in a unit test), then the accept preview or apply is `stale_preview` and the proposal stays `pending` with no new approval row; a holder who became outgoing only after creation cannot accept.
+
+2. **Low: `handover_ref` accepts any committed `status` in the channel.** `is_committed_status` checks only `kind = 'status'`. The plan requires "a standalone `status` for a bundle, or a `status` reply in one of the selected work threads". Fix: accept a status whose `parent_id IS NULL`, or whose `thread_id` is one of the proposal's work IDs; otherwise the preview carries `handover_missing` (and F-036 refuses it). Test both a standalone status and a status reply in an unrelated thread.
+
+## Retests
+
+Not rerun in this pass; DeepSeek reported verify exit 0 and clean native and cross Clippy.
+
+Verdict: changes requested

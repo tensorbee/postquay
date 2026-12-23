@@ -17,6 +17,7 @@ use crate::server::coordination::{
     PolicyInput, PolicyOutcome, ReleaseInput as CoordinatorReleaseInput,
     ReleaseOutcome as CoordinatorReleaseOutcome, RequestInput, RequestOutcome,
 };
+use crate::server::duties::{self, DutyInput, DutyOutcome};
 use crate::server::error::AuthError;
 use crate::server::events::{AppendedEvent, AttributionSnapshot, EventError, append};
 use crate::server::membership::{
@@ -27,6 +28,9 @@ use crate::server::messages::{self, PublishInput, PublishResult};
 use crate::server::sessions::{self, CreateSessionInput, SessionRecord};
 use crate::server::stream::StreamHub;
 use crate::server::tenancy::{self, AddMemberInput, MemberRecord};
+use crate::server::transitions::{
+    self, ApplyInput, ApplyOutcome, OverrideInput, OverrideOutcome, PreviewInput, PreviewOutcome,
+};
 use crate::server::uploads::{
     self, Cancelled, CompleteResult, Headroom, ReservationInput, ReservationResult,
 };
@@ -256,6 +260,30 @@ pub enum WriteRequest {
         context: AuthContext,
         input: AcknowledgeInput,
         reply: oneshot::Sender<Result<AcknowledgeOutcome, AuthError>>,
+    },
+    /// Create one expiring transfer preview (F-035).
+    TransitionPreview {
+        context: AuthContext,
+        input: PreviewInput,
+        reply: oneshot::Sender<Result<PreviewOutcome, AuthError>>,
+    },
+    /// Apply one preview: offer, request, accept, decline or cancel (F-035).
+    TransitionApply {
+        context: AuthContext,
+        input: ApplyInput,
+        reply: oneshot::Sender<Result<ApplyOutcome, AuthError>>,
+    },
+    /// Create one named duty (F-035).
+    DutyCreate {
+        context: AuthContext,
+        input: DutyInput,
+        reply: oneshot::Sender<Result<DutyOutcome, AuthError>>,
+    },
+    /// Apply an admin-only, phrase-confirmed override (F-035).
+    CoordinatorOverride {
+        context: AuthContext,
+        input: OverrideInput,
+        reply: oneshot::Sender<Result<OverrideOutcome, AuthError>>,
     },
     /// Mark the caller's undelivered notice receipts as delivered (F-034).
     MarkNoticesDelivered {
@@ -836,6 +864,57 @@ impl Writer {
                             reply,
                         } => {
                             let result = coordination::acknowledge(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::TransitionPreview {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = transitions::preview(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::TransitionApply {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = transitions::apply(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::DutyCreate {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result =
+                                duties::create(&mut connection, &context, &input, clock.now());
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CoordinatorOverride {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = transitions::override_proposal(
                                 &mut connection,
                                 &context,
                                 &input,
@@ -1718,6 +1797,86 @@ impl WriterClient {
         send_request(
             &self.sender,
             WriteRequest::CoordinatorAcknowledge {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_transition_preview(
+        &self,
+        context: AuthContext,
+        input: PreviewInput,
+    ) -> Result<oneshot::Receiver<Result<PreviewOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::TransitionPreview {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_transition_apply(
+        &self,
+        context: AuthContext,
+        input: ApplyInput,
+    ) -> Result<oneshot::Receiver<Result<ApplyOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::TransitionApply {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_duty_create(
+        &self,
+        context: AuthContext,
+        input: DutyInput,
+    ) -> Result<oneshot::Receiver<Result<DutyOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::DutyCreate {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_coordinator_override(
+        &self,
+        context: AuthContext,
+        input: OverrideInput,
+    ) -> Result<oneshot::Receiver<Result<OverrideOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CoordinatorOverride {
                 context,
                 input,
                 reply,

@@ -34,6 +34,7 @@ pub const AGENT_OPERATIONS: &[&str] = &[
     "effect",
     "coordination",
     "transition",
+    "transition-preview",
     "send",
     "reply",
     "resolve",
@@ -376,6 +377,15 @@ impl ErrorBody {
         )
     }
 
+    /// Transfer previews and proposals exist only on remote profile channels.
+    pub fn unsupported_transitions() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "Transfer previews and proposals are available only on remote profile channels.",
+        )
+    }
+
     #[allow(dead_code)] // Used by the exit-code unit test and future callers.
     pub fn cursor_expired() -> Self {
         Self::new(
@@ -587,6 +597,38 @@ impl ErrorBody {
                 "The role lease belongs to another session or device of this agent.",
             ),
             "not_coordinator" => (false, "The caller is not the channel coordinator."),
+            "stale_preview" => (
+                false,
+                "The transfer preview is unknown, expired, consumed or bound to stale revisions.",
+            ),
+            "proposal_closed" => (
+                false,
+                "The transfer proposal is expired or already resolved.",
+            ),
+            "handover_required" => (
+                false,
+                "A work or duty transfer needs a committed status handover reference.",
+            ),
+            "confirmation_required" => (
+                false,
+                "The operator override requires the exact confirmation phrase.",
+            ),
+            "operator_forbidden" => (
+                false,
+                "This operator-only route is not available inside an approved agent session.",
+            ),
+            "duty_exists" => (
+                false,
+                "An active duty with the same folded name already exists in this channel.",
+            ),
+            "successor_revoked" => (
+                false,
+                "The selected successor is not an active member of this channel.",
+            ),
+            "coordinator_vacant" => (
+                false,
+                "The coordinator role is vacant; request it or use an admin grant.",
+            ),
             "insufficient_storage" => (
                 true,
                 "The server does not have enough free space for this upload.",
@@ -654,6 +696,19 @@ impl ErrorBody {
             "unavailable" => "unavailable",
             "jwks_unavailable" => "jwks_unavailable",
             "internal_error" => "internal_error",
+            "grant_required" => "grant_required",
+            "not_coordinator" => "not_coordinator",
+            "coordinator_held" => "coordinator_held",
+            "stale_revision" => "stale_revision",
+            "coordinator_lease_conflict" => "coordinator_lease_conflict",
+            "stale_preview" => "stale_preview",
+            "proposal_closed" => "proposal_closed",
+            "handover_required" => "handover_required",
+            "confirmation_required" => "confirmation_required",
+            "operator_forbidden" => "operator_forbidden",
+            "duty_exists" => "duty_exists",
+            "successor_revoked" => "successor_revoked",
+            "coordinator_vacant" => "coordinator_vacant",
             _ => "remote_error",
         };
         Self::new(static_code, retryable, description)
@@ -718,7 +773,14 @@ impl ErrorBody {
             | "invalid_effect_state"
             | "coordinator_held"
             | "stale_revision"
-            | "coordinator_lease_conflict" => 6,
+            | "coordinator_lease_conflict"
+            | "stale_preview"
+            | "proposal_closed"
+            | "handover_required"
+            | "duty_exists"
+            | "successor_revoked"
+            | "coordinator_vacant" => 6,
+            "confirmation_required" => 2,
             "uncertain_outcome" => 7,
             "channel_not_open"
             | "invalid_recipient"
@@ -908,6 +970,14 @@ mod tests {
             ("name_retired", 2),
             ("no_eligible_device", 2),
             ("operation_conflict", 6),
+            ("stale_preview", 6),
+            ("proposal_closed", 6),
+            ("handover_required", 6),
+            ("duty_exists", 6),
+            ("successor_revoked", 6),
+            ("coordinator_vacant", 6),
+            ("confirmation_required", 2),
+            ("operator_forbidden", 5),
         ] {
             let body = ErrorBody::invite_error(code);
             assert_eq!(body.code, code);
