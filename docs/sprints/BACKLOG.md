@@ -40,7 +40,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-030 | Evidence inspection and recovery | S05 | S | done | - | F-027, F-029 |
 | F-031 | DigitalOcean deployment package | S05 | M | done | - | F-018, F-020 |
 | F-032 | Off-host backup and restore drill | S05 | M | done | - | F-029, F-031 |
-| F-033 | Exclusive work claims | S06 | M | pending | - | F-027 |
+| F-033 | Exclusive work claims | S06 | M | done | - | F-027 |
 | F-034 | Optional channel coordinator | S06 | M | pending | - | F-021, F-033 |
 | F-035 | Transfer proposals and consent | S06 | M | pending | - | F-033, F-034 |
 | F-036 | Transfer work and selected duties together | S06 | M | pending | - | F-035 |

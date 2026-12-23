@@ -90,6 +90,11 @@ pub enum Handler {
     CompleteUpload,
     CancelUpload,
     DownloadAttachment,
+    ClaimMessage,
+    RenewLease,
+    ReleaseLease,
+    RecordEffect,
+    ResolveEffect,
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +301,36 @@ pub const ROUTES: &[RouteSpec] = &[
         handler: Handler::PublishMessage,
     },
     RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/messages/{message_id}/claim",
+        auth: AuthClass::Tenant,
+        handler: Handler::ClaimMessage,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/leases/{lease_id}/renew",
+        auth: AuthClass::Tenant,
+        handler: Handler::RenewLease,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/leases/{lease_id}/release",
+        auth: AuthClass::Tenant,
+        handler: Handler::ReleaseLease,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/leases/{lease_id}/effects",
+        auth: AuthClass::Tenant,
+        handler: Handler::RecordEffect,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/effects/{effect_id}/resolve",
+        auth: AuthClass::Tenant,
+        handler: Handler::ResolveEffect,
+    },
+    RouteSpec {
         method: Method::GET,
         path: "/v1/operations/{operation_id}",
         auth: AuthClass::Tenant,
@@ -436,6 +471,11 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::AssignAgent) => post(routes::sessions::assign_agent),
         (Method::POST, Handler::PublishMessage) => post(routes::messages::publish),
         (Method::GET, Handler::MessageReceipt) => get(routes::messages::receipt),
+        (Method::POST, Handler::ClaimMessage) => post(routes::claims::claim),
+        (Method::POST, Handler::RenewLease) => post(routes::claims::renew),
+        (Method::POST, Handler::ReleaseLease) => post(routes::claims::release),
+        (Method::POST, Handler::RecordEffect) => post(routes::claims::record_effect),
+        (Method::POST, Handler::ResolveEffect) => post(routes::claims::resolve_effect),
         (Method::POST, Handler::CreateUpload) => post(routes::uploads::create_upload),
         (Method::PATCH, Handler::UploadChunk) => patch(routes::uploads::upload_chunk),
         (Method::GET, Handler::UploadStatus) => get(routes::uploads::upload_status),
@@ -1004,6 +1044,10 @@ mod tests {
             .replace("{channel_id}", "00000000-0000-4000-8000-000000000003")
             .replace("{agent_id}", "00000000-0000-4000-8000-000000000004")
             .replace("{session_id}", "00000000-0000-4000-8000-000000000005")
+            .replace("{message_id}", "00000000-0000-4000-8000-000000000006")
+            .replace("{lease_id}", "00000000-0000-4000-8000-000000000007")
+            .replace("{effect_id}", "00000000-0000-4000-8000-000000000008")
+            .replace("{attachment_index}", "1")
     }
 
     fn empty_request(route: &RouteSpec) -> Request<Body> {
@@ -1016,7 +1060,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 39);
+        assert_eq!(ROUTES.len(), 44);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1046,6 +1090,11 @@ mod tests {
                 | "/v1/channels/{channel_id}/agents/{agent_id}/rename"
                 | "/v1/channels/{channel_id}/agents/{agent_id}/assign"
                 | "/v1/channels/{channel_id}/messages"
+                | "/v1/channels/{channel_id}/messages/{message_id}/claim"
+                | "/v1/channels/{channel_id}/leases/{lease_id}/renew"
+                | "/v1/channels/{channel_id}/leases/{lease_id}/release"
+                | "/v1/channels/{channel_id}/leases/{lease_id}/effects"
+                | "/v1/channels/{channel_id}/effects/{effect_id}/resolve"
                 | "/v1/operations/{operation_id}"
                 | "/v1/channels/{channel_id}/uploads"
                 | "/v1/uploads/{upload_id}"

@@ -88,18 +88,36 @@ pub async fn receipt(
     let result = tokio::task::spawn_blocking(move || {
         let connection =
             crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
-        messages::receipt(&connection, &context, &operation_id)
+        match messages::receipt(&connection, &context, &operation_id) {
+            Ok(receipt) => Ok(Some(Json(json!({
+                "operation_id": receipt.operation_id,
+                "channel_id": receipt.channel_id,
+                "message_id": receipt.message_id,
+                "seq": receipt.seq,
+                "created_at": receipt.created_at,
+            })))),
+            Err(AuthError::NotFound) => {
+                // F-033/S6-R2: the operation lookup tries the message receipts
+                // first, then the caller's account-keyed mutation receipts.
+                crate::server::claims::mutation_receipt(&connection, &context, &operation_id).map(
+                    |receipt| {
+                        Some(Json(json!({
+                            "operation_id": receipt.operation_id,
+                            "channel_id": receipt.channel_id,
+                            "kind": receipt.kind,
+                            "result": receipt.result,
+                            "created_at": receipt.created_at,
+                        })))
+                    },
+                )
+            }
+            Err(error) => Err(error),
+        }
     })
     .await;
     match result {
-        Ok(Ok(receipt)) => Json(json!({
-            "operation_id": receipt.operation_id,
-            "channel_id": receipt.channel_id,
-            "message_id": receipt.message_id,
-            "seq": receipt.seq,
-            "created_at": receipt.created_at,
-        }))
-        .into_response(),
+        Ok(Ok(Some(body))) => body.into_response(),
+        Ok(Ok(None)) => AuthError::NotFound.into_response(),
         Ok(Err(error)) => error.into_response(),
         Err(_) => AuthError::Internal.into_response(),
     }
@@ -126,6 +144,8 @@ fn parse_publish(value: &Value, channel_id: String) -> Result<PublishInput, Auth
         "requires_response",
         "attachments",
         "evidence",
+        "lease_id",
+        "fencing",
     ];
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err(AuthError::InvalidPayload);
@@ -148,6 +168,13 @@ fn parse_publish(value: &Value, channel_id: String) -> Result<PublishInput, Auth
         match object.get(name) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(AuthError::InvalidPayload),
+        }
+    };
+    let optional_i64 = |name: &str| -> Result<Option<i64>, AuthError> {
+        match object.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(value)) => value.as_i64().map(Some).ok_or(AuthError::InvalidPayload),
             Some(_) => Err(AuthError::InvalidPayload),
         }
     };
@@ -179,6 +206,8 @@ fn parse_publish(value: &Value, channel_id: String) -> Result<PublishInput, Auth
         requires_response: optional_bool("requires_response")?,
         attachments,
         evidence,
+        lease_id: optional("lease_id")?,
+        fencing: optional_i64("fencing")?,
     };
     messages::validate_input(&input)?;
     Ok(input)

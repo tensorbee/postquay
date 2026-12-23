@@ -138,6 +138,22 @@ pub enum AuthError {
     AttachmentQuotaExceeded,
     /// The pilot disk headroom threshold refuses a new reservation.
     InsufficientStorage,
+    /// Another agent holds an active claim on the message or its thread root.
+    ClaimHeld {
+        holder_agent_id: String,
+        expires_at: String,
+    },
+    /// The named lease is not the current active lease, or its fencing is stale.
+    LeaseSuperseded,
+    /// The named lease has expired; it is never revived.
+    LeaseExpired,
+    /// An unresolved uncertain external effect holds the work for review.
+    EffectUncertain {
+        effect_id: String,
+        effect_ref: String,
+    },
+    /// An effect phase or resolution transition is not allowed.
+    InvalidEffectState,
     Internal,
 }
 
@@ -202,6 +218,11 @@ impl AuthError {
             Self::InvalidEvidence => "invalid_evidence",
             Self::AttachmentQuotaExceeded => "attachment_quota_exceeded",
             Self::InsufficientStorage => "insufficient_storage",
+            Self::ClaimHeld { .. } => "claim_held",
+            Self::LeaseSuperseded => "lease_superseded",
+            Self::LeaseExpired => "lease_expired",
+            Self::EffectUncertain { .. } => "effect_uncertain",
+            Self::InvalidEffectState => "invalid_effect_state",
             Self::Internal => "internal_error",
         }
     }
@@ -246,7 +267,12 @@ impl AuthError {
             | Self::NoEligibleDevice
             | Self::MembershipRevoked
             | Self::ThreadResolved
-            | Self::ThreadNotAnswered => StatusCode::CONFLICT,
+            | Self::ThreadNotAnswered
+            | Self::ClaimHeld { .. }
+            | Self::LeaseSuperseded
+            | Self::LeaseExpired
+            | Self::EffectUncertain { .. }
+            | Self::InvalidEffectState => StatusCode::CONFLICT,
             Self::UploadSizeMismatch | Self::UploadDigestMismatch | Self::InvalidAttachmentName => {
                 StatusCode::BAD_REQUEST
             }
@@ -388,6 +414,17 @@ impl AuthError {
             Self::InsufficientStorage => {
                 "The server data directory is below the pilot disk headroom threshold."
             }
+            Self::ClaimHeld { .. } => {
+                "Another agent holds an active claim on this message or its thread."
+            }
+            Self::LeaseSuperseded => {
+                "The lease is no longer the current claim; a newer fencing number superseded it."
+            }
+            Self::LeaseExpired => "The lease expired; acquire a fresh claim before acting.",
+            Self::EffectUncertain { .. } => {
+                "An unresolved external effect holds this work for review."
+            }
+            Self::InvalidEffectState => "The effect phase or resolution transition is not allowed.",
             Self::Internal => "The server could not complete the request.",
         }
     }
@@ -424,6 +461,20 @@ impl IntoResponse for AuthError {
             }
             Self::UploadOffsetMismatch { offset } => {
                 body["offset"] = json!(offset);
+            }
+            Self::ClaimHeld {
+                holder_agent_id,
+                expires_at,
+            } => {
+                body["holder_agent_id"] = json!(holder_agent_id);
+                body["expires_at"] = json!(expires_at);
+            }
+            Self::EffectUncertain {
+                effect_id,
+                effect_ref,
+            } => {
+                body["effect_id"] = json!(effect_id);
+                body["effect_ref"] = json!(effect_ref);
             }
             _ => {}
         }
@@ -545,6 +596,25 @@ mod tests {
             AuthError::InsufficientStorage.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+        assert_eq!(
+            AuthError::ClaimHeld {
+                holder_agent_id: "agent".to_owned(),
+                expires_at: "2026-01-01T00:02:00Z".to_owned(),
+            }
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(AuthError::LeaseSuperseded.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::LeaseExpired.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            AuthError::EffectUncertain {
+                effect_id: "effect".to_owned(),
+                effect_ref: "job-1".to_owned(),
+            }
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(AuthError::InvalidEffectState.status(), StatusCode::CONFLICT);
         assert!(AuthError::InsufficientStorage.retryable());
         assert!(AuthError::JwksUnavailable.retryable());
         assert!(!AuthError::InvalidToken.retryable());
@@ -629,6 +699,17 @@ mod tests {
             AuthError::InvalidAttachmentName,
             AuthError::AttachmentQuotaExceeded,
             AuthError::InsufficientStorage,
+            AuthError::ClaimHeld {
+                holder_agent_id: "agent".to_owned(),
+                expires_at: "2026-01-01T00:02:00Z".to_owned(),
+            },
+            AuthError::LeaseSuperseded,
+            AuthError::LeaseExpired,
+            AuthError::EffectUncertain {
+                effect_id: "effect".to_owned(),
+                effect_ref: "job-1".to_owned(),
+            },
+            AuthError::InvalidEffectState,
             AuthError::Internal,
         ] {
             let description = error.description();

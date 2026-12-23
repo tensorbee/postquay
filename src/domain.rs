@@ -31,6 +31,7 @@ pub const AGENT_OPERATIONS: &[&str] = &[
     "claim",
     "renew",
     "release",
+    "effect",
     "send",
     "reply",
     "resolve",
@@ -353,6 +354,16 @@ impl ErrorBody {
         )
     }
 
+    /// Execution leases exist only on remote profile channels. A local channel
+    /// fails closed rather than simulating a server lease.
+    pub fn unsupported_claims() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "Execution claims are available only on remote profile channels.",
+        )
+    }
+
     #[allow(dead_code)] // Used by the exit-code unit test and future callers.
     pub fn cursor_expired() -> Self {
         Self::new(
@@ -527,6 +538,26 @@ impl ErrorBody {
                 true,
                 "The attachment download failed; retry `agent attachment MESSAGE_ID FILE_ID`.",
             ),
+            "claim_held" => (
+                false,
+                "Another agent holds an active claim on this message or its thread.",
+            ),
+            "lease_superseded" => (
+                false,
+                "The lease is no longer the current claim; a newer fencing number superseded it.",
+            ),
+            "lease_expired" => (
+                false,
+                "The lease expired; acquire a fresh claim before acting.",
+            ),
+            "effect_uncertain" => (
+                false,
+                "An unresolved external effect holds this work for review.",
+            ),
+            "invalid_effect_state" => (
+                false,
+                "The effect phase or resolution transition is not allowed.",
+            ),
             "insufficient_storage" => (
                 true,
                 "The server does not have enough free space for this upload.",
@@ -649,6 +680,11 @@ impl ErrorBody {
             | "forbidden"
             | "not_requester" => 5,
             "stale_generation" | "operation_conflict" | "upload_offset_mismatch" => 6,
+            "claim_held"
+            | "lease_superseded"
+            | "lease_expired"
+            | "effect_uncertain"
+            | "invalid_effect_state" => 6,
             "uncertain_outcome" => 7,
             "channel_not_open"
             | "invalid_recipient"

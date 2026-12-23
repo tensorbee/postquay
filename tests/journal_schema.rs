@@ -1,7 +1,7 @@
-//! Local journal schema 9 migration through the real `postquay service start`
+//! Local journal schema 10 migration through the real `postquay service start`
 //! binary. The detailed migration unit tests live in `src/journal.rs`; this
-//! test proves the checked-in schema-1 fixture upgrades in place to schema 9,
-//! stays at version 9 across restarts and creates no plaintext profile sidecar.
+//! test proves the checked-in schema-1 fixture upgrades in place to schema 10,
+//! stays at version 10 across restarts and creates no plaintext profile sidecar.
 
 use serde_json::Value;
 use std::fs;
@@ -124,7 +124,7 @@ fn profiles_empty(database: &Path) -> bool {
 }
 
 #[test]
-fn upgrades_the_schema_one_fixture_and_keeps_version_nine_across_restarts() {
+fn upgrades_the_schema_one_fixture_and_keeps_version_ten_across_restarts() {
     let home = home();
     let database = home.join("journal.sqlite");
     fs::copy(fixture(), &database).expect("copy fixture");
@@ -134,7 +134,7 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_nine_across_restarts() {
     wait_ready(&home);
     stop(&home, guard);
 
-    assert_eq!(version(&database), 9);
+    assert_eq!(version(&database), 10);
     assert!(profiles_empty(&database));
     {
         let connection = rusqlite::Connection::open(&database).expect("open database");
@@ -234,13 +234,46 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_nine_across_restarts() {
             )
             .expect("download_offset column");
         assert_eq!(download_offset, 1);
+        for table in ["claim_leases", "claim_effect_intents"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("claim table");
+            assert!(exists, "{table} must exist after the schema 10 upgrade");
+        }
+        for index in [
+            "claim_leases_by_channel",
+            "claim_leases_by_message",
+            "claim_effect_intents_by_message",
+        ] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                    [index],
+                    |row| row.get(0),
+                )
+                .expect("claim index");
+            assert!(exists, "{index} must exist after the schema 10 upgrade");
+        }
+        let snapshot: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                 AND name='coordination_snapshot')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("snapshot table");
+        assert!(!snapshot, "local schema 11 stays unused");
     }
 
     for _ in 0..2 {
         let guard = start(&home);
         wait_ready(&home);
         stop(&home, guard);
-        assert_eq!(version(&database), 9);
+        assert_eq!(version(&database), 10);
         assert!(profiles_empty(&database));
     }
 
@@ -274,7 +307,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     {
         let connection = rusqlite::Connection::open(&database).expect("open");
         connection
-            .execute_batch("PRAGMA user_version = 10;")
+            .execute_batch("PRAGMA user_version = 11;")
             .expect("version");
     }
     let output = run(&newer, &["service", "start"]);
@@ -285,7 +318,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     );
     assert_eq!(
         version(&database),
-        10,
+        11,
         "the refusal must not modify the database"
     );
     let _ = fs::remove_dir_all(&newer);

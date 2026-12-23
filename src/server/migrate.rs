@@ -10,7 +10,7 @@
 use rusqlite::Connection;
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -21,6 +21,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (5, include_str!("schema/005_attribution.sql")),
     (6, include_str!("schema/006_messages.sql")),
     (7, include_str!("schema/007_uploads.sql")),
+    (8, include_str!("schema/008_claims.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -93,6 +94,20 @@ const V7_TRIGGERS: &[&str] = &[
     "blobs_immutable_delete",
     "message_attachments_immutable_update",
     "message_attachments_immutable_delete",
+];
+
+const V8_TABLES: &[&str] = &[
+    "work_assignments",
+    "claims",
+    "claim_fencing_counters",
+    "claim_effects",
+    "mutation_receipts",
+];
+const V8_INDEXES: &[&str] = &[
+    "claims_one_active",
+    "claims_by_message",
+    "claim_effects_by_message",
+    "mutation_receipts_by_account",
 ];
 
 #[derive(Debug)]
@@ -263,7 +278,9 @@ fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError
 /// version 4 requires the F-021 channel, membership and invitation objects;
 /// version 5 requires F-064's agent session table and its indexes; version 6
 /// requires F-023's messages, receipts and immutability triggers; version 7
-/// requires F-029's uploads, blobs and committed attachment objects.
+/// requires F-029's uploads, blobs and committed attachment objects; version 8
+/// requires F-033's work ownership, claims, fencing, effects and shared
+/// mutation receipts.
 fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
     if version == 0 {
         return Ok(());
@@ -369,6 +386,18 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         for trigger in V7_TRIGGERS {
             if !object_exists(connection, "trigger", trigger)? {
                 missing.push(format!("trigger {trigger}"));
+            }
+        }
+    }
+    if version >= 8 {
+        for table in V8_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V8_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
             }
         }
     }
@@ -797,7 +826,7 @@ mod tests {
 
         let version = run(&mut connection).expect("upgrade");
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(read_user_version(&connection).unwrap(), 7);
+        assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
         for table in V7_TABLES {
             assert!(
                 object_exists(&connection, "table", table).expect("lookup"),
@@ -844,6 +873,153 @@ mod tests {
         assert!(!object_exists(&connection, "table", "uploads").expect("lookup"));
         assert!(!object_exists(&connection, "table", "blobs").expect("lookup"));
         assert!(!object_exists(&connection, "table", "message_attachments").expect("lookup"));
+    }
+
+    #[test]
+    fn migrates_a_version_seven_database_and_backfills_work_ownership() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..7] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 7);
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000040', 'https://id.example.test', 'subject-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, name, display_name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010', 'infra', 'Infra', '2026-01-01T00:00:00Z');
+                 INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000030', '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000040', 'active', '2026-01-01T00:00:00Z');
+                 INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000031', '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000040', 'active', '2026-01-01T00:00:00Z');
+                 INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000050',
+                         '00000000-0000-4000-8000-000000000050', NULL,
+                         '00000000-0000-4000-8000-000000000030',
+                         '00000000-0000-4000-8000-000000000031', 'question', 1,
+                         'deploy', 'Can you deploy?', '2026-01-01T00:00:00Z');
+                 INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000051',
+                         '00000000-0000-4000-8000-000000000051', NULL,
+                         '00000000-0000-4000-8000-000000000030',
+                         NULL, 'question', 1,
+                         'broadcast', 'Anyone?', '2026-01-01T00:00:00Z');
+                 INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000052',
+                         '00000000-0000-4000-8000-000000000052', NULL,
+                         '00000000-0000-4000-8000-000000000030',
+                         NULL, 'status', 0,
+                         'blocked', 'Waiting.', '2026-01-01T00:00:00Z');",
+            )
+            .expect("pre-008 rows");
+
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(read_user_version(&connection).unwrap(), 8);
+        for table in V8_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        for index in V8_INDEXES {
+            assert!(
+                object_exists(&connection, "index", index).expect("lookup"),
+                "missing {index}"
+            );
+        }
+        let rows: Vec<(String, Option<String>, i64)> = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT work_id, holder_agent_id, revision FROM work_assignments
+                     ORDER BY work_id",
+                )
+                .expect("prepare");
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows")
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "00000000-0000-4000-8000-000000000050".to_owned(),
+                    Some("00000000-0000-4000-8000-000000000031".to_owned()),
+                    1
+                ),
+                ("00000000-0000-4000-8000-000000000051".to_owned(), None, 1),
+            ],
+            "root questions are backfilled with their recipient or NULL; a standalone status has no row"
+        );
+        for table in ["claims", "claim_effects", "mutation_receipts"] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count");
+            assert_eq!(count, 0, "{table} starts empty");
+        }
+        assert!(
+            !object_exists(&connection, "table", "channel_coordinators").expect("lookup"),
+            "server 009 belongs to F-034"
+        );
+    }
+
+    #[test]
+    fn a_failed_version_eight_migration_leaves_version_seven_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..7] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            8,
+            "CREATE TABLE partial_claims (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 7);
+        assert!(!object_exists(&connection, "table", "partial_claims").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "claims").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "work_assignments").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "mutation_receipts").expect("lookup"));
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_eight_schema() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .execute_batch("DROP INDEX claims_one_active")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        match error {
+            MigrationError::InvalidSchema { missing } => {
+                assert!(
+                    missing
+                        .iter()
+                        .any(|item| item.contains("claims_one_active"))
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]

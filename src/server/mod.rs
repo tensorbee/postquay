@@ -11,6 +11,7 @@
 pub mod agents;
 pub mod auth;
 pub mod check;
+pub mod claims;
 pub mod config;
 pub mod context;
 pub mod db;
@@ -30,6 +31,7 @@ pub mod stream;
 pub mod sync;
 pub mod tenancy;
 pub mod uploads;
+pub mod work;
 
 use crate::domain::{self, Envelope, ErrorBody};
 use crate::server::auth::config::AuthConfig;

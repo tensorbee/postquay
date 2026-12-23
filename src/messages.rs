@@ -40,6 +40,20 @@ const REPLY_FIELDS: &[&str] = &[
     "allow_queue",
 ];
 
+/// A remote reply additionally carries the optional named lease (F-033). The
+/// local parser keeps `REPLY_FIELDS` and refuses the lease fields.
+const REMOTE_REPLY_FIELDS: &[&str] = &[
+    "operation_id",
+    "parent_id",
+    "kind",
+    "subject",
+    "body",
+    "requires_response",
+    "allow_queue",
+    "lease_id",
+    "fencing",
+];
+
 const RESOLVE_FIELDS: &[&str] = &[
     "operation_id",
     "parent_id",
@@ -348,6 +362,10 @@ pub struct RemoteMessage {
     pub subject: String,
     pub body: String,
     pub allow_queue: bool,
+    /// The named execution lease of a reply (F-033). Both fields are present or
+    /// absent together; an S04 reply carries neither.
+    pub lease_id: Option<String>,
+    pub fencing: Option<i64>,
     /// The ordered attachment manifest committed with the outbox row (F-029).
     /// Empty for an S04 send.
     pub attachments: Vec<ManifestEntry>,
@@ -413,6 +431,8 @@ pub fn send_remote_with_attachments(
                 subject.to_owned(),
                 body.to_owned(),
                 allow_queue,
+                None,
+                None,
                 staged,
                 &[],
             )
@@ -440,6 +460,8 @@ pub fn send_remote_with_attachments(
                 subject.to_owned(),
                 body.to_owned(),
                 allow_queue,
+                None,
+                None,
                 staged,
                 &[],
             )
@@ -466,7 +488,7 @@ pub fn reply_remote_with_attachments(
     fields: &Map<String, Value>,
     staged: &[ManifestEntry],
 ) -> Result<RemoteMessage, ErrorBody> {
-    reject_unknown(fields, REPLY_FIELDS)?;
+    reject_unknown(fields, REMOTE_REPLY_FIELDS)?;
     let operation_id = operation_id(fields)?;
     let parent_id = operation_id_from(fields, "parent_id")?;
     let kind = string(fields, "kind")?;
@@ -498,6 +520,13 @@ pub fn reply_remote_with_attachments(
         return Err(invalid_payload());
     }
     let allow_queue = optional_bool(fields, "allow_queue")?.unwrap_or(false);
+    let lease_id = optional_string(fields, "lease_id")?;
+    let fencing = optional_i64(fields, "fencing")?;
+    match (&lease_id, fencing) {
+        (None, None) => {}
+        (Some(lease_id), Some(fencing)) if Uuid::parse_str(lease_id).is_ok() && fencing >= 1 => {}
+        _ => return Err(invalid_payload()),
+    }
     stage_remote(
         connection,
         context,
@@ -508,6 +537,8 @@ pub fn reply_remote_with_attachments(
         subject.to_owned(),
         body.to_owned(),
         allow_queue,
+        lease_id.map(str::to_owned),
+        fencing,
         staged,
         &[],
     )
@@ -541,6 +572,8 @@ pub fn resolve_remote(
         String::new(),
         body.to_owned(),
         allow_queue,
+        None,
+        None,
         &[],
         evidence,
     )
@@ -557,6 +590,8 @@ fn stage_remote(
     subject: String,
     body: String,
     allow_queue: bool,
+    lease_id: Option<String>,
+    fencing: Option<i64>,
     staged: &[ManifestEntry],
     evidence: &[attachments::EvidenceRef],
 ) -> Result<RemoteMessage, ErrorBody> {
@@ -571,6 +606,10 @@ fn stage_remote(
         "subject": subject,
         "body": body,
     });
+    if let Some(lease_id) = &lease_id {
+        payload["lease_id"] = json!(lease_id);
+        payload["fencing"] = json!(fencing.unwrap_or(1));
+    }
     if !evidence.is_empty() {
         payload["evidence"] = attachments::evidence_json(evidence);
     }
@@ -604,6 +643,12 @@ fn stage_remote(
             &subject,
             &body,
         );
+        let base = match (&lease_id, fencing) {
+            (Some(lease_id), Some(fencing)) => {
+                crate::server::messages::lease_digest(&base, lease_id, fencing)
+            }
+            _ => base,
+        };
         let base = attachments::evidence_digest(&base, evidence);
         let digest = attachments::outbox_digest(&base, staged);
         if stored_digest != digest {
@@ -626,6 +671,8 @@ fn stage_remote(
             // send; a later retry cannot silently turn a plain send into a
             // queued one.
             allow_queue: stored_allow_queue,
+            lease_id: lease_id.clone(),
+            fencing,
             attachments: stored_manifest,
             evidence: evidence.to_vec(),
             payload: stored_payload.unwrap_or(payload),
@@ -641,6 +688,12 @@ fn stage_remote(
         &subject,
         &body,
     );
+    let base = match (&lease_id, fencing) {
+        (Some(lease_id), Some(fencing)) => {
+            crate::server::messages::lease_digest(&base, lease_id, fencing)
+        }
+        _ => base,
+    };
     let base = attachments::evidence_digest(&base, evidence);
     let digest = attachments::outbox_digest(&base, staged);
     let staged_files = attachments::staged_files(staged);
@@ -717,6 +770,8 @@ fn stage_remote(
         subject,
         body,
         allow_queue,
+        lease_id,
+        fencing,
         attachments: staged.to_vec(),
         evidence: evidence.to_vec(),
         payload,
@@ -1195,6 +1250,8 @@ pub struct ReplayFields {
     pub subject: String,
     pub body: String,
     pub evidence: Vec<attachments::EvidenceRef>,
+    pub lease_id: Option<String>,
+    pub fencing: Option<i64>,
 }
 
 /// Recover the exact send fields of a queued row for a replay. Returns `None`
@@ -1275,6 +1332,23 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
     if !evidence.is_empty() && kind != threads::RESOLUTION {
         return None;
     }
+    let lease_id = match object.get("lease_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if Uuid::parse_str(value).is_ok() => Some(value.clone()),
+        Some(_) => return None,
+    };
+    let fencing = match object.get("fencing") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(value)) => match value.as_i64() {
+            Some(fencing) if fencing >= 1 => Some(fencing),
+            _ => return None,
+        },
+        Some(_) => return None,
+    };
+    match (&lease_id, fencing) {
+        (None, None) | (Some(_), Some(_)) => {}
+        _ => return None,
+    }
     let base = remote_digest(
         &entry.message_id,
         kind,
@@ -1283,6 +1357,12 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
         &subject,
         &body,
     );
+    let base = match (&lease_id, fencing) {
+        (Some(lease_id), Some(fencing)) => {
+            crate::server::messages::lease_digest(&base, lease_id, fencing)
+        }
+        _ => base,
+    };
     let base = attachments::evidence_digest(&base, &evidence);
     let manifest = manifest_from_json(&entry.staged_files);
     if attachments::outbox_digest(&base, &manifest) != entry.digest {
@@ -1295,6 +1375,8 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
         subject,
         body,
         evidence,
+        lease_id,
+        fencing,
     })
 }
 
@@ -2927,6 +3009,14 @@ fn optional_bool(fields: &Map<String, Value>, name: &str) -> Result<Option<bool>
     match fields.get(name) {
         None => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid_payload()),
+    }
+}
+
+fn optional_i64(fields: &Map<String, Value>, name: &str) -> Result<Option<i64>, ErrorBody> {
+    match fields.get(name) {
+        None => Ok(None),
+        Some(Value::Number(value)) => value.as_i64().map(Some).ok_or_else(invalid_payload),
         Some(_) => Err(invalid_payload()),
     }
 }

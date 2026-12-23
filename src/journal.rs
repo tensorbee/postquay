@@ -11,7 +11,8 @@
 //! schema 7 adds explicit queue consent, expiry, uncertain tracking, the replay
 //! payload and the `held_drafts` table (F-026); schema 8 adds the private
 //! `spool_files` table and the `message_attachments` table (F-028); schema 9
-//! adds `upload_progress` and `message_attachments.download_offset` (F-029).
+//! adds `upload_progress` and `message_attachments.download_offset` (F-029);
+//! schema 10 adds `claim_leases` and `claim_effect_intents` (F-033).
 //! Unknown future versions, nonempty unversioned databases and incomplete
 //! journals are refused before any migration runs. Each migration is one
 //! transaction, so a failure leaves the previous version intact.
@@ -20,7 +21,7 @@ use rusqlite::Connection;
 use std::fmt;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -32,6 +33,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (7, include_str!("schema_007.sql")),
     (8, include_str!("schema_008.sql")),
     (9, include_str!("schema_009.sql")),
+    (10, include_str!("schema_010.sql")),
 ];
 
 #[derive(Debug)]
@@ -217,6 +219,37 @@ const V9_UPLOAD_COLUMNS: &[&str] = &[
 const V9_ATTACHMENT_COLUMNS: &[&str] = &["download_offset"];
 const V9_INDEXES: &[&str] = &["upload_progress_by_operation"];
 
+const V10_TABLES: &[&str] = &["claim_leases", "claim_effect_intents"];
+const V10_LEASE_COLUMNS: &[&str] = &[
+    "lease_id",
+    "channel_id",
+    "message_id",
+    "fencing",
+    "agent_id",
+    "session_id",
+    "device_id",
+    "state",
+    "expires_at",
+    "renewed_at",
+    "created_at",
+];
+const V10_EFFECT_COLUMNS: &[&str] = &[
+    "effect_id",
+    "lease_id",
+    "channel_id",
+    "message_id",
+    "phase",
+    "effect_ref",
+    "resolution",
+    "created_at",
+    "updated_at",
+];
+const V10_INDEXES: &[&str] = &[
+    "claim_leases_by_channel",
+    "claim_leases_by_message",
+    "claim_effect_intents_by_message",
+];
+
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
         return Err(JournalError::InvalidSchema { found: version });
@@ -249,6 +282,9 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     }
     if version >= 9 {
         required.extend_from_slice(V9_TABLES);
+    }
+    if version >= 10 {
+        required.extend_from_slice(V10_TABLES);
     }
     let mut missing = missing_schema_objects(connection, &required)?;
     if version >= 3 {
@@ -319,6 +355,23 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             V9_ATTACHMENT_COLUMNS,
         )?);
         for index in V9_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
+        }
+    }
+    if version >= 10 {
+        missing.extend(missing_columns(
+            connection,
+            "claim_leases",
+            V10_LEASE_COLUMNS,
+        )?);
+        missing.extend(missing_columns(
+            connection,
+            "claim_effect_intents",
+            V10_EFFECT_COLUMNS,
+        )?);
+        for index in V10_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(*index);
             }
@@ -589,12 +642,12 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(table_count(journal.connection()), 13);
+            assert_eq!(table_count(journal.connection()), 15);
         }
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen migrated database");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-            assert_eq!(table_count(journal.connection()), 13);
+            assert_eq!(table_count(journal.connection()), 15);
         }
         cleanup(&path);
     }
@@ -1005,15 +1058,15 @@ mod tests {
             assert_eq!(read_schema_version(&connection).unwrap(), 1);
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 9);
-        assert_eq!(table_count(journal.connection()), 13);
+        assert_eq!(journal.schema_version().unwrap(), 10);
+        assert_eq!(table_count(journal.connection()), 15);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
         assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 9);
+            assert_eq!(journal.schema_version().unwrap(), 10);
             assert_eq!(count(journal.connection(), "profiles"), 0);
         }
         cleanup(&path);
@@ -1053,7 +1106,7 @@ mod tests {
 
         let journal = Journal::open(&path).expect("upgrade");
         let connection = journal.connection();
-        assert_eq!(journal.schema_version().unwrap(), 9);
+        assert_eq!(journal.schema_version().unwrap(), 10);
         let (profile_id, remote_channel_id, remote_operation_id): (
             Option<String>,
             Option<String>,
@@ -1092,7 +1145,7 @@ mod tests {
 
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 9);
+            assert_eq!(journal.schema_version().unwrap(), 10);
             assert_eq!(count(journal.connection(), "channels"), 1);
         }
         cleanup(&path);
@@ -1153,19 +1206,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_ten_journal() {
+    fn refuses_a_version_eleven_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 10).unwrap();
+            connection.pragma_update(None, "user_version", 11).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 10 must be refused"),
+            Ok(_) => panic!("schema 11 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 10);
+                assert_eq!(found, 11);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),
@@ -1220,7 +1273,7 @@ mod tests {
             assert_eq!(read_schema_version(&connection).unwrap(), 3);
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 9);
+        assert_eq!(journal.schema_version().unwrap(), 10);
         for column in V4_MESSAGE_COLUMNS {
             let value: String = journal
                 .connection()
@@ -1233,7 +1286,7 @@ mod tests {
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 9);
+            assert_eq!(journal.schema_version().unwrap(), 10);
         }
         cleanup(&path);
     }
@@ -1292,7 +1345,7 @@ mod tests {
             assert_eq!(read_schema_version(&connection).unwrap(), 4);
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 9);
+        assert_eq!(journal.schema_version().unwrap(), 10);
         let remote_seq: Option<i64> = journal
             .connection()
             .query_row("SELECT remote_seq FROM outbox", [], |row| row.get(0))
@@ -1302,7 +1355,7 @@ mod tests {
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 9);
+            assert_eq!(journal.schema_version().unwrap(), 10);
         }
         cleanup(&path);
     }
@@ -1487,7 +1540,7 @@ mod tests {
         }
         let journal = Journal::open(&path).expect("upgrade");
         let connection = journal.connection();
-        assert_eq!(journal.schema_version().unwrap(), 9);
+        assert_eq!(journal.schema_version().unwrap(), 10);
         let local_origin: String = connection
             .query_row(
                 "SELECT origin FROM memberships WHERE channel_id = ?1",
@@ -1525,7 +1578,7 @@ mod tests {
 
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 9);
+            assert_eq!(journal.schema_version().unwrap(), 10);
             assert_eq!(count(journal.connection(), "sync_cursors"), 0);
         }
         cleanup(&path);
@@ -1635,7 +1688,7 @@ mod tests {
             insert_outbox(&connection, &channel, &agent, &uuid(), &uuid()).unwrap();
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 9);
+        assert_eq!(journal.schema_version().unwrap(), 10);
         let (allow_queue, queued_at, uncertain_since, payload): (
             i64,
             Option<String>,
@@ -1658,7 +1711,7 @@ mod tests {
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 9);
+            assert_eq!(journal.schema_version().unwrap(), 10);
             assert_eq!(count(journal.connection(), "outbox"), 1);
         }
         cleanup(&path);
@@ -1800,7 +1853,7 @@ mod tests {
             connection.pragma_update(None, "user_version", 7).unwrap();
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 9);
+        assert_eq!(journal.schema_version().unwrap(), 10);
         let connection = journal.connection();
         for table in V8_TABLES {
             assert!(
@@ -1831,7 +1884,7 @@ mod tests {
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 9);
+            assert_eq!(journal.schema_version().unwrap(), 10);
         }
         cleanup(&path);
     }
@@ -1990,7 +2043,7 @@ mod tests {
             connection.pragma_update(None, "user_version", 8).unwrap();
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 9);
+        assert_eq!(journal.schema_version().unwrap(), 10);
         let connection = journal.connection();
         assert!(object_exists(connection, "table", "upload_progress").unwrap());
         assert!(
@@ -2016,7 +2069,7 @@ mod tests {
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 9);
+            assert_eq!(journal.schema_version().unwrap(), 10);
         }
         cleanup(&path);
     }
@@ -2072,6 +2125,208 @@ mod tests {
             assert!(!object_exists(&connection, "table", "upload_progress").unwrap());
         }
         cleanup(&path);
+    }
+
+    #[test]
+    fn upgrades_a_real_version_nine_journal_to_ten_and_keeps_rows() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..9] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            connection.pragma_update(None, "user_version", 9).unwrap();
+            let channel = uuid();
+            let agent = uuid();
+            insert_channel(&connection, &channel, "cleanroom").unwrap();
+            insert_agent(&connection, &agent, "infra").unwrap();
+            insert_membership(&connection, &channel, &agent, "infra").unwrap();
+            let message = uuid();
+            insert_message(
+                &connection,
+                &channel,
+                &message,
+                &message,
+                None,
+                &agent,
+                None,
+                "status",
+            )
+            .unwrap();
+        }
+        let journal = Journal::open(&path).expect("upgrade");
+        assert_eq!(journal.schema_version().unwrap(), 10);
+        let connection = journal.connection();
+        assert_eq!(count(connection, "channels"), 1);
+        assert_eq!(count(connection, "messages"), 1);
+        for table in V10_TABLES {
+            assert!(
+                object_exists(connection, "table", table).unwrap(),
+                "missing {table}"
+            );
+        }
+        for index in V10_INDEXES {
+            assert!(
+                object_exists(connection, "index", index).unwrap(),
+                "missing {index}"
+            );
+        }
+        for column in V10_LEASE_COLUMNS {
+            assert!(
+                missing_columns(connection, "claim_leases", &[column])
+                    .unwrap()
+                    .is_empty(),
+                "{column}"
+            );
+        }
+        for column in V10_EFFECT_COLUMNS {
+            assert!(
+                missing_columns(connection, "claim_effect_intents", &[column])
+                    .unwrap()
+                    .is_empty(),
+                "{column}"
+            );
+        }
+        assert!(
+            !object_exists(connection, "table", "coordination_snapshot").unwrap(),
+            "local schema 11 stays unused"
+        );
+        drop(journal);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_ten_journal() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..9] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            connection.pragma_update(None, "user_version", 10).unwrap();
+        }
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("incomplete schema 10 must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::IncompleteSchema { missing } => {
+                assert!(missing.contains(&"claim_leases"));
+                assert!(missing.contains(&"claim_effect_intents"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 10);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_version_ten_migration_leaves_version_nine_intact() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..9] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            let error = apply_migration(
+                &mut connection,
+                10,
+                "CREATE TABLE claim_leases (lease_id TEXT); CREATE TABLE broken (",
+            )
+            .expect_err("failed migration");
+            assert!(
+                error.to_string().contains("syntax error")
+                    || error.to_string().contains("incomplete")
+            );
+            assert_eq!(read_schema_version(&connection).unwrap(), 9);
+            assert!(!object_exists(&connection, "table", "claim_leases").unwrap());
+            assert!(!object_exists(&connection, "table", "claim_effect_intents").unwrap());
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn schema_ten_claim_and_effect_bounds_hold() {
+        let journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection();
+        let channel = uuid();
+        let agent = uuid();
+        insert_channel(connection, &channel, "cleanroom").unwrap();
+        insert_agent(connection, &agent, "infra").unwrap();
+        insert_membership(connection, &channel, &agent, "infra").unwrap();
+        let lease_id = uuid();
+        let insert_lease = |id: &str, state: &str, fencing: i64| {
+            connection.execute(
+                "INSERT INTO claim_leases
+                 (lease_id, channel_id, message_id, fencing, agent_id, session_id,
+                  device_id, state, expires_at, renewed_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?9)",
+                params![
+                    id,
+                    channel,
+                    uuid(),
+                    fencing,
+                    agent,
+                    uuid(),
+                    uuid(),
+                    state,
+                    TIMESTAMP
+                ],
+            )
+        };
+        insert_lease(&lease_id, "active", 1).expect("active lease");
+        assert!(
+            insert_lease(&uuid(), "revived", 2).is_err(),
+            "the CHECK rejects other states"
+        );
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO claim_leases
+                     (lease_id, channel_id, message_id, fencing, agent_id, session_id,
+                      device_id, state, expires_at, renewed_at, created_at)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, 'active', ?7, NULL, ?7)",
+                    params![uuid(), channel, uuid(), agent, uuid(), uuid(), TIMESTAMP],
+                )
+                .is_err(),
+            "fencing starts at one"
+        );
+        let effect_id = uuid();
+        let insert_effect = |id: &str, phase: &str, resolution: Option<&str>| {
+            connection.execute(
+                "INSERT INTO claim_effect_intents
+                 (effect_id, lease_id, channel_id, message_id, phase, effect_ref,
+                  resolution, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'job-1', ?6, ?7, ?7)",
+                params![id, lease_id, channel, uuid(), phase, resolution, TIMESTAMP],
+            )
+        };
+        insert_effect(&effect_id, "uncertain", None).expect("uncertain intent");
+        assert!(
+            insert_effect(&uuid(), "done", None).is_err(),
+            "the CHECK rejects other phases"
+        );
+        assert!(
+            insert_effect(&uuid(), "uncertain", Some("invented")).is_err(),
+            "the CHECK rejects other resolutions"
+        );
+        connection
+            .execute(
+                "DELETE FROM claim_leases WHERE lease_id = ?1",
+                params![lease_id],
+            )
+            .expect("deleting a lease cascades to its effect intents");
+        let remaining: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM claim_effect_intents WHERE lease_id = ?1",
+                params![lease_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "an effect intent does not outlive its lease");
     }
 
     #[test]
@@ -2153,7 +2408,7 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("journal.sqlite");
         let journal = Journal::open(&path).expect("open");
-        assert_eq!(journal.schema_version().unwrap(), 9);
+        assert_eq!(journal.schema_version().unwrap(), 10);
         drop(journal);
 
         let names: Vec<String> = std::fs::read_dir(&directory)

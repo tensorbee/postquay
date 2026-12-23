@@ -156,6 +156,48 @@ pub enum WorkerRequest {
         channel_id: String,
         operation_id: String,
     },
+    /// Grant one execution lease (F-033).
+    Claim {
+        channel_id: String,
+        agent_id: String,
+        message_id: String,
+        operation_id: String,
+        generation: i64,
+    },
+    /// Renew one active execution lease (F-033).
+    RenewLease {
+        channel_id: String,
+        lease_id: String,
+        session_id: String,
+        fencing: i64,
+        operation_id: String,
+    },
+    /// Release one execution lease (F-033).
+    ReleaseLease {
+        channel_id: String,
+        lease_id: String,
+        session_id: String,
+        fencing: i64,
+        operation_id: String,
+    },
+    /// Record one external-effect checkpoint (F-033).
+    RecordEffect {
+        channel_id: String,
+        lease_id: String,
+        session_id: String,
+        fencing: i64,
+        operation_id: String,
+        effect_id: String,
+        effect_ref: String,
+        phase: String,
+    },
+    /// Resolve one uncertain external effect (F-033).
+    ResolveEffect {
+        channel_id: String,
+        effect_id: String,
+        operation_id: String,
+        resolution: String,
+    },
     /// Reserve one manifest entry on the server (F-029).
     ReserveUpload {
         channel_id: String,
@@ -290,6 +332,10 @@ pub struct PublishRequest {
     pub attachments: Vec<AttachmentRef>,
     /// Explicit evidence references of a resolution (F-030). Empty otherwise.
     pub evidence: Vec<crate::attachments::EvidenceRef>,
+    /// The named execution lease of a reply (F-033). Both fields are present or
+    /// absent together.
+    pub lease_id: Option<String>,
+    pub fencing: Option<i64>,
 }
 
 /// One queued or uncertain row handed to the worker for receipt reconciliation
@@ -461,6 +507,28 @@ pub enum WorkerOutcome {
         seq: i64,
     },
     OperationMissing,
+    ClaimGranted {
+        lease_id: String,
+        fencing: i64,
+        expires_at: String,
+        session_id: String,
+        replayed: bool,
+        existing: bool,
+    },
+    LeaseRenewed {
+        expires_at: String,
+    },
+    LeaseReleased {
+        state: String,
+    },
+    EffectRecorded {
+        phase: String,
+        recorded_at: String,
+    },
+    EffectResolved {
+        resolution: String,
+        resolved_at: String,
+    },
     UploadReserved {
         upload_id: String,
         offset: u64,
@@ -1349,6 +1417,180 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::Claim {
+            channel_id,
+            agent_id,
+            message_id,
+            operation_id,
+            generation,
+        } => match claim_lease(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &message_id,
+            &operation_id,
+            generation,
+        ) {
+            Ok(granted) => WorkerReport {
+                outcome: WorkerOutcome::ClaimGranted {
+                    lease_id: granted.lease_id,
+                    fencing: granted.fencing,
+                    expires_at: granted.expires_at,
+                    session_id: granted.session_id,
+                    replayed: granted.replayed,
+                    existing: granted.existing,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::RenewLease {
+            channel_id,
+            lease_id,
+            session_id,
+            fencing,
+            operation_id,
+        } => match remote_body(cache, identity, store, remote, |token| {
+            remote.renew_lease(
+                &identity.origin,
+                token,
+                &channel_id,
+                &lease_id,
+                &serde_json::json!({
+                    "operation_id": operation_id,
+                    "session_id": session_id,
+                    "fencing": fencing,
+                }),
+            )
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::LeaseRenewed {
+                    expires_at: body
+                        .get("expires_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::ReleaseLease {
+            channel_id,
+            lease_id,
+            session_id,
+            fencing,
+            operation_id,
+        } => match remote_body(cache, identity, store, remote, |token| {
+            remote.release_lease(
+                &identity.origin,
+                token,
+                &channel_id,
+                &lease_id,
+                &serde_json::json!({
+                    "operation_id": operation_id,
+                    "session_id": session_id,
+                    "fencing": fencing,
+                }),
+            )
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::LeaseReleased {
+                    state: body
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("released")
+                        .to_owned(),
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::RecordEffect {
+            channel_id,
+            lease_id,
+            session_id,
+            fencing,
+            operation_id,
+            effect_id,
+            effect_ref,
+            phase,
+        } => match remote_body(cache, identity, store, remote, |token| {
+            remote.record_effect(
+                &identity.origin,
+                token,
+                &channel_id,
+                &lease_id,
+                &serde_json::json!({
+                    "operation_id": operation_id,
+                    "session_id": session_id,
+                    "fencing": fencing,
+                    "effect_id": effect_id,
+                    "effect_ref": effect_ref,
+                    "phase": phase,
+                }),
+            )
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::EffectRecorded {
+                    phase: body
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&phase)
+                        .to_owned(),
+                    recorded_at: body
+                        .get("recorded_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::ResolveEffect {
+            channel_id,
+            effect_id,
+            operation_id,
+            resolution,
+        } => match remote_body(cache, identity, store, remote, |token| {
+            remote.resolve_effect(
+                &identity.origin,
+                token,
+                &channel_id,
+                &effect_id,
+                &serde_json::json!({
+                    "operation_id": operation_id,
+                    "resolution": resolution,
+                }),
+            )
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::EffectResolved {
+                    resolution: body
+                        .get("resolution")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&resolution)
+                        .to_owned(),
+                    resolved_at: body
+                        .get("resolved_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         WorkerRequest::ReserveUpload {
             channel_id,
             agent_id,
@@ -2151,6 +2393,10 @@ fn publish_body(request: &PublishRequest, session_id: &str) -> Value {
     if !request.evidence.is_empty() {
         body["evidence"] = crate::attachments::evidence_json(&request.evidence);
     }
+    if let (Some(lease_id), Some(fencing)) = (&request.lease_id, request.fencing) {
+        body["lease_id"] = serde_json::json!(lease_id);
+        body["fencing"] = serde_json::json!(fencing);
+    }
     body
 }
 
@@ -2765,6 +3011,61 @@ fn fetch_operation(
             body_i64(&response.body, "seq").ok_or(WorkerFailure::InvalidResponse)?,
         ))),
         404 => Ok(None),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+/// One granted lease as the worker reports it.
+struct GrantedLease {
+    lease_id: String,
+    fencing: i64,
+    expires_at: String,
+    session_id: String,
+    replayed: bool,
+    existing: bool,
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly.
+fn claim_lease(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    message_id: &str,
+    operation_id: &str,
+    generation: i64,
+) -> Result<GrantedLease, WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let body = serde_json::json!({
+        "operation_id": operation_id,
+        "session_id": session_id,
+        "generation": generation,
+    });
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.claim_message(&identity.origin, token, channel_id, message_id, &body)
+    })?;
+    match response.status {
+        200 | 201 => Ok(GrantedLease {
+            lease_id: body_string(&response.body, "lease_id")?,
+            fencing: body_i64(&response.body, "fencing").ok_or(WorkerFailure::InvalidResponse)?,
+            expires_at: body_string(&response.body, "expires_at")?,
+            session_id,
+            replayed: response
+                .body
+                .get("replayed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            existing: response
+                .body
+                .get("existing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
         _ => Err(remote_failure(&response)),
     }
 }
@@ -3779,6 +4080,8 @@ mod tests {
             body: "hello".to_owned(),
             attachments: Vec::new(),
             evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
         }
     }
 

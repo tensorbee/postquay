@@ -91,6 +91,11 @@ enum Route {
     AgentThread(String),
     AgentReceipt(String),
     AgentAttachment(String, i64),
+    AgentClaim(String),
+    AgentRenew(String),
+    AgentRelease(String),
+    AgentEffectRecord,
+    AgentEffectResolve,
     AgentOther,
     Service(ServiceCommand),
     Serve {
@@ -183,6 +188,11 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentAttachment(message_id, file_id) => {
             agent_attachment(session.as_deref(), &message_id, file_id)
         }
+        Route::AgentClaim(message_id) => agent_claim(session.as_deref(), &message_id),
+        Route::AgentRenew(lease_id) => agent_renew(session.as_deref(), &lease_id),
+        Route::AgentRelease(lease_id) => agent_release(session.as_deref(), &lease_id),
+        Route::AgentEffectRecord => agent_effect(session.as_deref(), "effect_record"),
+        Route::AgentEffectResolve => agent_effect(session.as_deref(), "effect_resolve"),
         Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
         Route::Serve { config, check } => {
@@ -885,6 +895,37 @@ fn route_agent(args: &[String]) -> Route {
                 _ => Route::Failure(ErrorBody::invalid_payload()),
             }
         }
+        "claim" if args.len() == 3 && args[2] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentClaim(args[1].clone())
+        }
+        "renew" if args.len() == 3 && args[2] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentRenew(args[1].clone())
+        }
+        "release" if args.len() == 3 && args[2] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentRelease(args[1].clone())
+        }
+        "effect" => match args {
+            [_, record, stdin, json]
+                if record == "record" && stdin == "--stdin" && json == "--json" =>
+            {
+                Route::AgentEffectRecord
+            }
+            [_, resolve, stdin, json]
+                if resolve == "resolve" && stdin == "--stdin" && json == "--json" =>
+            {
+                Route::AgentEffectResolve
+            }
+            _ => Route::Failure(ErrorBody::stdin_required()),
+        },
         "send" | "reply" => match parse_message_args(args) {
             Ok(attachments) if operation == "send" => Route::AgentSend(attachments),
             Ok(attachments) => Route::AgentReply(attachments),
@@ -1254,6 +1295,60 @@ fn agent_attachment(session: Option<&str>, message_id: &str, file_id: i64) -> Ex
         return failure(ErrorBody::session_required());
     };
     service_result(service::attachment(session, message_id, file_id))
+}
+
+fn agent_claim(session: Option<&str>, message_id: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    fields.insert("message_id".into(), serde_json::json!(message_id));
+    service_result(service::claim(session, serde_json::Value::Object(fields)))
+}
+
+fn agent_renew(session: Option<&str>, lease_id: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    fields.insert("lease_id".into(), serde_json::json!(lease_id));
+    service_result(service::renew(session, serde_json::Value::Object(fields)))
+}
+
+fn agent_release(session: Option<&str>, lease_id: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    fields.insert("lease_id".into(), serde_json::json!(lease_id));
+    service_result(service::release(session, serde_json::Value::Object(fields)))
+}
+
+fn agent_effect(session: Option<&str>, command: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    let result = match command {
+        "effect_resolve" => service::effect_resolve(session, payload),
+        _ => service::effect_record(session, payload),
+    };
+    service_result(result)
 }
 
 fn session_launch(
@@ -1683,6 +1778,11 @@ fn service_exit_code(code: &str) -> u8 {
         | "forbidden"
         | "not_requester" => 5,
         "stale_generation" | "operation_conflict" => 6,
+        "claim_held"
+        | "lease_superseded"
+        | "lease_expired"
+        | "effect_uncertain"
+        | "invalid_effect_state" => 6,
         "uncertain_outcome" => 7,
         "channel_not_open"
         | "invalid_recipient"
@@ -1935,6 +2035,19 @@ Usage:
                                 Resolve a thread as its requester from JSON on
                                 stdin. Local channels commit locally; profile
                                 channels defer.
+  postquay agent claim MESSAGE_ID --json
+                                Acquire an exclusive execution lease on a
+                                remote message from JSON on stdin; a local
+                                channel returns unsupported.
+  postquay agent renew LEASE_ID --json
+                                Extend an active remote lease by 120 seconds.
+  postquay agent release LEASE_ID --json
+                                Release an active remote lease.
+  postquay agent effect record --stdin --json
+                                Record an external-effect checkpoint on a
+                                remote lease.
+  postquay agent effect resolve --stdin --json
+                                Resolve an uncertain external effect.
   postquay agent inbox --json   List messages addressed to this agent.
   postquay agent thread ID --json
                                 Read a thread this agent participates in.

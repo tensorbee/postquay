@@ -489,6 +489,56 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    fn claim_message(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _message_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn renew_lease(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _lease_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn release_lease(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _lease_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn record_effect(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _lease_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn resolve_effect(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _effect_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn reserve_upload(
         &self,
         _origin: &str,
@@ -939,6 +989,81 @@ impl RemoteApi for UreqRemoteApi {
         bearer_get(
             &format!("{origin}/v1/operations/{operation_id}"),
             access_token,
+        )
+    }
+
+    fn claim_message(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        message_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/messages/{message_id}/claim"),
+            access_token,
+            body,
+        )
+    }
+
+    fn renew_lease(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        lease_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/leases/{lease_id}/renew"),
+            access_token,
+            body,
+        )
+    }
+
+    fn release_lease(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        lease_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/leases/{lease_id}/release"),
+            access_token,
+            body,
+        )
+    }
+
+    fn record_effect(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        lease_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/leases/{lease_id}/effects"),
+            access_token,
+            body,
+        )
+    }
+
+    fn resolve_effect(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        effect_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/effects/{effect_id}/resolve"),
+            access_token,
+            body,
         )
     }
 

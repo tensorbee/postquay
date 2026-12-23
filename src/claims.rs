@@ -1,0 +1,546 @@
+//! Local projection of server execution leases and effect intents (F-033).
+//!
+//! The journal records the lease the daemon acquired so a restart can renew or
+//! release it instead of losing track. It also records the intent of an external
+//! effect before the action, so an interrupted intent is promoted to `uncertain`
+//! on start and blocks a new local claim on that message until it is resolved.
+//!
+//! The server remains authoritative: a local row is only a projection. A failed
+//! renew never revives a lease, and a lease the server reports as expired,
+//! superseded or closed is marked locally and never used again.
+
+use crate::domain::ErrorBody;
+use rusqlite::{Connection, OptionalExtension, params};
+
+pub const ACTIVE: &str = "active";
+pub const RELEASED: &str = "released";
+pub const EXPIRED: &str = "expired";
+pub const SUPERSEDED: &str = "superseded";
+
+pub const PHASE_INTENT: &str = "intent";
+pub const PHASE_STARTED: &str = "started";
+pub const PHASE_COMPLETED: &str = "completed";
+pub const PHASE_UNCERTAIN: &str = "uncertain";
+
+pub const RESOLUTION_COMPLETED: &str = "completed";
+pub const RESOLUTION_NOT_STARTED: &str = "not_started";
+pub const RESOLUTION_UNKNOWN_ACCEPTED: &str = "unknown_accepted";
+
+fn journal_error() -> ErrorBody {
+    ErrorBody::new("journal_error", false, "The journal operation failed.")
+}
+
+/// One locally recorded lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseRow {
+    pub lease_id: String,
+    pub channel_id: String,
+    pub message_id: String,
+    pub fencing: i64,
+    pub agent_id: String,
+    pub session_id: String,
+    pub device_id: String,
+    pub state: String,
+    pub expires_at: String,
+    pub renewed_at: Option<String>,
+    pub created_at: String,
+}
+
+/// One locally recorded effect intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectRow {
+    pub effect_id: String,
+    pub lease_id: String,
+    pub channel_id: String,
+    pub message_id: String,
+    pub phase: String,
+    pub effect_ref: String,
+    pub resolution: Option<String>,
+}
+
+fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LeaseRow> {
+    Ok(LeaseRow {
+        lease_id: row.get(0)?,
+        channel_id: row.get(1)?,
+        message_id: row.get(2)?,
+        fencing: row.get(3)?,
+        agent_id: row.get(4)?,
+        session_id: row.get(5)?,
+        device_id: row.get(6)?,
+        state: row.get(7)?,
+        expires_at: row.get(8)?,
+        renewed_at: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+const LEASE_COLUMNS: &str = "lease_id, channel_id, message_id, fencing, agent_id, session_id, \
+     device_id, state, expires_at, renewed_at, created_at";
+
+/// Record a newly granted server lease.
+#[allow(clippy::too_many_arguments)] // The row mirrors the server lease exactly.
+pub fn record_grant(
+    connection: &Connection,
+    lease_id: &str,
+    channel_id: &str,
+    message_id: &str,
+    fencing: i64,
+    agent_id: &str,
+    session_id: &str,
+    device_id: &str,
+    expires_at: &str,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "INSERT INTO claim_leases
+             (lease_id, channel_id, message_id, fencing, agent_id, session_id,
+              device_id, state, expires_at, renewed_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, NULL,
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+             ON CONFLICT(lease_id) DO UPDATE SET
+                 fencing = excluded.fencing,
+                 session_id = excluded.session_id,
+                 expires_at = excluded.expires_at
+             WHERE claim_leases.state = 'active'",
+            params![
+                lease_id, channel_id, message_id, fencing, agent_id, session_id, device_id,
+                expires_at
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+pub fn find_lease(connection: &Connection, lease_id: &str) -> Result<Option<LeaseRow>, ErrorBody> {
+    connection
+        .query_row(
+            &format!("SELECT {LEASE_COLUMNS} FROM claim_leases WHERE lease_id = ?1"),
+            params![lease_id],
+            row,
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+/// The one active lease on a message, if any. The server enforces one active
+/// claim; this local projection mirrors that for the effect hold.
+#[allow(dead_code)] // Used by the effect-hold projection and later handover stories.
+pub fn active_lease_for_message(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+) -> Result<Option<LeaseRow>, ErrorBody> {
+    connection
+        .query_row(
+            &format!(
+                "SELECT {LEASE_COLUMNS} FROM claim_leases
+                 WHERE channel_id = ?1 AND message_id = ?2 AND state = 'active'"
+            ),
+            params![channel_id, message_id],
+            row,
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+/// Every lease the daemon believes is active, for startup renewal and stop.
+pub fn active_leases(connection: &Connection) -> Result<Vec<LeaseRow>, ErrorBody> {
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT {LEASE_COLUMNS} FROM claim_leases WHERE state = 'active'
+             ORDER BY created_at, lease_id"
+        ))
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], row)
+        .map_err(|_| journal_error())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())?;
+    Ok(rows)
+}
+
+/// Move a lease to a terminal local state. A lease is never moved back to
+/// `active`. An unresolved `intent` or `started` effect on that lease is
+/// promoted to `uncertain` in the same call, so the local hold applies as soon
+/// as the lease ends; a crash between the two statements is recovered by
+/// `mark_interrupted_uncertain` on the next start.
+pub fn set_state(connection: &Connection, lease_id: &str, state: &str) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE claim_leases SET state = ?1 WHERE lease_id = ?2 AND state = 'active'",
+            params![state, lease_id],
+        )
+        .map_err(|_| journal_error())?;
+    connection
+        .execute(
+            "UPDATE claim_effect_intents
+             SET phase = 'uncertain', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE lease_id = ?1 AND phase IN ('intent','started') AND resolution IS NULL",
+            params![lease_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Record a successful renewal. Only an active lease is extended.
+pub fn renew(connection: &Connection, lease_id: &str, expires_at: &str) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE claim_leases SET expires_at = ?1,
+                    renewed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE lease_id = ?2 AND state = 'active'",
+            params![expires_at, lease_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Record one effect intent before an external action. The caller supplies the
+/// effect ID so a replay keeps it.
+pub fn record_effect(
+    connection: &Connection,
+    effect_id: &str,
+    lease_id: &str,
+    channel_id: &str,
+    message_id: &str,
+    phase: &str,
+    effect_ref: &str,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "INSERT INTO claim_effect_intents
+             (effect_id, lease_id, channel_id, message_id, phase, effect_ref,
+              resolution, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL,
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            params![
+                effect_id, lease_id, channel_id, message_id, phase, effect_ref
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+pub fn find_effect(
+    connection: &Connection,
+    effect_id: &str,
+) -> Result<Option<EffectRow>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT effect_id, lease_id, channel_id, message_id, phase, effect_ref, resolution
+             FROM claim_effect_intents WHERE effect_id = ?1",
+            params![effect_id],
+            |row| {
+                Ok(EffectRow {
+                    effect_id: row.get(0)?,
+                    lease_id: row.get(1)?,
+                    channel_id: row.get(2)?,
+                    message_id: row.get(3)?,
+                    phase: row.get(4)?,
+                    effect_ref: row.get(5)?,
+                    resolution: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+pub fn set_effect_phase(
+    connection: &Connection,
+    effect_id: &str,
+    phase: &str,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE claim_effect_intents
+             SET phase = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE effect_id = ?2",
+            params![phase, effect_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+pub fn resolve_effect(
+    connection: &Connection,
+    effect_id: &str,
+    resolution: &str,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE claim_effect_intents
+             SET resolution = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE effect_id = ?2 AND phase = 'uncertain' AND resolution IS NULL",
+            params![resolution, effect_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// True when an unresolved uncertain effect blocks a new claim on the message.
+pub fn uncertain_blocks(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM claim_effect_intents
+             WHERE channel_id = ?1 AND message_id = ?2
+               AND phase = 'uncertain' AND resolution IS NULL)",
+            params![channel_id, message_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
+
+/// Every unresolved uncertain effect, so start can report it to the server.
+pub fn uncertain_effects(connection: &Connection) -> Result<Vec<EffectRow>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT effect_id, lease_id, channel_id, message_id, phase, effect_ref, resolution
+             FROM claim_effect_intents
+             WHERE phase = 'uncertain' AND resolution IS NULL",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(EffectRow {
+                effect_id: row.get(0)?,
+                lease_id: row.get(1)?,
+                channel_id: row.get(2)?,
+                message_id: row.get(3)?,
+                phase: row.get(4)?,
+                effect_ref: row.get(5)?,
+                resolution: row.get(6)?,
+            })
+        })
+        .map_err(|_| journal_error())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| journal_error())?;
+    Ok(rows)
+}
+
+/// Promote every interrupted `intent` or `started` effect to `uncertain` on
+/// start. The server is told about them once a session exists; until then the
+/// local hold keeps a new claim from repeating the action.
+pub fn mark_interrupted_uncertain(connection: &Connection) -> Result<usize, ErrorBody> {
+    connection
+        .execute(
+            "UPDATE claim_effect_intents
+             SET phase = 'uncertain', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE phase IN ('intent','started') AND resolution IS NULL",
+            [],
+        )
+        .map_err(|_| journal_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::Journal;
+    use rusqlite::params;
+
+    const CHANNEL: &str = "00000000-0000-4000-8000-0000000000c1";
+    const MESSAGE: &str = "00000000-0000-4000-8000-0000000000e1";
+    const LEASE: &str = "00000000-0000-4000-8000-0000000000f1";
+    const AGENT: &str = "00000000-0000-4000-8000-0000000000a1";
+    const SESSION: &str = "00000000-0000-4000-8000-0000000000b1";
+    const DEVICE: &str = "00000000-0000-4000-8000-0000000000d1";
+
+    fn journal() -> Journal {
+        let journal = Journal::open_in_memory().expect("journal");
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, created_at, updated_at)
+                 VALUES (?1, 1, 'cleanroom', 'running', 'running', 0, ?2, ?2)",
+                params![CHANNEL, "2026-01-01T00:00:00Z"],
+            )
+            .expect("channel");
+        journal
+    }
+
+    fn grant(connection: &Connection, lease_id: &str, fencing: i64) {
+        record_grant(
+            connection,
+            lease_id,
+            CHANNEL,
+            MESSAGE,
+            fencing,
+            AGENT,
+            SESSION,
+            DEVICE,
+            "2026-01-01T00:02:00Z",
+        )
+        .expect("grant");
+    }
+
+    #[test]
+    fn records_and_reads_one_active_lease() {
+        let journal = journal();
+        let connection = journal.connection();
+        grant(connection, LEASE, 1);
+        let lease = find_lease(connection, LEASE).expect("find").expect("lease");
+        assert_eq!(lease.state, ACTIVE);
+        assert_eq!(lease.fencing, 1);
+        assert_eq!(lease.message_id, MESSAGE);
+        assert_eq!(
+            active_lease_for_message(connection, CHANNEL, MESSAGE)
+                .expect("active")
+                .expect("lease")
+                .lease_id,
+            LEASE
+        );
+        assert_eq!(active_leases(connection).expect("all").len(), 1);
+    }
+
+    #[test]
+    fn renew_extends_and_terminal_states_never_revive() {
+        let journal = journal();
+        let connection = journal.connection();
+        grant(connection, LEASE, 1);
+        renew(connection, LEASE, "2026-01-01T00:04:00Z").expect("renew");
+        let lease = find_lease(connection, LEASE).expect("find").expect("lease");
+        assert_eq!(lease.expires_at, "2026-01-01T00:04:00Z");
+        assert!(lease.renewed_at.is_some());
+        set_state(connection, LEASE, EXPIRED).expect("expire");
+        renew(connection, LEASE, "2026-01-01T00:06:00Z").expect("no revive");
+        assert_eq!(
+            find_lease(connection, LEASE)
+                .expect("find")
+                .expect("lease")
+                .expires_at,
+            "2026-01-01T00:04:00Z",
+            "a terminal lease is never extended"
+        );
+        assert_eq!(
+            find_lease(connection, LEASE)
+                .expect("find")
+                .expect("lease")
+                .state,
+            EXPIRED
+        );
+    }
+
+    #[test]
+    fn an_interrupted_intent_becomes_uncertain_and_blocks_a_claim() {
+        let journal = journal();
+        let connection = journal.connection();
+        grant(connection, LEASE, 1);
+        let effect_id = "00000000-0000-4000-8000-0000000000ee";
+        record_effect(
+            connection,
+            effect_id,
+            LEASE,
+            CHANNEL,
+            MESSAGE,
+            PHASE_INTENT,
+            "deploy-1",
+        )
+        .expect("intent");
+        assert!(!uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert_eq!(mark_interrupted_uncertain(connection).expect("promote"), 1);
+        assert!(uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        let effect = find_effect(connection, effect_id)
+            .expect("find")
+            .expect("effect");
+        assert_eq!(effect.phase, PHASE_UNCERTAIN);
+        assert_eq!(effect.effect_ref, "deploy-1");
+        resolve_effect(connection, effect_id, RESOLUTION_NOT_STARTED).expect("resolve");
+        assert!(!uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert_eq!(
+            find_effect(connection, effect_id)
+                .expect("find")
+                .expect("effect")
+                .resolution
+                .as_deref(),
+            Some(RESOLUTION_NOT_STARTED)
+        );
+    }
+
+    #[test]
+    fn a_terminal_lease_promotes_its_interrupted_effect() {
+        let journal = journal();
+        let connection = journal.connection();
+        grant(connection, LEASE, 1);
+        let effect_id = "00000000-0000-4000-8000-0000000000ee";
+        record_effect(
+            connection,
+            effect_id,
+            LEASE,
+            CHANNEL,
+            MESSAGE,
+            PHASE_STARTED,
+            "deploy-2",
+        )
+        .expect("started");
+        set_state(connection, LEASE, RELEASED).expect("release");
+        assert_eq!(
+            find_effect(connection, effect_id)
+                .expect("find")
+                .expect("effect")
+                .phase,
+            PHASE_UNCERTAIN,
+            "a lease that leaves active promotes its interrupted effect"
+        );
+        assert!(uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+    }
+
+    #[test]
+    fn the_journal_rejects_unknown_states_and_phases() {
+        let journal = journal();
+        let connection = journal.connection();
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO claim_leases
+                     (lease_id, channel_id, message_id, fencing, agent_id, session_id,
+                      device_id, state, expires_at, renewed_at, created_at)
+                     VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, 'revived', ?7, NULL, ?7)",
+                    params![
+                        LEASE,
+                        CHANNEL,
+                        MESSAGE,
+                        AGENT,
+                        SESSION,
+                        DEVICE,
+                        "2026-01-01T00:02:00Z"
+                    ],
+                )
+                .is_err(),
+            "the CHECK rejects other lease states"
+        );
+        grant(connection, LEASE, 1);
+        assert!(
+            record_effect(
+                connection,
+                "00000000-0000-4000-8000-0000000000ee",
+                LEASE,
+                CHANNEL,
+                MESSAGE,
+                "done",
+                "job-1"
+            )
+            .is_err(),
+            "the CHECK rejects other phases"
+        );
+        assert!(
+            record_effect(
+                connection,
+                "00000000-0000-4000-8000-0000000000ef",
+                LEASE,
+                CHANNEL,
+                MESSAGE,
+                PHASE_INTENT,
+                ""
+            )
+            .is_err(),
+            "an effect reference is never empty"
+        );
+    }
+}

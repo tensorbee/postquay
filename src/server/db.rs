@@ -7,6 +7,10 @@
 
 use crate::server::agents::{self, AssignAgentInput, AssignResult, RenameAgentInput, RenameResult};
 use crate::server::auth::tokens::{self, IssuedCredentials};
+use crate::server::claims::{
+    self, ClaimInput, ClaimOutcome, EffectRecordInput, EffectRecordOutcome, EffectResolveInput,
+    EffectResolveOutcome, ReleaseInput, ReleaseOutcome, RenewInput, RenewOutcome,
+};
 use crate::server::context::{AuthContext, MembershipState, OrgRole};
 use crate::server::error::AuthError;
 use crate::server::events::{AppendedEvent, AttributionSnapshot, EventError, append};
@@ -181,6 +185,36 @@ pub enum WriteRequest {
         now: std::time::SystemTime,
         block_blobs: bool,
         reply: oneshot::Sender<Result<uploads::SweepPlan, AuthError>>,
+    },
+    /// Grant one execution lease (F-033).
+    Claim {
+        context: AuthContext,
+        input: ClaimInput,
+        reply: oneshot::Sender<Result<ClaimOutcome, AuthError>>,
+    },
+    /// Renew one active execution lease (F-033).
+    RenewLease {
+        context: AuthContext,
+        input: RenewInput,
+        reply: oneshot::Sender<Result<RenewOutcome, AuthError>>,
+    },
+    /// Release one execution lease (F-033).
+    ReleaseLease {
+        context: AuthContext,
+        input: ReleaseInput,
+        reply: oneshot::Sender<Result<ReleaseOutcome, AuthError>>,
+    },
+    /// Record one external-effect checkpoint (F-033).
+    RecordEffect {
+        context: AuthContext,
+        input: EffectRecordInput,
+        reply: oneshot::Sender<Result<EffectRecordOutcome, AuthError>>,
+    },
+    /// Resolve one uncertain external effect (F-033).
+    ResolveEffect {
+        context: AuthContext,
+        input: EffectResolveInput,
+        reply: oneshot::Sender<Result<EffectResolveOutcome, AuthError>>,
     },
     Shutdown,
 }
@@ -623,6 +657,59 @@ impl Writer {
                             reply,
                         } => {
                             let result = uploads::sweep_plan(&mut connection, now, block_blobs);
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::Claim {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result =
+                                claims::claim(&mut connection, &context, &input, clock.now());
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::RenewLease {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result =
+                                claims::renew(&mut connection, &context, &input, clock.now());
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::ReleaseLease {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result =
+                                claims::release(&mut connection, &context, &input, clock.now());
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::RecordEffect {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = claims::record_effect(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::ResolveEffect {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = claims::resolve_effect(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                            );
                             let _ = reply.send(result);
                         }
                         WriteRequest::Shutdown => break,
@@ -1266,6 +1353,106 @@ impl WriterClient {
             WriteRequest::SweepUploads {
                 now,
                 block_blobs,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_claim(
+        &self,
+        context: AuthContext,
+        input: ClaimInput,
+    ) -> Result<oneshot::Receiver<Result<ClaimOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::Claim {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_renew_lease(
+        &self,
+        context: AuthContext,
+        input: RenewInput,
+    ) -> Result<oneshot::Receiver<Result<RenewOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::RenewLease {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_release_lease(
+        &self,
+        context: AuthContext,
+        input: ReleaseInput,
+    ) -> Result<oneshot::Receiver<Result<ReleaseOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::ReleaseLease {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_record_effect(
+        &self,
+        context: AuthContext,
+        input: EffectRecordInput,
+    ) -> Result<oneshot::Receiver<Result<EffectRecordOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::RecordEffect {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_resolve_effect(
+        &self,
+        context: AuthContext,
+        input: EffectResolveInput,
+    ) -> Result<oneshot::Receiver<Result<EffectResolveOutcome, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::ResolveEffect {
+                context,
+                input,
                 reply,
             },
         )?;

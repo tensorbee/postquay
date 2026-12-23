@@ -463,7 +463,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
             .expect("manifest");
     assert_eq!(manifest["format_version"].as_i64(), Some(1));
     assert_eq!(manifest["complete"].as_bool(), Some(true));
-    assert_eq!(manifest["schema_version"].as_i64(), Some(7));
+    assert_eq!(manifest["schema_version"].as_i64(), Some(8));
     assert_eq!(manifest["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(manifest["encryption"].as_str(), Some("none"));
     assert_eq!(manifest["deletions_available"].as_bool(), Some(false));
@@ -540,7 +540,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
         String::from_utf8_lossy(&restored.stdout)
     );
     let report = restored_report(&restored);
-    assert_eq!(report["schema_version"].as_i64(), Some(7));
+    assert_eq!(report["schema_version"].as_i64(), Some(8));
     assert_eq!(report["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(report["revocations"].as_u64(), Some(2));
     assert_eq!(report["deletions"].as_u64(), Some(0));
@@ -758,6 +758,11 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
                 "DROP TABLE message_attachments;
                  DROP TABLE uploads;
                  DROP TABLE blobs;
+                 DROP TABLE mutation_receipts;
+                 DROP TABLE claim_effects;
+                 DROP TABLE claim_fencing_counters;
+                 DROP TABLE claims;
+                 DROP TABLE work_assignments;
                  PRAGMA user_version = 6;",
             )
             .expect("rewrite the set as schema 6");
@@ -805,7 +810,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     let restored_database = restored_data.join("server.sqlite3");
     assert_eq!(
         row_count(&restored_database, "PRAGMA user_version"),
-        7,
+        8,
         "serve migrates the restored set forward"
     );
     assert_eq!(
@@ -1010,7 +1015,7 @@ fi
     );
     assert_eq!(
         restored_report(&restored)["schema_version"].as_i64(),
-        Some(7)
+        Some(8)
     );
     let restored_server = TestServer::start(&restored_config, _replacement_dir);
     wait_until_ready(restored_server.address);

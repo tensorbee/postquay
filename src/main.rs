@@ -5,6 +5,7 @@ mod attachments;
 mod backup;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod bindings;
+mod claims;
 mod cli;
 mod client;
 mod coordinator;

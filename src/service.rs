@@ -392,6 +392,24 @@ fn run_daemon(
         poll_scale: tuning.poll_scale,
         ..SyncRuntime::default()
     };
+    // Promote interrupted effect intents before any new claim can repeat the
+    // external action. Then renew every lease the daemon still believes active;
+    // a failed renewal marks it locally instead of reviving it.
+    let _ = crate::claims::mark_interrupted_uncertain(journal.connection());
+    for deferred in background_lease_renewals(&journal, &profiles, &mut workers) {
+        pending.push(PendingRemote {
+            deferred,
+            connection: None,
+            deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+        });
+    }
+    for deferred in background_effect_reports(&journal, &profiles, &mut workers) {
+        pending.push(PendingRemote {
+            deferred,
+            connection: None,
+            deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+        });
+    }
     // Expire consented rows that passed their deadline before any replay, then
     // reconcile queued and uncertain rows once the ready line is out. This is
     // bounded per profile and never delays startup.
@@ -1160,6 +1178,36 @@ pub fn receipt(session: &str, operation_id: &str) -> Result<Value, ServiceError>
     )
 }
 
+pub fn claim(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("claim", Value::Object(fields), false)
+}
+
+pub fn renew(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("renew", Value::Object(fields), false)
+}
+
+pub fn release(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("release", Value::Object(fields), false)
+}
+
+pub fn effect_record(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("effect_record", Value::Object(fields), false)
+}
+
+pub fn effect_resolve(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("effect_resolve", Value::Object(fields), false)
+}
+
 /// Explicit hydration of one remote attachment (F-030). A verified row answers
 /// without a network call; a remote or corrupt row starts a download.
 pub fn attachment(session: &str, message_id: &str, file_id: i64) -> Result<Value, ServiceError> {
@@ -1395,6 +1443,11 @@ fn client_read_timeout(command: &str) -> Duration {
         | "resolve"
         | "receipt"
         | "attachment"
+        | "claim"
+        | "renew"
+        | "release"
+        | "effect_record"
+        | "effect_resolve"
         | "queue_resubmit" => ipc::DEFERRED_READ_TIMEOUT,
         _ => ipc::IO_TIMEOUT,
     }
@@ -1626,6 +1679,33 @@ enum DeferredKind {
         channel_id: String,
         agent_id: String,
         operation_id: String,
+    },
+    /// One execution lease grant (F-033).
+    Claim {
+        channel_id: String,
+        message_id: String,
+        operation_id: String,
+        agent_id: String,
+        device_id: String,
+        generation: i64,
+    },
+    /// One lease renewal (F-033).
+    RenewLease {
+        lease_id: String,
+        fencing: i64,
+    },
+    /// One lease release (F-033).
+    ReleaseLease {
+        lease_id: String,
+        fencing: i64,
+    },
+    /// One external-effect checkpoint (F-033).
+    EffectRecord {
+        effect_id: String,
+    },
+    /// One uncertain-effect resolution (F-033).
+    EffectResolve {
+        effect_id: String,
     },
     /// One receipt reconciliation pass for a profile's queued and uncertain
     /// rows. It never blocks a client; the service applies the outcomes.
@@ -2472,13 +2552,15 @@ impl PendingUpload {
                 .ok()
                 .flatten();
             let fields = entry.as_ref().and_then(messages::replay_fields);
-            let (kind, recipient, reply_to, subject, body) = match fields {
+            let (kind, recipient, reply_to, subject, body, lease_id, fencing) = match fields {
                 Some(fields) => (
                     fields.kind,
                     fields.recipient,
                     fields.reply_to,
                     fields.subject,
                     fields.body,
+                    fields.lease_id,
+                    fields.fencing,
                 ),
                 None => {
                     self.fail(journal, files, spool_dir, "invalid_payload");
@@ -2498,6 +2580,8 @@ impl PendingUpload {
                 body,
                 attachments,
                 evidence: Vec::new(),
+                lease_id,
+                fencing,
             };
             return match workers.submit(&self.profile_id, WorkerRequest::PublishMessage { request })
             {
@@ -3789,7 +3873,19 @@ fn dispatch_async(
 
     let agent_command = matches!(
         command,
-        "context" | "send" | "reply" | "resolve" | "inbox" | "thread" | "receipt" | "attachment"
+        "context"
+            | "send"
+            | "reply"
+            | "resolve"
+            | "inbox"
+            | "thread"
+            | "receipt"
+            | "attachment"
+            | "claim"
+            | "renew"
+            | "release"
+            | "effect_record"
+            | "effect_resolve"
     );
     if !agent_command && value.get("session").is_some() {
         return DispatchResult::Reply(failure(request_id, ErrorBody::operator_forbidden()), false);
@@ -3803,7 +3899,16 @@ fn dispatch_async(
     }
     let session_token = session_token.unwrap_or_default();
 
-    if let Some(result) = remote_command(command, value, &request_id, journal, profiles, workers) {
+    if let Some(result) = remote_command(
+        command,
+        value,
+        &request_id,
+        journal,
+        profiles,
+        workers,
+        sessions,
+        &session_token,
+    ) {
         return result;
     }
 
@@ -4131,11 +4236,17 @@ fn dispatch_async(
             match result {
                 Ok(data) => {
                     let mut background = Vec::new();
-                    if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str)
-                        && let Some(deferred) =
+                    if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str) {
+                        // Release claims before ending the session; a local stop
+                        // never waits on the network (docs/experience.md).
+                        background.extend(release_channel_leases(
+                            journal, profiles, workers, channel_id,
+                        ));
+                        if let Some(deferred) =
                             session_background(journal, profiles, workers, channel_id, false)
-                    {
-                        background.push(deferred);
+                        {
+                            background.push(deferred);
+                        }
                     }
                     pending_result = Some(DispatchResult::ReplyThenBackground(
                         success(request_id, data),
@@ -5072,8 +5183,55 @@ fn remote_command(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
 ) -> Option<DispatchResult> {
     match command {
+        "claim" => Some(claim_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "renew" => Some(renew_lease_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "release" => Some(release_lease_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "effect_record" => Some(effect_record_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "effect_resolve" => Some(effect_resolve_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
         "channel_create_remote" => Some(channel_create_remote_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -5611,6 +5769,479 @@ fn device_set_label_command(
             kind: DeferredKind::DeviceLabel { row: row.clone() },
             replies: vec![PendingReply {
                 profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn lease_not_found() -> ErrorBody {
+    ErrorBody::new("not_found", false, "The lease was not found.")
+}
+
+fn lease_expired() -> ErrorBody {
+    ErrorBody::new(
+        "lease_expired",
+        false,
+        "The lease expired; acquire a fresh claim before acting.",
+    )
+}
+
+fn lease_superseded() -> ErrorBody {
+    ErrorBody::new(
+        "lease_superseded",
+        false,
+        "The lease is no longer the current claim; a newer fencing number superseded it.",
+    )
+}
+
+fn invalid_effect_state() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_effect_state",
+        false,
+        "The effect phase or resolution transition is not allowed.",
+    )
+}
+
+fn valid_effect_phase(phase: &str) -> bool {
+    matches!(
+        phase,
+        crate::claims::PHASE_INTENT
+            | crate::claims::PHASE_STARTED
+            | crate::claims::PHASE_COMPLETED
+            | crate::claims::PHASE_UNCERTAIN
+    )
+}
+
+fn valid_resolution(resolution: &str) -> bool {
+    matches!(
+        resolution,
+        crate::claims::RESOLUTION_COMPLETED
+            | crate::claims::RESOLUTION_NOT_STARTED
+            | crate::claims::RESOLUTION_UNKNOWN_ACCEPTED
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "operation_id",
+                "message_id",
+                "generation",
+            ],
+        )?;
+        let operation_id = field(value, "operation_id")?;
+        let message_id = field(value, "message_id")?;
+        if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(message_id).is_err() {
+            return Err(invalid_request());
+        }
+        let (context, grant) = authorize_session(sessions, session_token, journal, "claim")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let generation = match value.get("generation") {
+            None => context.generation,
+            Some(Value::Number(number)) => number.as_i64().ok_or_else(invalid_request)?,
+            Some(_) => return Err(invalid_request()),
+        };
+        if generation < 1 {
+            return Err(invalid_request());
+        }
+        if crate::claims::uncertain_blocks(journal.connection(), &context.channel_id, message_id)? {
+            return Err(ErrorBody::new(
+                "effect_uncertain",
+                false,
+                "An unresolved external effect holds this work for review.",
+            ));
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::Claim {
+                    channel_id: remote_channel_id,
+                    agent_id: context.agent_id.clone(),
+                    message_id: message_id.to_owned(),
+                    operation_id: operation_id.to_owned(),
+                    generation,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Claim {
+                channel_id: context.channel_id,
+                message_id: message_id.to_owned(),
+                operation_id: operation_id.to_owned(),
+                agent_id: context.agent_id,
+                device_id: grant.device_id,
+                generation,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn renew_lease_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "operation_id",
+                "lease_id",
+            ],
+        )?;
+        let operation_id = field(value, "operation_id")?;
+        let lease_id = field(value, "lease_id")?;
+        if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(lease_id).is_err() {
+            return Err(invalid_request());
+        }
+        let (context, _grant) = authorize_session(sessions, session_token, journal, "renew")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let lease = crate::claims::find_lease(journal.connection(), lease_id)?
+            .filter(|lease| lease.channel_id == context.channel_id)
+            .ok_or_else(lease_not_found)?;
+        match lease.state.as_str() {
+            crate::claims::ACTIVE => {}
+            crate::claims::EXPIRED => return Err(lease_expired()),
+            _ => return Err(lease_superseded()),
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::RenewLease {
+                    channel_id: remote_channel_id,
+                    lease_id: lease_id.to_owned(),
+                    session_id: lease.session_id.clone(),
+                    fencing: lease.fencing,
+                    operation_id: operation_id.to_owned(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::RenewLease {
+                lease_id: lease_id.to_owned(),
+                fencing: lease.fencing,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn release_lease_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "operation_id",
+                "lease_id",
+            ],
+        )?;
+        let operation_id = field(value, "operation_id")?;
+        let lease_id = field(value, "lease_id")?;
+        if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(lease_id).is_err() {
+            return Err(invalid_request());
+        }
+        let (context, _grant) = authorize_session(sessions, session_token, journal, "release")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let lease = crate::claims::find_lease(journal.connection(), lease_id)?
+            .filter(|lease| lease.channel_id == context.channel_id)
+            .ok_or_else(lease_not_found)?;
+        match lease.state.as_str() {
+            crate::claims::ACTIVE => {}
+            crate::claims::EXPIRED => return Err(lease_expired()),
+            _ => return Err(lease_superseded()),
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::ReleaseLease {
+                    channel_id: remote_channel_id,
+                    lease_id: lease_id.to_owned(),
+                    session_id: lease.session_id.clone(),
+                    fencing: lease.fencing,
+                    operation_id: operation_id.to_owned(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::ReleaseLease {
+                lease_id: lease_id.to_owned(),
+                fencing: lease.fencing,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effect_record_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "operation_id",
+                "lease_id",
+                "effect_id",
+                "effect_ref",
+                "phase",
+            ],
+        )?;
+        let operation_id = field(value, "operation_id")?;
+        let lease_id = field(value, "lease_id")?;
+        let effect_id = field(value, "effect_id")?;
+        let effect_ref = field(value, "effect_ref")?;
+        let phase = field(value, "phase")?;
+        if Uuid::parse_str(operation_id).is_err()
+            || Uuid::parse_str(lease_id).is_err()
+            || Uuid::parse_str(effect_id).is_err()
+        {
+            return Err(invalid_request());
+        }
+        if !valid_effect_phase(phase)
+            || effect_ref.is_empty()
+            || effect_ref.chars().count() > 256
+            || effect_ref.chars().any(char::is_control)
+        {
+            return Err(invalid_request());
+        }
+        let (context, _grant) =
+            authorize_session(sessions, session_token, journal, "effect_record")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let lease = crate::claims::find_lease(journal.connection(), lease_id)?
+            .filter(|lease| lease.channel_id == context.channel_id)
+            .ok_or_else(lease_not_found)?;
+        match lease.state.as_str() {
+            crate::claims::ACTIVE => {}
+            crate::claims::EXPIRED => return Err(lease_expired()),
+            _ => return Err(lease_superseded()),
+        }
+        let existing = crate::claims::find_effect(journal.connection(), effect_id)?;
+        match phase {
+            crate::claims::PHASE_INTENT => {
+                if let Some(effect) = &existing {
+                    if effect.lease_id != lease.lease_id {
+                        return Err(invalid_effect_state());
+                    }
+                } else {
+                    crate::claims::record_effect(
+                        journal.connection(),
+                        effect_id,
+                        &lease.lease_id,
+                        &context.channel_id,
+                        &lease.message_id,
+                        phase,
+                        effect_ref,
+                    )?;
+                }
+            }
+            _ => {
+                let Some(effect) = existing else {
+                    return Err(invalid_effect_state());
+                };
+                if effect.lease_id != lease.lease_id {
+                    return Err(invalid_effect_state());
+                }
+            }
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::RecordEffect {
+                    channel_id: remote_channel_id,
+                    lease_id: lease_id.to_owned(),
+                    session_id: lease.session_id.clone(),
+                    fencing: lease.fencing,
+                    operation_id: operation_id.to_owned(),
+                    effect_id: effect_id.to_owned(),
+                    effect_ref: effect_ref.to_owned(),
+                    phase: phase.to_owned(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::EffectRecord {
+                effect_id: effect_id.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effect_resolve_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "operation_id",
+                "effect_id",
+                "resolution",
+            ],
+        )?;
+        let operation_id = field(value, "operation_id")?;
+        let effect_id = field(value, "effect_id")?;
+        let resolution = field(value, "resolution")?;
+        if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(effect_id).is_err() {
+            return Err(invalid_request());
+        }
+        if !valid_resolution(resolution) {
+            return Err(invalid_request());
+        }
+        let (context, _grant) =
+            authorize_session(sessions, session_token, journal, "effect_resolve")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let effect = crate::claims::find_effect(journal.connection(), effect_id)?
+            .filter(|effect| effect.channel_id == context.channel_id)
+            .ok_or_else(lease_not_found)?;
+        if effect.phase != crate::claims::PHASE_UNCERTAIN || effect.resolution.is_some() {
+            return Err(invalid_effect_state());
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::ResolveEffect {
+                    channel_id: remote_channel_id,
+                    effect_id: effect_id.to_owned(),
+                    operation_id: operation_id.to_owned(),
+                    resolution: resolution.to_owned(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::EffectResolve {
+                effect_id: effect_id.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id,
                 receiver,
                 report: None,
             }],
@@ -6800,6 +7431,306 @@ fn resolve_deferred(
             // No client is waiting for a background session job.
             success(request_id, json!({"session": "synced"}))
         }
+        DeferredKind::Claim {
+            channel_id,
+            message_id,
+            operation_id,
+            agent_id,
+            device_id,
+            generation,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::ClaimGranted {
+                    lease_id,
+                    fencing,
+                    expires_at,
+                    session_id,
+                    replayed,
+                    existing,
+                } => {
+                    if let Err(error) = crate::claims::record_grant(
+                        journal.connection(),
+                        &lease_id,
+                        &channel_id,
+                        &message_id,
+                        fencing,
+                        &agent_id,
+                        &session_id,
+                        &device_id,
+                        &expires_at,
+                    ) {
+                        return failure(request_id, error);
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "lease_id": lease_id,
+                            "fencing": fencing,
+                            "message_id": message_id,
+                            "holder_agent_id": agent_id,
+                            "expires_at": expires_at,
+                            "replayed": replayed,
+                            "existing": existing,
+                            "operation_id": operation_id,
+                            "generation": generation,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::RenewLease { lease_id, fencing } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::LeaseRenewed { expires_at } => {
+                    if let Err(error) =
+                        crate::claims::renew(journal.connection(), &lease_id, &expires_at)
+                    {
+                        return failure(request_id, error);
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "lease_id": lease_id,
+                            "fencing": fencing,
+                            "expires_at": expires_at,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
+                    match code.as_str() {
+                        "lease_expired" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::EXPIRED,
+                            );
+                        }
+                        "lease_superseded" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::SUPERSEDED,
+                            );
+                        }
+                        "session_closed" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::EXPIRED,
+                            );
+                        }
+                        _ => {}
+                    }
+                    failure(
+                        request_id,
+                        remote_failure_body(
+                            &WorkerFailure::Remote(code),
+                            RemoteFailureClass::Command,
+                        ),
+                    )
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::ReleaseLease { lease_id, fencing } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::LeaseReleased { state } => {
+                    let local_state = if state == "expired" {
+                        crate::claims::EXPIRED
+                    } else {
+                        crate::claims::RELEASED
+                    };
+                    if let Err(error) =
+                        crate::claims::set_state(journal.connection(), &lease_id, local_state)
+                    {
+                        return failure(request_id, error);
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "lease_id": lease_id,
+                            "fencing": fencing,
+                            "state": state,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
+                    match code.as_str() {
+                        "lease_expired" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::EXPIRED,
+                            );
+                        }
+                        "lease_superseded" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::SUPERSEDED,
+                            );
+                        }
+                        "session_closed" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::EXPIRED,
+                            );
+                        }
+                        _ => {}
+                    }
+                    failure(
+                        request_id,
+                        remote_failure_body(
+                            &WorkerFailure::Remote(code),
+                            RemoteFailureClass::Command,
+                        ),
+                    )
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::EffectRecord { effect_id } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::EffectRecorded {
+                    phase: recorded,
+                    recorded_at,
+                } => {
+                    if let Err(error) =
+                        crate::claims::set_effect_phase(journal.connection(), &effect_id, &recorded)
+                    {
+                        return failure(request_id, error);
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "effect_id": effect_id,
+                            "phase": recorded,
+                            "recorded_at": recorded_at,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
+                    // A failed checkpoint leaves the local intent in place so
+                    // the next start promotes it to `uncertain`.
+                    failure(
+                        request_id,
+                        remote_failure_body(
+                            &WorkerFailure::Remote(code),
+                            RemoteFailureClass::Command,
+                        ),
+                    )
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::EffectResolve { effect_id } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::EffectResolved {
+                    resolution: resolved,
+                    resolved_at,
+                } => {
+                    if let Err(error) =
+                        crate::claims::resolve_effect(journal.connection(), &effect_id, &resolved)
+                    {
+                        return failure(request_id, error);
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "effect_id": effect_id,
+                            "resolution": resolved,
+                            "resolved_at": resolved_at,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(WorkerFailure::Remote(code)) => failure(
+                    request_id,
+                    remote_failure_body(&WorkerFailure::Remote(code), RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
         DeferredKind::Sync {
             channel_id,
             device_id,
@@ -7274,6 +8205,8 @@ fn submit_publish(
         body: staged.body.clone(),
         attachments: Vec::new(),
         evidence: staged.evidence.clone(),
+        lease_id: staged.lease_id.clone(),
+        fencing: staged.fencing,
     };
     let receiver = workers
         .submit(profile_id, WorkerRequest::PublishMessage { request })
@@ -7377,6 +8310,206 @@ fn session_background(
             report: None,
         }],
     })
+}
+
+/// One startup renewal per locally active lease. The worker reuses or renews
+/// the server session; a failed renewal marks the lease locally.
+fn background_lease_renewals(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> Vec<DeferredRemote> {
+    let Ok(leases) = crate::claims::active_leases(journal.connection()) else {
+        return Vec::new();
+    };
+    let mut jobs = Vec::new();
+    for lease in leases {
+        let Ok(Some((profile_id, remote_channel_id, _agent_id))) =
+            bindings::remote_session_target(journal.connection(), &lease.channel_id)
+        else {
+            continue;
+        };
+        let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
+            continue;
+        };
+        if row.desired_state != profiles::SIGNED_IN {
+            continue;
+        }
+        if let Some(entry) = profiles.by_id(&profile_id)
+            && matches!(
+                entry.status.as_str(),
+                profiles::REAUTH_REQUIRED | profiles::LOCKED
+            )
+        {
+            continue;
+        }
+        if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+            continue;
+        }
+        let Some(receiver) = workers.submit(
+            &profile_id,
+            WorkerRequest::RenewLease {
+                channel_id: remote_channel_id,
+                lease_id: lease.lease_id.clone(),
+                session_id: lease.session_id.clone(),
+                fencing: lease.fencing,
+                operation_id: domain::request_id(),
+            },
+        ) else {
+            continue;
+        };
+        jobs.push(DeferredRemote {
+            request_id: domain::request_id(),
+            kind: DeferredKind::RenewLease {
+                lease_id: lease.lease_id,
+                fencing: lease.fencing,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        });
+    }
+    jobs
+}
+
+/// Best-effort release of every active lease on a channel when it stops. The
+/// network call never blocks the stop; a failed release is handled like a
+/// failed renewal and marks the lease locally.
+fn release_channel_leases(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    channel_id: &str,
+) -> Vec<DeferredRemote> {
+    let Ok(leases) = crate::claims::active_leases(journal.connection()) else {
+        return Vec::new();
+    };
+    let Ok(Some((profile_id, remote_channel_id, _agent_id))) =
+        bindings::remote_session_target(journal.connection(), channel_id)
+    else {
+        return Vec::new();
+    };
+    let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
+        return Vec::new();
+    };
+    if row.desired_state != profiles::SIGNED_IN {
+        return Vec::new();
+    }
+    if let Some(entry) = profiles.by_id(&profile_id)
+        && matches!(
+            entry.status.as_str(),
+            profiles::REAUTH_REQUIRED | profiles::LOCKED
+        )
+    {
+        return Vec::new();
+    }
+    if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+        return Vec::new();
+    }
+    let mut jobs = Vec::new();
+    for lease in leases
+        .into_iter()
+        .filter(|lease| lease.channel_id == channel_id)
+    {
+        let Some(receiver) = workers.submit(
+            &profile_id,
+            WorkerRequest::ReleaseLease {
+                channel_id: remote_channel_id.clone(),
+                lease_id: lease.lease_id.clone(),
+                session_id: lease.session_id.clone(),
+                fencing: lease.fencing,
+                operation_id: domain::request_id(),
+            },
+        ) else {
+            continue;
+        };
+        jobs.push(DeferredRemote {
+            request_id: domain::request_id(),
+            kind: DeferredKind::ReleaseLease {
+                lease_id: lease.lease_id,
+                fencing: lease.fencing,
+            },
+            replies: vec![PendingReply {
+                profile_id: profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        });
+    }
+    jobs
+}
+
+/// Report each unresolved uncertain effect to the server once a session exists.
+/// The local hold applies even when the report cannot be made.
+fn background_effect_reports(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> Vec<DeferredRemote> {
+    let Ok(effects) = crate::claims::uncertain_effects(journal.connection()) else {
+        return Vec::new();
+    };
+    let mut jobs = Vec::new();
+    for effect in effects {
+        let Ok(Some(lease)) = crate::claims::find_lease(journal.connection(), &effect.lease_id)
+        else {
+            continue;
+        };
+        if lease.state != crate::claims::ACTIVE {
+            continue;
+        }
+        let Ok(Some((profile_id, remote_channel_id, _agent_id))) =
+            bindings::remote_session_target(journal.connection(), &effect.channel_id)
+        else {
+            continue;
+        };
+        let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
+            continue;
+        };
+        if row.desired_state != profiles::SIGNED_IN {
+            continue;
+        }
+        if let Some(entry) = profiles.by_id(&profile_id)
+            && matches!(
+                entry.status.as_str(),
+                profiles::REAUTH_REQUIRED | profiles::LOCKED
+            )
+        {
+            continue;
+        }
+        if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+            continue;
+        }
+        let Some(receiver) = workers.submit(
+            &profile_id,
+            WorkerRequest::RecordEffect {
+                channel_id: remote_channel_id,
+                lease_id: lease.lease_id.clone(),
+                session_id: lease.session_id.clone(),
+                fencing: lease.fencing,
+                operation_id: domain::request_id(),
+                effect_id: effect.effect_id.clone(),
+                effect_ref: effect.effect_ref.clone(),
+                phase: crate::claims::PHASE_UNCERTAIN.to_owned(),
+            },
+        ) else {
+            continue;
+        };
+        jobs.push(DeferredRemote {
+            request_id: domain::request_id(),
+            kind: DeferredKind::EffectRecord {
+                effect_id: effect.effect_id,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        });
+    }
+    jobs
 }
 
 /// One heartbeat job per running remote channel. The worker reuses a fresh
@@ -7926,6 +9059,8 @@ fn queue_request(
         body: fields.body,
         attachments,
         evidence: fields.evidence,
+        lease_id: fields.lease_id,
+        fencing: fields.fencing,
     });
     QueueReconcileEntry {
         channel_id: entry.remote_channel_id,
