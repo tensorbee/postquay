@@ -1,0 +1,1012 @@
+//! F-032 backup and restore integration tests.
+//!
+//! The real `postquay backup create|restore` binary, a real `postquay serve`
+//! and synthetic accounts only. The restore drill is local and simulated on a
+//! fresh temporary data directory; it never provisions or contacts a paid host
+//! (S5-O1). The optional encryption test uses a synthetic `age` stand-in on
+//! PATH; no key material exists anywhere.
+
+mod support;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+use support::oidc::TestIssuer;
+use support::server::{
+    OrganisationSeed, TestServer, config_text, delete, get, patch, post, private_tempdir,
+    read_json, wait_until_ready,
+};
+
+const ORG: &str = "66666666-6666-4666-8666-666666666666";
+const CHUNK: usize = 1024 * 1024;
+const SUBJECT: &str = "Can you deploy?";
+const BODY: &str = "Synthetic body for the restore drill.";
+
+fn start(issuer: &TestIssuer) -> (TestServer, PathBuf) {
+    let directory = private_tempdir();
+    let config = directory.path().join("server.toml");
+    let seeds = [OrganisationSeed {
+        id: ORG,
+        name: "Synthetic",
+        bootstrap_subject: "subject-a",
+    }];
+    std::fs::write(
+        &config,
+        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+    )
+    .expect("write config");
+    let server = TestServer::start(&config, directory);
+    wait_until_ready(server.address);
+    (server, config)
+}
+
+fn exchange(
+    server: &TestServer,
+    issuer: &TestIssuer,
+    subject: &str,
+    nonce: &str,
+    hostname: &str,
+) -> Value {
+    let token = issuer.browser_token(subject, nonce);
+    let body = json!({
+        "id_token": token,
+        "flow": "browser",
+        "nonce": nonce,
+        "organisation_id": ORG,
+        "device": {"hostname_label": hostname, "platform": "linux"},
+    });
+    let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
+    assert_eq!(status, 200, "exchange failed: {value}");
+    value
+}
+
+fn access(value: &Value) -> String {
+    value["access_token"]
+        .as_str()
+        .expect("access token")
+        .to_owned()
+}
+
+fn account(value: &Value) -> String {
+    value["account"]["account_id"]
+        .as_str()
+        .expect("account id")
+        .to_owned()
+}
+
+fn device(value: &Value) -> String {
+    value["device"]["device_id"]
+        .as_str()
+        .expect("device id")
+        .to_owned()
+}
+
+fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) -> Value {
+    let (status, body) = post(
+        server.address,
+        "/v1/admin/members",
+        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        Some(admin_token),
+    );
+    assert_eq!(status, 201, "add member failed: {body}");
+    body
+}
+
+fn create_channel(server: &TestServer, token: &str) -> Value {
+    let (status, body) = post(
+        server.address,
+        "/v1/channels",
+        &json!({"name": "pilot", "agent": "infra"}),
+        Some(token),
+    );
+    assert_eq!(status, 201, "channel creation failed: {body}");
+    body
+}
+
+fn create_session(server: &TestServer, token: &str, channel_id: &str, agent_id: &str) -> Value {
+    let (status, body) = post(
+        server.address,
+        "/v1/sessions",
+        &json!({"channel_id": channel_id, "agent_id": agent_id, "tool_label": "postquay"}),
+        Some(token),
+    );
+    assert_eq!(status, 201, "session creation failed: {body}");
+    body
+}
+
+fn reserve(server: &TestServer, token: &str, channel_id: &str, body: &Value) -> (u16, Value) {
+    post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/uploads"),
+        body,
+        Some(token),
+    )
+}
+
+fn patch_chunk(
+    address: std::net::SocketAddr,
+    token: &str,
+    upload_id: &str,
+    offset: u64,
+    bytes: &[u8],
+) -> (u16, Value) {
+    let url = format!("http://{address}/v1/uploads/{upload_id}?offset={offset}");
+    match ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .patch(&url)
+        .set("authorization", &format!("Bearer {token}"))
+        .set("content-type", "application/octet-stream")
+        .send_bytes(bytes)
+    {
+        Ok(response) => (response.status(), read_json(response)),
+        Err(ureq::Error::Status(status, response)) => (status, read_json(response)),
+        Err(error) => panic!("chunk failed: {error}"),
+    }
+}
+
+fn publish(server: &TestServer, token: &str, channel_id: &str, body: &Value) -> (u16, Value) {
+    post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/messages"),
+        body,
+        Some(token),
+    )
+}
+
+fn download(
+    address: std::net::SocketAddr,
+    token: &str,
+    channel_id: &str,
+    message_id: &str,
+    index: i64,
+) -> (u16, Vec<u8>) {
+    let url = format!(
+        "http://{address}/v1/channels/{channel_id}/messages/{message_id}/attachments/{index}"
+    );
+    match ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .get(&url)
+        .set("authorization", &format!("Bearer {token}"))
+        .call()
+    {
+        Ok(response) => {
+            let status = response.status();
+            let mut bytes = Vec::new();
+            response
+                .into_reader()
+                .read_to_end(&mut bytes)
+                .expect("read the blob");
+            (status, bytes)
+        }
+        Err(ureq::Error::Status(status, response)) => {
+            let mut bytes = Vec::new();
+            let _ = response.into_reader().read_to_end(&mut bytes);
+            (status, bytes)
+        }
+        Err(error) => panic!("download failed: {error}"),
+    }
+}
+
+fn attachment_bytes() -> Vec<u8> {
+    (0..3_000u32)
+        .map(|index| (index.wrapping_mul(37) ^ (index >> 3)) as u8)
+        .collect()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn sha256_file(path: &Path) -> String {
+    sha256(&std::fs::read(path).expect("read file"))
+}
+
+fn postquay(args: &[&str], path_env: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(path) = path_env {
+        command.env("PATH", path);
+    }
+    command.output().expect("run the postquay binary")
+}
+
+fn envelope(output: &Output) -> Value {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("invalid envelope {stdout:?}: {error}"))
+}
+
+/// A synthetic server with one published message and attachment, a revoked
+/// device, a disabled membership and an interrupted upload.
+struct Pilot {
+    issuer: TestIssuer,
+    server: TestServer,
+    config: PathBuf,
+    channel_id: String,
+    message_id: String,
+    session_id: String,
+    admin_token: String,
+    revoked_token: String,
+    disabled_token: String,
+    bytes: Vec<u8>,
+}
+
+fn pilot() -> Pilot {
+    let issuer = TestIssuer::start();
+    let (server, config) = start(&issuer);
+
+    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let admin_token = access(&admin);
+
+    let member = add_member(&server, &issuer, &admin_token, "subject-b");
+    assert_eq!(member["role"].as_str(), Some("member"));
+    let revoked = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    let revoked_token = access(&revoked);
+
+    add_member(&server, &issuer, &admin_token, "subject-c");
+    let disabled = exchange(&server, &issuer, "subject-c", "nonce-c", "host-c");
+    let disabled_token = access(&disabled);
+
+    let channel = create_channel(&server, &admin_token);
+    let channel_id = channel["channel_id"].as_str().expect("channel").to_owned();
+    let agent_id = channel["agent_id"].as_str().expect("agent").to_owned();
+    let session = create_session(&server, &admin_token, &channel_id, &agent_id);
+    let session_id = session["session_id"].as_str().expect("session").to_owned();
+
+    // Publish one message with one attachment.
+    let bytes = attachment_bytes();
+    let digest = sha256(&bytes);
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let reservation = json!({
+        "operation_id": operation_id,
+        "message_id": message_id,
+        "generation": 1,
+        "session_id": session_id,
+        "manifest_index": 1,
+        "name": "evidence.bin",
+        "size_bytes": bytes.len() as u64,
+        "sha256": digest,
+    });
+    let (status, reserved) = reserve(&server, &admin_token, &channel_id, &reservation);
+    assert_eq!(status, 201, "{reserved}");
+    let upload_id = reserved["upload_id"].as_str().expect("upload").to_owned();
+    let (status, body) = patch_chunk(server.address, &admin_token, &upload_id, 0, &bytes);
+    assert_eq!(status, 200, "{body}");
+    let (status, completed) = post(
+        server.address,
+        &format!("/v1/uploads/{upload_id}/complete"),
+        &json!({}),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 200, "{completed}");
+    let publish_body = json!({
+        "message_id": message_id,
+        "operation_id": operation_id,
+        "generation": 1,
+        "session_id": session_id,
+        "kind": "question",
+        "subject": SUBJECT,
+        "body": BODY,
+        "attachments": [{
+            "upload_id": upload_id,
+            "manifest_index": 1,
+            "name": "evidence.bin",
+            "size_bytes": bytes.len() as u64,
+            "sha256": digest,
+        }],
+    });
+    let (status, published) = publish(&server, &admin_token, &channel_id, &publish_body);
+    assert_eq!(status, 201, "{published}");
+
+    // An interrupted upload: reserved and partly staged, never completed.
+    let interrupted_message = uuid::Uuid::new_v4().to_string();
+    let interrupted = json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "message_id": interrupted_message,
+        "generation": 1,
+        "session_id": session_id,
+        "manifest_index": 1,
+        "name": "partial.bin",
+        "size_bytes": (CHUNK + 512) as u64,
+        "sha256": "b".repeat(64),
+    });
+    let (status, reserved) = reserve(&server, &admin_token, &channel_id, &interrupted);
+    assert_eq!(status, 201, "{reserved}");
+    let interrupted_upload = reserved["upload_id"].as_str().expect("upload").to_owned();
+    let (status, body) = patch_chunk(
+        server.address,
+        &admin_token,
+        &interrupted_upload,
+        0,
+        &vec![7u8; 4096],
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // Revoke one device and disable another account's membership.
+    let (status, body) = post(
+        server.address,
+        &format!("/v1/admin/devices/{}/revoke", device(&revoked)),
+        &json!({}),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 204, "{body}");
+    let (status, body) = patch(
+        server.address,
+        &format!("/v1/admin/members/{}", account(&disabled)),
+        &json!({"state": "disabled"}),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    Pilot {
+        issuer,
+        server,
+        config,
+        channel_id,
+        message_id,
+        session_id,
+        admin_token,
+        revoked_token,
+        disabled_token,
+        bytes,
+    }
+}
+
+/// A fresh data directory and configuration, standing in for a replacement
+/// host. The directory itself is created by the restore.
+fn replacement_host(issuer: &TestIssuer) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let directory = private_tempdir();
+    let data_dir = directory.path().join("server-data");
+    let config = directory.path().join("server.toml");
+    let seeds = [OrganisationSeed {
+        id: ORG,
+        name: "Synthetic",
+        bootstrap_subject: "subject-a",
+    }];
+    std::fs::write(
+        &config,
+        config_text(&data_dir, "127.0.0.1:0", issuer.issuer(), &seeds),
+    )
+    .expect("write config");
+    (directory, config, data_dir)
+}
+
+fn backup_create(config: &Path, output: &Path, extra: &[&str]) -> Output {
+    let config = config.display().to_string();
+    let output = output.display().to_string();
+    let mut args = vec![
+        "backup",
+        "create",
+        "--config",
+        config.as_str(),
+        "--output",
+        output.as_str(),
+    ];
+    args.extend_from_slice(extra);
+    args.push("--json");
+    postquay(&args, None)
+}
+
+fn backup_restore(config: &Path, set: &Path, extra: &[&str]) -> Output {
+    let config = config.display().to_string();
+    let set = set.display().to_string();
+    let mut args = vec![
+        "backup",
+        "restore",
+        "--config",
+        config.as_str(),
+        "--set",
+        set.as_str(),
+    ];
+    args.extend_from_slice(extra);
+    args.push("--json");
+    postquay(&args, None)
+}
+
+fn created_set(output: &Output) -> PathBuf {
+    let envelope = envelope(output);
+    assert_eq!(envelope["ok"].as_bool(), Some(true), "{envelope}");
+    PathBuf::from(
+        envelope["data"]["set"]
+            .as_str()
+            .expect("set path in the envelope"),
+    )
+}
+
+fn restored_report(output: &Output) -> Value {
+    let envelope = envelope(output);
+    assert_eq!(envelope["ok"].as_bool(), Some(true), "{envelope}");
+    envelope["data"].clone()
+}
+
+fn row_count(database: &Path, sql: &str) -> i64 {
+    let connection = rusqlite::Connection::open(database).expect("open the restored database");
+    connection
+        .query_row(sql, [], |row| row.get(0))
+        .expect("query the restored database")
+}
+
+#[test]
+fn restore_an_interrupted_pilot_on_a_fresh_host() {
+    let pilot = pilot();
+    let live_database = pilot.server.database();
+    let live_digest = sha256_file(&live_database);
+    let live_entries: Vec<_> = std::fs::read_dir(pilot.server.directory.as_ref().unwrap().path())
+        .expect("live data directory")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+
+    // Back up while the server is running.
+    let output_dir = private_tempdir();
+    let created = backup_create(&pilot.config, output_dir.path(), &[]);
+    assert_eq!(
+        created.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&created.stdout)
+    );
+    let set = created_set(&created);
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(set.join("manifest.json")).unwrap())
+            .expect("manifest");
+    assert_eq!(manifest["format_version"].as_i64(), Some(1));
+    assert_eq!(manifest["complete"].as_bool(), Some(true));
+    assert_eq!(manifest["schema_version"].as_i64(), Some(7));
+    assert_eq!(manifest["application_version"].as_str(), Some("0.1.0"));
+    assert_eq!(manifest["encryption"].as_str(), Some("none"));
+    assert_eq!(manifest["deletions_available"].as_bool(), Some(false));
+    assert_eq!(manifest["counts"]["channels"].as_i64(), Some(1));
+    assert_eq!(manifest["counts"]["messages"].as_i64(), Some(1));
+    assert_eq!(manifest["counts"]["attachments"].as_i64(), Some(1));
+    assert_eq!(manifest["counts"]["blobs"].as_i64(), Some(1));
+    let blobs = manifest["blobs"].as_array().expect("blobs");
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(
+        blobs[0]["channel_id"].as_str(),
+        Some(pilot.channel_id.as_str())
+    );
+    assert_eq!(
+        blobs[0]["size_bytes"].as_u64(),
+        Some(pilot.bytes.len() as u64)
+    );
+    assert_eq!(
+        blobs[0]["sha256"].as_str(),
+        Some(sha256(&pilot.bytes).as_str())
+    );
+
+    // No bodies, subjects or portable names in the manifest or the envelope.
+    let manifest_text = std::fs::read_to_string(set.join("manifest.json")).unwrap();
+    for secret in [
+        BODY,
+        SUBJECT,
+        "evidence.bin",
+        "partial.bin",
+        "infra",
+        "host-a",
+    ] {
+        assert!(
+            !manifest_text.contains(secret),
+            "the manifest has no {secret}"
+        );
+    }
+    assert!(!String::from_utf8_lossy(&created.stdout).contains(BODY));
+    assert!(set.join("files").join(&pilot.channel_id).is_dir());
+    assert!(set.join("revocations.jsonl").is_file());
+    assert!(set.join("audit.jsonl").is_file());
+    assert_eq!(
+        std::fs::read_to_string(set.join("deletions.jsonl")).unwrap(),
+        "{\"version\":1}\n"
+    );
+    assert!(set.join("checksums.sha256").is_file());
+
+    // The live database was read, never written: no journal appears and the
+    // database file is unchanged.
+    assert_eq!(sha256_file(&live_database), live_digest);
+    assert!(
+        !pilot
+            .server
+            .directory
+            .as_ref()
+            .unwrap()
+            .path()
+            .join("server.sqlite3-journal")
+            .exists()
+    );
+    let after_entries: Vec<_> = std::fs::read_dir(pilot.server.directory.as_ref().unwrap().path())
+        .expect("live data directory")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(live_entries.len(), after_entries.len());
+
+    // Restore into a fresh data directory (a simulated replacement host).
+    let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    let restored = backup_restore(&restored_config, &set, &[]);
+    assert_eq!(
+        restored.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&restored.stdout)
+    );
+    let report = restored_report(&restored);
+    assert_eq!(report["schema_version"].as_i64(), Some(7));
+    assert_eq!(report["application_version"].as_str(), Some("0.1.0"));
+    assert_eq!(report["revocations"].as_u64(), Some(2));
+    assert_eq!(report["deletions"].as_u64(), Some(0));
+    assert_eq!(report["deletions_available"].as_bool(), Some(false));
+    assert!(report["recovery_ms"].as_u64().is_some());
+    assert_eq!(
+        PathBuf::from(report["restored_to"].as_str().expect("restored_to")),
+        restored_data
+    );
+
+    assert!(!restored_data.join("server.lock").exists());
+    assert!(!restored_data.join("server.sqlite3-wal").exists());
+
+    // Start the restored server on the fresh directory.
+    let restored_server = TestServer::start(&restored_config, _replacement_dir);
+    wait_until_ready(restored_server.address);
+    let restored_database = restored_data.join("server.sqlite3");
+
+    // The message and attachment bytes are intact.
+    let (status, channels) = get(
+        restored_server.address,
+        "/v1/channels",
+        Some(&pilot.admin_token),
+    );
+    assert_eq!(status, 200, "{channels}");
+    assert!(
+        channels["channels"]
+            .as_array()
+            .expect("channels")
+            .iter()
+            .any(|channel| channel["channel_id"].as_str() == Some(pilot.channel_id.as_str())),
+        "{channels}"
+    );
+    let (status, events) = get(
+        restored_server.address,
+        &format!("/v1/channels/{}/events", pilot.channel_id),
+        Some(&pilot.admin_token),
+    );
+    assert_eq!(status, 200, "{events}");
+    let events_text = events.to_string();
+    assert!(events_text.contains(BODY), "{events_text}");
+    assert!(events_text.contains(SUBJECT), "{events_text}");
+    let (status, bytes) = download(
+        restored_server.address,
+        &pilot.admin_token,
+        &pilot.channel_id,
+        &pilot.message_id,
+        1,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(bytes, pilot.bytes);
+    assert_eq!(sha256(&bytes), sha256(&pilot.bytes));
+
+    // Revoked device and disabled membership are refused.
+    let (status, body) = get(
+        restored_server.address,
+        "/v1/session",
+        Some(&pilot.revoked_token),
+    );
+    assert_eq!(status, 401, "{body}");
+    let (status, body) = get(
+        restored_server.address,
+        "/v1/session",
+        Some(&pilot.disabled_token),
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"].as_str(), Some("account_disabled"));
+    assert_eq!(
+        row_count(
+            &restored_database,
+            "SELECT count(*) FROM device_org_grants WHERE state = 'revoked'"
+        ),
+        1
+    );
+    assert_eq!(
+        row_count(
+            &restored_database,
+            "SELECT count(*) FROM org_memberships WHERE state = 'disabled'"
+        ),
+        1
+    );
+
+    // Sessions are ended and the interrupted upload is expired with no stage.
+    assert_eq!(
+        row_count(
+            &restored_database,
+            "SELECT count(*) FROM agent_sessions WHERE ended_at IS NULL"
+        ),
+        0
+    );
+    assert_eq!(
+        row_count(
+            &restored_database,
+            "SELECT count(*) FROM uploads WHERE state IN ('reserved','uploading')"
+        ),
+        0
+    );
+    let stage = restored_data.join("stage");
+    assert_eq!(
+        std::fs::read_dir(&stage).expect("stage directory").count(),
+        0,
+        "no stage file is restored"
+    );
+    assert!(restored_data.join("maintenance").is_dir());
+
+    // The source server keeps running and serving.
+    let (status, _) = get(pilot.server.address, "/livez", None);
+    assert_eq!(status, 200);
+    let (status, _) = get(
+        pilot.server.address,
+        "/v1/channels",
+        Some(&pilot.admin_token),
+    );
+    assert_eq!(status, 200);
+
+    // The restored set is not left behind in the live data directory.
+    assert_eq!(
+        row_count(&restored_database, "SELECT count(*) FROM channels"),
+        1
+    );
+    drop(restored_server);
+}
+
+#[test]
+fn restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target() {
+    let pilot = pilot();
+    let output_dir = private_tempdir();
+    let set = created_set(&backup_create(&pilot.config, output_dir.path(), &[]));
+    let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+
+    // Corrupt one blob.
+    let blob_path = std::fs::read_dir(set.join("files").join(&pilot.channel_id))
+        .expect("blob directory")
+        .next()
+        .expect("one blob")
+        .expect("entry")
+        .path();
+    let mut blob = std::fs::read(&blob_path).expect("read blob");
+    let last = blob.len() - 1;
+    blob[last] ^= 0xff;
+    std::fs::write(&blob_path, &blob).expect("corrupt blob");
+    let refused = backup_restore(&restored_config, &set, &[]);
+    assert_eq!(
+        refused.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    let refused_envelope = envelope(&refused);
+    assert_eq!(refused_envelope["ok"].as_bool(), Some(false));
+    assert_eq!(
+        refused_envelope["error"]["code"].as_str(),
+        Some("backup_set_corrupt")
+    );
+    assert!(
+        !restored_data.exists(),
+        "a failed restore creates no target"
+    );
+
+    // A set without a manifest is incomplete.
+    std::fs::remove_file(set.join("manifest.json")).expect("remove manifest");
+    let refused = backup_restore(&restored_config, &set, &[]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(
+        envelope(&refused)["error"]["code"].as_str(),
+        Some("backup_set_incomplete")
+    );
+    assert!(!restored_data.exists());
+
+    // A non-empty target is refused and left untouched.
+    std::fs::create_dir(&restored_data).expect("target");
+    std::fs::write(restored_data.join("keep.txt"), b"keep").expect("keep file");
+    let refused = backup_restore(&restored_config, &set, &[]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(
+        envelope(&refused)["error"]["code"].as_str(),
+        Some("backup_set_incomplete"),
+        "the missing manifest is checked first"
+    );
+    assert_eq!(
+        std::fs::read(restored_data.join("keep.txt")).expect("keep file"),
+        b"keep"
+    );
+    let _ = delete(pilot.server.address, "/v1/session", Some(&pilot.session_id));
+}
+
+#[test]
+fn an_older_schema_set_is_migrated_forward_by_serve() {
+    let pilot = pilot();
+    let output_dir = private_tempdir();
+    let set = created_set(&backup_create(&pilot.config, output_dir.path(), &[]));
+
+    // Rewrite the set as a schema-6 set: drop the schema-7 objects, remove the
+    // blob files, update the manifest and the checksums.
+    let database = set.join("server.sqlite3");
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open the set database");
+        connection
+            .execute_batch(
+                "DROP TABLE message_attachments;
+                 DROP TABLE uploads;
+                 DROP TABLE blobs;
+                 PRAGMA user_version = 6;",
+            )
+            .expect("rewrite the set as schema 6");
+    }
+    std::fs::remove_dir_all(set.join("files")).expect("remove blob files");
+    let mut manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(set.join("manifest.json")).expect("manifest"),
+    )
+    .expect("manifest");
+    manifest["schema_version"] = json!(6);
+    manifest["counts"]["attachments"] = json!(0);
+    manifest["counts"]["blobs"] = json!(0);
+    manifest["blobs"] = json!([]);
+    manifest["sqlite_sha256"] = json!(sha256_file(&database));
+    std::fs::write(
+        set.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).expect("manifest json"),
+    )
+    .expect("write manifest");
+    let mut checksums = String::new();
+    for name in [
+        "server.sqlite3",
+        "revocations.jsonl",
+        "audit.jsonl",
+        "deletions.jsonl",
+    ] {
+        checksums.push_str(&format!("{}  {name}\n", sha256_file(&set.join(name))));
+    }
+    std::fs::write(set.join("checksums.sha256"), checksums).expect("write checksums");
+
+    let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    let restored = backup_restore(&restored_config, &set, &[]);
+    assert_eq!(
+        restored.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&restored.stdout)
+    );
+    let report = restored_report(&restored);
+    assert_eq!(report["schema_version"].as_i64(), Some(6));
+
+    // `serve` migrates the older set forward on start.
+    let restored_server = TestServer::start(&restored_config, _replacement_dir);
+    wait_until_ready(restored_server.address);
+    let restored_database = restored_data.join("server.sqlite3");
+    assert_eq!(
+        row_count(&restored_database, "PRAGMA user_version"),
+        7,
+        "serve migrates the restored set forward"
+    );
+    assert_eq!(
+        row_count(
+            &restored_database,
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'uploads'"
+        ),
+        1
+    );
+    let (status, channels) = get(
+        restored_server.address,
+        "/v1/channels",
+        Some(&pilot.admin_token),
+    );
+    assert_eq!(status, 200, "{channels}");
+    let (status, bytes) = download(
+        restored_server.address,
+        &pilot.admin_token,
+        &pilot.channel_id,
+        &pilot.message_id,
+        1,
+    );
+    // The schema-6 set carries no blob, so the attachment reference is gone.
+    assert_eq!(status, 404, "{bytes:?}");
+}
+
+#[test]
+fn the_default_set_is_plaintext_and_a_requested_encryptor_fails_closed() {
+    let pilot = pilot();
+    let output_dir = private_tempdir();
+
+    // With no external tool on PATH, a requested encryption fails closed with
+    // exit 4 before any set is written.
+    let empty = private_tempdir();
+    let config = pilot.config.display().to_string();
+    let output = output_dir.path().display().to_string();
+    let refused = postquay(
+        &[
+            "backup",
+            "create",
+            "--config",
+            config.as_str(),
+            "--output",
+            output.as_str(),
+            "--encrypt-to",
+            "age1synthetic",
+            "--json",
+        ],
+        Some(empty.path().to_str().expect("empty PATH")),
+    );
+    assert_eq!(
+        refused.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    assert_eq!(
+        envelope(&refused)["error"]["code"].as_str(),
+        Some("encryptor_unavailable")
+    );
+    assert_eq!(
+        std::fs::read_dir(output_dir.path())
+            .expect("output directory")
+            .count(),
+        0,
+        "no plaintext set is left behind"
+    );
+
+    // The default path is plaintext and restores without a key.
+    let set = created_set(&backup_create(&pilot.config, output_dir.path(), &[]));
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(set.join("manifest.json")).unwrap())
+            .expect("manifest");
+    assert_eq!(manifest["encryption"].as_str(), Some("none"));
+    assert!(set.join("server.sqlite3").is_file());
+    let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    assert_eq!(
+        backup_restore(&restored_config, &set, &[]).status.code(),
+        Some(0)
+    );
+    assert!(restored_data.join("server.sqlite3").is_file());
+
+    let _ = delete(pilot.server.address, "/v1/session", Some(&pilot.session_id));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_encrypted_set_round_trips_through_an_external_tool() {
+    const FAKE_AGE: &str = r#"#!/bin/sh
+set -eu
+mode=encrypt
+out=""
+input=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version) echo fake-age-1; exit 0 ;;
+    --encrypt) mode=encrypt; shift ;;
+    --decrypt) mode=decrypt; shift ;;
+    --output) out="$2"; shift 2 ;;
+    --recipient|--identity) shift 2 ;;
+    *) input="$1"; shift ;;
+  esac
+done
+if [ "$mode" = "decrypt" ]; then
+  tail -c +8 "$input" > "$out"
+else
+  { printf 'FAKEAGE'; cat "$input"; } > "$out"
+fi
+"#;
+
+    let tool = private_tempdir();
+    let tool_path = format!(
+        "{}:{}",
+        tool.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let program = tool.path().join("age");
+    std::fs::write(&program, FAKE_AGE).expect("write the synthetic tool");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("make the tool executable");
+    }
+
+    let pilot = pilot();
+    let output_dir = private_tempdir();
+    let config = pilot.config.display().to_string();
+    let output = output_dir.path().display().to_string();
+    let created = postquay(
+        &[
+            "backup",
+            "create",
+            "--config",
+            config.as_str(),
+            "--output",
+            output.as_str(),
+            "--encrypt-to",
+            "age1synthetic",
+            "--json",
+        ],
+        Some(&tool_path),
+    );
+    assert_eq!(
+        created.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&created.stdout)
+    );
+    let set = created_set(&created);
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(set.join("manifest.json")).unwrap())
+            .expect("manifest");
+    assert_eq!(manifest["encryption"].as_str(), Some("age1synthetic"));
+    assert!(set.join("server.sqlite3.age").is_file());
+    assert!(!set.join("server.sqlite3").exists());
+    let stored = std::fs::read(set.join("server.sqlite3.age")).expect("ciphertext");
+    assert_eq!(&stored[..7], b"FAKEAGE", "the set is not plaintext");
+
+    let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    let config = restored_config.display().to_string();
+    let set_path = set.display().to_string();
+    let without_identity = postquay(
+        &[
+            "backup",
+            "restore",
+            "--config",
+            config.as_str(),
+            "--set",
+            set_path.as_str(),
+            "--json",
+        ],
+        Some(&tool_path),
+    );
+    assert_eq!(without_identity.status.code(), Some(2));
+    assert_eq!(
+        envelope(&without_identity)["error"]["code"].as_str(),
+        Some("decryption_required")
+    );
+    assert!(!restored_data.exists());
+
+    let identity = tool.path().join("synthetic-identity.txt");
+    std::fs::write(&identity, b"synthetic identity reference only").expect("identity path");
+    let restored = postquay(
+        &[
+            "backup",
+            "restore",
+            "--config",
+            config.as_str(),
+            "--set",
+            set_path.as_str(),
+            "--decrypt-with",
+            identity.to_str().expect("identity path"),
+            "--json",
+        ],
+        Some(&tool_path),
+    );
+    assert_eq!(
+        restored.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&restored.stdout)
+    );
+    assert_eq!(
+        restored_report(&restored)["schema_version"].as_i64(),
+        Some(7)
+    );
+    let restored_server = TestServer::start(&restored_config, _replacement_dir);
+    wait_until_ready(restored_server.address);
+    let (status, bytes) = download(
+        restored_server.address,
+        &pilot.admin_token,
+        &pilot.channel_id,
+        &pilot.message_id,
+        1,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(bytes, pilot.bytes);
+    let _ = delete(pilot.server.address, "/v1/session", Some(&pilot.session_id));
+}

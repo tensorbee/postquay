@@ -615,7 +615,10 @@ impl ErrorBody {
             | "cursor_expired"
             | "upload_expired"
             | "download_failed"
-            | "insufficient_storage" => 4,
+            | "insufficient_storage"
+            | "backup_in_progress"
+            | "backup_source_unavailable"
+            | "encryptor_unavailable" => 4,
             "missing_context"
             | "ambiguous_binding"
             | "unknown_binding"
@@ -802,6 +805,29 @@ mod tests {
             ErrorBody::new("message_too_large", false, "").exit_code(),
             2
         );
+
+        // F-032 backup and restore codes keep their documented exit status.
+        for code in [
+            "backup_in_progress",
+            "backup_source_unavailable",
+            "encryptor_unavailable",
+            "insufficient_storage",
+        ] {
+            assert_eq!(ErrorBody::new(code, true, "").exit_code(), 4, "{code}");
+        }
+        for code in [
+            "backup_failed",
+            "backup_source_corrupt",
+            "backup_set_incomplete",
+            "backup_set_corrupt",
+            "backup_schema_newer",
+            "backup_application_newer",
+            "backup_target_not_empty",
+            "decryption_required",
+            "invalid_backup_arguments",
+        ] {
+            assert_eq!(ErrorBody::new(code, false, "").exit_code(), 2, "{code}");
+        }
 
         // A remote failure keeps its own code instead of collapsing to
         // `remote_error`, so the documented exit status survives.

@@ -9,9 +9,15 @@ so an older binary refuses a newer schema; never downgrade the schema in place.
 1. Record the current binary version, the server `user_version` (the readiness
    line or `postquay serve --config /etc/postquay/server.toml --check-config`
    reports it) and the last successful backup timestamp.
-2. Take a consistent backup as described in the backup runbook (F-032): the
-   SQLite online backup plus every referenced blob, with the schema version and
-   application build in the manifest. Hold the maintenance lease while copying.
+2. Take a consistent backup set with F-032 while the server still runs:
+   `runuser -u postquay -- /usr/local/bin/postquay backup create --config /etc/postquay/server.toml --output /var/lib/postquay-backups`
+   It holds `maintenance/lease-<backup_id>.json` (0600, at most 6 h, renewed
+   while it runs), takes the SQLite online backup through a read-only
+   connection, copies every referenced blob with its size and SHA-256, exports
+   the revocation, audit and deletion records and writes the manifest last. A
+   second backup exits 4 `backup_in_progress` while an unexpired lease exists;
+   never delete a lease by hand while a backup is running. The set is plaintext
+   by default; `--encrypt-to RECIPIENT` is optional and off by default.
 3. Keep the previous binary and the previous `/etc/postquay/server.toml`
    outside the Droplet or in a versioned directory on it.
 
@@ -26,10 +32,21 @@ so an older binary refuses a newer schema; never downgrade the schema in place.
 3. Restore the previous binary to `/usr/local/bin/postquay` and the previous
    `/etc/postquay/server.toml`. Keep the configuration owner `root` and group
    `postquay`, mode `0640`.
-4. If the schema was migrated, restore the pre-migration `server.sqlite3` and
-   the matching blob set from the backup manifest. An older binary refuses a
-   newer schema with `unsupported_schema`; restoring the database backup is the
-   only correct downgrade. Never run a migration down.
+4. If the schema was migrated, restore the pre-migration backup set, which
+   carries the pre-migration `server.sqlite3` and the matching blob set. Stop
+   the unit, move `/var/lib/postquay` aside (keep it; never delete it), then
+   restore into the now-absent path with the configuration that names it:
+   `runuser -u postquay -- /usr/local/bin/postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-...`
+   Restore refuses a non-empty target, verifies the manifest, every stored and
+   plaintext digest, the SQLite `application_id`/`user_version`/`integrity_check`
+   and the versioned revocation/audit/deletion logs, applies the exported
+   revocations, ends sessions and expires interrupted uploads, and only then
+   renames the verified tree into place; it never binds. An encrypted set needs
+   `--decrypt-with IDENTITY` and the operator's external tool, and a missing or
+   mismatched revocation log refuses the restore rather than serving unverified
+   access history. An older binary refuses a newer schema with
+   `unsupported_schema`; restoring the database backup is the only correct
+   downgrade. Never run a migration down.
 5. Start the unit:
    `systemctl start postquay.service`
 6. Validate the restored state:
@@ -41,6 +58,21 @@ so an older binary refuses a newer schema; never downgrade the schema in place.
 7. Record the rollback reason, the restored schema version, the restored
    binary version and the data gap (messages accepted after the backup
    watermark) in the as-built and the operator log.
+
+## Replacement host (F-032 drill)
+
+The same restore is the lost-Droplet drill on a separately authorised
+replacement host. Copy the newest completed backup set (the directory carrying
+`manifest.json`) to the replacement host, write an owner-only
+`/etc/postquay/server.toml` that names an absent or empty `data_dir`, and run
+`postquay backup restore --config /etc/postquay/server.toml --set <set>` as the
+service user. Start the unit, run `--check-config`, verify `/livez` and
+`/readyz`, then a synthetic sign-in, the message and attachment digests, the
+refused revoked device and disabled membership, and `recovery_ms` from the
+restore output. Run `deploy/pilot-check.sh --restore-host` and record the
+recovery time, the data gap and the restored schema and build. Fence the old
+instance before moving DNS or the reserved IP. The live drill is operator-run
+and is an external gap in the sprint review, not a defect (S5-O1).
 
 ## Failure and recovery
 

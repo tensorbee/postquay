@@ -37,3 +37,4 @@ Generated from done stories and completion records.
 | F-029 | Resumable attachment transport | S05 | M | not measured | 2026-12-23 |
 | F-030 | Evidence inspection and recovery | S05 | S | not measured | 2026-12-23 |
 | F-031 | DigitalOcean deployment package | S05 | M | not measured | 2026-12-23 |
+| F-032 | Off-host backup and restore drill | S05 | M | not measured | 2026-12-23 |

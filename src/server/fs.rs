@@ -285,6 +285,48 @@ fn lock_is_held(_error: &std::io::Error) -> bool {
     false
 }
 
+/// Create one state directory owner-only (0700) inside the data directory, or
+/// verify an existing one. A symlink, a reparse point, a non-directory, another
+/// owner and any group or other permission bit are refused; an existing
+/// directory is never chmodded silently. Used by the backup lease, the backup
+/// set and the restored tree (F-032).
+pub fn prepare_state_dir(path: &Path) -> Result<(), FsError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if is_symlink_or_reparse(&metadata) {
+                return Err(FsError::Insecure(
+                    "A server state directory must not be a symlink or reparse point.",
+                ));
+            }
+            if !metadata.is_dir() {
+                return Err(FsError::Insecure(
+                    "A server state directory must be a directory.",
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(path)
+                .map_err(|_| FsError::Insecure("A server state directory could not be created."))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(DATA_DIR_MODE))
+                    .map_err(|_| {
+                        FsError::Insecure("A server state directory permissions could not be set.")
+                    })?;
+            }
+        }
+        Err(_) => {
+            return Err(FsError::Insecure(
+                "A server state directory could not be inspected.",
+            ));
+        }
+    }
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| FsError::Insecure("A server state directory could not be inspected."))?;
+    owner_only(&metadata)
+}
+
 /// Refuse a database path that is a symlink, reparse point or not a regular
 /// file. A missing path is fine; SQLite creates it inside the owner-only
 /// directory.
@@ -494,7 +536,7 @@ fn mode_bits(metadata: &std::fs::Metadata) -> Option<u32> {
     }
 }
 
-fn is_symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

@@ -138,7 +138,29 @@ Use synthetic data only:
    `/livez`, `/readyz` and a synthetic message.
 7. Restart Caddy and repeat the liveness check.
 8. Run the backup/restore drill from F-032 onto a replacement host, then rerun
-   `deploy/pilot-check.sh --restore-host root@203.0.113.20`.
+   `deploy/pilot-check.sh --restore-host root@203.0.113.20`:
+   `runuser -u postquay -- /usr/local/bin/postquay backup create --config /etc/postquay/server.toml --output /var/lib/postquay-backups`
+   writes one `backup-<UTC timestamp>-<uuid>/` set (manifest, `server.sqlite3`,
+   `files/<channel>/<blob>`, `revocations.jsonl`, `audit.jsonl`,
+   `deletions.jsonl`, `checksums.sha256`) while the server keeps running.
+   `--output` must be a local, owner-only directory on the server host (0700,
+   for example `/var/lib/postquay-backups`); copy the completed set off-host
+   afterwards, so the plaintext staging never touches the off-host destination.
+   A recorded failure removes its own partial set; a directory without
+   `manifest.json` is incomplete, restore refuses it, and it may be deleted.
+   Copy the set to the replacement host, then on that host with its own
+   `/etc/postquay/server.toml` naming an absent or empty `data_dir`:
+   `runuser -u postquay -- /usr/local/bin/postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-...`
+   The restore verifies every digest and the SQLite integrity, applies the
+   exported revocations, ends sessions and expires interrupted uploads before
+   it renames the tree into place; it never binds. Start the unit and verify a
+   synthetic sign-in, the message and attachment digests, the refused revoked
+   device and disabled membership, and the `recovery_ms` the command printed.
+   Record the measured recovery time and the data gap. Sets are plaintext by
+   default; `--encrypt-to RECIPIENT` is optional and needs the operator's
+   `age` tool, and an encrypted set restores only with
+   `--decrypt-with IDENTITY`. No key material belongs on the Droplet or in the
+   repository.
 9. Record TLS chain and expiry, private listeners, restart, WebSocket reconnect
    and restore results.
 
@@ -168,12 +190,16 @@ before the pilot.
 
 `/var/lib/postquay/maintenance/` (0700) holds:
 
-- `lease-<id>.json` — 0600, `{id, owner_process, kind, created_at,
-  expires_at}`, with an `expires_at` at most 6 hours after creation. The backup
-  renews it while running.
+- `lease-<id>.json` — 0600, `{backup_id, owner_process, kind:"backup",
+  created_at, expires_at}`, with an `expires_at` at most 6 hours after
+  creation. `postquay backup create` renews it while running and removes it on
+  success or a recorded failure; a second backup exits 4 `backup_in_progress`
+  while an unexpired lease exists.
 - `sweep.json` — a content-free checkpoint with counts and a timestamp.
 
-An unexpired lease blocks blob reclamation but not stage cleanup. An expired or
+An unexpired lease blocks blob reclamation but not stage cleanup. The sweep
+re-reads the leases immediately before unlinking a blob, so a lease acquired
+after its plan still preserves the file. An expired or
 malformed lease is ignored and logged by lease ID only. A crashed backup stops
 blocking reclamation once its lease expires. Do not delete a lease by hand
 while a backup is running.

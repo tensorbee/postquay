@@ -1342,8 +1342,15 @@ pub fn sweep_plan(
 /// Apply a writer selection outside the writer: delete the selected stage files
 /// and, unless an unexpired maintenance lease exists, the unreferenced blob
 /// files. A failed deletion is left for the next sweep. Only lease IDs are
-/// logged (S5-R6). `block_blobs` is the lease decision taken before the plan, so
-/// the reclaim state change and the deletion agree.
+/// logged (S5-R6).
+///
+/// `block_blobs` is the lease decision taken before the plan, so the reclaim
+/// state change and the deletion agree. The leases are re-read immediately
+/// before any blob is unlinked: a backup can acquire its lease after this sweep
+/// selected the plan, and its online snapshot may still reference a blob the
+/// plan chose to reclaim. Skipping the deletion is safe because the candidates
+/// are re-selected from the immutable `blobs` rows on every sweep, so a skipped
+/// file is reclaimed by a later sweep.
 pub fn apply_sweep(
     plan: SweepPlan,
     data_dir: &Path,
@@ -1360,8 +1367,15 @@ pub fn apply_sweep(
         }
     }
 
+    // Re-read the leases at the plan's own timestamp, so a lease acquired after
+    // the plan is still unexpired here. An unparseable plan timestamp fails
+    // closed: the bytes are never deleted on an unknown lease decision.
+    let rechecked = crate::server::sessions::parse_rfc3339_seconds(&plan.ran_at)
+        .map(|seconds| active_leases(data_dir, seconds));
+    let blocked = block_blobs || !matches!(&rechecked, Some(ids) if ids.is_empty());
+
     let mut reclaimed_blobs = 0;
-    if !block_blobs {
+    if !blocked {
         for (channel_id, blob_id) in &plan.blob_candidates {
             let path = blob_path(data_dir, channel_id, blob_id);
             match std::fs::remove_file(&path) {
@@ -1371,19 +1385,27 @@ pub fn apply_sweep(
             }
         }
     }
-    for id in lease_ids {
-        // Only the lease ID is logged; its owner and content never are.
-        tracing::info!(
-            lease_id = %id,
-            "an unexpired maintenance lease blocks blob reclamation"
-        );
+    if blocked {
+        let mut logged = lease_ids.to_vec();
+        if let Some(ids) = &rechecked {
+            logged.extend(ids.iter().cloned());
+        }
+        logged.sort_unstable();
+        logged.dedup();
+        for id in &logged {
+            // Only the lease ID is logged; its owner and content never are.
+            tracing::info!(
+                lease_id = %id,
+                "an unexpired maintenance lease blocks blob reclamation"
+            );
+        }
     }
 
     let report = SweepReport {
         expired_uploads: plan.expired_uploads,
         removed_stage_files,
         reclaimed_blobs,
-        skipped_blobs: if block_blobs {
+        skipped_blobs: if blocked {
             plan.blob_candidates.len()
         } else {
             0
@@ -3093,6 +3115,46 @@ mod tests {
             .unwrap();
         assert_eq!(state, "expired");
         assert_eq!(blob_id, None);
+    }
+
+    #[test]
+    fn a_lease_acquired_after_the_sweep_plan_still_preserves_the_blob() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path();
+        let mut fixture = fixture();
+        prepare_channel_dirs(data_dir, &fixture.channel_id).unwrap();
+
+        // An unreferenced blob past the grace window is a reclaim candidate.
+        let blob_id = Uuid::new_v4().to_string();
+        insert_blob(&fixture, &blob_id, "2026-01-01T00:00:00Z");
+        let blob = blob_path(data_dir, &fixture.channel_id, &blob_id);
+        std::fs::write(&blob, b"abcd").unwrap();
+
+        let now = FixedClock::at(1_800_000_000).now();
+        let plan = sweep_plan(&mut fixture.connection, now, false).expect("sweep plan");
+        assert_eq!(plan.blob_candidates.len(), 1);
+
+        // A backup acquires its lease after the plan was selected. Its snapshot
+        // may already reference the blob the plan chose, so the apply step must
+        // re-read the leases before unlinking (S5-R6).
+        let maintenance = data_dir.join(MAINTENANCE_DIR);
+        std::fs::create_dir_all(&maintenance).unwrap();
+        std::fs::write(
+            maintenance.join("lease-late.json"),
+            r#"{"owner":"backup","created_at":"2027-01-15T08:00:00Z","expires_at":"2027-01-15T14:00:00Z"}"#,
+        )
+        .unwrap();
+        let report = apply_sweep(plan, data_dir, false, &[]).expect("apply sweep");
+        assert_eq!(report.reclaimed_blobs, 0, "a late lease preserves the blob");
+        assert_eq!(report.skipped_blobs, 1);
+        assert!(blob.exists(), "the blob file survives the late lease");
+
+        // Candidates are re-selected from the immutable blob rows on every
+        // sweep, so the next sweep without a lease reclaims the skipped file.
+        std::fs::remove_file(maintenance.join("lease-late.json")).unwrap();
+        let report = sweep(&mut fixture.connection, data_dir, now).expect("sweep");
+        assert_eq!(report.reclaimed_blobs, 1);
+        assert!(!blob.exists(), "a later sweep reclaims the skipped blob");
     }
 
     #[test]

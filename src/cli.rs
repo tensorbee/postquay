@@ -66,6 +66,19 @@ enum ChannelCommand {
     },
 }
 
+enum BackupCommand {
+    Create {
+        config: String,
+        output: String,
+        encrypt_to: Option<String>,
+    },
+    Restore {
+        config: String,
+        set: String,
+        decrypt_with: Option<String>,
+    },
+}
+
 enum Route {
     Demo,
     Tui,
@@ -85,6 +98,7 @@ enum Route {
         check: bool,
     },
     Channel(ChannelCommand),
+    Backup(BackupCommand),
     Bind {
         path: String,
         channel: String,
@@ -179,6 +193,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             }
         }
         Route::Channel(command) => channel_command(command),
+        Route::Backup(command) => backup_command(command),
         Route::Bind {
             path,
             channel,
@@ -258,6 +273,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "login"
                         | "profile"
                         | "queue"
+                        | "backup"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -268,6 +284,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "service" => route_service(rest),
         [first, rest @ ..] if first == "serve" => route_serve(rest),
         [first, rest @ ..] if first == "channel" => route_channel(rest),
+        [first, rest @ ..] if first == "backup" => route_backup(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
         [first, rest @ ..] if first == "roster" => route_roster(rest),
         [first, rest @ ..] if first == "sync" => route_sync(rest),
@@ -563,6 +580,52 @@ fn route_channel(args: &[String]) -> Route {
         },
         _ => Route::Failure(ErrorBody::unsupported()),
     }
+}
+
+fn route_backup(args: &[String]) -> Route {
+    let Some(command) = args.first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    match command.as_str() {
+        "create" => {
+            match parse_command_args(&args[1..], &["config", "output", "encrypt-to"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let (Some(config), Some(output)) =
+                        (values.remove("config"), values.remove("output"))
+                    else {
+                        return Route::Failure(backup_arguments_error());
+                    };
+                    Route::Backup(BackupCommand::Create {
+                        config,
+                        output,
+                        encrypt_to: values.remove("encrypt-to"),
+                    })
+                }
+                _ => Route::Failure(backup_arguments_error()),
+            }
+        }
+        "restore" => {
+            match parse_command_args(&args[1..], &["config", "set", "decrypt-with"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let (Some(config), Some(set)) = (values.remove("config"), values.remove("set"))
+                    else {
+                        return Route::Failure(backup_arguments_error());
+                    };
+                    Route::Backup(BackupCommand::Restore {
+                        config,
+                        set,
+                        decrypt_with: values.remove("decrypt-with"),
+                    })
+                }
+                _ => Route::Failure(backup_arguments_error()),
+            }
+        }
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn backup_arguments_error() -> ErrorBody {
+    crate::backup::BackupError::invalid_arguments().to_error_body()
 }
 
 fn route_sync(args: &[String]) -> Route {
@@ -938,6 +1001,36 @@ fn channel_command(command: ChannelCommand) -> ExitCode {
             service_result(service::channel_stop(&name, profile.as_deref()))
         }
     }
+}
+
+fn backup_command(command: BackupCommand) -> ExitCode {
+    match command {
+        BackupCommand::Create {
+            config,
+            output,
+            encrypt_to,
+        } => match crate::backup::run_create(&config, &output, encrypt_to.as_deref()) {
+            Ok(report) => backup_success(report.to_json()),
+            Err(error) => failure(error.to_error_body()),
+        },
+        BackupCommand::Restore {
+            config,
+            set,
+            decrypt_with,
+        } => match crate::backup::run_restore(&config, &set, decrypt_with.as_deref()) {
+            Ok(report) => backup_success(report.to_json()),
+            Err(error) => failure(error.to_error_body()),
+        },
+    }
+}
+
+/// Operator commands print the versioned envelope; `ok`, the set path and the
+/// content-free counts and timings are the only fields (no bodies, names,
+/// lease paths or key material).
+fn backup_success(data: Value) -> ExitCode {
+    let envelope = Envelope::success(domain::request_id(), json!({"service": "operator"}), data);
+    println!("{envelope}");
+    ExitCode::SUCCESS
 }
 
 /// Read one bounded invitation. On a terminal it is masked; with `--stdin` one
@@ -1769,6 +1862,14 @@ Usage:
   postquay serve --config PATH --check-config
                                 Validate the server configuration and data
                                 directory without binding, locking or migrating.
+  postquay backup create --config PATH --output DIR [--encrypt-to RECIPIENT]
+                                Take a consistent online backup set (SQLite plus
+                                referenced blobs and revocation records) while
+                                holding a maintenance lease. Plaintext by
+                                default; encryption is optional.
+  postquay backup restore --config PATH --set DIR [--decrypt-with IDENTITY]
+                                Verify a backup set and restore it into an empty
+                                data directory; never binds or serves.
   postquay login --profile NAME --origin URL [--organisation ID]
                 [--device-code] [--yes]
                                 Sign in through the configured identity provider.
@@ -1867,6 +1968,18 @@ publishes through the profile worker and records the server sequence, or stays
 `uncertain` after an exhausted receipt lookup and two identical re-posts.
 `allow_queue` is explicit per send and defaults to false; with it, a
 disconnected profile commits an expiring `queued` row instead of failing.
+`postquay backup create` runs as a separate process against the live server: it
+holds `maintenance/lease-<id>.json` (0600, at most 6 h, renewed while running),
+takes the SQLite online backup through a read-only connection, copies every
+referenced blob with its size and SHA-256, exports the revocation, audit and
+deletion records and writes `manifest.json` last. A set is plaintext by default;
+`--encrypt-to` runs an operator-installed `age` from PATH. `postquay backup
+restore` verifies the manifest, every digest and the SQLite integrity, applies
+the revocations, ends sessions and expires interrupted uploads in one
+transaction, then renames the verified tree into an empty data directory. It
+refuses an incomplete set, a corrupt file, a newer schema or build, a non-empty
+target and a missing revocation log. No migration is added: server schema stays
+7 and local schema stays 9.
 `send --attach` and `reply --attach` accept workspace-relative paths on a local
 channel; the daemon snapshots them into a private spool on a dedicated file
 thread, records a portable-name/size/SHA-256 manifest and commits the message,

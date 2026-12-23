@@ -67,6 +67,10 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("postquay session revoke SESSION_ID"));
     assert!(help.contains("postquay serve --config PATH"));
     assert!(help.contains("--check-config"));
+    assert!(help.contains("postquay backup create --config PATH --output DIR"));
+    assert!(help.contains("postquay backup restore --config PATH --set DIR"));
+    assert!(help.contains("--encrypt-to RECIPIENT"));
+    assert!(help.contains("--decrypt-with IDENTITY"));
     assert!(help.contains("session_required"));
     assert!(help.contains("wait"));
     assert!(!help.contains("postquay [tui]"));
@@ -89,6 +93,56 @@ fn serve_requires_a_config_and_opens_no_sample_data() {
         envelope(&output)["error"]["code"].as_str(),
         Some("unsupported_command")
     );
+}
+
+#[test]
+fn backup_commands_fail_closed_without_a_configuration() {
+    let missing = postquay(&["backup"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert_eq!(
+        envelope(&missing)["error"]["code"].as_str(),
+        Some("missing_command")
+    );
+
+    let create = postquay(&["backup", "create", "--config", "/tmp/server.toml"]);
+    assert_eq!(create.status.code(), Some(2));
+    assert_eq!(
+        envelope(&create)["error"]["code"].as_str(),
+        Some("invalid_backup_arguments")
+    );
+
+    let restore = postquay(&["backup", "restore", "--set", "/tmp/backup-set"]);
+    assert_eq!(restore.status.code(), Some(2));
+    assert_eq!(
+        envelope(&restore)["error"]["code"].as_str(),
+        Some("invalid_backup_arguments")
+    );
+
+    let unknown = postquay(&["backup", "verify"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert_eq!(
+        envelope(&unknown)["error"]["code"].as_str(),
+        Some("unsupported_command")
+    );
+
+    // A missing configuration is reported without creating a set or sample data.
+    let output_dir = std::env::temp_dir().join(format!("pq-backup-{}", Uuid::new_v4()));
+    let missing_config = postquay(&[
+        "backup",
+        "create",
+        "--config",
+        "/nonexistent/postquay-server.toml",
+        "--output",
+        output_dir.to_str().expect("output path"),
+        "--json",
+    ]);
+    assert_eq!(missing_config.status.code(), Some(2));
+    assert_eq!(
+        envelope(&missing_config)["error"]["code"].as_str(),
+        Some("config_unreadable")
+    );
+    assert!(!output_dir.exists(), "no backup set is created");
+    assert!(missing_config.stderr.is_empty());
 }
 
 #[test]

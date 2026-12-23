@@ -2,6 +2,7 @@
 //! explicit `demo` command opens sample data.
 
 mod attachments;
+mod backup;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod bindings;
 mod cli;

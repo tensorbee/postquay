@@ -214,9 +214,9 @@ Prepare reproducible Droplet configuration, Caddy, systemd, ingress policy, diag
 
 ### F-032, Off-host backup and restore drill
 
-Create consistent encrypted backup sets with manifests and independent revocation records.
+Create consistent backup sets, optionally encrypted, with manifests and independent revocation records.
 
-**Acceptance**  Restore an interrupted pilot on a fresh isolated host and verify digests, access history, application version and recovery time.
+**Acceptance**  Restore an interrupted pilot on a fresh isolated host and verify digests, access history, application version and recovery time. Backup sets are plaintext by default; encryption is optional and off by default (S5-O2). The automated drill restores into a fresh temporary data directory on the same machine, and the live restore onto a replacement Droplet is an operator runbook step recorded as an external gap (S5-O1).
 
 ## S06, Safe work and role handover
 
