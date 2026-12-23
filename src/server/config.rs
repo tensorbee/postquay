@@ -519,4 +519,64 @@ mod tests {
         let config = parse(text).expect("valid loopback issuer");
         assert_eq!(config.auth.issuer, "http://127.0.0.1:8080");
     }
+
+    #[test]
+    fn the_deploy_server_template_parses_after_placeholder_substitution() {
+        let template = include_str!("../../deploy/server.toml.template");
+        let rendered = template
+            .replace("__POSTQUAY_ISSUER__", "https://id.example.test")
+            .replace("__POSTQUAY_CLIENT_ID__", "postquay-client")
+            .replace("__POSTQUAY_PUBLIC_ORIGIN__", "https://comms.example.test");
+        let config = parse(&rendered).expect("the rendered template parses");
+        assert_eq!(config.listen.to_string(), "127.0.0.1:8787");
+        assert_eq!(config.data_dir, PathBuf::from("/var/lib/postquay"));
+        assert!(config.listen.ip().is_loopback());
+        assert_eq!(config.shutdown_timeout, Duration::from_secs(30));
+        assert_eq!(config.log_level, tracing::Level::INFO);
+        assert_eq!(config.auth.issuer, "https://id.example.test");
+        assert_eq!(config.auth.client_id, "postquay-client");
+        assert_eq!(
+            config.public_origin.as_deref(),
+            Some("https://comms.example.test")
+        );
+        assert!(config.organisations.is_empty());
+    }
+
+    #[test]
+    fn the_deploy_server_template_accepts_an_appended_organisation() {
+        let template = include_str!("../../deploy/server.toml.template");
+        let id = uuid::Uuid::new_v4();
+        let rendered = format!(
+            "{}\n[[organisations]]\nid = \"{id}\"\nname = \"Engineering\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"subject-alex\"\n",
+            template
+                .replace("__POSTQUAY_ISSUER__", "https://id.example.test")
+                .replace("__POSTQUAY_CLIENT_ID__", "postquay-client")
+                .replace("__POSTQUAY_PUBLIC_ORIGIN__", "https://comms.example.test")
+        );
+        let config = parse(&rendered).expect("organisation appended");
+        assert_eq!(config.organisations.len(), 1);
+        assert_eq!(config.organisations[0].id, id.to_string());
+        assert_eq!(config.organisations[0].name, "Engineering");
+    }
+
+    #[test]
+    fn the_raw_deploy_template_is_refused_until_its_placeholders_are_replaced() {
+        let template = include_str!("../../deploy/server.toml.template");
+        let error = parse(template).expect_err("placeholders are not a usable configuration");
+        assert_eq!(error.code(), "invalid_config");
+    }
+
+    #[test]
+    fn the_deploy_server_template_refuses_an_unknown_key() {
+        let template = include_str!("../../deploy/server.toml.template");
+        let rendered = format!(
+            "{}\nclient_secret = \"synthetic\"\n",
+            template
+                .replace("__POSTQUAY_ISSUER__", "https://id.example.test")
+                .replace("__POSTQUAY_CLIENT_ID__", "postquay-client")
+                .replace("__POSTQUAY_PUBLIC_ORIGIN__", "https://comms.example.test")
+        );
+        let error = parse(&rendered).expect_err("refused");
+        assert_eq!(error.code(), "invalid_config");
+    }
 }

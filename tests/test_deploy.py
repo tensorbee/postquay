@@ -1,0 +1,200 @@
+"""Static validation of the F-031 deploy/ package.
+
+These tests never start a service, open a socket, resolve DNS, contact a real
+host or provision anything. `systemd-analyze verify`, `caddy validate`,
+`shellcheck` and `bash -n` run only when the binaries are installed locally.
+"""
+
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DEPLOY = ROOT / "deploy"
+
+REQUIRED_FILES = [
+    "Caddyfile.template",
+    "postquay.service",
+    "server.toml.template",
+    "provision.sh",
+    "pilot-check.sh",
+    "firewall.nft",
+    "rollback.md",
+    "README.md",
+]
+
+UNIT_DIRECTIVES = [
+    "User=postquay",
+    "Group=postquay",
+    "UMask=0077",
+    "StateDirectory=postquay",
+    "StateDirectoryMode=0700",
+    "ReadWritePaths=/var/lib/postquay",
+    "ProtectSystem=strict",
+    "ProtectHome=yes",
+    "PrivateTmp=yes",
+    "NoNewPrivileges=yes",
+    "Restart=on-failure",
+    "RestartSec=5s",
+    "TimeoutStopSec=30",
+    "KillSignal=SIGTERM",
+    "ExecStart=/usr/local/bin/postquay serve --config /etc/postquay/server.toml",
+    "LimitNOFILE=65536",
+]
+
+CADDY_DIRECTIVES = [
+    "{$POSTQUAY_DOMAIN}",
+    "{$POSTQUAY_ACME_EMAIL}",
+    "reverse_proxy 127.0.0.1:8787",
+    "flush_interval -1",
+    "dial_timeout 5s",
+    "read_timeout 0",
+    "write_timeout 0",
+    'Cache-Control "no-store"',
+    "Strict-Transport-Security",
+    "X-Content-Type-Options",
+    "request>uri delete",
+]
+
+
+class DeployPackageTests(unittest.TestCase):
+    def test_required_files_exist(self):
+        for name in REQUIRED_FILES:
+            self.assertTrue((DEPLOY / name).is_file(), name)
+
+    def test_shell_syntax(self):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash is not installed")
+        for name in ("provision.sh", "pilot-check.sh"):
+            result = subprocess.run(
+                [bash, "-n", str(DEPLOY / name)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
+
+    def test_shellcheck_when_available(self):
+        shellcheck = shutil.which("shellcheck")
+        if not shellcheck:
+            self.skipTest("shellcheck is not installed")
+        for name in ("provision.sh", "pilot-check.sh"):
+            result = subprocess.run(
+                [shellcheck, "-s", "bash", str(DEPLOY / name)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, f"{name}: {result.stdout}{result.stderr}")
+
+    def test_systemd_unit(self):
+        unit = (DEPLOY / "postquay.service").read_text()
+        for directive in UNIT_DIRECTIVES:
+            self.assertIn(directive, unit)
+        self.assertNotIn("User=root", unit)
+
+        systemd_analyze = shutil.which("systemd-analyze")
+        if not systemd_analyze:
+            self.skipTest("systemd-analyze is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            # Point ExecStart at an existing binary so verify checks the unit
+            # structure without requiring the installed server binary.
+            rendered = unit.replace(
+                "ExecStart=/usr/local/bin/postquay serve --config /etc/postquay/server.toml",
+                "ExecStart=/bin/true",
+            )
+            path = Path(tmp) / "postquay.service"
+            path.write_text(rendered)
+            result = subprocess.run(
+                [systemd_analyze, "verify", str(path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_caddyfile(self):
+        caddyfile = (DEPLOY / "Caddyfile.template").read_text()
+        for directive in CADDY_DIRECTIVES:
+            self.assertIn(directive, caddyfile)
+        self.assertNotIn("{http.request.body}", caddyfile)
+        self.assertNotIn("{http.request.uri}", caddyfile)
+
+        caddy = shutil.which("caddy")
+        if not caddy:
+            self.skipTest("caddy is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            rendered = caddyfile.replace(
+                "{$POSTQUAY_DOMAIN}", "comms.example.test"
+            ).replace("{$POSTQUAY_ACME_EMAIL}", "ops@example.test")
+            path = Path(tmp) / "Caddyfile"
+            path.write_text(rendered)
+            result = subprocess.run(
+                [caddy, "validate", "--config", str(path), "--adapter", "caddyfile"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_scripts_never_provision_or_call_the_cloud_api(self):
+        provision = (DEPLOY / "provision.sh").read_text()
+        pilot = (DEPLOY / "pilot-check.sh").read_text()
+        for text in (provision, pilot):
+            self.assertIn("set -euo pipefail", text)
+            for forbidden in (
+                "api.digitalocean.com",
+                "curl | sh",
+                "curl|sh",
+                "wget | sh",
+                "client_secret",
+                "PRIVATE KEY",
+            ):
+                self.assertNotIn(forbidden, text)
+
+        self.assertIn("--yes", provision)
+        self.assertIn("[ \"$YES\" -eq 1 ]", provision)
+        for flag in (
+            "--domain",
+            "--acme-email",
+            "--issuer",
+            "--client-id",
+            "--org-id",
+            "--org-name",
+            "--bootstrap-subject",
+            "--admin-cidr",
+            "--binary",
+        ):
+            self.assertIn(flag, provision)
+        self.assertIn("--check-config", provision)
+        self.assertLess(
+            provision.index(
+                "runuser -u postquay -- /usr/local/bin/postquay serve --config"
+            ),
+            provision.index("systemctl enable --now postquay.service"),
+        )
+        self.assertNotIn("systemctl enable --now postquay.service", pilot)
+        self.assertNotIn("useradd", pilot)
+
+        self.assertIn("--domain", pilot)
+        self.assertIn("--host", pilot)
+        self.assertIn("--restore-host", pilot)
+        self.assertIn("openssl s_client", pilot)
+        self.assertIn("127.0.0.1:8787", pilot)
+
+    def test_firewall_is_static_and_default_drop(self):
+        firewall = (DEPLOY / "firewall.nft").read_text()
+        self.assertIn("table inet postquay", firewall)
+        self.assertIn("policy drop", firewall)
+        self.assertIn("ip saddr @admin_v4 tcp dport 22 accept", firewall)
+        self.assertIn("__POSTQUAY_ADMIN_CIDR__", firewall)
+        self.assertNotIn("flush ruleset", firewall)
+        for line in firewall.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            if "dport 8787" in stripped:
+                self.assertIn("saddr", stripped, stripped)
+
+
+if __name__ == "__main__":
+    unittest.main()

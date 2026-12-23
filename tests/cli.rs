@@ -66,6 +66,7 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("postquay session launch --binding BINDING_UUID"));
     assert!(help.contains("postquay session revoke SESSION_ID"));
     assert!(help.contains("postquay serve --config PATH"));
+    assert!(help.contains("--check-config"));
     assert!(help.contains("session_required"));
     assert!(help.contains("wait"));
     assert!(!help.contains("postquay [tui]"));
@@ -398,5 +399,94 @@ fn attachment_command_arguments_are_validated_before_dispatch() {
         assert_eq!(value["error"]["code"].as_str(), Some("invalid_payload"));
         assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
         assert_uuid(&value);
+    }
+}
+
+fn check_report(output: &Output) -> Value {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("invalid check-config report {stdout:?}: {error}"))
+}
+
+#[test]
+fn serve_check_config_requires_a_config_and_reports_config_errors() {
+    let output = postquay(&["serve", "--check-config"]);
+    assert_eq!(output.status.code(), Some(2));
+    let value = envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("missing_config"));
+
+    let output = postquay(&[
+        "serve",
+        "--config",
+        "/tmp/absent-postquay.toml",
+        "--check-config",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let report = check_report(&output);
+    assert_eq!(report["ok"].as_bool(), Some(false));
+    let config = report["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|item| item["name"].as_str() == Some("config"))
+        .expect("config check");
+    assert_eq!(config["code"].as_str(), Some("config_unreadable"));
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("\"ready\":true"),
+        "the diagnostic must not print a readiness line"
+    );
+}
+
+#[test]
+fn serve_check_config_accepts_the_flag_in_either_order() {
+    let output = postquay(&[
+        "serve",
+        "--check-config",
+        "--config",
+        "/tmp/absent-postquay.toml",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let report = check_report(&output);
+    assert_eq!(
+        report["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|item| item["name"].as_str() == Some("config"))
+            .expect("config check")["code"]
+            .as_str(),
+        Some("config_unreadable")
+    );
+
+    for arguments in [
+        &[
+            "serve",
+            "--config",
+            "/tmp/a.toml",
+            "--check-config",
+            "extra",
+        ][..],
+        &[
+            "serve",
+            "--config",
+            "/tmp/a.toml",
+            "--check-config",
+            "--check-config",
+        ][..],
+        &[
+            "serve",
+            "--config",
+            "/tmp/a.toml",
+            "--config",
+            "/tmp/b.toml",
+        ][..],
+    ] {
+        let output = postquay(arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some("unsupported_command"),
+            "{arguments:?}"
+        );
     }
 }

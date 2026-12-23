@@ -10,6 +10,7 @@
 
 pub mod agents;
 pub mod auth;
+pub mod check;
 pub mod config;
 pub mod context;
 pub mod db;
@@ -236,6 +237,12 @@ pub fn serve(config_path: &str) -> ExitCode {
             ExitCode::from(if error.usage { 2 } else { 1 })
         }
     }
+}
+
+/// Entry point for `postquay serve --config PATH --check-config`. Prints one
+/// read-only JSON report and never binds, locks, migrates or creates anything.
+pub fn check_config(config_path: &str) -> ExitCode {
+    check::run(config_path)
 }
 
 fn serve_result(config_path: &str) -> Result<(), ServeError> {

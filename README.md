@@ -285,6 +285,28 @@ The `serve` command accepts no secret on the command line, and the TOML file rej
 
 The test issuer is an in-process Axum server that serves discovery, a JWKS with a generated ES256 key, an auto-approving authorize endpoint with PKCE S256, a token endpoint and the device endpoints. Tests set `BROWSER` to a no-op and drive authorize over HTTP. No real identity provider, keyring or user data is used.
 
+## Deployment package (F-031)
+
+`deploy/` is the reproducible Linux Droplet package. It contains a Caddyfile template, a hardened systemd unit, a server configuration template, a provisioning script, an operator pilot-check script, an nftables policy, a rollback runbook and the [pilot runbook](deploy/README.md). No file in it contains a secret or a real hostname; every value is a placeholder.
+
+`postquay serve --config PATH --check-config` validates the configuration and data directory and stops. It is strictly read-only: it never binds a listener, takes `server.lock`, creates the data directory or a state subdirectory, opens or migrates the database, bootstraps an organisation or prints a readiness line. It reads the database's 100-byte SQLite header for `application_id` and `user_version`, so no WAL sidecar is created. It prints one JSON object `{"ok":bool,"checks":[{"name","ok","code"?,"detail"}]}` and exits 0 when every check passes, 2 when the configuration is unusable (the same codes `serve` reports) and 1 for a data or runtime failure. It checks:
+
+- the data directory exists, is owned by the current user and is owner-only (0700); it is never created or chmodded;
+- `server.sqlite3` is a regular non-symlink file and is absent, empty, a schema at or below 7, or refused as `unsupported_schema`, `foreign_database`, `unversioned_nonempty` or `invalid_schema`;
+- `server.lock` is reported informationally without being acquired, and a wider mode is left for the server to restrict on start;
+- `files/`, `stage/` and `maintenance/` are owner-only if present;
+- disk headroom is reported against the pilot thresholds: alert at 70% used and bulk uploads refused with `insufficient_storage` at 85%.
+
+`deploy/provision.sh` creates the unprivileged `postquay` user and `/var/lib/postquay` (0700), installs the operator-provided binary and rendered configuration, installs the unit, validates the Caddyfile, runs `--check-config` as the service user and only then enables `postquay.service` and Caddy. It never fetches a binary, writes a secret, calls the DigitalOcean API or applies the firewall. The operator applies `deploy/firewall.nft` and the DigitalOcean Cloud Firewall after reviewing them, and runs `deploy/pilot-check.sh` from an authorised workstation.
+
+**External gap (S5-O1).** TLS chain and expiry, private listeners, a forced restart, a Caddy restart, a real WebSocket reconnect and catch-up, a restore onto a replacement host and the full-disk guard require a Droplet the operator has separately authorised. The automated suite validates the templates, the scripts and `--check-config` locally and never provisions, contacts a paid host, resolves a real DNS name, contacts a real certificate authority or a real identity provider, or runs `deploy/pilot-check.sh`. The live pilot is recorded as an external gap in the sprint review until the operator records the `pilot-check.sh` output and the manual steps; it is not a defect. F-031 adds no migration and no server route: server schema stays 7 and local schema stays 9. Native macOS and Windows server evidence remains deferred to F-065; those platforms compile and run the portable unit tests only.
+
+```console
+postquay serve --config /etc/postquay/server.toml --check-config
+```
+
+See [deploy/README.md](deploy/README.md) for provisioning, DNS, TLS, firewall, the 150 MiB transfer, WebSocket reconnect, restart, the full-disk guard, the maintenance lease directory and the restore drill, and [deploy/rollback.md](deploy/rollback.md) for a forward-only rollback.
+
 
 ## Offline preview controls
 

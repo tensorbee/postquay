@@ -80,7 +80,10 @@ enum Route {
     AgentAttachment(String, i64),
     AgentOther,
     Service(ServiceCommand),
-    Serve(String),
+    Serve {
+        config: String,
+        check: bool,
+    },
     Channel(ChannelCommand),
     Bind {
         path: String,
@@ -168,7 +171,13 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
         Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
-        Route::Serve(config) => crate::server::serve(&config),
+        Route::Serve { config, check } => {
+            if check {
+                crate::server::check_config(&config)
+            } else {
+                crate::server::serve(&config)
+            }
+        }
         Route::Channel(command) => channel_command(command),
         Route::Bind {
             path,
@@ -346,10 +355,34 @@ fn route_service(args: &[String]) -> Route {
 }
 
 fn route_serve(args: &[String]) -> Route {
-    match args {
-        [flag, path] if flag == "--config" => Route::Serve(path.clone()),
-        [] => Route::Failure(ErrorBody::missing_config()),
-        _ => Route::Failure(ErrorBody::unsupported()),
+    let mut config: Option<String> = None;
+    let mut check = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--config" => {
+                if config.is_some() {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                match args.get(index + 1) {
+                    Some(path) => config = Some(path.clone()),
+                    None => return Route::Failure(ErrorBody::unsupported()),
+                }
+                index += 2;
+            }
+            "--check-config" => {
+                if check {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                check = true;
+                index += 1;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    match config {
+        Some(config) => Route::Serve { config, check },
+        None => Route::Failure(ErrorBody::missing_config()),
     }
 }
 
@@ -1733,6 +1766,9 @@ Usage:
                                 Remove the owned Linux systemd user unit.
   postquay serve --config PATH  Run the private self-hosted server.
                                 Requires an absolute data_dir in the TOML config.
+  postquay serve --config PATH --check-config
+                                Validate the server configuration and data
+                                directory without binding, locking or migrating.
   postquay login --profile NAME --origin URL [--organisation ID]
                 [--device-code] [--yes]
                                 Sign in through the configured identity provider.
@@ -1917,7 +1953,9 @@ failure after a remote publish checks the server receipt, then re-posts the
 identical request at most twice, and an exhausted retry exits 7
 `uncertain_outcome`.
 Only `postquay demo` opens sample data. `postquay serve --config PATH` runs
-the private self-hosted server. It binds loopback only unless
+the private self-hosted server. `postquay serve --config PATH --check-config`
+validates the configuration and data directory read-only: it never binds,
+locks, migrates or creates anything, and it prints one JSON report. It binds loopback only unless
 allow_non_loopback is set, prints one JSON readiness line after migrations and
 the writer are up, and exposes public health routes plus the auth routes
 (/v1/auth/config, /v1/auth/exchange, /v1/auth/refresh, /v1/auth/logout), the
@@ -1997,8 +2035,23 @@ mod tests {
     #[test]
     fn routes_serve_with_a_config_path() {
         match route(&args(&["serve", "--config", "/tmp/server.toml"]), false) {
-            Route::Serve(path) => assert_eq!(path, "/tmp/server.toml"),
+            Route::Serve { config, check } => {
+                assert_eq!(config, "/tmp/server.toml");
+                assert!(!check);
+            }
             _ => panic!("expected the serve route"),
+        }
+        for values in [
+            &["serve", "--config", "/tmp/server.toml", "--check-config"][..],
+            &["serve", "--check-config", "--config", "/tmp/server.toml"][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Serve { config, check } => {
+                    assert_eq!(config, "/tmp/server.toml", "{values:?}");
+                    assert!(check, "{values:?}");
+                }
+                _ => panic!("expected the check-config route for {values:?}"),
+            }
         }
     }
 
@@ -2012,6 +2065,20 @@ mod tests {
             &["serve", "--config"][..],
             &["serve", "/tmp/server.toml"][..],
             &["serve", "--config", "/tmp/server.toml", "extra"][..],
+            &[
+                "serve",
+                "--config",
+                "/tmp/a.toml",
+                "--config",
+                "/tmp/b.toml",
+            ][..],
+            &[
+                "serve",
+                "--config",
+                "/tmp/a.toml",
+                "--check-config",
+                "--check-config",
+            ][..],
         ] {
             match route(&args(values), false) {
                 Route::Failure(error) => assert_eq!(error.code, "unsupported_command"),

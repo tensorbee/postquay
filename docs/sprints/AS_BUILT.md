@@ -34,3 +34,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S05 · [F-028 Bounded file spool and manifests](as-built/S05/F-028.md) · 2026-12-23
 - S05 · [F-029 Resumable attachment transport](as-built/S05/F-029.md) · 2026-12-23
 - S05 · [F-030 Evidence inspection and recovery](as-built/S05/F-030.md) · 2026-12-23
+- S05 · [F-031 DigitalOcean deployment package](as-built/S05/F-031.md) · 2026-12-23

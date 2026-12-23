@@ -1,0 +1,39 @@
+# Postquay self-hosted server unit (F-031).
+#
+# Install to /etc/systemd/system/postquay.service. The unit runs as the
+# unprivileged postquay user and can write only its state directory; the
+# configuration in /etc/postquay stays read-only to the service.
+#
+# /var/lib/postquay is created by StateDirectory with mode 0700. The server
+# itself refuses a wider mode and takes an exclusive lock on server.lock.
+
+[Unit]
+Description=Postquay self-hosted server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=postquay
+Group=postquay
+UMask=0077
+StateDirectory=postquay
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/postquay
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30
+KillSignal=SIGTERM
+ExecStart=/usr/local/bin/postquay serve --config /etc/postquay/server.toml
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

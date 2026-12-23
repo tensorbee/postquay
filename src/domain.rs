@@ -11,6 +11,16 @@ use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
+/// Diagnostic codes for the read-only `serve --config PATH --check-config`
+/// command (F-031). Configuration and database codes match the codes the
+/// startup path reports for the same conditions. `data_dir_missing` and
+/// `database_unreadable` are diagnostic-only: a normal start creates the data
+/// directory and database, while the check must never create anything.
+pub mod diagnostics {
+    pub const DATA_DIR_MISSING: &str = "data_dir_missing";
+    pub const DATABASE_UNREADABLE: &str = "database_unreadable";
+}
+
 /// Agent operations named by the portable command surface. Routing recognises
 /// them so an unavailable service is distinct from an unsupported operation.
 pub const AGENT_OPERATIONS: &[&str] = &[
