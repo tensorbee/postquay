@@ -372,6 +372,78 @@ async fn serve_async(
         })?;
     }
 
+    // The maintenance sweep runs immediately at start and then hourly. It
+    // expires due reservations, removes unreferenced stage files and reclaims
+    // unreferenced blobs after the 24 h grace unless an unexpired maintenance
+    // lease blocks reclamation (S5-R6). The lease decision is read before the
+    // writer plan, so the same decision gates the reclaim state change and the
+    // file deletion (F-030). A failed sweep is retried next tick.
+    {
+        let sweep_client = writer.client();
+        let sweep_dir = config.data_dir.clone();
+        let sweep_clock = state.clock();
+        tokio::spawn(async move {
+            loop {
+                let now = sweep_clock.now();
+                let lease_seconds = crate::server::sessions::epoch_seconds(now);
+                let lease_dir = sweep_dir.clone();
+                let (block_blobs, lease_ids) = match tokio::task::spawn_blocking(move || {
+                    uploads::active_leases(&lease_dir, lease_seconds)
+                })
+                .await
+                {
+                    Ok(ids) => (!ids.is_empty(), ids),
+                    // A lease read that could not complete fails closed for
+                    // blob reclamation this tick; stage cleanup still runs. A
+                    // transient read failure must never delete bytes a backup
+                    // might be reading.
+                    Err(_) => {
+                        tracing::warn!(
+                            "maintenance lease read failed; skipping blob reclamation this interval"
+                        );
+                        (true, Vec::new())
+                    }
+                };
+                match sweep_client.try_sweep_uploads(now, block_blobs) {
+                    Ok(receiver) => match receiver.await {
+                        Ok(Ok(plan)) => {
+                            // File deletion and the checkpoint run outside the
+                            // writer on a blocking task (S5-R6).
+                            let directory = sweep_dir.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                uploads::apply_sweep(plan, &directory, block_blobs, &lease_ids)
+                            })
+                            .await
+                            {
+                                Ok(Ok(report)) => tracing::info!(
+                                    expired_uploads = report.expired_uploads,
+                                    removed_stage_files = report.removed_stage_files,
+                                    reclaimed_blobs = report.reclaimed_blobs,
+                                    skipped_blobs = report.skipped_blobs,
+                                    "attachment maintenance sweep completed"
+                                ),
+                                _ => tracing::warn!(
+                                    "attachment maintenance sweep could not apply; retrying next interval"
+                                ),
+                            }
+                        }
+                        Ok(Err(_)) => tracing::warn!(
+                            "attachment maintenance sweep failed; retrying next interval"
+                        ),
+                        Err(_) => tracing::warn!("attachment maintenance sweep writer stopped"),
+                    },
+                    Err(_) => tracing::warn!(
+                        "attachment maintenance sweep could not be queued; retrying next interval"
+                    ),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    uploads::SWEEP_INTERVAL_SECONDS,
+                ))
+                .await;
+            }
+        });
+    }
+
     let app = http::router(state.clone());
     let notify = Arc::new(Notify::new());
     let shutdown_notify = Arc::clone(&notify);

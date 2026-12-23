@@ -20,7 +20,14 @@ pub const MIN_TTL_SECONDS: u64 = 1;
 pub const MAX_TTL_SECONDS: u64 = 24 * 60 * 60;
 pub const MAX_SESSIONS: usize = 256;
 pub const ACTIONS: &[&str] = &[
-    "context", "inbox", "thread", "receipt", "send", "reply", "resolve",
+    "context",
+    "inbox",
+    "thread",
+    "receipt",
+    "send",
+    "reply",
+    "resolve",
+    "attachment",
 ];
 
 const REVOKED_GRACE_SECONDS: u64 = 60;

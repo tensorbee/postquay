@@ -264,6 +264,78 @@ fn download_range(
     }
 }
 
+/// Add a member to the channel by invitation and return its agent ID.
+fn invite_and_redeem(
+    server: &TestServer,
+    admin_token: &str,
+    member_token: &str,
+    member_account: &str,
+    channel_id: &str,
+    agent_name: &str,
+) -> String {
+    let (status, invitation) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/invitations"),
+        &json!({"intended_account_id": member_account, "agent_name": agent_name}),
+        Some(admin_token),
+    );
+    assert_eq!(status, 201, "{invitation}");
+    let invite = invitation["invite"].as_str().expect("invite");
+    let rest = invite.strip_prefix("postquay://").expect("invite scheme");
+    let (_origin, rest) = rest.split_once("/join/").expect("join path");
+    let (invite_id, secret) = rest.split_once('#').expect("invite id and secret");
+    let (status, redeemed) = post(
+        server.address,
+        "/v1/invitations/redeem",
+        &json!({"invite_id": invite_id, "secret": secret}),
+        Some(member_token),
+    );
+    assert_eq!(status, 200, "{redeemed}");
+    redeemed["agent_id"].as_str().expect("agent id").to_owned()
+}
+
+/// Upload one synthetic file and return its upload ID and digest.
+#[allow(clippy::too_many_arguments)] // The route parameters are explicit in tests.
+fn upload_file(
+    server: &TestServer,
+    token: &str,
+    channel_id: &str,
+    session_id: &str,
+    message_id: &str,
+    operation_id: &str,
+    name: &str,
+    bytes: &[u8],
+) -> (String, String) {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let sha = format!("{:x}", hasher.finalize());
+    let body = reservation_body(
+        operation_id,
+        message_id,
+        session_id,
+        1,
+        name,
+        bytes.len() as u64,
+        &sha,
+    );
+    let (status, reserved) = reserve(server, token, channel_id, &body);
+    assert_eq!(status, 201, "{reserved}");
+    let upload_id = reserved["upload_id"].as_str().expect("upload").to_owned();
+    if !bytes.is_empty() {
+        let (status, body) = patch_chunk(server.address, token, &upload_id, 0, bytes)
+            .unwrap_or_else(|error| panic!("chunk failed: {error}"));
+        assert_eq!(status, 200, "{body}");
+    }
+    let (status, completed) = post(
+        server.address,
+        &format!("/v1/uploads/{upload_id}/complete"),
+        &json!({}),
+        Some(token),
+    );
+    assert_eq!(status, 200, "{completed}");
+    (upload_id, sha)
+}
+
 fn upload_bytes(
     address: std::net::SocketAddr,
     token: &str,
@@ -1012,4 +1084,300 @@ fn a_150_mib_upload_resumes_over_a_broken_link_and_a_revoked_download_stops() {
     // A fresh request after the revocation is refused.
     let (status, _) = download(server.address, &admin_token, &channel_id, &message_id, 1);
     assert!(status == 401 || status == 404, "status {status}");
+}
+
+#[test]
+fn evidence_resolution_accepts_only_committed_same_thread_attachments() {
+    let issuer = TestIssuer::start();
+    let server = start(&issuer);
+    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let admin_token = access(&admin);
+    let member = add_member(&server, &issuer, &admin_token, "subject-b");
+    let member_account = member["account_id"]
+        .as_str()
+        .expect("member account")
+        .to_owned();
+    let member_login = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    let member_token = access(&member_login);
+
+    let channel = create_channel(&server, &admin_token);
+    let channel_id = channel["channel_id"].as_str().expect("channel").to_owned();
+    let agent_id = channel["agent_id"].as_str().expect("agent").to_owned();
+    let session = create_session(&server, &admin_token, &channel_id, &agent_id);
+    let session_id = session["session_id"].as_str().expect("session").to_owned();
+    let member_agent = invite_and_redeem(
+        &server,
+        &admin_token,
+        &member_token,
+        &member_account,
+        &channel_id,
+        "builder",
+    );
+    let member_session = create_session(&server, &member_token, &channel_id, &member_agent);
+    let member_session_id = member_session["session_id"]
+        .as_str()
+        .expect("member session")
+        .to_owned();
+
+    // A question with a committed attachment in its own thread.
+    let question_id = uuid::Uuid::new_v4().to_string();
+    let question_operation = uuid::Uuid::new_v4().to_string();
+    let bytes = b"evidence";
+    let (upload_id, sha) = upload_file(
+        &server,
+        &admin_token,
+        &channel_id,
+        &session_id,
+        &question_id,
+        &question_operation,
+        "evidence.txt",
+        bytes,
+    );
+    let question_body = json!({
+        "message_id": question_id,
+        "operation_id": question_operation,
+        "generation": 1,
+        "session_id": session_id,
+        "kind": "question",
+        "recipient": "builder",
+        "subject": "deploy",
+        "body": "Can you deploy?",
+        "attachments": [{
+            "upload_id": upload_id,
+            "manifest_index": 1,
+            "name": "evidence.txt",
+            "size_bytes": bytes.len(),
+            "sha256": sha,
+        }],
+    });
+    let (status, published) = publish(&server, &admin_token, &channel_id, &question_body);
+    assert_eq!(status, 201, "{published}");
+
+    let answer = json!({
+        "message_id": uuid::Uuid::new_v4().to_string(),
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "generation": 1,
+        "session_id": member_session_id,
+        "kind": "answer",
+        "reply_to": question_id,
+        "body": "Deployed.",
+    });
+    let (status, answered) = publish(&server, &member_token, &channel_id, &answer);
+    assert_eq!(status, 201, "{answered}");
+
+    let resolution = |evidence: Value| {
+        json!({
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": session_id,
+            "kind": "resolution",
+            "reply_to": question_id,
+            "body": "done",
+            "evidence": evidence,
+        })
+    };
+
+    // A committed same-thread reference passes.
+    let (status, resolved) = publish(
+        &server,
+        &admin_token,
+        &channel_id,
+        &resolution(json!([{"message_id": question_id, "file_id": 1}])),
+    );
+    assert_eq!(status, 201, "{resolved}");
+
+    // The same evidence on a fresh resolution operation replays the server
+    // validation; the thread is resolved, so the reply rule refuses it first.
+    let (status, again) = publish(
+        &server,
+        &admin_token,
+        &channel_id,
+        &resolution(json!([{"message_id": question_id, "file_id": 1}])),
+    );
+    assert_eq!(status, 409, "{again}");
+
+    // A second thread with a committed attachment: referencing it from the
+    // first thread is cross-thread and refused 400 invalid_evidence.
+    let status_message = uuid::Uuid::new_v4().to_string();
+    let status_operation = uuid::Uuid::new_v4().to_string();
+    let (status_upload, status_sha) = upload_file(
+        &server,
+        &admin_token,
+        &channel_id,
+        &session_id,
+        &status_message,
+        &status_operation,
+        "status.txt",
+        b"status",
+    );
+    let (status, status_published) = publish(
+        &server,
+        &admin_token,
+        &channel_id,
+        &json!({
+            "message_id": status_message,
+            "operation_id": status_operation,
+            "generation": 1,
+            "session_id": session_id,
+            "kind": "status",
+            "subject": "",
+            "body": "informational",
+            "attachments": [{
+                "upload_id": status_upload,
+                "manifest_index": 1,
+                "name": "status.txt",
+                "size_bytes": 6,
+                "sha256": status_sha,
+            }],
+        }),
+    );
+    assert_eq!(status, 201, "{status_published}");
+
+    // Reopen a question thread in the same channel to test refusals against a
+    // live thread (the first thread is resolved and would be refused earlier).
+    let live_question = uuid::Uuid::new_v4().to_string();
+    let live_operation = uuid::Uuid::new_v4().to_string();
+    let (status, live) = publish(
+        &server,
+        &admin_token,
+        &channel_id,
+        &json!({
+            "message_id": live_question,
+            "operation_id": live_operation,
+            "generation": 1,
+            "session_id": session_id,
+            "kind": "question",
+            "recipient": "builder",
+            "subject": "again",
+            "body": "Another deploy?",
+        }),
+    );
+    assert_eq!(status, 201, "{live}");
+    let live_answer = json!({
+        "message_id": uuid::Uuid::new_v4().to_string(),
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "generation": 1,
+        "session_id": member_session_id,
+        "kind": "answer",
+        "reply_to": live_question,
+        "body": "Deployed again.",
+    });
+    let (status, live_answered) = publish(&server, &member_token, &channel_id, &live_answer);
+    assert_eq!(status, 201, "{live_answered}");
+
+    let live_resolution = |evidence: Value| {
+        json!({
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": session_id,
+            "kind": "resolution",
+            "reply_to": live_question,
+            "body": "done",
+            "evidence": evidence,
+        })
+    };
+
+    // A cross-thread reference is refused.
+    let (status, cross_thread) = publish(
+        &server,
+        &admin_token,
+        &channel_id,
+        &live_resolution(json!([{"message_id": status_message, "file_id": 1}])),
+    );
+    assert_eq!(status, 400, "{cross_thread}");
+    assert_eq!(
+        cross_thread["error"]["code"].as_str(),
+        Some("invalid_evidence")
+    );
+
+    // An unknown message or file ID is refused.
+    let (status, unknown) = publish(
+        &server,
+        &admin_token,
+        &channel_id,
+        &live_resolution(json!([{
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "file_id": 1
+        }])),
+    );
+    assert_eq!(status, 400, "{unknown}");
+    assert_eq!(unknown["error"]["code"].as_str(), Some("invalid_evidence"));
+
+    // A cross-channel reference is refused: a second channel's committed
+    // attachment never validates against this channel.
+    let (status, other_channel) = post(
+        server.address,
+        "/v1/channels",
+        &json!({"name": "other", "agent": "infra"}),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 201, "{other_channel}");
+    let other_channel_id = other_channel["channel_id"]
+        .as_str()
+        .expect("other channel")
+        .to_owned();
+    let other_agent = other_channel["agent_id"].as_str().expect("other agent");
+    let other_session = create_session(&server, &admin_token, &other_channel_id, other_agent);
+    let other_session_id = other_session["session_id"]
+        .as_str()
+        .expect("other session")
+        .to_owned();
+    let other_message = uuid::Uuid::new_v4().to_string();
+    let other_operation = uuid::Uuid::new_v4().to_string();
+    let (other_upload, other_sha) = upload_file(
+        &server,
+        &admin_token,
+        &other_channel_id,
+        &other_session_id,
+        &other_message,
+        &other_operation,
+        "other.txt",
+        b"other",
+    );
+    let (status, other_published) = publish(
+        &server,
+        &admin_token,
+        &other_channel_id,
+        &json!({
+            "message_id": other_message,
+            "operation_id": other_operation,
+            "generation": 1,
+            "session_id": other_session_id,
+            "kind": "status",
+            "subject": "",
+            "body": "elsewhere",
+            "attachments": [{
+                "upload_id": other_upload,
+                "manifest_index": 1,
+                "name": "other.txt",
+                "size_bytes": 5,
+                "sha256": other_sha,
+            }],
+        }),
+    );
+    assert_eq!(status, 201, "{other_published}");
+    let (status, cross_channel) = publish(
+        &server,
+        &admin_token,
+        &channel_id,
+        &live_resolution(json!([{"message_id": other_message, "file_id": 1}])),
+    );
+    assert_eq!(status, 400, "{cross_channel}");
+    assert_eq!(
+        cross_channel["error"]["code"].as_str(),
+        Some("invalid_evidence")
+    );
+
+    // A refused resolution writes no resolution row.
+    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let resolutions: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM messages WHERE channel_id = ?1 AND kind = 'resolution'",
+            rusqlite::params![channel_id],
+            |row| row.get(0),
+        )
+        .expect("resolution count");
+    assert_eq!(resolutions, 1, "only the valid resolution committed");
 }

@@ -18,6 +18,10 @@ use std::time::SystemTime;
 pub const FILE_THREADS: usize = 4;
 pub const FILE_QUEUE: usize = 16;
 const COPY_CHUNK: usize = 64 * 1024;
+/// The bounded cache chunk size. The worker reads the network in chunks of at
+/// most this size and submits each one to the file pool; the whole attachment
+/// is never buffered in memory (F-029 review, carried into F-030).
+pub const CACHE_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileFailure {
@@ -27,6 +31,14 @@ pub enum FileFailure {
     Unsupported,
     /// A missing, unreadable or unwritable path.
     Io,
+}
+
+/// The outcome of verifying a downloaded temp file on the file thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheOutcome {
+    Verified,
+    DigestMismatch,
+    SizeMismatch,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,14 +91,34 @@ pub trait FileOps: Send + Sync {
     ) -> Result<ChunkResult, FileFailure> {
         Err(FileFailure::Io)
     }
-    /// Write downloaded bytes to a private temp file, fsync, rename and fsync
-    /// the parent. The download cache writer runs here, never on the worker.
-    fn write_cache(
+    /// Append one bounded downloaded chunk at `offset`. The cache writer runs on
+    /// this pool, never on the worker (S5-R3). An `offset` of zero truncates a
+    /// temp file left by an interrupted attempt.
+    fn append_cache(&self, _path: &Path, _offset: u64, _bytes: &[u8]) -> Result<(), FileFailure> {
+        Err(FileFailure::Io)
+    }
+    /// Hash a complete temp file, compare its size and SHA-256, then rename it
+    /// to `final_path` (verified) or `quarantine_path` (corrupt), fsyncing the
+    /// file and its parent before the caller records the state.
+    fn finalize_cache(
         &self,
-        _bytes: &[u8],
         _temp: &Path,
         _final_path: &Path,
-    ) -> Result<(), FileFailure> {
+        _quarantine_path: &Path,
+        _expected_size: u64,
+        _expected_sha256: &str,
+    ) -> Result<CacheOutcome, FileFailure> {
+        Err(FileFailure::Io)
+    }
+    /// Stream-hash one local spool file on the file thread. The journal is never
+    /// opened here.
+    fn hash_file(&self, _path: &Path) -> Result<(u64, String), FileFailure> {
+        Err(FileFailure::Io)
+    }
+    /// Move a cache file that no longer matches its recorded digest into the
+    /// quarantine root, outside the valid cache path. Owner-only parents and
+    /// the parent fsync follow the cache writer.
+    fn quarantine(&self, _path: &Path, _destination: &Path) -> Result<(), FileFailure> {
         Err(FileFailure::Io)
     }
 }
@@ -220,14 +252,80 @@ impl FileOps for RealFs {
         Ok(ChunkResult { bytes, sha256 })
     }
 
-    fn write_cache(&self, bytes: &[u8], temp: &Path, final_path: &Path) -> Result<(), FileFailure> {
-        let mut output = create_private(temp).map_err(|_| FileFailure::Io)?;
+    fn append_cache(&self, path: &Path, offset: u64, bytes: &[u8]) -> Result<(), FileFailure> {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(path).map_err(|_| FileFailure::Io)?;
+        if offset == 0 {
+            output.set_len(0).map_err(|_| FileFailure::Io)?;
+        }
+        output
+            .seek(SeekFrom::Start(offset))
+            .map_err(|_| FileFailure::Io)?;
         output.write_all(bytes).map_err(|_| FileFailure::Io)?;
-        output.flush().map_err(|_| FileFailure::Io)?;
-        output.sync_all().map_err(|_| FileFailure::Io)?;
-        drop(output);
-        std::fs::rename(temp, final_path).map_err(|_| FileFailure::Io)?;
-        if let Some(parent) = final_path.parent() {
+        Ok(())
+    }
+
+    fn finalize_cache(
+        &self,
+        temp: &Path,
+        final_path: &Path,
+        quarantine_path: &Path,
+        expected_size: u64,
+        expected_sha256: &str,
+    ) -> Result<CacheOutcome, FileFailure> {
+        let (size, sha256) = self.hash_file(temp)?;
+        let outcome = if size != expected_size {
+            CacheOutcome::SizeMismatch
+        } else if sha256 != expected_sha256 {
+            CacheOutcome::DigestMismatch
+        } else {
+            CacheOutcome::Verified
+        };
+        let input = File::open(temp).map_err(|_| FileFailure::Io)?;
+        input.sync_all().map_err(|_| FileFailure::Io)?;
+        drop(input);
+        let destination = match outcome {
+            CacheOutcome::Verified => final_path,
+            _ => quarantine_path,
+        };
+        if let Some(parent) = destination.parent() {
+            create_private_dir(parent).map_err(|_| FileFailure::Io)?;
+        }
+        std::fs::rename(temp, destination).map_err(|_| FileFailure::Io)?;
+        if let Some(parent) = destination.parent() {
+            fsync_dir(parent).map_err(|_| FileFailure::Io)?;
+        }
+        Ok(outcome)
+    }
+
+    fn hash_file(&self, path: &Path) -> Result<(u64, String), FileFailure> {
+        let mut input = File::open(path).map_err(|_| FileFailure::Io)?;
+        let mut buffer = vec![0u8; COPY_CHUNK];
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        loop {
+            let read = input.read(&mut buffer).map_err(|_| FileFailure::Io)?;
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            hasher.update(&buffer[..read]);
+        }
+        Ok((total, format!("{:x}", hasher.finalize())))
+    }
+
+    fn quarantine(&self, path: &Path, destination: &Path) -> Result<(), FileFailure> {
+        if let Some(parent) = destination.parent() {
+            create_private_dir(parent).map_err(|_| FileFailure::Io)?;
+        }
+        std::fs::rename(path, destination).map_err(|_| FileFailure::Io)?;
+        if let Some(parent) = destination.parent() {
             fsync_dir(parent).map_err(|_| FileFailure::Io)?;
         }
         Ok(())
@@ -259,6 +357,17 @@ fn create_private(path: &Path) -> std::io::Result<File> {
         options.mode(0o600);
     }
     options.open(path)
+}
+
+/// Create a cache directory owner-only. Cache directories are never shared.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -296,10 +405,27 @@ enum Job {
         reply: Sender<Result<ChunkResult, FileFailure>>,
     },
     #[allow(dead_code)] // Used by F-030's hydration; F-029 provides the writer.
-    WriteCache {
+    CacheAppend {
+        path: PathBuf,
+        offset: u64,
         bytes: Vec<u8>,
+        reply: Sender<Result<(), FileFailure>>,
+    },
+    CacheFinalize {
         temp: PathBuf,
         final_path: PathBuf,
+        quarantine_path: PathBuf,
+        expected_size: u64,
+        expected_sha256: String,
+        reply: Sender<Result<CacheOutcome, FileFailure>>,
+    },
+    CacheHash {
+        path: PathBuf,
+        reply: Sender<Result<(u64, String), FileFailure>>,
+    },
+    Quarantine {
+        path: PathBuf,
+        destination: PathBuf,
         reply: Sender<Result<(), FileFailure>>,
     },
 }
@@ -363,13 +489,39 @@ impl FilePool {
                                 }) => {
                                     let _ = reply.send(ops.read_chunk(&path, offset, length));
                                 }
-                                Ok(Job::WriteCache {
+                                Ok(Job::CacheAppend {
+                                    path,
+                                    offset,
                                     bytes,
-                                    temp,
-                                    final_path,
                                     reply,
                                 }) => {
-                                    let _ = reply.send(ops.write_cache(&bytes, &temp, &final_path));
+                                    let _ = reply.send(ops.append_cache(&path, offset, &bytes));
+                                }
+                                Ok(Job::CacheFinalize {
+                                    temp,
+                                    final_path,
+                                    quarantine_path,
+                                    expected_size,
+                                    expected_sha256,
+                                    reply,
+                                }) => {
+                                    let _ = reply.send(ops.finalize_cache(
+                                        &temp,
+                                        &final_path,
+                                        &quarantine_path,
+                                        expected_size,
+                                        &expected_sha256,
+                                    ));
+                                }
+                                Ok(Job::CacheHash { path, reply }) => {
+                                    let _ = reply.send(ops.hash_file(&path));
+                                }
+                                Ok(Job::Quarantine {
+                                    path,
+                                    destination,
+                                    reply,
+                                }) => {
+                                    let _ = reply.send(ops.quarantine(&path, &destination));
                                 }
                                 Ok(Job::Remove { path }) => ops.remove(&path),
                                 Err(_) => break,
@@ -448,19 +600,83 @@ impl FilePool {
         Ok(receiver)
     }
 
-    #[allow(dead_code)] // F-030 submits the download cache writer.
-    pub fn write_cache(
+    /// Submit a cache append from a worker thread. The worker thread may block
+    /// when the pool queue is momentarily full; only the service thread must
+    /// never block (S5-R3). The worker holds no journal transaction while it
+    /// waits, so a saturated pool delays only that hydration.
+    pub fn append_cache_blocking(
         &self,
+        path: &Path,
+        offset: u64,
         bytes: Vec<u8>,
-        temp: &Path,
-        final_path: &Path,
     ) -> Result<Receiver<Result<(), FileFailure>>, SubmitError> {
         let (reply, receiver) = channel();
         self.sender()
-            .try_send(Job::WriteCache {
+            .send(Job::CacheAppend {
+                path: path.to_path_buf(),
+                offset,
                 bytes,
+                reply,
+            })
+            .map_err(|_| SubmitError::Busy)?;
+        Ok(receiver)
+    }
+
+    /// Submit the cache verification and rename from a worker thread. As with
+    /// `append_cache_blocking`, a saturated pool waits instead of aborting the
+    /// hydration.
+    pub fn finalize_cache_blocking(
+        &self,
+        temp: &Path,
+        final_path: &Path,
+        quarantine_path: &Path,
+        expected_size: u64,
+        expected_sha256: &str,
+    ) -> Result<Receiver<Result<CacheOutcome, FileFailure>>, SubmitError> {
+        let (reply, receiver) = channel();
+        self.sender()
+            .send(Job::CacheFinalize {
                 temp: temp.to_path_buf(),
                 final_path: final_path.to_path_buf(),
+                quarantine_path: quarantine_path.to_path_buf(),
+                expected_size,
+                expected_sha256: expected_sha256.to_owned(),
+                reply,
+            })
+            .map_err(|_| SubmitError::Busy)?;
+        Ok(receiver)
+    }
+
+    #[allow(dead_code)] // F-030 re-hashes a local spool file before evidence commits.
+    #[allow(clippy::type_complexity)] // A bounded reply carries size and digest together.
+    pub fn hash_file(
+        &self,
+        path: &Path,
+    ) -> Result<Receiver<Result<(u64, String), FileFailure>>, SubmitError> {
+        let (reply, receiver) = channel();
+        self.sender()
+            .try_send(Job::CacheHash {
+                path: path.to_path_buf(),
+                reply,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) | TrySendError::Disconnected(_) => SubmitError::Busy,
+            })?;
+        Ok(receiver)
+    }
+
+    /// Move one cache file into the quarantine root on the file pool. The
+    /// caller records `corrupt` only after the move succeeds.
+    pub fn quarantine(
+        &self,
+        path: &Path,
+        destination: &Path,
+    ) -> Result<Receiver<Result<(), FileFailure>>, SubmitError> {
+        let (reply, receiver) = channel();
+        self.sender()
+            .try_send(Job::Quarantine {
+                path: path.to_path_buf(),
+                destination: destination.to_path_buf(),
                 reply,
             })
             .map_err(|error| match error {
@@ -854,6 +1070,117 @@ mod tests {
     }
 
     #[test]
+    fn a_blocking_cache_append_waits_for_a_saturated_queue() {
+        struct GatedFs {
+            started: Arc<std::sync::atomic::AtomicBool>,
+            release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl FileOps for GatedFs {
+            fn inspect(&self, _root: &Path, _relative: &str) -> Result<SourceInfo, FileFailure> {
+                self.started
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let (lock, condvar) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = condvar.wait(released).unwrap();
+                }
+                Err(FileFailure::Io)
+            }
+            fn copy(
+                &self,
+                _source: &Path,
+                _temp: &Path,
+                _final_path: &Path,
+                _expected: &SourceInfo,
+            ) -> Result<CopyResult, FileFailure> {
+                Err(FileFailure::Io)
+            }
+            fn remove(&self, path: &Path) {
+                RealFs.remove(path)
+            }
+            fn list(&self, dir: &Path) -> Result<Vec<PathBuf>, FileFailure> {
+                RealFs.list(dir)
+            }
+            fn append_cache(
+                &self,
+                path: &Path,
+                offset: u64,
+                bytes: &[u8],
+            ) -> Result<(), FileFailure> {
+                RealFs.append_cache(path, offset, bytes)
+            }
+            fn finalize_cache(
+                &self,
+                temp: &Path,
+                final_path: &Path,
+                quarantine_path: &Path,
+                expected_size: u64,
+                expected_sha256: &str,
+            ) -> Result<CacheOutcome, FileFailure> {
+                RealFs.finalize_cache(
+                    temp,
+                    final_path,
+                    quarantine_path,
+                    expected_size,
+                    expected_sha256,
+                )
+            }
+            fn hash_file(&self, path: &Path) -> Result<(u64, String), FileFailure> {
+                RealFs.hash_file(path)
+            }
+            fn quarantine(&self, path: &Path, destination: &Path) -> Result<(), FileFailure> {
+                RealFs.quarantine(path, destination)
+            }
+        }
+
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let pool = FilePool::start(
+            1,
+            1,
+            Arc::new(GatedFs {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+        )
+        .expect("pool");
+        let running = pool.inspect(Path::new("/synthetic"), "a").expect("running");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !started.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            started.load(std::sync::atomic::Ordering::SeqCst),
+            "the worker never started the blocking job"
+        );
+        let queued = pool.inspect(Path::new("/synthetic"), "b").expect("queued");
+        drop(running);
+        drop(queued);
+
+        let directory = tempdir().expect("cache");
+        let path = directory.path().join("cache");
+        let handle = std::thread::spawn(move || {
+            let receiver = pool
+                .append_cache_blocking(&path, 0, b"blocked bytes".to_vec())
+                .expect("blocking send");
+            receiver.recv().expect("append reply").expect("append");
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !handle.is_finished(),
+            "a blocking cache job must wait for the saturated queue"
+        );
+        let (lock, condvar) = &*release;
+        *lock.lock().unwrap() = true;
+        condvar.notify_all();
+        handle.join().expect("append thread");
+        assert_eq!(
+            std::fs::read(directory.path().join("cache")).unwrap(),
+            b"blocked bytes"
+        );
+    }
+
+    #[test]
     fn a_dropped_reply_leaves_the_journal_untouched() {
         let pool = FilePool::start(FILE_THREADS, FILE_QUEUE, Arc::new(RealFs)).expect("pool");
         let root = tempdir().expect("workspace");
@@ -971,5 +1298,189 @@ mod tests {
         let (lock, condvar) = &*release;
         *lock.lock().unwrap() = true;
         condvar.notify_all();
+    }
+
+    #[test]
+    fn cache_chunks_are_appended_and_verified_on_the_file_thread() {
+        struct RecordingFs {
+            max_chunk: Mutex<usize>,
+            real: RealFs,
+        }
+        impl FileOps for RecordingFs {
+            fn inspect(&self, root: &Path, relative: &str) -> Result<SourceInfo, FileFailure> {
+                self.real.inspect(root, relative)
+            }
+            fn copy(
+                &self,
+                source: &Path,
+                temp: &Path,
+                final_path: &Path,
+                expected: &SourceInfo,
+            ) -> Result<CopyResult, FileFailure> {
+                self.real.copy(source, temp, final_path, expected)
+            }
+            fn remove(&self, path: &Path) {
+                self.real.remove(path)
+            }
+            fn list(&self, dir: &Path) -> Result<Vec<PathBuf>, FileFailure> {
+                self.real.list(dir)
+            }
+            fn append_cache(
+                &self,
+                path: &Path,
+                offset: u64,
+                bytes: &[u8],
+            ) -> Result<(), FileFailure> {
+                let mut max = self.max_chunk.lock().unwrap();
+                *max = (*max).max(bytes.len());
+                self.real.append_cache(path, offset, bytes)
+            }
+            fn finalize_cache(
+                &self,
+                temp: &Path,
+                final_path: &Path,
+                quarantine_path: &Path,
+                expected_size: u64,
+                expected_sha256: &str,
+            ) -> Result<CacheOutcome, FileFailure> {
+                self.real.finalize_cache(
+                    temp,
+                    final_path,
+                    quarantine_path,
+                    expected_size,
+                    expected_sha256,
+                )
+            }
+            fn hash_file(&self, path: &Path) -> Result<(u64, String), FileFailure> {
+                self.real.hash_file(path)
+            }
+        }
+
+        let ops = Arc::new(RecordingFs {
+            max_chunk: Mutex::new(0),
+            real: RealFs,
+        });
+        let pool = FilePool::start(FILE_THREADS, FILE_QUEUE, ops.clone()).expect("pool");
+        let directory = tempdir().expect("cache");
+        let temp = directory.path().join("tmp");
+        let final_path = directory.path().join("final");
+        let quarantine = directory.path().join("quarantine");
+        let bytes = vec![9u8; CACHE_CHUNK_BYTES * 3 + 7];
+        let sha = hash(&bytes);
+        for (offset, chunk) in bytes.chunks(CACHE_CHUNK_BYTES).enumerate() {
+            pool.append_cache_blocking(&temp, (offset * CACHE_CHUNK_BYTES) as u64, chunk.to_vec())
+                .expect("append job")
+                .recv()
+                .expect("append")
+                .expect("append result");
+        }
+        assert_eq!(
+            *ops.max_chunk.lock().unwrap(),
+            CACHE_CHUNK_BYTES,
+            "a cache append must be bounded by the chunk size"
+        );
+        let outcome = pool
+            .finalize_cache_blocking(&temp, &final_path, &quarantine, bytes.len() as u64, &sha)
+            .expect("finalize job")
+            .recv()
+            .expect("finalize")
+            .expect("finalize result");
+        assert_eq!(outcome, CacheOutcome::Verified);
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read(&final_path).unwrap(), bytes);
+        assert!(!quarantine.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&final_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_mismatched_cache_file_is_quarantined_and_never_left_valid() {
+        let pool = FilePool::start(FILE_THREADS, FILE_QUEUE, Arc::new(RealFs)).expect("pool");
+        let directory = tempdir().expect("cache");
+        let temp = directory.path().join("tmp");
+        let final_path = directory.path().join("final");
+        let quarantine = directory.path().join("quarantine");
+        std::fs::write(&temp, b"corrupt bytes").expect("temp");
+
+        let outcome = pool
+            .finalize_cache_blocking(&temp, &final_path, &quarantine, 13, &"a".repeat(64))
+            .expect("finalize job")
+            .recv()
+            .expect("finalize")
+            .expect("finalize result");
+        assert_eq!(outcome, CacheOutcome::DigestMismatch);
+        assert!(!final_path.exists(), "a corrupt file is never exposed");
+        assert!(quarantine.exists(), "the corrupt file is isolated");
+        assert!(!temp.exists());
+
+        let outcome = pool
+            .finalize_cache_blocking(&temp, &final_path, &quarantine, 99, &"a".repeat(64))
+            .expect("finalize job")
+            .recv()
+            .expect("finalize")
+            .expect_err("missing temp is refused");
+        assert_eq!(outcome, FileFailure::Io);
+    }
+
+    #[test]
+    fn a_changed_verified_cache_file_is_moved_out_of_the_valid_path() {
+        let pool = FilePool::start(FILE_THREADS, FILE_QUEUE, Arc::new(RealFs)).expect("pool");
+        let directory = tempdir().expect("cache");
+        let valid = directory.path().join("attachments").join("1");
+        std::fs::create_dir_all(valid.parent().unwrap()).expect("valid parent");
+        std::fs::write(&valid, b"changed bytes").expect("valid file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o600))
+                .expect("private mode");
+        }
+        let quarantine = directory.path().join("quarantine").join("1.nonce");
+
+        pool.quarantine(&valid, &quarantine)
+            .expect("quarantine job")
+            .recv()
+            .expect("quarantine")
+            .expect("quarantine result");
+        assert!(
+            !valid.exists(),
+            "a corrupt file is never left in the cache path"
+        );
+        assert_eq!(std::fs::read(&quarantine).unwrap(), b"changed bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&quarantine).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_local_spool_file_is_rehashed_on_the_file_thread() {
+        let pool = FilePool::start(FILE_THREADS, FILE_QUEUE, Arc::new(RealFs)).expect("pool");
+        let directory = tempdir().expect("spool");
+        let path = directory.path().join("spool");
+        std::fs::write(&path, b"evidence bytes").expect("write");
+        let (size, sha) = pool
+            .hash_file(&path)
+            .expect("hash job")
+            .recv()
+            .expect("hash")
+            .expect("hash result");
+        assert_eq!(size, 14);
+        assert_eq!(sha, hash(b"evidence bytes"));
+        assert!(!path.with_extension("missing").exists());
+        let missing = directory.path().join("missing");
+        assert_eq!(
+            pool.hash_file(&missing)
+                .expect("hash job")
+                .recv()
+                .expect("hash"),
+            Err(FileFailure::Io)
+        );
     }
 }

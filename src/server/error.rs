@@ -131,6 +131,9 @@ pub enum AuthError {
     UploadExpired,
     /// An attachment path, name or manifest entry is invalid.
     InvalidAttachmentName,
+    /// A resolution evidence reference is unknown, cross-channel, cross-thread
+    /// or not a committed attachment (F-030, S5-R5).
+    InvalidEvidence,
     /// The per-file, per-message or channel in-flight bound was exceeded.
     AttachmentQuotaExceeded,
     /// The pilot disk headroom threshold refuses a new reservation.
@@ -196,6 +199,7 @@ impl AuthError {
             Self::UploadNotCancellable => "upload_not_cancellable",
             Self::UploadExpired => "upload_expired",
             Self::InvalidAttachmentName => "invalid_attachment_name",
+            Self::InvalidEvidence => "invalid_evidence",
             Self::AttachmentQuotaExceeded => "attachment_quota_exceeded",
             Self::InsufficientStorage => "insufficient_storage",
             Self::Internal => "internal_error",
@@ -246,6 +250,7 @@ impl AuthError {
             Self::UploadSizeMismatch | Self::UploadDigestMismatch | Self::InvalidAttachmentName => {
                 StatusCode::BAD_REQUEST
             }
+            Self::InvalidEvidence => StatusCode::BAD_REQUEST,
             Self::UploadOffsetMismatch { .. }
             | Self::UploadNotComplete
             | Self::UploadNotCancellable
@@ -373,6 +378,9 @@ impl AuthError {
             Self::UploadExpired => "The upload reservation expired; reserve it again.",
             Self::InvalidAttachmentName => {
                 "An attachment path, portable name or manifest entry is invalid."
+            }
+            Self::InvalidEvidence => {
+                "Every evidence reference must name a committed attachment in this channel and thread."
             }
             Self::AttachmentQuotaExceeded => {
                 "The per-file, per-message or channel in-flight attachment bound was exceeded."

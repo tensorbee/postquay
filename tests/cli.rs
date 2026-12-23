@@ -62,6 +62,7 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("postquay agent inbox --json"));
     assert!(help.contains("postquay agent thread ID --json"));
     assert!(help.contains("postquay agent receipt OPERATION_ID --json"));
+    assert!(help.contains("postquay agent attachment MESSAGE_ID FILE_ID --json"));
     assert!(help.contains("postquay session launch --binding BINDING_UUID"));
     assert!(help.contains("postquay session revoke SESSION_ID"));
     assert!(help.contains("postquay serve --config PATH"));
@@ -375,6 +376,27 @@ fn reserved_stdin_fields_are_rejected_before_dispatch() {
             Some(false),
             "{field}"
         );
+        assert_uuid(&value);
+    }
+}
+
+#[test]
+fn attachment_command_arguments_are_validated_before_dispatch() {
+    let message_id = Uuid::new_v4().to_string();
+    let output = postquay(&["agent", "attachment", &message_id, "1", "--json"]);
+    assert_session_required(&output, "attachment");
+
+    for args in [
+        vec!["agent", "attachment", "not-a-uuid", "1", "--json"],
+        vec!["agent", "attachment", &message_id, "0", "--json"],
+        vec!["agent", "attachment", &message_id, "17", "--json"],
+        vec!["agent", "attachment", &message_id, "x", "--json"],
+    ] {
+        let output = postquay(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let value = envelope(&output);
+        assert_eq!(value["error"]["code"].as_str(), Some("invalid_payload"));
+        assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
         assert_uuid(&value);
     }
 }

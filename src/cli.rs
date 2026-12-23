@@ -77,6 +77,7 @@ enum Route {
     AgentInbox,
     AgentThread(String),
     AgentReceipt(String),
+    AgentAttachment(String, i64),
     AgentOther,
     Service(ServiceCommand),
     Serve(String),
@@ -162,6 +163,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentInbox => agent_inbox(session.as_deref()),
         Route::AgentThread(thread_id) => agent_thread(session.as_deref(), &thread_id),
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
+        Route::AgentAttachment(message_id, file_id) => {
+            agent_attachment(session.as_deref(), &message_id, file_id)
+        }
         Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
         Route::Serve(config) => crate::server::serve(&config),
@@ -772,6 +776,19 @@ fn route_agent(args: &[String]) -> Route {
         "inbox" if exact(args, &["inbox", "--json"]) => Route::AgentInbox,
         "thread" if args.len() == 3 && args[2] == "--json" => Route::AgentThread(args[1].clone()),
         "receipt" if args.len() == 3 && args[2] == "--json" => Route::AgentReceipt(args[1].clone()),
+        "attachment" if args.len() == 4 && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            match args[2].parse::<i64>() {
+                Ok(file_id)
+                    if (1..=crate::attachments::MAX_ATTACHMENTS as i64).contains(&file_id) =>
+                {
+                    Route::AgentAttachment(args[1].clone(), file_id)
+                }
+                _ => Route::Failure(ErrorBody::invalid_payload()),
+            }
+        }
         "send" | "reply" => match parse_message_args(args) {
             Ok(attachments) if operation == "send" => Route::AgentSend(attachments),
             Ok(attachments) => Route::AgentReply(attachments),
@@ -1104,6 +1121,13 @@ fn agent_receipt(session: Option<&str>, operation_id: &str) -> ExitCode {
         return failure(ErrorBody::session_required());
     };
     service_result(service::receipt(session, operation_id))
+}
+
+fn agent_attachment(session: Option<&str>, message_id: &str, file_id: i64) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::attachment(session, message_id, file_id))
 }
 
 fn session_launch(
@@ -1779,6 +1803,9 @@ Usage:
                                 Read a thread this agent participates in.
   postquay agent receipt OPERATION_ID --json
                                 Read a sender-scoped operation receipt.
+  postquay agent attachment MESSAGE_ID FILE_ID --json
+                                Return the verified local reference of one
+                                attachment, or hydrate it into the private cache.
   postquay agent <command> --json
                                 Route a versioned request envelope to the local service.
   postquay --help, -h           Show this help.
@@ -1821,6 +1848,18 @@ accepted, the draft or queued row is discarded, the send finally fails or a
 queued row expires. `receipt OPERATION_ID` reports `uploading` with aggregate
 progress and then the settled state. The server schema is 7 (`uploads`, `blobs`,
 `message_attachments`) and the local journal is schema 9.
+`agent attachment MESSAGE_ID FILE_ID` exposes the four verification states
+(`remote`, `hydrating`, `verified`, `corrupt`) from the journal, hydrates a
+remote attachment into `<state>/cache/attachments/` through the file pool,
+quarantines a corrupt file under `cache/quarantine/` with a recorded error and
+retries on demand; a verified row answers without a network call. A resolution
+may carry an explicit `evidence:[{message_id,file_id}]` list; the client refuses
+409 `evidence_unverified` unless every reference is verified in its own journal
+(remote hydrated and hash-checked, local spool re-hashed on the file pool), and
+the server refuses 400 `invalid_evidence` for an unknown, cross-channel,
+cross-thread or uncommitted reference. The server reclaims expired upload stages
+and unreferenced blobs after a 24 h grace, hourly and at start, unless an
+unexpired `maintenance/lease-<id>.json` blocks blob reclamation (S5-R6).
 `queue list` shows queued, uncertain, held and recently expired drafts without
 bodies, subjects or payloads; `queue discard` removes a held draft or queued row locally;
 `queue resubmit` reconciles first, rechecks server-observed barriers and queues

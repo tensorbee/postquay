@@ -46,6 +46,7 @@ const RESOLVE_FIELDS: &[&str] = &[
     "body",
     "requires_response",
     "allow_queue",
+    "evidence",
 ];
 
 /// A consented queued send expires after 24 hours (resolved decision 3). Expiry
@@ -133,6 +134,8 @@ fn prepare_send(
                 thread_id: None,
                 recipient_id: Some(recipient_id),
                 digest,
+                evidence: Vec::new(),
+                evidence_verified_at: None,
             })
         }
         threads::STATUS => {
@@ -168,6 +171,8 @@ fn prepare_send(
                 thread_id: None,
                 recipient_id: None,
                 digest,
+                evidence: Vec::new(),
+                evidence_verified_at: None,
             })
         }
         _ => Err(invalid_payload()),
@@ -268,17 +273,23 @@ fn prepare_reply(
         thread_id: Some(thread_id),
         recipient_id,
         digest,
+        evidence: Vec::new(),
+        evidence_verified_at: None,
     })
 }
 
 /// Resolve one local thread. This is the only local path that writes a
 /// `resolution`; the shared reply table binds it to the root question's sender
-/// agent and attribution-snapshot account.
+/// agent and attribution-snapshot account. `evidence` is the already re-hashed
+/// explicit reference list (S5-R5); the service checks it on the file thread
+/// before calling here.
 pub fn resolve(
     connection: &mut Connection,
     context: &Context,
     attribution: &MessageAttribution,
     fields: &Map<String, Value>,
+    evidence: &[attachments::EvidenceRef],
+    evidence_verified_at: Option<String>,
 ) -> Result<Value, ErrorBody> {
     reject_unknown(fields, RESOLVE_FIELDS)?;
     let operation_id = operation_id(fields)?;
@@ -296,7 +307,7 @@ pub fn resolve(
         threads::RESOLUTION,
         "",
     )?;
-    let digest = sha256(
+    let base = sha256(
         json!({
             "parent_id": parent_id,
             "kind": threads::RESOLUTION,
@@ -305,6 +316,7 @@ pub fn resolve(
         })
         .to_string(),
     );
+    let digest = attachments::evidence_digest(&base, evidence);
     let prepared = Prepared {
         operation_id,
         kind: threads::RESOLUTION.to_owned(),
@@ -315,6 +327,8 @@ pub fn resolve(
         thread_id: Some(thread_id),
         recipient_id,
         digest,
+        evidence: evidence.to_vec(),
+        evidence_verified_at,
     };
     publish(connection, context, attribution, &prepared, &[])
 }
@@ -337,6 +351,9 @@ pub struct RemoteMessage {
     /// The ordered attachment manifest committed with the outbox row (F-029).
     /// Empty for an S04 send.
     pub attachments: Vec<ManifestEntry>,
+    /// The explicit evidence references of a remote resolution (F-030). Empty
+    /// for every other kind and for a resolution without evidence.
+    pub evidence: Vec<attachments::EvidenceRef>,
     /// The validated JSON used to replay this send after a crash. It carries no
     /// secret and is never returned by a queue listing.
     pub payload: String,
@@ -397,6 +414,7 @@ pub fn send_remote_with_attachments(
                 body.to_owned(),
                 allow_queue,
                 staged,
+                &[],
             )
         }
         threads::STATUS => {
@@ -423,6 +441,7 @@ pub fn send_remote_with_attachments(
                 body.to_owned(),
                 allow_queue,
                 staged,
+                &[],
             )
         }
         _ => Err(invalid_payload()),
@@ -490,15 +509,18 @@ pub fn reply_remote_with_attachments(
         body.to_owned(),
         allow_queue,
         staged,
+        &[],
     )
 }
 
 /// Validate and stage a remote resolution. The body is a bounded optional note;
-/// `evidence` is refused until F-030 owns verification.
+/// `evidence` is the explicit reference list already checked against this
+/// client's journal (S5-R5). An empty list keeps F-027's normal resolution.
 pub fn resolve_remote(
     connection: &mut Connection,
     context: &Context,
     fields: &Map<String, Value>,
+    evidence: &[attachments::EvidenceRef],
 ) -> Result<RemoteMessage, ErrorBody> {
     reject_unknown(fields, RESOLVE_FIELDS)?;
     let operation_id = operation_id(fields)?;
@@ -520,6 +542,7 @@ pub fn resolve_remote(
         body.to_owned(),
         allow_queue,
         &[],
+        evidence,
     )
 }
 
@@ -535,19 +558,23 @@ fn stage_remote(
     body: String,
     allow_queue: bool,
     staged: &[ManifestEntry],
+    evidence: &[attachments::EvidenceRef],
 ) -> Result<RemoteMessage, ErrorBody> {
     let remote_channel_id = context
         .remote_channel_id
         .clone()
         .ok_or_else(ErrorBody::unsupported_remote)?;
-    let payload = json!({
+    let mut payload = json!({
         "kind": kind,
         "recipient": recipient,
         "reply_to": reply_to,
         "subject": subject,
         "body": body,
-    })
-    .to_string();
+    });
+    if !evidence.is_empty() {
+        payload["evidence"] = attachments::evidence_json(evidence);
+    }
+    let payload = payload.to_string();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     let existing: Option<(String, String, bool, Option<String>, String)> = transaction
         .query_row(
@@ -577,6 +604,7 @@ fn stage_remote(
             &subject,
             &body,
         );
+        let base = attachments::evidence_digest(&base, evidence);
         let digest = attachments::outbox_digest(&base, staged);
         if stored_digest != digest {
             return Err(operation_conflict());
@@ -599,6 +627,7 @@ fn stage_remote(
             // queued one.
             allow_queue: stored_allow_queue,
             attachments: stored_manifest,
+            evidence: evidence.to_vec(),
             payload: stored_payload.unwrap_or(payload),
         });
     }
@@ -612,6 +641,7 @@ fn stage_remote(
         &subject,
         &body,
     );
+    let base = attachments::evidence_digest(&base, evidence);
     let digest = attachments::outbox_digest(&base, staged);
     let staged_files = attachments::staged_files(staged);
     if !staged.is_empty() {
@@ -688,6 +718,7 @@ fn stage_remote(
         body,
         allow_queue,
         attachments: staged.to_vec(),
+        evidence: evidence.to_vec(),
         payload,
     })
 }
@@ -1163,6 +1194,7 @@ pub struct ReplayFields {
     pub reply_to: Option<String>,
     pub subject: String,
     pub body: String,
+    pub evidence: Vec<attachments::EvidenceRef>,
 }
 
 /// Recover the exact send fields of a queued row for a replay. Returns `None`
@@ -1236,6 +1268,13 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
         }
     }
     let body = object.get("body")?.as_str()?.to_owned();
+    let evidence = match object.get("evidence") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => attachments::parse_evidence(value).ok()?,
+    };
+    if !evidence.is_empty() && kind != threads::RESOLUTION {
+        return None;
+    }
     let base = remote_digest(
         &entry.message_id,
         kind,
@@ -1244,6 +1283,7 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
         &subject,
         &body,
     );
+    let base = attachments::evidence_digest(&base, &evidence);
     let manifest = manifest_from_json(&entry.staged_files);
     if attachments::outbox_digest(&base, &manifest) != entry.digest {
         return None;
@@ -1254,6 +1294,7 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
         reply_to,
         subject,
         body,
+        evidence,
     })
 }
 
@@ -2268,6 +2309,12 @@ struct Prepared {
     recipient_id: Option<String>,
     /// The existing S04 digest before any manifest suffix.
     digest: String,
+    /// The explicit verified evidence of a local resolution (S5-R5). Empty for
+    /// every other kind and for a resolution without evidence.
+    evidence: Vec<attachments::EvidenceRef>,
+    /// The time the evidence was re-hashed on the file thread before this
+    /// commit. Recorded in the event payload, never in a message column.
+    evidence_verified_at: Option<String>,
 }
 
 fn publish(
@@ -2319,14 +2366,21 @@ fn publish(
             |row| row.get(0),
         )
         .map_err(|_| journal_error())?;
-    let event_payload = json!({
+    let mut event_payload = json!({
         "message_id": message_id,
         "thread_id": thread_id,
         "parent_id": message.parent_id,
         "kind": message.kind,
         "recipient": message.recipient_id,
-    })
-    .to_string();
+    });
+    if !message.evidence.is_empty() {
+        // A local resolution records the explicit verified evidence and the time
+        // its spool files were re-hashed on the file thread. No migration adds a
+        // column for this (S5-R7); the durable event payload carries it.
+        event_payload["evidence"] = attachments::evidence_json(&message.evidence);
+        event_payload["evidence_verified_at"] = json!(message.evidence_verified_at);
+    }
+    let event_payload = event_payload.to_string();
 
     if !staged.is_empty() {
         spool::stage_rows(
@@ -2740,7 +2794,8 @@ fn thread_summary(
 }
 
 /// Bounded local attachment metadata for one message. Names appear only in an
-/// authorised inbox/thread response, never in a log or event payload.
+/// authorised inbox/thread response, never in a log or event payload. The state
+/// comes from the journal row, never from the message body or a cached path.
 pub(crate) fn message_attachments(
     connection: &Connection,
     channel_id: &str,
@@ -2748,7 +2803,8 @@ pub(crate) fn message_attachments(
 ) -> Result<Value, ErrorBody> {
     let mut statement = connection
         .prepare(
-            "SELECT attachment_index, origin, name, size_bytes, sha256, verification_state
+            "SELECT attachment_index, name, size_bytes, sha256, verification_state,
+                    error, download_offset
              FROM message_attachments
              WHERE channel_id = ?1 AND message_id = ?2
              ORDER BY attachment_index
@@ -2759,14 +2815,21 @@ pub(crate) fn message_attachments(
         .query_map(
             params![channel_id, message_id, attachments::MAX_ATTACHMENTS as i64],
             |row| {
-                Ok(json!({
-                    "index": row.get::<_, i64>(0)?,
-                    "origin": row.get::<_, String>(1)?,
-                    "name": row.get::<_, String>(2)?,
-                    "size_bytes": row.get::<_, i64>(3)?,
-                    "sha256": row.get::<_, String>(4)?,
-                    "verification_state": row.get::<_, String>(5)?,
-                }))
+                let state: String = row.get(4)?;
+                let mut value = json!({
+                    "file_id": row.get::<_, i64>(0)?,
+                    "name": row.get::<_, String>(1)?,
+                    "size_bytes": row.get::<_, i64>(2)?,
+                    "sha256": row.get::<_, String>(3)?,
+                    "state": state,
+                });
+                if let Some(error) = row.get::<_, Option<String>>(5)? {
+                    value["error"] = json!(error);
+                }
+                if state == "hydrating" {
+                    value["offset"] = json!(row.get::<_, i64>(6)?);
+                }
+                Ok(value)
             },
         )
         .map_err(|_| journal_error())?;
@@ -3313,6 +3376,8 @@ mod tests {
                     "operation_id": Uuid::new_v4().to_string(),
                     "parent_id": answer_id,
                 })),
+                &[],
+                None,
             )
             .unwrap_err()
             .code,
@@ -3354,6 +3419,8 @@ mod tests {
                 "parent_id": second_answer_id,
                 "body": "done",
             })),
+            &[],
+            None,
         )
         .unwrap();
         assert_eq!(resolution["kind"].as_str(), Some("resolution"));
@@ -3414,6 +3481,8 @@ mod tests {
                     "operation_id": Uuid::new_v4().to_string(),
                     "parent_id": root_id,
                 })),
+                &[],
+                None,
             )
             .unwrap_err()
             .code,
@@ -3540,6 +3609,7 @@ mod tests {
                 "parent_id": parent,
                 "body": "done",
             })),
+            &[],
         )
         .unwrap();
         assert_eq!(resolved.kind, "resolution");

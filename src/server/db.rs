@@ -174,6 +174,14 @@ pub enum WriteRequest {
         upload_id: String,
         reply: oneshot::Sender<Result<(), AuthError>>,
     },
+    /// One maintenance sweep: expire due reservations, remove unreferenced
+    /// stage files and reclaim unreferenced blobs after grace (F-030, S5-R6).
+    /// `block_blobs` is the lease decision read outside the writer.
+    SweepUploads {
+        now: std::time::SystemTime,
+        block_blobs: bool,
+        reply: oneshot::Sender<Result<uploads::SweepPlan, AuthError>>,
+    },
     Shutdown,
 }
 
@@ -607,6 +615,14 @@ impl Writer {
                         } => {
                             let result =
                                 uploads::mark_failed(&mut connection, &context, &upload_id);
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::SweepUploads {
+                            now,
+                            block_blobs,
+                            reply,
+                        } => {
+                            let result = uploads::sweep_plan(&mut connection, now, block_blobs);
                             let _ = reply.send(result);
                         }
                         WriteRequest::Shutdown => break,
@@ -1227,6 +1243,29 @@ impl WriterClient {
             WriteRequest::FailUpload {
                 context,
                 upload_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    /// Queue one maintenance sweep. The writer owns the transaction; the
+    /// caller awaits the content-free report. `block_blobs` is the lease
+    /// decision taken before the request.
+    pub fn try_sweep_uploads(
+        &self,
+        now: std::time::SystemTime,
+        block_blobs: bool,
+    ) -> Result<oneshot::Receiver<Result<uploads::SweepPlan, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::SweepUploads {
+                now,
+                block_blobs,
                 reply,
             },
         )?;

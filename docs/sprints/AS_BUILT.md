@@ -33,3 +33,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S04 · [F-027 End-to-end threaded conversations](as-built/S04/F-027.md) · 2026-12-22
 - S05 · [F-028 Bounded file spool and manifests](as-built/S05/F-028.md) · 2026-12-23
 - S05 · [F-029 Resumable attachment transport](as-built/S05/F-029.md) · 2026-12-23
+- S05 · [F-030 Evidence inspection and recovery](as-built/S05/F-030.md) · 2026-12-23

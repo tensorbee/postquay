@@ -61,6 +61,11 @@ impl Spool {
         &self.root
     }
 
+    /// The owner-only state directory that contains `spool/` and `cache/`.
+    pub fn state_dir(&self) -> &Path {
+        self.root.parent().unwrap_or(&self.root)
+    }
+
     pub fn temp(&self) -> &Path {
         &self.temp
     }

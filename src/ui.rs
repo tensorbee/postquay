@@ -729,14 +729,22 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 lines.push(Line::from(format!("  {}", message.body).fg(TEXT)));
             }
             for attachment in &message.attachments {
-                lines.push(Line::from(
-                    format!(
-                        "  [file] {} ({})",
-                        fit(&attachment.name, 48),
-                        size_label(attachment.size_bytes)
-                    )
-                    .fg(MUTED),
-                ));
+                let mut label = format!(
+                    "  [file {}] {} ({}, {})",
+                    attachment.file_id,
+                    fit(&attachment.name, 48),
+                    size_label(attachment.size_bytes),
+                    fit(&attachment.state, 16)
+                );
+                if let Some(error) = &attachment.error {
+                    label.push_str(&format!(" · {}", fit(error, 24)));
+                }
+                let color = if attachment.state == "verified" {
+                    MUTED
+                } else {
+                    GOLD
+                };
+                lines.push(Line::from(label).fg(color));
             }
             if message.body_truncated {
                 lines.push(Line::from("  [body truncated]".fg(GOLD)));

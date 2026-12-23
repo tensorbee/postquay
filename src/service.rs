@@ -26,10 +26,10 @@ use crate::spool::{self, Spool};
 use crate::supervisor::{self, SupervisorError};
 use crate::sync::{self, SyncRuntime};
 use crate::workers::{
-    AttachmentRef, PublishRequest, QueueOutcome, QueueReconcileEntry, ReconcileOutcome,
-    ReplayOutcome, SESSION_HEARTBEAT, WORKER_POLL, WORKER_RESULT_TIMEOUT, WorkerEvent,
-    WorkerFailure, WorkerIdentity, WorkerOutcome, WorkerRegistry, WorkerReport, WorkerRequest,
-    WorkerStatus,
+    AttachmentRef, DownloadOutcome, PublishRequest, QueueOutcome, QueueReconcileEntry,
+    ReconcileOutcome, ReplayOutcome, SESSION_HEARTBEAT, WORKER_POLL, WORKER_RESULT_TIMEOUT,
+    WorkerEvent, WorkerFailure, WorkerIdentity, WorkerOutcome, WorkerRegistry, WorkerReport,
+    WorkerRequest, WorkerStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -301,11 +301,11 @@ fn run_daemon(
     let schema_version = journal.schema_version()?;
     let spool = Spool::open(&state)
         .map_err(|error| ServiceError::InvalidStateDir(format!("spool directory: {error}")))?;
-    let files = FilePool::start(
+    let files = std::sync::Arc::new(FilePool::start(
         crate::file_io::FILE_THREADS,
         crate::file_io::FILE_QUEUE,
         tuning.files.clone(),
-    )?;
+    )?);
     // A crash mid-copy leaves a temp file and a pending row; a crash after the
     // rename but before the commit leaves a staged row with no reference. The
     // sweep removes both before any request is served.
@@ -316,13 +316,28 @@ fn run_daemon(
         &spool,
         tuning.sweep_grace,
     );
+    // An interrupted hydration never claims `verified`: every `hydrating` row
+    // returns to `remote` before any request is served, and unreferenced cache
+    // temp files are removed. A retry starts a fresh temp file.
+    let _ = attachments::reconcile_hydrations(journal.connection());
+    let _ = attachments::prepare_cache(&state);
+    for path in attachments::cache_temp_files(&state).unwrap_or_default() {
+        files.remove(&path);
+    }
     let mut profiles =
         ProfileRuntime::restore(journal.connection_mut(), store.as_ref(), SystemTime::now())
             .map_err(|error| {
                 ServiceError::Protocol(format!("profile restore failed: {}", error.code()))
             })?;
     let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
-    let mut workers = WorkerRegistry::new(store.clone(), auth_http, remote, stream, event_tx);
+    let mut workers = WorkerRegistry::new(
+        store.clone(),
+        auth_http,
+        remote,
+        stream,
+        files.clone(),
+        event_tx,
+    );
     // Start one worker per signed-in profile. A paused profile keeps its
     // channels paused and gets no worker until it signs in again.
     for profile in profiles.profiles() {
@@ -476,6 +491,7 @@ fn daemon_loop(
     let mut last_heartbeat = Instant::now();
     let mut pending_attachments: Vec<PendingAttach> = Vec::new();
     let mut pending_uploads: Vec<PendingUpload> = Vec::new();
+    let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
     loop {
         // Hints and stream state changes are process-local; the service thread
         // remains the only journal writer and schedules the fetch here.
@@ -533,6 +549,35 @@ fn daemon_loop(
         let upload_slots = MAX_PENDING_ATTACHMENTS.saturating_sub(pending_uploads.len());
         resume_uploads(journal, profiles, &mut pending_uploads, upload_slots);
         release_expired_uploads(journal, files, spool_dir);
+
+        // Explicit hydrations: the worker streams the network and the file pool
+        // writes and verifies the cache. The service only settles the row.
+        let mut hydration_index = 0;
+        while hydration_index < pending_hydrations.len() {
+            let done = pending_hydrations[hydration_index].poll(journal);
+            if done {
+                let entry = pending_hydrations.remove(hydration_index);
+                if let Some(mut connection) = entry.connection
+                    && let Some(outcome) = entry.outcome
+                {
+                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
+                    let _ = connection.flush();
+                }
+            } else if !pending_hydrations[hydration_index].timed_out
+                && Instant::now() >= pending_hydrations[hydration_index].deadline
+            {
+                pending_hydrations[hydration_index].timed_out = true;
+                pending_hydrations[hydration_index].fail_download(journal, "download_failed");
+                if let Some(mut connection) = pending_hydrations[hydration_index].connection.take()
+                    && let Some(outcome) = pending_hydrations[hydration_index].outcome.take()
+                {
+                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
+                    let _ = connection.flush();
+                }
+            } else {
+                hydration_index += 1;
+            }
+        }
 
         // The accepting thread is the only place that can fail to accept. If
         // it died, stop instead of serving forever without new clients.
@@ -682,6 +727,18 @@ fn daemon_loop(
                             let mut attach = *attach;
                             attach.connection = Some(connection);
                             pending_attachments.push(attach);
+                        }
+                    }
+                    DispatchResult::DeferredHydration(hydration) => {
+                        if pending_hydrations.len() >= MAX_PENDING_ATTACHMENTS {
+                            let envelope = failure(hydration.request_id.clone(), service_busy());
+                            let _ =
+                                connection.send(limit_response(envelope).to_string().as_bytes());
+                            let _ = connection.flush();
+                        } else {
+                            let mut hydration = *hydration;
+                            hydration.connection = Some(connection);
+                            pending_hydrations.push(hydration);
                         }
                     }
                     DispatchResult::ReplyThenBackground(envelope, stop, background) => {
@@ -1103,6 +1160,16 @@ pub fn receipt(session: &str, operation_id: &str) -> Result<Value, ServiceError>
     )
 }
 
+/// Explicit hydration of one remote attachment (F-030). A verified row answers
+/// without a network call; a remote or corrupt row starts a download.
+pub fn attachment(session: &str, message_id: &str, file_id: i64) -> Result<Value, ServiceError> {
+    request_with(
+        "attachment",
+        json!({"session": session, "message_id": message_id, "file_id": file_id}),
+        false,
+    )
+}
+
 /// Read-only bounded operator snapshot used by the live terminal.
 pub fn snapshot() -> Result<Value, ServiceError> {
     request_with("snapshot", json!({}), false)
@@ -1327,6 +1394,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "reply"
         | "resolve"
         | "receipt"
+        | "attachment"
         | "queue_resubmit" => ipc::DEFERRED_READ_TIMEOUT,
         _ => ipc::IO_TIMEOUT,
     }
@@ -2012,6 +2080,156 @@ impl PendingAttach {
     }
 }
 
+/// One explicit hydration of a remote attachment (F-030). The row stays
+/// `hydrating` until the worker's cache writer verifies the bytes; a mismatch
+/// quarantines the file and records `corrupt`. The service thread performs only
+/// the short state transitions; the download and hash run on the worker and the
+/// file pool.
+struct PendingHydration {
+    request_id: String,
+    connection: Option<Connection>,
+    deadline: Instant,
+    timed_out: bool,
+    context: bindings::Context,
+    grant: Grant,
+    channel_id: String,
+    message_id: String,
+    attachment_index: i64,
+    receiver: Option<Receiver<WorkerReport>>,
+    outcome: Option<Envelope>,
+}
+
+impl PendingHydration {
+    fn poll(&mut self, journal: &mut Journal) -> bool {
+        if self.outcome.is_some() {
+            return true;
+        }
+        let Some(receiver) = self.receiver.as_ref() else {
+            return true;
+        };
+        match receiver.try_recv() {
+            Ok(report) => {
+                self.apply(journal, report);
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.fail_download(journal, "download_failed");
+                true
+            }
+        }
+    }
+
+    fn apply(&mut self, journal: &mut Journal, report: WorkerReport) {
+        match report.outcome {
+            WorkerOutcome::AttachmentDownloaded { outcome, .. } => match outcome {
+                DownloadOutcome::Verified {
+                    size_bytes,
+                    sha256,
+                    path,
+                } => {
+                    let path_text = path.to_string_lossy().to_string();
+                    if attachments::mark_verified(
+                        journal.connection(),
+                        &self.channel_id,
+                        &self.message_id,
+                        self.attachment_index,
+                        Some(&path_text),
+                    )
+                    .is_err()
+                    {
+                        self.outcome =
+                            Some(failure(self.request_id.clone(), bindings::journal_error()));
+                        return;
+                    }
+                    let name = attachments::load_attachment(
+                        journal.connection(),
+                        &self.channel_id,
+                        &self.message_id,
+                        self.attachment_index,
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|row| row.name)
+                    .unwrap_or_default();
+                    self.outcome = Some(Envelope::success(
+                        self.request_id.clone(),
+                        context_with_session(&self.context, &self.grant),
+                        serde_json::json!({
+                            "message_id": self.message_id,
+                            "file_id": self.attachment_index,
+                            "name": name,
+                            "size_bytes": size_bytes,
+                            "sha256": sha256,
+                            "state": "verified",
+                            "path": path_text,
+                        }),
+                    ));
+                }
+                DownloadOutcome::Corrupt { error, path } => {
+                    let path_text = path.as_ref().map(|path| path.to_string_lossy().to_string());
+                    let _ = attachments::mark_corrupt(
+                        journal.connection(),
+                        &self.channel_id,
+                        &self.message_id,
+                        self.attachment_index,
+                        &error,
+                        path_text.as_deref(),
+                    );
+                    self.outcome = Some(failure(
+                        self.request_id.clone(),
+                        attachments::attachment_not_verified(),
+                    ));
+                }
+                DownloadOutcome::Failed => {
+                    self.fail_download(journal, "download_failed");
+                }
+            },
+            WorkerOutcome::Failed(worker_failure) => {
+                let error = match &worker_failure {
+                    WorkerFailure::Unavailable => ErrorBody::remote_unavailable(),
+                    WorkerFailure::ReauthRequired | WorkerFailure::MissingSecret => {
+                        ErrorBody::reauth_required()
+                    }
+                    WorkerFailure::GrantRevoked => ErrorBody::grant_revoked(),
+                    WorkerFailure::Locked => credential_store_unavailable(),
+                    WorkerFailure::Remote(code) => ErrorBody::invite_error(code),
+                    WorkerFailure::InvalidResponse => invalid_remote_response(),
+                    WorkerFailure::OrgMismatch => ErrorBody::profile_org_mismatch(),
+                    WorkerFailure::Uncertain => ErrorBody::uncertain_outcome(),
+                };
+                let _ = attachments::mark_corrupt(
+                    journal.connection(),
+                    &self.channel_id,
+                    &self.message_id,
+                    self.attachment_index,
+                    "download_failed",
+                    None,
+                );
+                self.outcome = Some(failure(self.request_id.clone(), error));
+            }
+            _ => {
+                self.fail_download(journal, "download_failed");
+            }
+        }
+    }
+
+    fn fail_download(&mut self, journal: &mut Journal, error: &str) {
+        let _ = attachments::mark_corrupt(
+            journal.connection(),
+            &self.channel_id,
+            &self.message_id,
+            self.attachment_index,
+            error,
+            None,
+        );
+        self.outcome = Some(failure(
+            self.request_id.clone(),
+            ErrorBody::remote_unavailable(),
+        ));
+    }
+}
+
 /// One remote attachment send being driven by the daemon after the command
 /// returned `uploading` (S5-R2). One chunk job at a time per manifest entry; the
 /// chunk bytes and hash come from the file pool (S5-R3), and every journal write
@@ -2070,6 +2288,9 @@ struct PendingUpload {
     chunk_receiver: Option<Receiver<Result<ChunkResult, FileFailure>>>,
     next_attempt: Instant,
     attempts: u8,
+    /// How many times the whole manifest was re-reserved after a publish was
+    /// refused `upload_expired`. One reset is allowed (F-030).
+    publish_resets: u8,
 }
 
 impl PendingUpload {
@@ -2108,6 +2329,7 @@ impl PendingUpload {
             chunk_receiver: None,
             next_attempt: Instant::now(),
             attempts: 0,
+            publish_resets: 0,
         }
     }
 
@@ -2275,6 +2497,7 @@ impl PendingUpload {
                 subject,
                 body,
                 attachments,
+                evidence: Vec::new(),
             };
             return match workers.submit(&self.profile_id, WorkerRequest::PublishMessage { request })
             {
@@ -2627,7 +2850,14 @@ impl PendingUpload {
                 false
             }
             WorkerFailure::Remote(code) if code == "upload_expired" => {
-                self.reset_expired(journal, files, spool_dir, &code)
+                if matches!(self.phase, UploadPhase::Publish) {
+                    // The sweep may reclaim a completed upload whose blob was
+                    // never published (F-030). The publish is refused 410; the
+                    // manifest is re-reserved once from the spool copy.
+                    self.reset_publish_expired(journal, files, spool_dir, &code)
+                } else {
+                    self.reset_expired(journal, files, spool_dir, &code)
+                }
             }
             WorkerFailure::Remote(code)
                 if matches!(
@@ -2743,6 +2973,59 @@ impl PendingUpload {
         }
         self.attempts = 0;
         self.phase = UploadPhase::Reserve;
+        self.next_attempt = Instant::now();
+        false
+    }
+
+    /// Re-reserve the whole manifest once after a publish is refused
+    /// `upload_expired`. The sweep reclaims every completed-but-unpublished
+    /// upload past the grace period (F-030), so every entry of the manifest may
+    /// have lost its server reservation. The spool copy still exists before
+    /// accept (S5-R4), so each entry is uploaded again. A second publish expiry,
+    /// or an outbox row that has itself expired, fails the send and releases the
+    /// spool copies.
+    fn reset_publish_expired(
+        &mut self,
+        journal: &mut Journal,
+        files: &FilePool,
+        spool_dir: &Spool,
+        code: &str,
+    ) -> bool {
+        let queue_expired =
+            messages::queue_expired(journal.connection(), &self.operation_id).unwrap_or(true);
+        if queue_expired || self.publish_resets >= 1 {
+            self.fail(journal, files, spool_dir, code);
+            return true;
+        }
+        self.publish_resets = 1;
+        let manifest_indices: Vec<i64> = self
+            .entries
+            .iter_mut()
+            .map(|entry| {
+                entry.upload_id = None;
+                entry.offset = 0;
+                entry.state = "reserved".to_owned();
+                entry.expires_at = None;
+                entry.manifest_index
+            })
+            .collect();
+        for manifest_index in manifest_indices {
+            if messages::reset_progress(
+                journal.connection(),
+                &self.channel_id,
+                &self.agent_id,
+                &self.operation_id,
+                manifest_index,
+            )
+            .is_err()
+            {
+                self.fail(journal, files, spool_dir, "journal_error");
+                return true;
+            }
+        }
+        self.current = 0;
+        self.phase = UploadPhase::Reserve;
+        self.attempts = 0;
         self.next_attempt = Instant::now();
         false
     }
@@ -2864,12 +3147,547 @@ fn resume_uploads(
     }
 }
 
+fn invalid_payload() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_payload",
+        false,
+        "The request payload is invalid or contains unsupported fields.",
+    )
+}
+
+fn invalid_parent() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_parent",
+        false,
+        "The reply target is unknown or in another thread.",
+    )
+}
+
+/// Hash one local spool file on the file pool. The service thread never hashes
+/// a file itself (S5-R3); it only waits for the bounded pool, never holding a
+/// journal transaction.
+fn hash_spool_file(files: &FilePool, path: &Path) -> Result<(u64, String), FileFailure> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match files.hash_file(path) {
+            Ok(receiver) => return receiver.recv().map_err(|_| FileFailure::Io)?,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
+            Err(_) => return Err(FileFailure::Io),
+        }
+    }
+}
+
+/// Check the explicit evidence list of a resolution against this client's own
+/// journal (S5-R5). Every reference must be a committed attachment of a message
+/// in the same channel and thread; a remote attachment must already be
+/// `verified` (hydrated and hash-checked locally), and a local spool file is
+/// re-hashed on the file pool. A missing, changed, unhydrated or corrupt
+/// attachment refuses `evidence_unverified` before any server call.
+fn check_resolution_evidence(
+    journal: &Journal,
+    files: &FilePool,
+    spool: &Spool,
+    context: &bindings::Context,
+    fields: &Map<String, Value>,
+) -> Result<(Vec<attachments::EvidenceRef>, Option<String>), ErrorBody> {
+    let evidence = match fields.get("evidence") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => attachments::parse_evidence(value)?,
+    };
+    if evidence.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let parent_id = fields
+        .get("parent_id")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid_payload)?;
+    let thread_id =
+        attachments::message_thread(journal.connection(), &context.channel_id, parent_id)?
+            .ok_or_else(invalid_parent)?;
+
+    for item in &evidence {
+        let item_thread = attachments::message_thread(
+            journal.connection(),
+            &context.channel_id,
+            &item.message_id,
+        )?
+        .ok_or_else(attachments::evidence_unverified)?;
+        if item_thread != thread_id {
+            return Err(attachments::evidence_unverified());
+        }
+        let row = attachments::load_attachment(
+            journal.connection(),
+            &context.channel_id,
+            &item.message_id,
+            item.file_id,
+        )?
+        .ok_or_else(attachments::evidence_unverified)?;
+        match row.origin.as_str() {
+            "local" => {
+                let spool_id = row
+                    .spool_id
+                    .as_deref()
+                    .ok_or_else(attachments::evidence_unverified)?;
+                let path = spool.file_path(spool_id);
+                match hash_spool_file(files, &path) {
+                    Ok((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {
+                        attachments::mark_verified(
+                            journal.connection(),
+                            &context.channel_id,
+                            &item.message_id,
+                            item.file_id,
+                            None,
+                        )?;
+                    }
+                    Ok((size, _)) if size != row.size_bytes => {
+                        attachments::mark_corrupt(
+                            journal.connection(),
+                            &context.channel_id,
+                            &item.message_id,
+                            item.file_id,
+                            attachments::SIZE_MISMATCH,
+                            None,
+                        )?;
+                        return Err(attachments::evidence_unverified());
+                    }
+                    Ok(_) => {
+                        attachments::mark_corrupt(
+                            journal.connection(),
+                            &context.channel_id,
+                            &item.message_id,
+                            item.file_id,
+                            attachments::DIGEST_MISMATCH,
+                            None,
+                        )?;
+                        return Err(attachments::evidence_unverified());
+                    }
+                    Err(_) => {
+                        attachments::mark_corrupt(
+                            journal.connection(),
+                            &context.channel_id,
+                            &item.message_id,
+                            item.file_id,
+                            attachments::MISSING_LOCAL_FILE,
+                            None,
+                        )?;
+                        return Err(attachments::evidence_unverified());
+                    }
+                }
+            }
+            "remote" => {
+                if row.state != attachments::VerificationState::Verified.as_str() {
+                    return Err(attachments::evidence_unverified());
+                }
+                let present = row
+                    .cache_path
+                    .as_deref()
+                    .map(Path::new)
+                    .is_some_and(Path::exists);
+                if !present {
+                    attachments::mark_corrupt(
+                        journal.connection(),
+                        &context.channel_id,
+                        &item.message_id,
+                        item.file_id,
+                        attachments::MISSING_LOCAL_FILE,
+                        None,
+                    )?;
+                    return Err(attachments::evidence_unverified());
+                }
+            }
+            _ => return Err(attachments::evidence_unverified()),
+        }
+    }
+    // Record the time the last referenced file was verified, not the time the
+    // check began: the event payload's boundary is the completed hash.
+    let verified_at: String = journal
+        .connection()
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')", [], |row| {
+            row.get(0)
+        })
+        .map_err(|_| bindings::journal_error())?;
+    Ok((evidence, Some(verified_at)))
+}
+
+/// The documented `agent attachment` envelope for one row. A corrupt or
+/// hydrating row never carries a `path`.
+fn attachment_envelope(
+    request_id: &str,
+    context: &bindings::Context,
+    grant: &Grant,
+    message_id: &str,
+    file_id: i64,
+    row: &attachments::AttachmentRow,
+    path: Option<&Path>,
+) -> Envelope {
+    let mut data = json!({
+        "message_id": message_id,
+        "file_id": file_id,
+        "name": row.name,
+        "size_bytes": row.size_bytes,
+        "sha256": row.sha256,
+        "state": row.state,
+    });
+    if let Some(error) = &row.error {
+        data["error"] = json!(error);
+    }
+    if row.state == attachments::VerificationState::Hydrating.as_str() {
+        data["offset"] = json!(row.download_offset());
+    }
+    if let Some(path) = path {
+        data["path"] = json!(path.to_string_lossy().to_string());
+    }
+    Envelope::success(
+        request_id.to_owned(),
+        context_with_session(context, grant),
+        data,
+    )
+}
+
+/// Start one explicit hydration of a remote attachment. The row becomes
+/// `hydrating` in one short transaction, the worker streams into the private
+/// cache through the file pool, and the pending entry settles the row. A second
+/// request while the row is hydrating returns its progress instead of starting
+/// a second download.
+#[allow(clippy::too_many_arguments)] // The dispatch state is explicit.
+fn start_hydration(
+    journal: &mut Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    files: &FilePool,
+    spool: &Spool,
+    request_id: String,
+    context: bindings::Context,
+    grant: Grant,
+    message_id: &str,
+    file_id: i64,
+) -> DispatchResult {
+    let reply = |error: ErrorBody| DispatchResult::Reply(failure(request_id.clone(), error), false);
+    let row = match attachments::load_attachment(
+        journal.connection(),
+        &context.channel_id,
+        message_id,
+        file_id,
+    ) {
+        Ok(Some(row)) => row,
+        Ok(None) => return reply(attachments::attachment_not_found()),
+        Err(error) => return reply(error),
+    };
+    // A local attachment is the only copy of its bytes. Re-hash the spool file
+    // on the file pool; a restored file becomes verified again, while a changed
+    // or missing one is recorded corrupt and refused (S5-R3, S5-R5).
+    if row.origin == "local" {
+        let Some(path) = row
+            .spool_id
+            .as_deref()
+            .map(|spool_id| spool.file_path(spool_id))
+        else {
+            let _ = attachments::mark_corrupt(
+                journal.connection(),
+                &context.channel_id,
+                message_id,
+                file_id,
+                attachments::MISSING_LOCAL_FILE,
+                None,
+            );
+            return reply(attachments::attachment_not_verified());
+        };
+        if !path.exists() {
+            let _ = attachments::mark_corrupt(
+                journal.connection(),
+                &context.channel_id,
+                message_id,
+                file_id,
+                attachments::MISSING_LOCAL_FILE,
+                None,
+            );
+            return reply(attachments::attachment_not_verified());
+        }
+        match hash_spool_file(files, &path) {
+            Ok((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {
+                let _ = attachments::mark_verified(
+                    journal.connection(),
+                    &context.channel_id,
+                    message_id,
+                    file_id,
+                    None,
+                );
+                // Reload so a row retried from `corrupt` reports `verified`.
+                let row = attachments::load_attachment(
+                    journal.connection(),
+                    &context.channel_id,
+                    message_id,
+                    file_id,
+                )
+                .ok()
+                .flatten()
+                .unwrap_or(row);
+                return DispatchResult::Reply(
+                    attachment_envelope(
+                        &request_id,
+                        &context,
+                        &grant,
+                        message_id,
+                        file_id,
+                        &row,
+                        Some(&path),
+                    ),
+                    false,
+                );
+            }
+            Ok((size, _)) => {
+                let _ = attachments::mark_corrupt(
+                    journal.connection(),
+                    &context.channel_id,
+                    message_id,
+                    file_id,
+                    if size == row.size_bytes {
+                        attachments::DIGEST_MISMATCH
+                    } else {
+                        attachments::SIZE_MISMATCH
+                    },
+                    None,
+                );
+                return reply(attachments::attachment_not_verified());
+            }
+            Err(_) => {
+                let _ = attachments::mark_corrupt(
+                    journal.connection(),
+                    &context.channel_id,
+                    message_id,
+                    file_id,
+                    attachments::MISSING_LOCAL_FILE,
+                    None,
+                );
+                return reply(attachments::attachment_not_verified());
+            }
+        }
+    }
+
+    let state = attachments::VerificationState::parse(&row.state);
+    match state {
+        Some(attachments::VerificationState::Verified) => {
+            let Some(path) = row.cache_path.as_deref().map(PathBuf::from) else {
+                let _ = attachments::mark_corrupt(
+                    journal.connection(),
+                    &context.channel_id,
+                    message_id,
+                    file_id,
+                    attachments::MISSING_LOCAL_FILE,
+                    None,
+                );
+                return reply(attachments::attachment_not_verified());
+            };
+            if !path.exists() {
+                let _ = attachments::mark_corrupt(
+                    journal.connection(),
+                    &context.channel_id,
+                    message_id,
+                    file_id,
+                    attachments::MISSING_LOCAL_FILE,
+                    None,
+                );
+                return reply(attachments::attachment_not_verified());
+            }
+            // Re-hash the cached file on the file pool. A file that changed
+            // since verification is quarantined/recorded and refused, never
+            // returned as verified (S5-R3, S5-R5).
+            match hash_spool_file(files, &path) {
+                Ok((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {}
+                Ok((size, _)) => {
+                    // A cache file that changed after verification is corrupt
+                    // and must leave the valid cache path. Move it into the
+                    // quarantine root before recording the state; if the move
+                    // fails, remove it so corrupt bytes are never exposed.
+                    let nonce = Uuid::new_v4().to_string();
+                    let destination = attachments::quarantine_file(
+                        spool.state_dir(),
+                        &context.channel_id,
+                        message_id,
+                        file_id,
+                        &nonce,
+                    );
+                    let quarantined = match files.quarantine(&path, &destination) {
+                        Ok(receiver) => matches!(receiver.recv(), Ok(Ok(()))),
+                        Err(_) => false,
+                    };
+                    if !quarantined {
+                        files.remove(&path);
+                    }
+                    let cache_path = quarantined.then(|| destination.to_string_lossy().to_string());
+                    let _ = attachments::mark_corrupt(
+                        journal.connection(),
+                        &context.channel_id,
+                        message_id,
+                        file_id,
+                        if size == row.size_bytes {
+                            attachments::DIGEST_MISMATCH
+                        } else {
+                            attachments::SIZE_MISMATCH
+                        },
+                        cache_path.as_deref(),
+                    );
+                    return reply(attachments::attachment_not_verified());
+                }
+                Err(_) => {
+                    let _ = attachments::mark_corrupt(
+                        journal.connection(),
+                        &context.channel_id,
+                        message_id,
+                        file_id,
+                        attachments::MISSING_LOCAL_FILE,
+                        None,
+                    );
+                    return reply(attachments::attachment_not_verified());
+                }
+            }
+            return DispatchResult::Reply(
+                attachment_envelope(
+                    &request_id,
+                    &context,
+                    &grant,
+                    message_id,
+                    file_id,
+                    &row,
+                    Some(&path),
+                ),
+                false,
+            );
+        }
+        Some(attachments::VerificationState::Hydrating) => {
+            return DispatchResult::Reply(
+                attachment_envelope(
+                    &request_id,
+                    &context,
+                    &grant,
+                    message_id,
+                    file_id,
+                    &row,
+                    None,
+                ),
+                false,
+            );
+        }
+        Some(attachments::VerificationState::Remote | attachments::VerificationState::Corrupt) => {}
+        None => return reply(attachments::attachment_not_verified()),
+    }
+    let profile_id = match remote_profile(journal.connection(), profiles, &context) {
+        Ok(Some(profile_id)) => profile_id,
+        Ok(None) => return reply(ErrorBody::remote_unavailable()),
+        Err(error) => return reply(error),
+    };
+    let remote_channel_id = match context.remote_channel_id.clone() {
+        Some(channel_id) => channel_id,
+        None => return reply(ErrorBody::remote_unavailable()),
+    };
+    if attachments::prepare_cache(spool.state_dir()).is_err() {
+        return reply(attachments::local_write_failed());
+    }
+    // A retry replaces the previous corrupt record. Only a corrupt row is
+    // cleaned here: a verified file is never removed because its state is not
+    // `corrupt`. Both a quarantined file and a changed file still inside the
+    // valid cache path are removed before the fresh download starts.
+    if row.state == attachments::VerificationState::Corrupt.as_str()
+        && let Some(previous) = row.cache_path.as_deref()
+        && Path::new(previous).starts_with(spool.state_dir().join(attachments::CACHE_DIR))
+    {
+        files.remove(Path::new(previous));
+    }
+    if !matches!(
+        attachments::mark_hydrating(
+            journal.connection(),
+            &context.channel_id,
+            message_id,
+            file_id
+        ),
+        Ok(true)
+    ) {
+        // Another path settled the row first; report its current state.
+        return match attachments::load_attachment(
+            journal.connection(),
+            &context.channel_id,
+            message_id,
+            file_id,
+        ) {
+            Ok(Some(row)) => DispatchResult::Reply(
+                attachment_envelope(
+                    &request_id,
+                    &context,
+                    &grant,
+                    message_id,
+                    file_id,
+                    &row,
+                    None,
+                ),
+                false,
+            ),
+            Ok(None) => reply(attachments::attachment_not_found()),
+            Err(error) => reply(error),
+        };
+    }
+    let nonce = Uuid::new_v4().to_string();
+    let temp = attachments::cache_temp_file(spool.state_dir(), &nonce);
+    let final_path =
+        attachments::cache_file(spool.state_dir(), &context.channel_id, message_id, file_id);
+    let quarantine_path = attachments::quarantine_file(
+        spool.state_dir(),
+        &context.channel_id,
+        message_id,
+        file_id,
+        &nonce,
+    );
+    let receiver = workers.submit(
+        &profile_id,
+        WorkerRequest::DownloadAttachment {
+            channel_id: context.channel_id.clone(),
+            remote_channel_id,
+            message_id: message_id.to_owned(),
+            attachment_index: file_id,
+            temp,
+            final_path,
+            quarantine_path,
+            expected_size: row.size_bytes,
+            expected_sha256: row.sha256.clone(),
+            offset: 0,
+        },
+    );
+    match receiver {
+        Some(receiver) => DispatchResult::DeferredHydration(Box::new(PendingHydration {
+            request_id,
+            connection: None,
+            deadline: Instant::now() + Duration::from_secs(600),
+            timed_out: false,
+            channel_id: context.channel_id.clone(),
+            message_id: message_id.to_owned(),
+            attachment_index: file_id,
+            context,
+            grant,
+            receiver: Some(receiver),
+            outcome: None,
+        })),
+        None => {
+            let _ = attachments::mark_corrupt(
+                journal.connection(),
+                &context.channel_id,
+                message_id,
+                file_id,
+                "download_failed",
+                None,
+            );
+            reply(ErrorBody::remote_unavailable())
+        }
+    }
+}
+
 enum DispatchResult {
     Reply(Envelope, bool),
     Deferred(Box<DeferredRemote>),
     /// A local attachment send: the file pool copies while the accept loop
     /// keeps answering other requests.
     DeferredAttach(Box<PendingAttach>),
+    /// An explicit hydration of a remote attachment: the worker streams into
+    /// the cache through the file pool while the accept loop keeps answering.
+    DeferredHydration(Box<PendingHydration>),
     /// Answer the local command now, then poll background session jobs.
     ReplyThenBackground(Envelope, bool, Vec<DeferredRemote>),
 }
@@ -2971,7 +3789,7 @@ fn dispatch_async(
 
     let agent_command = matches!(
         command,
-        "context" | "send" | "reply" | "resolve" | "inbox" | "thread" | "receipt"
+        "context" | "send" | "reply" | "resolve" | "inbox" | "thread" | "receipt" | "attachment"
     );
     if !agent_command && value.get("session").is_some() {
         return DispatchResult::Reply(failure(request_id, ErrorBody::operator_forbidden()), false);
@@ -3956,6 +4774,7 @@ fn dispatch_async(
                         "body",
                         "requires_response",
                         "allow_queue",
+                        "evidence",
                     ],
                 )?;
                 let (context, grant) =
@@ -3972,11 +4791,21 @@ fn dispatch_async(
                     (success(domain::request_id(), Value::Null), false)
                 }
                 Ok((context, grant, fields, None)) => {
+                    let evidence = match check_resolution_evidence(
+                        journal, files, spool_dir, &context, &fields,
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            return DispatchResult::Reply(failure(request_id, error), false);
+                        }
+                    };
                     match messages::resolve(
                         journal.connection_mut(),
                         &context,
                         &message_attribution(&grant),
                         &fields,
+                        &evidence.0,
+                        evidence.1,
                     ) {
                         Ok(data) => (
                             Envelope::success(
@@ -3994,6 +4823,14 @@ fn dispatch_async(
                     }
                 }
                 Ok((context, grant, fields, Some(profile_id))) => {
+                    let evidence = match check_resolution_evidence(
+                        journal, files, spool_dir, &context, &fields,
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            return DispatchResult::Reply(failure(request_id, error), false);
+                        }
+                    };
                     let allow_queue = fields
                         .get("allow_queue")
                         .and_then(Value::as_bool)
@@ -4005,8 +4842,12 @@ fn dispatch_async(
                             false,
                         ));
                     } else {
-                        match messages::resolve_remote(journal.connection_mut(), &context, &fields)
-                        {
+                        match messages::resolve_remote(
+                            journal.connection_mut(),
+                            &context,
+                            &fields,
+                            &evidence.0,
+                        ) {
                             Ok(staged) => {
                                 if !sendable {
                                     pending_result = Some(DispatchResult::Reply(
@@ -4044,6 +4885,63 @@ fn dispatch_async(
                             }
                         }
                     }
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
+        }
+        "attachment" => {
+            let parsed = (|| {
+                reject_fields(
+                    value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "session",
+                        "message_id",
+                        "file_id",
+                    ],
+                )?;
+                let (context, grant) =
+                    authorize_session(sessions, &session_token, journal, "attachment")?;
+                if lifecycle.preferences().paused {
+                    return Err(service_paused());
+                }
+                let fields = payload(value);
+                let message_id = fields
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid_payload)?;
+                if Uuid::parse_str(message_id).is_err() {
+                    return Err(invalid_payload());
+                }
+                let file_id = fields
+                    .get("file_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(invalid_payload)?;
+                if !(1..=attachments::MAX_ATTACHMENTS as i64).contains(&file_id) {
+                    return Err(invalid_payload());
+                }
+                Ok((context, grant, message_id.to_owned(), file_id))
+            })();
+            match parsed {
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Ok((context, grant, message_id, file_id)) => {
+                    pending_result = Some(start_hydration(
+                        journal,
+                        profiles,
+                        workers,
+                        files,
+                        spool_dir,
+                        request_id,
+                        context,
+                        grant,
+                        &message_id,
+                        file_id,
+                    ));
                     (success(domain::request_id(), Value::Null), false)
                 }
             }
@@ -4300,6 +5198,20 @@ fn dispatch_with(
                     ),
                 )
             });
+            (envelope, false)
+        }
+        DispatchResult::DeferredHydration(mut hydration) => {
+            let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
+            while !hydration.poll(journal) && Instant::now() < deadline {
+                thread::sleep(WORKER_POLL);
+            }
+            if hydration.outcome.is_none() {
+                hydration.fail_download(journal, "download_failed");
+            }
+            let envelope = hydration
+                .outcome
+                .take()
+                .unwrap_or_else(|| failure(hydration.request_id.clone(), service_busy()));
             (envelope, false)
         }
         DispatchResult::ReplyThenBackground(envelope, stop, background) => {
@@ -6361,6 +7273,7 @@ fn submit_publish(
         subject: staged.subject.clone(),
         body: staged.body.clone(),
         attachments: Vec::new(),
+        evidence: staged.evidence.clone(),
     };
     let receiver = workers
         .submit(profile_id, WorkerRequest::PublishMessage { request })
@@ -6736,6 +7649,21 @@ fn drain_worker_events(
                 sync_runtime.note_stream_paused(&profile_id);
                 workers.stop(&profile_id);
             }
+            WorkerEvent::DownloadProgress {
+                channel_id,
+                message_id,
+                attachment_index,
+                offset,
+            } => {
+                // Content-free progress for a hydrating row. A stale event for a
+                // row that has already settled is ignored by the state guard.
+                let _ = journal.connection().execute(
+                    "UPDATE message_attachments SET download_offset = ?4
+                     WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = ?3
+                       AND verification_state = 'hydrating'",
+                    rusqlite::params![channel_id, message_id, attachment_index, offset as i64],
+                );
+            }
         }
     }
 }
@@ -6997,6 +7925,7 @@ fn queue_request(
         subject: fields.subject,
         body: fields.body,
         attachments,
+        evidence: fields.evidence,
     });
     QueueReconcileEntry {
         channel_id: entry.remote_channel_id,
@@ -7567,6 +8496,18 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+    /// One real file pool for worker tests that need a cache writer.
+    fn test_files() -> Arc<FilePool> {
+        Arc::new(
+            FilePool::start(
+                crate::file_io::FILE_THREADS,
+                crate::file_io::FILE_QUEUE,
+                Arc::new(RealFs),
+            )
+            .expect("file pool"),
+        )
+    }
+
     #[derive(Default)]
     struct RecordingAuthHttp {
         calls: AtomicUsize,
@@ -7659,6 +8600,7 @@ mod tests {
             auth_http.clone(),
             remote.clone(),
             Arc::new(NoStream),
+            test_files(),
             events,
         );
         let mut runtime = ProfileRuntime::empty();
@@ -8048,6 +8990,7 @@ mod tests {
             auth_http.clone(),
             remote.clone(),
             Arc::new(NoStream),
+            test_files(),
             events,
         );
         let mut runtime = ProfileRuntime::empty();
@@ -8684,6 +9627,7 @@ mod tests {
             Arc::new(RecordingAuthHttp::default()),
             remote.clone(),
             Arc::new(NoStream),
+            test_files(),
             events,
         );
 
@@ -8878,6 +9822,7 @@ mod tests {
             Arc::new(RecordingAuthHttp::default()),
             remote.clone(),
             Arc::new(NoStream),
+            test_files(),
             events,
         );
         let mut jobs =
@@ -8932,7 +9877,7 @@ mod tests {
         preflight: HashMap<String, Preflight>,
         sync_runtime: SyncRuntime,
         spool_dir: Spool,
-        files: FilePool,
+        files: Arc<FilePool>,
         state: tempfile::TempDir,
     }
 
@@ -8950,10 +9895,16 @@ mod tests {
             let auth_http = Arc::new(RecordingAuthHttp::default());
             let remote: Arc<dyn RemoteApi> = Arc::new(UnusedRemote);
             let (events, _receiver) = mpsc::channel();
-            let workers =
-                WorkerRegistry::new(store.clone(), auth_http, remote, Arc::new(NoStream), events);
             let spool_dir = Spool::open(state.path()).expect("spool");
-            let files = FilePool::start(2, 8, ops).expect("file pool");
+            let files = Arc::new(FilePool::start(2, 8, ops).expect("file pool"));
+            let workers = WorkerRegistry::new(
+                store.clone(),
+                auth_http,
+                remote,
+                Arc::new(NoStream),
+                files.clone(),
+                events,
+            );
             Self {
                 journal,
                 lifecycle,
@@ -9141,6 +10092,30 @@ mod tests {
             }))
         }
 
+        fn attachment(&mut self, capability: &str, message_id: &str, file_id: i64) -> Envelope {
+            self.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "attachment",
+                "session": capability,
+                "message_id": message_id,
+                "file_id": file_id,
+            }))
+        }
+
+        fn resolve(&mut self, capability: &str, parent_id: &str, evidence: Value) -> Envelope {
+            self.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "resolve",
+                "session": capability,
+                "operation_id": Uuid::new_v4().to_string(),
+                "parent_id": parent_id,
+                "body": "done",
+                "evidence": evidence,
+            }))
+        }
+
         fn spool_rows(&self) -> Vec<(String, String, String, u64)> {
             let mut statement = self
                 .journal
@@ -9183,6 +10158,18 @@ mod tests {
                 .expect("rows")
                 .collect::<Result<Vec<_>, _>>()
                 .expect("collect")
+        }
+
+        fn attachment_state(&self, file_id: i64) -> String {
+            self.journal
+                .connection()
+                .query_row(
+                    "SELECT verification_state FROM message_attachments
+                     WHERE attachment_index = ?1",
+                    [file_id],
+                    |row| row.get(0),
+                )
+                .expect("attachment state")
         }
 
         fn count(&self, table: &str) -> i64 {
@@ -9392,11 +10379,12 @@ mod tests {
             .expect("thread message");
         let shown = message["attachments"].as_array().expect("attachments");
         assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0]["file_id"].as_i64(), Some(1));
         assert_eq!(shown[0]["name"].as_str(), Some("Report.txt"));
-        assert_eq!(shown[0]["origin"].as_str(), Some("local"));
         assert_eq!(shown[0]["size_bytes"].as_u64(), Some(2048));
         assert_eq!(shown[0]["sha256"].as_str(), Some(expected_report.as_str()));
-        assert_eq!(shown[0]["verification_state"].as_str(), Some("verified"));
+        assert_eq!(shown[0]["state"].as_str(), Some("verified"));
+        assert_eq!(shown[0]["error"].as_str(), None);
 
         let thread = harness.thread(&capability, &thread_id);
         assert!(thread.error.is_none(), "{thread:?}");
@@ -9468,6 +10456,9 @@ mod tests {
         /// Return 410 `upload_expired` for this many chunk requests before the
         /// synthetic server accepts bytes again.
         expire_chunks: AtomicUsize,
+        /// Return 410 `upload_expired` for this many publish requests, modelling
+        /// a completed upload whose blob was reclaimed by the sweep.
+        expire_publishes: AtomicUsize,
         publish_body: Mutex<Option<Value>>,
     }
 
@@ -9597,6 +10588,14 @@ mod tests {
             body: &Value,
         ) -> Result<HttpResponse, ClientError> {
             self.publishes.fetch_add(1, Ordering::SeqCst);
+            if self.expire_publishes.load(Ordering::SeqCst) > 0 {
+                self.expire_publishes.fetch_sub(1, Ordering::SeqCst);
+                return Ok(HttpResponse {
+                    retry_after: None,
+                    status: 410,
+                    body: json!({"error": {"code": "upload_expired"}}),
+                });
+            }
             *self.publish_body.lock().unwrap() = Some(body.clone());
             Ok(HttpResponse {
                 retry_after: None,
@@ -9752,6 +10751,7 @@ mod tests {
             Arc::new(RecordingAuthHttp::default()),
             remote.clone(),
             Arc::new(NoStream),
+            test_files(),
             events,
         );
         let mut sessions = Sessions::default();
@@ -9871,7 +10871,7 @@ mod tests {
     }
 
     impl UploadFixture {
-        fn new(bytes: &[u8], expire_chunks: usize) -> Self {
+        fn new(bytes: &[u8], expire_chunks: usize, expire_publishes: usize) -> Self {
             let (journal, profile_id, channel_id, agent_id) = queue_environment();
             let state = tempfile::tempdir().expect("state");
             let spool_dir = Spool::open(state.path()).expect("spool");
@@ -9996,12 +10996,16 @@ mod tests {
             remote.size.store(bytes.len() as u64, Ordering::SeqCst);
             *remote.sha.lock().unwrap() = Some(sha.clone());
             remote.expire_chunks.store(expire_chunks, Ordering::SeqCst);
+            remote
+                .expire_publishes
+                .store(expire_publishes, Ordering::SeqCst);
             let (events, _receiver) = mpsc::channel();
             let workers = WorkerRegistry::new(
                 store,
                 Arc::new(RecordingAuthHttp::default()),
                 remote.clone(),
                 Arc::new(NoStream),
+                test_files(),
                 events,
             );
             let lifecycle = Lifecycle::load(state.path()).expect("lifecycle");
@@ -10098,7 +11102,7 @@ mod tests {
         let bytes: Vec<u8> = (0..(2 * 1024 * 1024 + 17))
             .map(|index| (index * 7) as u8)
             .collect();
-        let mut fixture = UploadFixture::new(&bytes, 1);
+        let mut fixture = UploadFixture::new(&bytes, 1, 0);
         fixture.settle();
 
         assert_eq!(
@@ -10128,7 +11132,7 @@ mod tests {
         let bytes: Vec<u8> = (0..(1024 * 1024 + 5))
             .map(|index| (index * 3) as u8)
             .collect();
-        let mut fixture = UploadFixture::new(&bytes, 2);
+        let mut fixture = UploadFixture::new(&bytes, 2, 0);
         fixture.settle();
 
         let (state, result) = fixture.outbox_state();
@@ -10152,7 +11156,7 @@ mod tests {
     #[test]
     fn an_expired_outbox_row_fails_the_upload_instead_of_resetting_it() {
         let bytes: Vec<u8> = (0..64).map(|index| index as u8).collect();
-        let mut fixture = UploadFixture::new(&bytes, 1);
+        let mut fixture = UploadFixture::new(&bytes, 1, 0);
         fixture
             .journal
             .connection()
@@ -10179,11 +11183,110 @@ mod tests {
     }
 
     #[test]
+    fn a_publish_answered_upload_expired_re_reserves_and_publishes() {
+        let bytes: Vec<u8> = (0..(1024 * 1024 + 33))
+            .map(|index| (index * 11) as u8)
+            .collect();
+        // The sweep reclaimed the completed upload between completion and
+        // publish, so the server answers 410 `upload_expired` once.
+        let mut fixture = UploadFixture::new(&bytes, 0, 1);
+        fixture.settle();
+
+        assert_eq!(
+            fixture.remote.reserves.load(Ordering::SeqCst),
+            2,
+            "the reclaimed entries are re-reserved once"
+        );
+        assert_eq!(
+            fixture.remote.completes.load(Ordering::SeqCst),
+            2,
+            "the entries are uploaded and completed again"
+        );
+        assert_eq!(
+            fixture.remote.publishes.load(Ordering::SeqCst),
+            2,
+            "the publish is retried once after the reset"
+        );
+        assert_eq!(
+            fixture.remote.durable.load(Ordering::SeqCst),
+            bytes.len() as u64
+        );
+        let (state, _) = fixture.outbox_state();
+        assert_eq!(state, "accepted");
+        assert_eq!(harness_count(&fixture.journal, "upload_progress"), 0);
+        assert_eq!(harness_count(&fixture.journal, "spool_files"), 0);
+        fixture.wait_for_spool_removal();
+        assert!(
+            !fixture.spool_exists(),
+            "the accepted publish deletes the spool copy"
+        );
+    }
+
+    #[test]
+    fn a_second_publish_expiry_fails_the_send_and_releases_the_spool_copy() {
+        let bytes: Vec<u8> = (0..(1024 * 1024 + 7))
+            .map(|index| (index * 13) as u8)
+            .collect();
+        let mut fixture = UploadFixture::new(&bytes, 0, 2);
+        fixture.settle();
+
+        let (state, result) = fixture.outbox_state();
+        assert_eq!(state, "failed");
+        assert_eq!(result.as_deref(), Some("upload_expired"));
+        assert_eq!(
+            fixture.remote.reserves.load(Ordering::SeqCst),
+            2,
+            "only one re-reserve is attempted"
+        );
+        assert_eq!(
+            fixture.remote.publishes.load(Ordering::SeqCst),
+            2,
+            "the second publish expiry is not retried again"
+        );
+        assert_eq!(harness_count(&fixture.journal, "upload_progress"), 0);
+        assert_eq!(harness_count(&fixture.journal, "spool_files"), 0);
+        fixture.wait_for_spool_removal();
+        assert!(!fixture.spool_exists());
+    }
+
+    #[test]
+    fn a_publish_expiry_on_an_expired_outbox_row_fails_without_reserving() {
+        let bytes: Vec<u8> = (0..(1024 * 1024 + 3))
+            .map(|index| (index * 17) as u8)
+            .collect();
+        let mut fixture = UploadFixture::new(&bytes, 0, 1);
+        fixture
+            .journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET expires_at = '2000-01-01T00:00:00Z'
+                 WHERE operation_id = ?1",
+                rusqlite::params![&fixture.operation_id],
+            )
+            .expect("expire the queue row");
+        fixture.settle();
+
+        let (state, result) = fixture.outbox_state();
+        assert_eq!(state, "failed");
+        assert_eq!(result.as_deref(), Some("upload_expired"));
+        assert_eq!(
+            fixture.remote.reserves.load(Ordering::SeqCst),
+            1,
+            "an expired outbox row is never re-reserved after a publish refusal"
+        );
+        assert_eq!(fixture.remote.publishes.load(Ordering::SeqCst), 1);
+        assert_eq!(harness_count(&fixture.journal, "upload_progress"), 0);
+        assert_eq!(harness_count(&fixture.journal, "spool_files"), 0);
+        fixture.wait_for_spool_removal();
+        assert!(!fixture.spool_exists());
+    }
+
+    #[test]
     fn a_dropped_worker_channel_resumes_the_upload_instead_of_failing_it() {
         let bytes: Vec<u8> = (0..(1024 * 1024 + 9))
             .map(|index| (index * 5) as u8)
             .collect();
-        let mut fixture = UploadFixture::new(&bytes, 0);
+        let mut fixture = UploadFixture::new(&bytes, 0, 0);
         // A worker stop, restart or sign-in refresh drops the reply channel. That
         // is not a server refusal: the consented send must resume, not fail.
         let (sender, receiver) = mpsc::channel::<WorkerReport>();
@@ -13901,5 +15004,522 @@ mod tests {
 
             stop_daemon(daemon);
         }
+    }
+
+    #[test]
+    fn a_local_attachment_command_rehashes_the_spool_file_and_reports_state() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (capability, recipient) = harness.local_capabilities(workspace.path());
+        let bytes = b"evidence bytes";
+        write_file(workspace.path(), "Evidence.txt", bytes);
+        let sent = harness.send(&capability, &Uuid::new_v4().to_string(), &["Evidence.txt"]);
+        assert!(sent.error.is_none(), "{sent:?}");
+        let message_id = sent.data.as_ref().expect("data")["message_id"]
+            .as_str()
+            .expect("message id")
+            .to_owned();
+
+        let reference = harness.attachment(&recipient, &message_id, 1);
+        assert!(reference.error.is_none(), "{reference:?}");
+        let data = reference.data.as_ref().expect("data");
+        assert_eq!(data["state"].as_str(), Some("verified"));
+        assert_eq!(data["file_id"].as_i64(), Some(1));
+        assert_eq!(data["name"].as_str(), Some("Evidence.txt"));
+        assert!(data["path"].as_str().is_some());
+
+        // A changed spool file is recorded corrupt and never returned as
+        // verified; restoring the bytes lets an explicit retry verify it again.
+        let spool_id = harness.spool_rows()[0].0.clone();
+        let path = harness.spool_dir.file_path(&spool_id);
+        let mut corrupt = std::fs::read(&path).expect("read spool");
+        corrupt[0] ^= 0xff;
+        std::fs::write(&path, &corrupt).expect("corrupt spool");
+        let refused = harness.attachment(&recipient, &message_id, 1);
+        assert_eq!(
+            refused.error.as_ref().map(|error| error.code),
+            Some("attachment_not_verified")
+        );
+        assert_eq!(harness.attachment_state(1), "corrupt");
+        assert_eq!(
+            harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT error FROM message_attachments WHERE attachment_index = 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .expect("error"),
+            crate::attachments::DIGEST_MISMATCH
+        );
+
+        std::fs::write(&path, bytes).expect("restore spool");
+        let retried = harness.attachment(&recipient, &message_id, 1);
+        assert!(retried.error.is_none(), "{retried:?}");
+        assert_eq!(
+            retried.data.as_ref().expect("data")["state"].as_str(),
+            Some("verified")
+        );
+        assert_eq!(harness.attachment_state(1), "verified");
+        assert_eq!(
+            harness
+                .attachment(&recipient, &message_id, 2)
+                .error
+                .as_ref()
+                .map(|error| error.code),
+            Some("attachment_not_found")
+        );
+    }
+
+    #[test]
+    fn a_local_resolution_refuses_unverified_evidence_and_accepts_restored_bytes() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (capability, recipient) = harness.local_capabilities(workspace.path());
+        write_file(workspace.path(), "Evidence.txt", b"evidence bytes");
+        let sent = harness.send(&capability, &Uuid::new_v4().to_string(), &["Evidence.txt"]);
+        assert!(sent.error.is_none(), "{sent:?}");
+        let root_id = sent.data.as_ref().expect("data")["message_id"]
+            .as_str()
+            .expect("root")
+            .to_owned();
+        let answered = harness.reply(&recipient, &Uuid::new_v4().to_string(), &root_id, &[]);
+        assert!(answered.error.is_none(), "{answered:?}");
+        let answer_id = answered.data.as_ref().expect("data")["message_id"]
+            .as_str()
+            .expect("answer")
+            .to_owned();
+
+        // A file ID outside the manifest is invalid payload.
+        let invalid = harness.resolve(
+            &capability,
+            &answer_id,
+            json!([{"message_id": root_id, "file_id": 99}]),
+        );
+        assert_eq!(
+            invalid.error.as_ref().map(|error| error.code),
+            Some("invalid_payload")
+        );
+
+        // A corrupt spool file refuses evidence_unverified before any commit.
+        let spool_id = harness.spool_rows()[0].0.clone();
+        let path = harness.spool_dir.file_path(&spool_id);
+        let mut corrupt = std::fs::read(&path).expect("read spool");
+        corrupt[0] ^= 0xff;
+        std::fs::write(&path, &corrupt).expect("corrupt spool");
+        let refused = harness.resolve(
+            &capability,
+            &answer_id,
+            json!([{"message_id": root_id, "file_id": 1}]),
+        );
+        assert_eq!(
+            refused.error.as_ref().map(|error| error.code),
+            Some("evidence_unverified")
+        );
+        assert_eq!(harness.count("messages"), 2, "no resolution was written");
+
+        // Restoring the bytes lets the same evidence commit.
+        std::fs::write(&path, b"evidence bytes").expect("restore spool");
+        let resolved = harness.resolve(
+            &capability,
+            &answer_id,
+            json!([{"message_id": root_id, "file_id": 1}]),
+        );
+        assert!(resolved.error.is_none(), "{resolved:?}");
+        let data = resolved.data.as_ref().expect("data");
+        assert_eq!(data["kind"].as_str(), Some("resolution"));
+        assert_eq!(harness.count("messages"), 3);
+
+        // The resolution event carries the explicit evidence and verification
+        // time; no schema column was added.
+        let payload: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT payload FROM events WHERE kind = 'message_published'
+                 ORDER BY sequence DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("resolution event");
+        assert!(payload.contains("evidence"), "{payload}");
+        assert!(payload.contains("evidence_verified_at"), "{payload}");
+        assert!(payload.contains(&root_id), "{payload}");
+    }
+
+    #[test]
+    fn a_remote_download_outcome_settles_the_attachment_state() {
+        let (mut journal, profile_id, channel_id, agent_id) = queue_environment();
+        let remote_channel_id = Uuid::new_v4().to_string();
+        let message_id = Uuid::new_v4().to_string();
+        let blob_id = Uuid::new_v4().to_string();
+        let sha256 = "a".repeat(64);
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'question', 1, 'subject', 'q',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![&channel_id, &message_id, &agent_id],
+            )
+            .expect("message");
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, blob_id, verification_state, created_at)
+                 VALUES (?1, ?2, 1, 'remote', 'Evidence.bin', 4, ?3, ?4, 'remote',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![&channel_id, &message_id, &sha256, &blob_id],
+            )
+            .expect("remote attachment");
+        let context = bindings::Context {
+            channel_id: channel_id.clone(),
+            channel: "cleanroom".into(),
+            generation: 1,
+            agent_id: agent_id.clone(),
+            agent: "infra".into(),
+            binding: "cleanroom".into(),
+            desired: "running".into(),
+            root: "/synthetic/workspace".into(),
+            profile: Some("engineering".into()),
+            profile_id: Some(profile_id.clone()),
+            remote_channel_id: Some(remote_channel_id),
+            organisation_id: Some("org-synthetic".into()),
+            connection: Some("online".into()),
+        };
+        let grant = Grant {
+            session_id: Uuid::new_v4().to_string(),
+            instance_id: Uuid::new_v4().to_string(),
+            binding_id: Uuid::new_v4().to_string(),
+            channel_id: channel_id.clone(),
+            channel: "cleanroom".into(),
+            generation: 1,
+            agent_id: agent_id.clone(),
+            agent: "infra".into(),
+            account_id: "account-synthetic".into(),
+            username: "synthetic".into(),
+            hostname: "host-synthetic".into(),
+            device_id: "00000000-0000-4000-8000-0000000000d1".into(),
+            root: "/synthetic/workspace".into(),
+            actions: vec!["attachment".into()],
+            expires_at: Instant::now() + Duration::from_secs(60),
+            expires_at_epoch: 0,
+            revoked_at: None,
+        };
+        let mut hydration = PendingHydration {
+            request_id: Uuid::new_v4().to_string(),
+            connection: None,
+            deadline: Instant::now() + Duration::from_secs(60),
+            timed_out: false,
+            context,
+            grant,
+            channel_id: channel_id.clone(),
+            message_id: message_id.clone(),
+            attachment_index: 1,
+            receiver: None,
+            outcome: None,
+        };
+        let report = |outcome| WorkerReport {
+            outcome: WorkerOutcome::AttachmentDownloaded {
+                channel_id: channel_id.clone(),
+                message_id: message_id.clone(),
+                attachment_index: 1,
+                outcome,
+            },
+            status: WorkerStatus::Connected,
+            last_sync: None,
+        };
+        let state = |journal: &Journal| -> String {
+            journal
+                .connection()
+                .query_row(
+                    "SELECT verification_state FROM message_attachments
+                     WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = 1",
+                    rusqlite::params![&channel_id, &message_id],
+                    |row| row.get(0),
+                )
+                .expect("attachment state")
+        };
+        let recorded_error = |journal: &Journal| -> Option<String> {
+            journal
+                .connection()
+                .query_row(
+                    "SELECT error FROM message_attachments
+                     WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = 1",
+                    rusqlite::params![&channel_id, &message_id],
+                    |row| row.get(0),
+                )
+                .expect("attachment error")
+        };
+
+        // A verified download records the cache reference and the state.
+        let cache_path = PathBuf::from("/synthetic/cache/attachments/1");
+        hydration.apply(
+            &mut journal,
+            report(DownloadOutcome::Verified {
+                size_bytes: 4,
+                sha256: sha256.clone(),
+                path: cache_path.clone(),
+            }),
+        );
+        assert_eq!(state(&journal), "verified");
+        assert_eq!(recorded_error(&journal), None);
+        let verified = hydration.outcome.as_ref().expect("verified envelope");
+        assert!(verified.error.is_none(), "{verified:?}");
+        let data = verified.data.as_ref().expect("verified data");
+        assert_eq!(data["state"].as_str(), Some("verified"));
+        assert_eq!(
+            data["path"].as_str(),
+            Some(cache_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(data["file_id"].as_i64(), Some(1));
+
+        // A mismatch records `corrupt` with its error and returns no path.
+        let quarantine = PathBuf::from("/synthetic/cache/quarantine/1.nonce");
+        hydration.outcome = None;
+        hydration.apply(
+            &mut journal,
+            report(DownloadOutcome::Corrupt {
+                error: crate::attachments::DIGEST_MISMATCH.to_owned(),
+                path: Some(quarantine.clone()),
+            }),
+        );
+        assert_eq!(state(&journal), "corrupt");
+        assert_eq!(
+            recorded_error(&journal).as_deref(),
+            Some(crate::attachments::DIGEST_MISMATCH)
+        );
+        let corrupt = hydration.outcome.as_ref().expect("corrupt envelope");
+        assert_eq!(
+            corrupt.error.as_ref().map(|error| error.code),
+            Some("attachment_not_verified")
+        );
+        assert!(corrupt.data.is_none(), "a corrupt row never returns a path");
+
+        // A transport failure is retryable and never claims `verified`.
+        hydration.outcome = None;
+        hydration.apply(&mut journal, report(DownloadOutcome::Failed));
+        assert_eq!(state(&journal), "corrupt");
+        assert_eq!(recorded_error(&journal).as_deref(), Some("download_failed"));
+        let failed = hydration.outcome.as_ref().expect("failed envelope");
+        assert_eq!(
+            failed.error.as_ref().map(|error| error.code),
+            Some("remote_unavailable")
+        );
+        assert!(failed.error.as_ref().is_some_and(|error| error.retryable));
+    }
+
+    #[test]
+    fn a_remote_attachment_hydration_settles_a_failure_and_quarantines_a_changed_cache() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels WHERE name = 'remote'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("remote channel id");
+        let agent_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships
+                 WHERE channel_id = ?1 AND origin = 'remote_self'",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .expect("remote agent");
+        let message_id = Uuid::new_v4().to_string();
+        let blob_id = Uuid::new_v4().to_string();
+        let good = b"good";
+        let good_sha = format!("{:x}", Sha256::digest(good));
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'question', 1, 'subject', 'q',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![&channel_id, &message_id, &agent_id],
+            )
+            .expect("message");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, blob_id, verification_state, created_at)
+                 VALUES (?1, ?2, 1, 'remote', 'Evidence.bin', 4, ?3, ?4, 'remote',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![&channel_id, &message_id, &good_sha, &blob_id],
+            )
+            .expect("remote attachment");
+
+        // The synthetic remote has no download route, so the worker fails after
+        // its retries: the row is recorded `corrupt` with `download_failed` and
+        // the command reports retryable `remote_unavailable`.
+        let failed = harness.attachment(&capability, &message_id, 1);
+        assert_eq!(
+            failed.error.as_ref().map(|error| error.code),
+            Some("remote_unavailable")
+        );
+        assert_eq!(harness.attachment_state(1), "corrupt");
+        assert_eq!(
+            harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT error FROM message_attachments WHERE attachment_index = 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .expect("recorded error"),
+            "download_failed"
+        );
+
+        // A verified cache file that changed is moved into quarantine before the
+        // row is recorded corrupt, and never returned as a reference.
+        let cache =
+            crate::attachments::cache_file(harness.state.path(), &channel_id, &message_id, 1);
+        std::fs::create_dir_all(cache.parent().expect("cache parent")).expect("cache dir");
+        std::fs::write(&cache, good).expect("cache bytes");
+        crate::attachments::mark_verified(
+            harness.journal.connection(),
+            &channel_id,
+            &message_id,
+            1,
+            Some(cache.to_string_lossy().as_ref()),
+        )
+        .expect("verified");
+        std::fs::write(&cache, b"bad!").expect("changed cache");
+
+        let refused = harness.attachment(&capability, &message_id, 1);
+        assert_eq!(
+            refused.error.as_ref().map(|error| error.code),
+            Some("attachment_not_verified")
+        );
+        assert_eq!(harness.attachment_state(1), "corrupt");
+        assert!(
+            !cache.exists(),
+            "the changed file left the valid cache path"
+        );
+        let quarantine: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT cache_path FROM message_attachments WHERE attachment_index = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("quarantine path");
+        assert!(
+            quarantine.contains("quarantine"),
+            "a changed cache file is quarantined: {quarantine}"
+        );
+        assert_eq!(std::fs::read(&quarantine).unwrap(), b"bad!");
+    }
+
+    #[test]
+    fn a_remote_attachment_must_be_verified_before_it_is_cited_as_evidence() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (capability, recipient) = harness.local_capabilities(workspace.path());
+        let sent = harness.send(&capability, &Uuid::new_v4().to_string(), &[]);
+        assert!(sent.error.is_none(), "{sent:?}");
+        let root_id = sent.data.as_ref().expect("data")["message_id"]
+            .as_str()
+            .expect("root")
+            .to_owned();
+        let answered = harness.reply(&recipient, &Uuid::new_v4().to_string(), &root_id, &[]);
+        assert!(answered.error.is_none(), "{answered:?}");
+        let answer_id = answered.data.as_ref().expect("data")["message_id"]
+            .as_str()
+            .expect("answer")
+            .to_owned();
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels WHERE name = 'local'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("channel id");
+        let good = b"remote evidence";
+        let sha256 = format!("{:x}", Sha256::digest(good));
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, blob_id, verification_state, created_at)
+                 VALUES (?1, ?2, 1, 'remote', 'Remote.bin', ?3, ?4, ?5, 'remote',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![
+                    &channel_id,
+                    &root_id,
+                    good.len() as i64,
+                    &sha256,
+                    Uuid::new_v4().to_string()
+                ],
+            )
+            .expect("remote attachment");
+
+        // A remote row that was never hydrated is refused before any commit.
+        let refused = harness.resolve(
+            &capability,
+            &answer_id,
+            json!([{"message_id": root_id, "file_id": 1}]),
+        );
+        assert_eq!(
+            refused.error.as_ref().map(|error| error.code),
+            Some("evidence_unverified")
+        );
+        assert_eq!(harness.count("messages"), 2, "no resolution was written");
+
+        // Once hydrated and hash-checked locally it is valid evidence.
+        let cache = crate::attachments::cache_file(harness.state.path(), &channel_id, &root_id, 1);
+        std::fs::create_dir_all(cache.parent().expect("cache parent")).expect("cache dir");
+        std::fs::write(&cache, good).expect("cache bytes");
+        crate::attachments::mark_verified(
+            harness.journal.connection(),
+            &channel_id,
+            &root_id,
+            1,
+            Some(cache.to_string_lossy().as_ref()),
+        )
+        .expect("verified");
+        let resolved = harness.resolve(
+            &capability,
+            &answer_id,
+            json!([{"message_id": root_id, "file_id": 1}]),
+        );
+        assert!(resolved.error.is_none(), "{resolved:?}");
+        assert_eq!(harness.count("messages"), 3);
+        let payload: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT payload FROM events WHERE kind = 'message_published'
+                 ORDER BY sequence DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("resolution event");
+        assert!(payload.contains("evidence_verified_at"), "{payload}");
+        assert!(payload.contains(&root_id), "{payload}");
     }
 }

@@ -497,6 +497,26 @@ impl ErrorBody {
             "upload_not_cancellable" => (false, "A committed upload cannot be cancelled."),
             "invalid_attachment_name" => (false, "An attachment path or portable name is invalid."),
             "attachment_quota_exceeded" => (false, "The attachment quota would be exceeded."),
+            "evidence_unverified" => (
+                false,
+                "Every referenced attachment must be verified in this client's journal before a resolution can cite it.",
+            ),
+            "invalid_evidence" => (
+                false,
+                "Every evidence reference must name a committed attachment in this channel and thread.",
+            ),
+            "attachment_not_verified" => (
+                false,
+                "The attachment is corrupt or not hydrated; retry `agent attachment MESSAGE_ID FILE_ID`.",
+            ),
+            "attachment_not_found" => (
+                false,
+                "The message or attachment is unknown in this channel.",
+            ),
+            "download_failed" => (
+                true,
+                "The attachment download failed; retry `agent attachment MESSAGE_ID FILE_ID`.",
+            ),
             "insufficient_storage" => (
                 true,
                 "The server does not have enough free space for this upload.",
@@ -552,6 +572,11 @@ impl ErrorBody {
             "upload_not_cancellable" => "upload_not_cancellable",
             "invalid_attachment_name" => "invalid_attachment_name",
             "attachment_quota_exceeded" => "attachment_quota_exceeded",
+            "evidence_unverified" => "evidence_unverified",
+            "invalid_evidence" => "invalid_evidence",
+            "attachment_not_verified" => "attachment_not_verified",
+            "attachment_not_found" => "attachment_not_found",
+            "download_failed" => "download_failed",
             "insufficient_storage" => "insufficient_storage",
             "request_too_large" => "request_too_large",
             "invalid_payload" => "invalid_payload",
@@ -579,6 +604,7 @@ impl ErrorBody {
             | "queue_expired"
             | "cursor_expired"
             | "upload_expired"
+            | "download_failed"
             | "insufficient_storage" => 4,
             "missing_context"
             | "ambiguous_binding"
@@ -588,6 +614,7 @@ impl ErrorBody {
             | "ambiguous_remote_channel"
             | "unknown_agent"
             | "invite_not_found"
+            | "attachment_not_found"
             | "not_found" => 3,
             "session_required"
             | "session_invalid"
@@ -623,6 +650,9 @@ impl ErrorBody {
             | "upload_not_cancellable"
             | "invalid_attachment_name"
             | "attachment_quota_exceeded"
+            | "evidence_unverified"
+            | "invalid_evidence"
+            | "attachment_not_verified"
             | "request_too_large" => 2,
             "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
             _ => 2,

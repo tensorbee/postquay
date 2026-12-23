@@ -278,13 +278,11 @@ fn a_local_send_and_reply_show_attachment_metadata_and_private_files() {
     assert_eq!(messages.len(), 1);
     let attachments = messages[0]["attachments"].as_array().expect("attachments");
     assert_eq!(attachments.len(), 2);
+    assert_eq!(attachments[0]["file_id"].as_i64(), Some(1));
     assert_eq!(attachments[0]["name"].as_str(), Some("Report.txt"));
-    assert_eq!(attachments[0]["origin"].as_str(), Some("local"));
     assert_eq!(attachments[0]["size_bytes"].as_u64(), Some(2048));
-    assert_eq!(
-        attachments[0]["verification_state"].as_str(),
-        Some("verified")
-    );
+    assert_eq!(attachments[0]["state"].as_str(), Some("verified"));
+    assert_eq!(attachments[0]["error"].as_str(), None);
     assert_eq!(attachments[0]["sha256"].as_str().map(str::len), Some(64));
     assert_eq!(attachments[1]["name"].as_str(), Some("notes.txt"));
     assert_eq!(attachments[1]["size_bytes"].as_u64(), Some(5));
@@ -693,6 +691,205 @@ fn a_large_copy_does_not_block_status_inbox_or_a_second_send() {
     );
     let large = envelope(&large);
     assert_eq!(large["ok"].as_bool(), Some(true), "{large}");
+
+    stop(&home, guard);
+    cleanup(&home, &workspace);
+}
+
+#[test]
+fn a_local_attachment_is_rehashed_and_gates_evidence_based_resolution() {
+    let home = home();
+    let workspace = workspace();
+    private_home(&home);
+    fs::create_dir_all(&workspace).expect("workspace");
+    let guard = start(&home);
+    wait_ready(&home);
+    let (alpha, beta) = local_channel(&home, &workspace);
+
+    write_file(&workspace, "Evidence.txt", b"evidence bytes");
+    let send = session_run_stdin(
+        &home,
+        &workspace,
+        &alpha,
+        &[
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+            "--attach",
+            "Evidence.txt",
+        ],
+        &send_payload(&Uuid::new_v4().to_string()),
+    );
+    assert_eq!(
+        send.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&send.stdout)
+    );
+    let sent = envelope(&send);
+    let root_id = sent["data"]["message_id"]
+        .as_str()
+        .expect("message id")
+        .to_owned();
+    let thread_id = sent["data"]["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+
+    // The verified local reference is returned without a network call.
+    let reference = session_run_stdin(
+        &home,
+        &workspace,
+        &beta,
+        &["agent", "attachment", &root_id, "1", "--json"],
+        b"",
+    );
+    assert_eq!(
+        reference.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&reference.stdout)
+    );
+    let reference = envelope(&reference);
+    assert_eq!(reference["data"]["state"].as_str(), Some("verified"));
+    assert_eq!(reference["data"]["file_id"].as_i64(), Some(1));
+    let path = PathBuf::from(reference["data"]["path"].as_str().expect("path"));
+
+    // The recipient answers so the requester may resolve.
+    let answer = session_run_stdin(
+        &home,
+        &workspace,
+        &beta,
+        &["agent", "reply", "--stdin", "--json"],
+        format!(
+            r#"{{"operation_id":"{}","parent_id":"{root_id}","kind":"answer","subject":"","body":"synthetic answer"}}"#,
+            Uuid::new_v4()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        answer.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&answer.stdout)
+    );
+    let answer = envelope(&answer);
+    let answer_id = answer["data"]["message_id"]
+        .as_str()
+        .expect("answer id")
+        .to_owned();
+
+    let resolution = |evidence: &str| {
+        format!(
+            r#"{{"operation_id":"{}","parent_id":"{answer_id}","body":"done","evidence":{evidence}}}"#,
+            Uuid::new_v4()
+        )
+    };
+
+    // A corrupt spool file is refused by the explicit reference and by the
+    // evidence gate before any commit.
+    let mut bytes = fs::read(&path).expect("read spool");
+    bytes[0] ^= 0xff;
+    fs::write(&path, &bytes).expect("corrupt spool");
+    let reference = session_run_stdin(
+        &home,
+        &workspace,
+        &beta,
+        &["agent", "attachment", &root_id, "1", "--json"],
+        b"",
+    );
+    assert_eq!(reference.status.code(), Some(2));
+    assert_eq!(
+        envelope(&reference)["error"]["code"].as_str(),
+        Some("attachment_not_verified")
+    );
+    let refused = session_run_stdin(
+        &home,
+        &workspace,
+        &alpha,
+        &["agent", "resolve", "--stdin", "--json"],
+        resolution(&format!(r#"[{{"message_id":"{root_id}","file_id":1}}]"#)).as_bytes(),
+    );
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(
+        envelope(&refused)["error"]["code"].as_str(),
+        Some("evidence_unverified")
+    );
+
+    // Restoring the bytes allows the same evidence to commit.
+    fs::write(&path, b"evidence bytes").expect("restore spool");
+    let reference = session_run_stdin(
+        &home,
+        &workspace,
+        &beta,
+        &["agent", "attachment", &root_id, "1", "--json"],
+        b"",
+    );
+    assert_eq!(reference.status.code(), Some(0));
+    let resolved = session_run_stdin(
+        &home,
+        &workspace,
+        &alpha,
+        &["agent", "resolve", "--stdin", "--json"],
+        resolution(&format!(r#"[{{"message_id":"{root_id}","file_id":1}}]"#)).as_bytes(),
+    );
+    assert_eq!(
+        resolved.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&resolved.stdout)
+    );
+    let resolved = envelope(&resolved);
+    assert_eq!(resolved["data"]["kind"].as_str(), Some("resolution"));
+
+    // The resolution event records the explicit evidence and the verification
+    // time without adding a schema column.
+    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let payload: String = connection
+        .query_row(
+            "SELECT payload FROM events WHERE kind = 'message_published'
+             ORDER BY sequence DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("resolution event");
+    assert!(payload.contains("evidence"), "{payload}");
+    assert!(payload.contains("evidence_verified_at"), "{payload}");
+    assert!(payload.contains(&root_id), "{payload}");
+
+    // A reference to an unknown file ID is invalid payload.
+    let invalid = session_run_stdin(
+        &home,
+        &workspace,
+        &alpha,
+        &["agent", "resolve", "--stdin", "--json"],
+        resolution(&format!(r#"[{{"message_id":"{root_id}","file_id":99}}]"#)).as_bytes(),
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    assert_eq!(
+        envelope(&invalid)["error"]["code"].as_str(),
+        Some("invalid_payload")
+    );
+
+    // The thread reads the resolution with its evidence in the event.
+    let thread = session_run_stdin(
+        &home,
+        &workspace,
+        &alpha,
+        &["agent", "thread", &thread_id, "--json"],
+        b"",
+    );
+    let thread = envelope(&thread);
+    assert_eq!(thread["ok"].as_bool(), Some(true), "{thread}");
+    let messages = thread["data"]["messages"].as_array().expect("messages");
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message["kind"].as_str() == Some("resolution"))
+            .count(),
+        1
+    );
 
     stop(&home, guard);
     cleanup(&home, &workspace);

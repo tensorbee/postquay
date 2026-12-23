@@ -809,6 +809,12 @@ pub fn insert_published_attachments(
         if stored_generation != generation {
             return Err(AuthError::StaleGeneration);
         }
+        if state == "expired" {
+            // The maintenance sweep reclaimed this completed upload's blob
+            // before the publish committed. The reference is refused rather
+            // than committing an attachment whose bytes are gone (F-030).
+            return Err(AuthError::UploadExpired);
+        }
         if state != "complete" {
             return Err(AuthError::UploadNotComplete);
         }
@@ -1145,6 +1151,285 @@ pub fn stage_path(data_dir: &Path, channel_id: &str, upload_id: &str) -> PathBuf
 /// The committed file of one blob.
 pub fn blob_path(data_dir: &Path, channel_id: &str, blob_id: &str) -> PathBuf {
     data_dir.join(FILES_DIR).join(channel_id).join(blob_id)
+}
+
+/// The unreferenced-blob grace and the hourly cadence (S5-R6).
+pub const BLOB_GRACE_SECONDS: u64 = 24 * 60 * 60;
+pub const SWEEP_INTERVAL_SECONDS: u64 = 60 * 60;
+pub const MAINTENANCE_DIR: &str = "maintenance";
+pub const LEASE_PREFIX: &str = "lease-";
+pub const SWEEP_CHECKPOINT: &str = "sweep.json";
+
+/// The writer's selection for one maintenance sweep. It carries only IDs and
+/// counts, so file deletion can run outside the writer (S5-R6).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SweepPlan {
+    pub expired_uploads: usize,
+    pub stage_files: Vec<(String, String)>,
+    pub blob_candidates: Vec<(String, String)>,
+    pub ran_at: String,
+}
+
+/// The content-free outcome of one maintenance sweep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    pub expired_uploads: usize,
+    pub removed_stage_files: usize,
+    pub reclaimed_blobs: usize,
+    /// Blobs that were reclaimable but preserved because an unexpired
+    /// maintenance lease exists (S5-R6).
+    pub skipped_blobs: usize,
+    pub ran_at: String,
+}
+
+/// Read the maintenance leases under `maintenance/lease-<id>.json` and return
+/// the IDs of the unexpired ones. An unparseable or expired lease is ignored;
+/// only the lease ID is ever used, never its owner or any content. The read
+/// happens before the writer transaction so the plan can gate the reclaim state
+/// change on it (F-030).
+pub(crate) fn active_leases(data_dir: &Path, now_seconds: i64) -> Vec<String> {
+    let directory = data_dir.join(MAINTENANCE_DIR);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    let mut active = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(id) = name
+            .strip_prefix(LEASE_PREFIX)
+            .and_then(|name| name.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            // Only the lease ID is logged; its path, owner and content never are.
+            tracing::info!(
+                lease_id = %id,
+                "ignoring an unreadable maintenance lease"
+            );
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            tracing::info!(
+                lease_id = %id,
+                "ignoring a malformed maintenance lease"
+            );
+            continue;
+        };
+        let Some(expires_at) = value.get("expires_at").and_then(|value| value.as_str()) else {
+            tracing::info!(
+                lease_id = %id,
+                "ignoring a maintenance lease without an expiry"
+            );
+            continue;
+        };
+        let Some(expires) = crate::server::sessions::parse_rfc3339_seconds(expires_at) else {
+            tracing::info!(
+                lease_id = %id,
+                "ignoring a maintenance lease with an unparseable expiry"
+            );
+            continue;
+        };
+        if expires > now_seconds {
+            active.push(id.to_owned());
+        } else {
+            tracing::info!(
+                lease_id = %id,
+                "ignoring an expired maintenance lease"
+            );
+        }
+    }
+    active
+}
+
+/// Run one maintenance sweep: expire due reservations, remove unreferenced
+/// stage files, and reclaim unreferenced blob files after the 24 h grace when no
+/// unexpired maintenance lease exists (S5-R6).
+///
+/// Rows are updated in one IMMEDIATE transaction; file deletion and the
+/// checkpoint happen after the commit. `blobs` and `message_attachments` rows are
+/// immutable and are never deleted, so the sweep only removes files.
+///
+/// `block_blobs` is the lease decision read before this call. When reclamation is
+/// allowed, every `complete` upload whose blob is selected is moved to `expired`
+/// with its `blob_id` cleared in the same transaction. A publish after the plan
+/// therefore sees a non-complete upload and is refused 410 `upload_expired`
+/// instead of committing a reference whose bytes were just removed (F-030).
+pub fn sweep_plan(
+    connection: &mut Connection,
+    now: SystemTime,
+    block_blobs: bool,
+) -> Result<SweepPlan, AuthError> {
+    let now_text = rfc3339_utc(now);
+    let grace_cutoff = rfc3339_utc(now - Duration::from_secs(BLOB_GRACE_SECONDS));
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    let expired_uploads = transaction
+        .execute(
+            "UPDATE uploads SET state = 'expired'
+             WHERE state IN ('reserved','uploading') AND expires_at <= ?1",
+            params![now_text],
+        )
+        .map_err(|_| AuthError::Internal)?;
+
+    let stage_files: Vec<(String, String)> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT channel_id, upload_id FROM uploads
+                 WHERE state IN ('expired','cancelled','failed')",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| AuthError::Internal)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| AuthError::Internal)?
+    };
+
+    let blob_candidates: Vec<(String, String)> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT b.channel_id, b.blob_id FROM blobs b
+                 JOIN channels c ON c.channel_id = b.channel_id
+                 WHERE c.state = 'open'
+                   AND b.created_at <= ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM message_attachments a
+                       WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM uploads u
+                       WHERE u.channel_id = b.channel_id AND u.blob_id = b.blob_id
+                         AND u.state = 'complete' AND u.completed_at > ?1)",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let rows = statement
+            .query_map(params![grace_cutoff], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| AuthError::Internal)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| AuthError::Internal)?
+    };
+
+    // A reclaimed blob must not stay referenceable. Move its completed uploads
+    // to `expired` in the same writer transaction, so a publish either commits a
+    // reference before this plan (and the blob is not selected) or is refused
+    // 410 afterwards. The `blobs` row is immutable and stays.
+    if !block_blobs {
+        for (channel_id, blob_id) in &blob_candidates {
+            transaction
+                .execute(
+                    "UPDATE uploads SET state = 'expired', blob_id = NULL
+                     WHERE channel_id = ?1 AND blob_id = ?2 AND state = 'complete'",
+                    params![channel_id, blob_id],
+                )
+                .map_err(|_| AuthError::Internal)?;
+        }
+    }
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+
+    Ok(SweepPlan {
+        expired_uploads,
+        stage_files,
+        blob_candidates,
+        ran_at: now_text,
+    })
+}
+
+/// Apply a writer selection outside the writer: delete the selected stage files
+/// and, unless an unexpired maintenance lease exists, the unreferenced blob
+/// files. A failed deletion is left for the next sweep. Only lease IDs are
+/// logged (S5-R6). `block_blobs` is the lease decision taken before the plan, so
+/// the reclaim state change and the deletion agree.
+pub fn apply_sweep(
+    plan: SweepPlan,
+    data_dir: &Path,
+    block_blobs: bool,
+    lease_ids: &[String],
+) -> Result<SweepReport, AuthError> {
+    let mut removed_stage_files = 0;
+    for (channel_id, upload_id) in &plan.stage_files {
+        let path = stage_path(data_dir, channel_id, upload_id);
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed_stage_files += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {} // Leave it for the next sweep.
+        }
+    }
+
+    let mut reclaimed_blobs = 0;
+    if !block_blobs {
+        for (channel_id, blob_id) in &plan.blob_candidates {
+            let path = blob_path(data_dir, channel_id, blob_id);
+            match std::fs::remove_file(&path) {
+                Ok(()) => reclaimed_blobs += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {}
+            }
+        }
+    }
+    for id in lease_ids {
+        // Only the lease ID is logged; its owner and content never are.
+        tracing::info!(
+            lease_id = %id,
+            "an unexpired maintenance lease blocks blob reclamation"
+        );
+    }
+
+    let report = SweepReport {
+        expired_uploads: plan.expired_uploads,
+        removed_stage_files,
+        reclaimed_blobs,
+        skipped_blobs: if block_blobs {
+            plan.blob_candidates.len()
+        } else {
+            0
+        },
+        ran_at: plan.ran_at,
+    };
+    write_sweep_checkpoint(data_dir, &report)?;
+    Ok(report)
+}
+
+/// One synchronous sweep for unit tests and direct callers: read the leases,
+/// select in the writer, then apply outside it.
+#[cfg(test)]
+pub fn sweep(
+    connection: &mut Connection,
+    data_dir: &Path,
+    now: SystemTime,
+) -> Result<SweepReport, AuthError> {
+    let now_seconds = crate::server::sessions::epoch_seconds(now);
+    let lease_ids = active_leases(data_dir, now_seconds);
+    let block_blobs = !lease_ids.is_empty();
+    let plan = sweep_plan(connection, now, block_blobs)?;
+    apply_sweep(plan, data_dir, block_blobs, &lease_ids)
+}
+
+/// Write a content-free checkpoint under `maintenance/sweep.json`.
+fn write_sweep_checkpoint(data_dir: &Path, report: &SweepReport) -> Result<(), AuthError> {
+    let directory = data_dir.join(MAINTENANCE_DIR);
+    std::fs::create_dir_all(&directory).map_err(|_| AuthError::Internal)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    }
+    let body = serde_json::json!({
+        "ran_at": report.ran_at,
+        "expired_uploads": report.expired_uploads,
+        "removed_stage_files": report.removed_stage_files,
+        "reclaimed_blobs": report.reclaimed_blobs,
+        "skipped_blobs": report.skipped_blobs,
+    })
+    .to_string();
+    let temp = directory.join(format!("{SWEEP_CHECKPOINT}.tmp"));
+    std::fs::write(&temp, body).map_err(|_| AuthError::Internal)?;
+    std::fs::rename(&temp, directory.join(SWEEP_CHECKPOINT)).map_err(|_| AuthError::Internal)?;
+    Ok(())
 }
 
 pub fn stage_dir(data_dir: &Path, channel_id: &str) -> PathBuf {
@@ -2476,5 +2761,413 @@ mod tests {
         let end = commit(&mut fixture, &reserved.upload_id, 0, 4);
         assert_eq!(end, 4);
         assert_eq!(appending.join().expect("file thread"), b"abcd");
+    }
+
+    fn set_expiry(fixture: &Fixture, upload_id: &str, expires_at: &str) {
+        fixture
+            .connection
+            .execute(
+                "UPDATE uploads SET expires_at = ?2 WHERE upload_id = ?1",
+                params![upload_id, expires_at],
+            )
+            .unwrap();
+    }
+
+    fn upload_state(fixture: &Fixture, upload_id: &str) -> String {
+        fixture
+            .connection
+            .query_row(
+                "SELECT state FROM uploads WHERE upload_id = ?1",
+                params![upload_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn insert_blob(fixture: &Fixture, blob_id: &str, created_at: &str) {
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 4, ?3, ?4)",
+                params![blob_id, fixture.channel_id, "a".repeat(64), created_at],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_sweep_expires_only_due_reservations_and_removes_their_stages() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path();
+        let mut fixture = fixture();
+        prepare_channel_dirs(data_dir, &fixture.channel_id).unwrap();
+
+        let mut due = reservation(1, "due.txt", 4);
+        let due_row = reserve_for(&mut fixture, &mut due);
+        let mut active = reservation(2, "active.txt", 4);
+        active.operation_id = due.operation_id.clone();
+        active.message_id = due.message_id.clone();
+        let active_row = reserve_for(&mut fixture, &mut active);
+        let mut cancelled = reservation(3, "cancelled.txt", 4);
+        cancelled.operation_id = due.operation_id.clone();
+        cancelled.message_id = due.message_id.clone();
+        let cancelled_row = reserve_for(&mut fixture, &mut cancelled);
+        fixture
+            .connection
+            .execute(
+                "UPDATE uploads SET state = 'cancelled' WHERE upload_id = ?1",
+                params![cancelled_row.upload_id],
+            )
+            .unwrap();
+
+        // One due reservation, one still valid and one terminal cancellation.
+        set_expiry(&fixture, &due_row.upload_id, "1970-01-01T00:00:00Z");
+        set_expiry(&fixture, &active_row.upload_id, "2999-01-01T00:00:00Z");
+        for upload_id in [
+            &due_row.upload_id,
+            &active_row.upload_id,
+            &cancelled_row.upload_id,
+        ] {
+            std::fs::write(
+                stage_path(data_dir, &fixture.channel_id, upload_id),
+                b"abcd",
+            )
+            .unwrap();
+        }
+
+        let report = sweep(
+            &mut fixture.connection,
+            data_dir,
+            FixedClock::at(1_800_000_000).now(),
+        )
+        .expect("sweep");
+        assert_eq!(report.expired_uploads, 1);
+        assert_eq!(upload_state(&fixture, &due_row.upload_id), "expired");
+        assert_eq!(upload_state(&fixture, &active_row.upload_id), "reserved");
+        assert_eq!(
+            upload_state(&fixture, &cancelled_row.upload_id),
+            "cancelled"
+        );
+        assert!(
+            !stage_path(data_dir, &fixture.channel_id, &due_row.upload_id).exists(),
+            "an expired reservation's stage is removed"
+        );
+        assert!(
+            !stage_path(data_dir, &fixture.channel_id, &cancelled_row.upload_id).exists(),
+            "a cancelled reservation's stage is removed"
+        );
+        assert!(
+            stage_path(data_dir, &fixture.channel_id, &active_row.upload_id).exists(),
+            "an active reservation and its stage survive"
+        );
+        assert_eq!(report.removed_stage_files, 2);
+        let checkpoint = data_dir.join(MAINTENANCE_DIR).join(SWEEP_CHECKPOINT);
+        assert!(checkpoint.exists(), "a content-free checkpoint is written");
+        let body = std::fs::read_to_string(checkpoint).unwrap();
+        assert!(body.contains("\"expired_uploads\":1"), "{body}");
+        assert!(!body.contains("due.txt"), "the checkpoint has no content");
+    }
+
+    #[test]
+    fn an_unexpired_lease_blocks_blob_reclamation_until_it_expires() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path();
+        let mut fixture = fixture();
+        prepare_channel_dirs(data_dir, &fixture.channel_id).unwrap();
+        let maintenance = data_dir.join(MAINTENANCE_DIR);
+        std::fs::create_dir_all(&maintenance).unwrap();
+
+        let blob_id = Uuid::new_v4().to_string();
+        insert_blob(&fixture, &blob_id, "2026-01-01T00:00:00Z");
+        let blob = blob_path(data_dir, &fixture.channel_id, &blob_id);
+        std::fs::write(&blob, b"abcd").unwrap();
+
+        // An unexpired lease blocks reclamation but not stage cleanup.
+        let mut expired_upload = reservation(1, "due.txt", 4);
+        let expired_row = reserve_for(&mut fixture, &mut expired_upload);
+        set_expiry(&fixture, &expired_row.upload_id, "1970-01-01T00:00:00Z");
+        std::fs::write(
+            stage_path(data_dir, &fixture.channel_id, &expired_row.upload_id),
+            b"abcd",
+        )
+        .unwrap();
+        std::fs::write(
+            maintenance.join("lease-active.json"),
+            r#"{"owner":"backup","created_at":"2026-01-02T00:00:00Z","expires_at":"2026-01-03T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let now = FixedClock::at(1_767_312_000).now(); // 2026-01-02T00:00:00Z
+        let report = sweep(&mut fixture.connection, data_dir, now).expect("sweep");
+        assert_eq!(report.skipped_blobs, 1);
+        assert_eq!(report.reclaimed_blobs, 0);
+        assert!(blob.exists(), "an unexpired lease preserves the blob");
+        assert_eq!(report.expired_uploads, 1);
+        assert!(
+            !stage_path(data_dir, &fixture.channel_id, &expired_row.upload_id).exists(),
+            "stage cleanup still runs under a lease"
+        );
+
+        // An expired lease is ignored, so reclamation resumes.
+        std::fs::write(
+            maintenance.join("lease-expired.json"),
+            r#"{"owner":"backup","created_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-02T00:00:00Z"}"#,
+        )
+        .unwrap();
+        std::fs::remove_file(maintenance.join("lease-active.json")).unwrap();
+        let report = sweep(&mut fixture.connection, data_dir, now).expect("sweep");
+        assert_eq!(report.skipped_blobs, 0);
+        assert_eq!(report.reclaimed_blobs, 1);
+        assert!(!blob.exists(), "an expired lease no longer blocks");
+    }
+
+    #[test]
+    fn a_reclaimed_complete_upload_is_expired_and_a_publish_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path();
+        let mut fixture = fixture();
+        prepare_channel_dirs(data_dir, &fixture.channel_id).unwrap();
+
+        // Four completed 256 MiB uploads fill the 1 GiB channel in-flight bound.
+        let mut completed = Vec::new();
+        for index in 1..=4 {
+            let mut input = reservation(index, &format!("part-{index}.bin"), MAX_FILE_BYTES);
+            input.operation_id = Uuid::new_v4().to_string();
+            input.message_id = Uuid::new_v4().to_string();
+            let reserved = reserve_for(&mut fixture, &mut input);
+            fixture
+                .connection
+                .execute(
+                    "UPDATE uploads SET durable_offset = size_bytes, state = 'uploading'
+                     WHERE upload_id = ?1",
+                    params![&reserved.upload_id],
+                )
+                .unwrap();
+            let finished = finish(&mut fixture, &reserved.upload_id);
+            std::fs::write(
+                blob_path(data_dir, &fixture.channel_id, &finished.blob_id),
+                b"abcd",
+            )
+            .unwrap();
+            completed.push((input, finished));
+        }
+        let mut extra = reservation(1, "extra.bin", 4);
+        extra.session_id = fixture.session_id.clone();
+        assert_eq!(
+            reserve(
+                &mut fixture.connection,
+                &fixture.context,
+                &fixture.channel_id,
+                &extra,
+                FixedClock::at(0).now(),
+                None,
+            )
+            .unwrap_err(),
+            AuthError::AttachmentQuotaExceeded,
+            "four completed uploads fill the channel bound"
+        );
+
+        let now = FixedClock::at(1_800_000_000).now();
+        let plan = sweep_plan(&mut fixture.connection, now, false).expect("sweep plan");
+        assert_eq!(plan.blob_candidates.len(), 4);
+        for (_, finished) in &completed {
+            let (state, blob_id): (String, Option<String>) = fixture
+                .connection
+                .query_row(
+                    "SELECT state, blob_id FROM uploads WHERE upload_id = ?1",
+                    params![&finished.upload_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(state, "expired", "a reclaimed upload leaves complete");
+            assert_eq!(blob_id, None, "a reclaimed upload loses its blob reference");
+        }
+        let report = apply_sweep(plan, data_dir, false, &[]).expect("apply sweep");
+        assert_eq!(report.reclaimed_blobs, 4);
+        for (_, finished) in &completed {
+            assert!(
+                !blob_path(data_dir, &fixture.channel_id, &finished.blob_id).exists(),
+                "the reclaimed blob file is removed"
+            );
+        }
+
+        // A publish after the plan sees a non-complete upload and is refused
+        // 410 with no message_attachments row.
+        let (input, finished) = &completed[0];
+        let attachment = AttachmentInput {
+            upload_id: finished.upload_id.clone(),
+            manifest_index: 1,
+            name: input.name.clone(),
+            size_bytes: input.size_bytes,
+            sha256: input.sha256.clone(),
+        };
+        let transaction = fixture.connection.transaction().unwrap();
+        assert_eq!(
+            insert_published_attachments(
+                &transaction,
+                &fixture.channel_id,
+                &fixture.agent_id,
+                1,
+                &input.operation_id,
+                &input.message_id,
+                std::slice::from_ref(&attachment),
+                TIMESTAMP,
+            )
+            .unwrap_err(),
+            AuthError::UploadExpired,
+        );
+        transaction.rollback().unwrap();
+        let attachments: i64 = fixture
+            .connection
+            .query_row("SELECT count(*) FROM message_attachments", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(attachments, 0, "a refused publish commits no attachment");
+
+        // The in-flight bound excludes reclaimed uploads, so the channel frees
+        // its capacity instead of counting them forever.
+        let accepted = reserve_for(&mut fixture, &mut extra);
+        assert_eq!(accepted.offset, 0);
+    }
+
+    #[test]
+    fn an_unexpired_lease_preserves_a_complete_upload_and_its_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path();
+        let mut fixture = fixture();
+        prepare_channel_dirs(data_dir, &fixture.channel_id).unwrap();
+        let maintenance = data_dir.join(MAINTENANCE_DIR);
+        std::fs::create_dir_all(&maintenance).unwrap();
+
+        let mut input = reservation(1, "kept.bin", 4);
+        let reserved = reserve_for(&mut fixture, &mut input);
+        fixture
+            .connection
+            .execute(
+                "UPDATE uploads SET durable_offset = size_bytes, state = 'uploading'
+                 WHERE upload_id = ?1",
+                params![&reserved.upload_id],
+            )
+            .unwrap();
+        let finished = finish(&mut fixture, &reserved.upload_id);
+        let blob = blob_path(data_dir, &fixture.channel_id, &finished.blob_id);
+        std::fs::write(&blob, b"abcd").unwrap();
+
+        std::fs::write(
+            maintenance.join("lease-active.json"),
+            r#"{"owner":"backup","created_at":"2026-01-02T00:00:00Z","expires_at":"2027-01-16T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let now = FixedClock::at(1_800_000_000).now();
+        let report = sweep(&mut fixture.connection, data_dir, now).expect("sweep");
+        assert_eq!(report.skipped_blobs, 1);
+        assert_eq!(report.reclaimed_blobs, 0);
+        assert!(blob.exists(), "an unexpired lease preserves the blob");
+        let (state, blob_id): (String, Option<String>) = fixture
+            .connection
+            .query_row(
+                "SELECT state, blob_id FROM uploads WHERE upload_id = ?1",
+                params![&finished.upload_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            state, "complete",
+            "an unexpired lease leaves the upload referenceable"
+        );
+        assert_eq!(blob_id, Some(finished.blob_id.clone()));
+
+        // Once the lease is gone, the next sweep reclaims the blob and expires
+        // its upload in the same plan.
+        std::fs::remove_file(maintenance.join("lease-active.json")).unwrap();
+        let report = sweep(&mut fixture.connection, data_dir, now).expect("sweep");
+        assert_eq!(report.reclaimed_blobs, 1);
+        assert!(!blob.exists(), "an expired lease no longer blocks");
+        let (state, blob_id): (String, Option<String>) = fixture
+            .connection
+            .query_row(
+                "SELECT state, blob_id FROM uploads WHERE upload_id = ?1",
+                params![&finished.upload_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "expired");
+        assert_eq!(blob_id, None);
+    }
+
+    #[test]
+    fn a_referenced_blob_and_a_recent_complete_upload_are_never_reclaimed() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path();
+        let mut fixture = fixture();
+        prepare_channel_dirs(data_dir, &fixture.channel_id).unwrap();
+
+        // A committed attachment's blob is referenced and must survive.
+        let referenced = Uuid::new_v4().to_string();
+        insert_blob(&fixture, &referenced, "2020-01-01T00:00:00Z");
+        let message_id = Uuid::new_v4().to_string();
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'question', 1, 'subject', 'q', ?4)",
+                params![fixture.channel_id, message_id, fixture.agent_id, TIMESTAMP],
+            )
+            .unwrap();
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, blob_id, name,
+                  size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 1, ?3, 'notes.txt', 4, ?4, ?5)",
+                params![
+                    fixture.channel_id,
+                    message_id,
+                    referenced,
+                    "a".repeat(64),
+                    TIMESTAMP
+                ],
+            )
+            .unwrap();
+        std::fs::write(
+            blob_path(data_dir, &fixture.channel_id, &referenced),
+            b"abcd",
+        )
+        .unwrap();
+
+        // A complete upload completed inside the grace window is preserved.
+        let recent = Uuid::new_v4().to_string();
+        insert_blob(&fixture, &recent, "2020-01-01T00:00:00Z");
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO uploads
+                 (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                  message_id, manifest_index, name, size_bytes, sha256, state,
+                  durable_offset, blob_id, created_at, expires_at, completed_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'recent.bin', 4, ?6, 'complete',
+                         4, ?7, ?8, ?8, ?8)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    fixture.channel_id,
+                    fixture.agent_id,
+                    Uuid::new_v4().to_string(),
+                    Uuid::new_v4().to_string(),
+                    "a".repeat(64),
+                    recent,
+                    "2026-01-01T12:00:00Z"
+                ],
+            )
+            .unwrap();
+        std::fs::write(blob_path(data_dir, &fixture.channel_id, &recent), b"abcd").unwrap();
+
+        let now = FixedClock::at(1_767_225_600).now();
+        let report = sweep(&mut fixture.connection, data_dir, now).expect("sweep");
+        assert_eq!(report.reclaimed_blobs, 0);
+        assert!(blob_path(data_dir, &fixture.channel_id, &referenced).exists());
+        assert!(blob_path(data_dir, &fixture.channel_id, &recent).exists());
     }
 }

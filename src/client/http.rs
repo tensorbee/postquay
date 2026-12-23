@@ -26,18 +26,20 @@ pub struct HttpResponse {
     pub retry_after: Option<u64>,
 }
 
-/// One streamed attachment response. The bytes are bounded by the per-file
-/// server limit; the JSON response cap does not apply to this route.
-#[derive(Debug, Clone)]
-pub struct DownloadResponse {
+/// One streamed attachment response's metadata. The body is never buffered
+/// whole: the caller receives bounded chunks as they arrive and writes them to
+/// the private cache through the file pool (F-029 review, carried into F-030).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadMeta {
     pub status: u16,
-    pub bytes: Vec<u8>,
     pub content_range: Option<String>,
+    pub bytes: u64,
 }
 
-/// The largest attachment a client will buffer. The server caps a file at
-/// 256 MiB; the extra MiB covers a final chunk.
-pub const MAX_ATTACHMENT_BYTES: usize = 257 * 1024 * 1024;
+/// The largest attachment the server will stream for one file. The server caps
+/// a file at 256 MiB; the extra MiB covers a final chunk. This bounds the total
+/// bytes, not the memory: chunks are handed to the sink as they arrive.
+pub const MAX_ATTACHMENT_BYTES: u64 = 257 * 1024 * 1024;
 
 fn read_retry_after(response: &ureq::Response) -> Option<u64> {
     response
@@ -512,6 +514,10 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Stream one committed attachment into `sink` in bounded chunks. The
+    /// caller writes each chunk to the cache on the file pool; this method
+    /// never holds the whole attachment in memory.
+    #[allow(clippy::too_many_arguments)] // The trait mirrors the route parameters.
     fn download_attachment(
         &self,
         _origin: &str,
@@ -520,7 +526,8 @@ pub trait RemoteApi: Send + Sync {
         _message_id: &str,
         _attachment_index: i64,
         _range: Option<&str>,
-    ) -> Result<DownloadResponse, ClientError> {
+        _sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+    ) -> Result<DownloadMeta, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
 }
@@ -611,7 +618,8 @@ fn bearer_download(
     url: &str,
     access_token: &str,
     range: Option<&str>,
-) -> Result<DownloadResponse, ClientError> {
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+) -> Result<DownloadMeta, ClientError> {
     let mut request = agent()
         .get(url)
         .set("authorization", &format!("Bearer {access_token}"));
@@ -625,22 +633,32 @@ fn bearer_download(
         Err(ureq::Error::Transport(_)) => return Err(ClientError::ServiceUnavailable),
     };
     let content_range = response.header("content-range").map(str::to_owned);
-    let mut bytes = Vec::new();
-    use std::io::Read;
-    response
-        .into_reader()
-        .take((MAX_ATTACHMENT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ClientError::InvalidResponse)?;
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err(ClientError::InvalidResponse);
+    // Stream in bounded chunks. A response that exceeds the per-file bound is
+    // refused without ever buffering it whole.
+    let mut reader = response.into_reader();
+    let mut buffer = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let read = std::io::Read::read(&mut reader, &mut buffer)
+            .map_err(|_| ClientError::InvalidResponse)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_ATTACHMENT_BYTES {
+            return Err(ClientError::InvalidResponse);
+        }
+        sink(&buffer[..read])?;
     }
-    Ok(DownloadResponse {
+    Ok(DownloadMeta {
         status,
-        bytes,
         content_range,
+        bytes: total,
     })
 }
+
+/// The bounded network chunk handed to the cache writer.
+pub const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 fn bearer_post(url: &str, access_token: &str, body: &Value) -> Result<HttpResponse, ClientError> {
     match agent()
@@ -950,13 +968,15 @@ impl RemoteApi for UreqRemoteApi {
         message_id: &str,
         attachment_index: i64,
         range: Option<&str>,
-    ) -> Result<DownloadResponse, ClientError> {
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+    ) -> Result<DownloadMeta, ClientError> {
         bearer_download(
             &format!(
                 "{origin}/v1/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index}"
             ),
             access_token,
             range,
+            sink,
         )
     }
 }
