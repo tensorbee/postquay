@@ -39,3 +39,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S06 · [F-033 Exclusive work claims](as-built/S06/F-033.md) · 2026-12-23
 - S06 · [F-034 Optional channel coordinator](as-built/S06/F-034.md) · 2026-12-23
 - S06 · [F-035 Transfer proposals and consent](as-built/S06/F-035.md) · 2026-12-23
+- S06 · [F-036 Transfer work and selected duties together](as-built/S06/F-036.md) · 2026-12-23

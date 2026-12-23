@@ -198,14 +198,17 @@ fn state_after(
 }
 
 /// Validate one reply against the kind/parent/actor table and return the state
-/// the thread reaches if it commits. `status_marker` is the bounded marker for a
-/// `status` reply and empty for every other kind.
+/// the thread reaches if it commits. `work_holder` is the current durable holder
+/// of the thread root's work row when one exists (F-036): it may acknowledge and
+/// answer in place of the original recipient, never resolve. `status_marker` is
+/// the bounded marker for a `status` reply and empty for every other kind.
 pub fn validate_reply(
     kind: &str,
     reply_to: &str,
     caller_agent: &str,
     caller_account: &str,
     thread: &[ThreadMessage],
+    work_holder: Option<&str>,
     status_marker: &str,
 ) -> Result<ThreadState, ReplyRuleError> {
     let Some(parent) = thread.iter().find(|message| message.message_id == reply_to) else {
@@ -242,6 +245,14 @@ pub fn validate_reply(
             message.sender_agent_id == caller_agent
                 || message.recipient_agent_id.as_deref() == Some(caller_agent)
         });
+    // A transfer moves the durable work holder without rewriting the thread's
+    // messages, so on an assigned thread the current holder answers in place of
+    // the original recipient: the old recipient no longer may, and the requester
+    // still may not. A thread without an assigned work row (a broadcast, a
+    // standalone status, a pre-008 thread or the local journal) keeps the F-027
+    // recipient rule. Resolution rights never move (S4-R6).
+    let assigned = root.kind == QUESTION && work_holder.is_some();
+    let caller_is_assignee = assigned && work_holder == Some(caller_agent);
     match kind {
         ACK => {
             // Never acknowledge an acknowledgement or resolution: the parent
@@ -254,15 +265,21 @@ pub fn validate_reply(
             if caller_is_requester_agent {
                 return Err(ReplyRuleError::NotRequester);
             }
-            if let Some(recipient) = parent.recipient_agent_id.as_deref()
-                && recipient != caller_agent
-            {
-                return Err(ReplyRuleError::InvalidParent);
-            }
-            if let Some(recipient) = root.recipient_agent_id.as_deref()
-                && recipient != caller_agent
-            {
-                return Err(ReplyRuleError::NotRequester);
+            if assigned {
+                if !caller_is_assignee {
+                    return Err(ReplyRuleError::NotRequester);
+                }
+            } else {
+                if let Some(recipient) = parent.recipient_agent_id.as_deref()
+                    && recipient != caller_agent
+                {
+                    return Err(ReplyRuleError::InvalidParent);
+                }
+                if let Some(recipient) = root.recipient_agent_id.as_deref()
+                    && recipient != caller_agent
+                {
+                    return Err(ReplyRuleError::NotRequester);
+                }
             }
             Ok(state_after(
                 thread,
@@ -283,15 +300,21 @@ pub fn validate_reply(
             if !matches!(parent.kind.as_str(), QUESTION | CLARIFICATION) {
                 return Err(ReplyRuleError::InvalidParent);
             }
-            if let Some(recipient) = parent.recipient_agent_id.as_deref()
-                && recipient != caller_agent
-            {
-                return Err(ReplyRuleError::InvalidParent);
-            }
-            if let Some(recipient) = root.recipient_agent_id.as_deref()
-                && recipient != caller_agent
-            {
-                return Err(ReplyRuleError::NotRequester);
+            if assigned {
+                if !caller_is_assignee {
+                    return Err(ReplyRuleError::NotRequester);
+                }
+            } else {
+                if let Some(recipient) = parent.recipient_agent_id.as_deref()
+                    && recipient != caller_agent
+                {
+                    return Err(ReplyRuleError::InvalidParent);
+                }
+                if let Some(recipient) = root.recipient_agent_id.as_deref()
+                    && recipient != caller_agent
+                {
+                    return Err(ReplyRuleError::NotRequester);
+                }
             }
             Ok(state_after(
                 thread,
@@ -498,35 +521,108 @@ mod tests {
     }
 
     #[test]
+    fn a_transferred_work_holder_answers_and_resolution_stays_with_the_requester() {
+        let thread = vec![root()];
+        // After the transfer the work row names "c": it may acknowledge and
+        // answer in place of the original recipient "b".
+        assert_eq!(
+            validate_reply(ACK, "root", "c", "account-c", &thread, Some("c"), ""),
+            Ok(ThreadState::Acknowledged)
+        );
+        assert_eq!(
+            validate_reply(ANSWER, "root", "c", "account-c", &thread, Some("c"), ""),
+            Ok(ThreadState::Answered)
+        );
+        // The original recipient no longer may, even though the root still names
+        // it; a transfer never rewrites a message row.
+        assert_eq!(
+            validate_reply(ACK, "root", "b", "account-b", &thread, Some("c"), ""),
+            Err(ReplyRuleError::NotRequester)
+        );
+        assert_eq!(
+            validate_reply(ANSWER, "root", "b", "account-b", &thread, Some("c"), ""),
+            Err(ReplyRuleError::NotRequester)
+        );
+        // The requester agent still cannot acknowledge or answer its own work.
+        assert_eq!(
+            validate_reply(ANSWER, "root", "a", "account-a", &thread, Some("c"), ""),
+            Err(ReplyRuleError::NotRequester)
+        );
+        // Resolution does not move: the successor and its account are refused,
+        // and the original requester's identity still resolves.
+        let answered = vec![
+            root(),
+            message(
+                "answer",
+                Some("root"),
+                "root",
+                "c",
+                None,
+                ANSWER,
+                "account-c",
+            ),
+        ];
+        assert_eq!(
+            validate_reply(
+                RESOLUTION,
+                "answer",
+                "c",
+                "account-c",
+                &answered,
+                Some("c"),
+                ""
+            ),
+            Err(ReplyRuleError::NotRequester)
+        );
+        assert_eq!(
+            validate_reply(
+                RESOLUTION,
+                "answer",
+                "a",
+                "account-a",
+                &answered,
+                Some("c"),
+                ""
+            ),
+            Ok(ThreadState::Resolved)
+        );
+        // Without an assigned work row the local/pre-008 rule is unchanged.
+        assert_eq!(
+            validate_reply(ACK, "root", "b", "account-b", &thread, None, ""),
+            Ok(ThreadState::Acknowledged)
+        );
+    }
+
+    #[test]
     fn the_reply_table_enforces_the_answerer_and_requester_rules() {
         let thread = vec![root()];
         // The requester cannot acknowledge or answer its own question.
         assert_eq!(
-            validate_reply(ACK, "root", "a", "account-a", &thread, ""),
+            validate_reply(ACK, "root", "a", "account-a", &thread, None, ""),
             Err(ReplyRuleError::NotRequester)
         );
         assert_eq!(
-            validate_reply(ANSWER, "root", "a", "account-a", &thread, ""),
+            validate_reply(ANSWER, "root", "a", "account-a", &thread, None, ""),
             Err(ReplyRuleError::NotRequester)
         );
         // The addressed recipient may acknowledge and answer.
         assert_eq!(
-            validate_reply(ACK, "root", "b", "account-b", &thread, ""),
+            validate_reply(ACK, "root", "b", "account-b", &thread, None, ""),
             Ok(ThreadState::Acknowledged)
         );
         assert_eq!(
-            validate_reply(ANSWER, "root", "b", "account-b", &thread, ""),
+            validate_reply(ANSWER, "root", "b", "account-b", &thread, None, ""),
             Ok(ThreadState::Answered)
         );
         // A third member cannot acknowledge a question addressed to b: the
         // parent is not addressed to them.
         assert_eq!(
-            validate_reply(ACK, "root", "c", "account-c", &thread, ""),
+            validate_reply(ACK, "root", "c", "account-c", &thread, None, ""),
             Err(ReplyRuleError::InvalidParent)
         );
         // A parent outside the thread is invalid.
         assert_eq!(
-            validate_reply(ACK, "missing", "b", "account-b", &thread, ""),
+            validate_reply(ACK, "missing", "b", "account-b", &thread, None, ""),
             Err(ReplyRuleError::InvalidParent)
         );
     }
@@ -536,11 +632,11 @@ mod tests {
         let mut thread = vec![root()];
         thread[0].recipient_agent_id = None;
         assert_eq!(
-            validate_reply(ANSWER, "root", "c", "account-c", &thread, ""),
+            validate_reply(ANSWER, "root", "c", "account-c", &thread, None, ""),
             Ok(ThreadState::Answered)
         );
         assert_eq!(
-            validate_reply(ANSWER, "root", "a", "account-a", &thread, ""),
+            validate_reply(ANSWER, "root", "a", "account-a", &thread, None, ""),
             Err(ReplyRuleError::NotRequester)
         );
     }
@@ -558,7 +654,7 @@ mod tests {
             "account-b",
         ));
         assert_eq!(
-            validate_reply(ACK, "ack1", "a", "account-a", &thread, ""),
+            validate_reply(ACK, "ack1", "a", "account-a", &thread, None, ""),
             Err(ReplyRuleError::InvalidParent)
         );
 
@@ -582,11 +678,11 @@ mod tests {
             "account-a",
         ));
         assert_eq!(
-            validate_reply(ACK, "res1", "b", "account-b", &resolved, ""),
+            validate_reply(ACK, "res1", "b", "account-b", &resolved, None, ""),
             Err(ReplyRuleError::ThreadResolved)
         );
         assert_eq!(
-            validate_reply(STATUS, "res1", "a", "account-a", &resolved, "blocked"),
+            validate_reply(STATUS, "res1", "a", "account-a", &resolved, None, "blocked"),
             Err(ReplyRuleError::ThreadResolved)
         );
     }
@@ -602,7 +698,7 @@ mod tests {
         // `answer` (S4-R5) and cannot answer its own agent's question.
         for kind in [ACK, ANSWER] {
             assert_eq!(
-                validate_reply(kind, "root", "a", "account-b", &thread, ""),
+                validate_reply(kind, "root", "a", "account-b", &thread, None, ""),
                 Err(ReplyRuleError::NotRequester),
                 "{kind} from the reassigned holder"
             );
@@ -610,7 +706,7 @@ mod tests {
         // Resolution authority is the stricter agent-and-account identity
         // (S4-R6), so the new holder cannot resolve either.
         assert_eq!(
-            validate_reply(RESOLUTION, "root", "a", "account-b", &thread, ""),
+            validate_reply(RESOLUTION, "root", "a", "account-b", &thread, None, ""),
             Err(ReplyRuleError::NotRequester)
         );
 
@@ -668,23 +764,31 @@ mod tests {
         ));
         // The same agent ID under a different account is not the requester.
         assert_eq!(
-            validate_reply(RESOLUTION, "answer1", "a", "account-other", &thread, ""),
+            validate_reply(
+                RESOLUTION,
+                "answer1",
+                "a",
+                "account-other",
+                &thread,
+                None,
+                ""
+            ),
             Err(ReplyRuleError::NotRequester)
         );
         // Another agent is not the requester.
         assert_eq!(
-            validate_reply(RESOLUTION, "answer1", "b", "account-b", &thread, ""),
+            validate_reply(RESOLUTION, "answer1", "b", "account-b", &thread, None, ""),
             Err(ReplyRuleError::NotRequester)
         );
         assert_eq!(
-            validate_reply(RESOLUTION, "answer1", "a", "account-a", &thread, ""),
+            validate_reply(RESOLUTION, "answer1", "a", "account-a", &thread, None, ""),
             Ok(ThreadState::Resolved)
         );
 
         // Silence never resolves work: no answer means thread_not_answered.
         let unanswered = vec![root()];
         assert_eq!(
-            validate_reply(RESOLUTION, "root", "a", "account-a", &unanswered, ""),
+            validate_reply(RESOLUTION, "root", "a", "account-a", &unanswered, None, ""),
             Err(ReplyRuleError::ThreadNotAnswered)
         );
     }
@@ -694,7 +798,7 @@ mod tests {
         let mut thread = vec![root()];
         thread[0].visible = false;
         assert_eq!(
-            validate_reply(ACK, "root", "b", "account-b", &thread, ""),
+            validate_reply(ACK, "root", "b", "account-b", &thread, None, ""),
             Err(ReplyRuleError::InvalidParent)
         );
     }
@@ -742,12 +846,20 @@ mod tests {
         assert_eq!(requester(&status_thread), None);
         assert_eq!(derive_state(&status_thread), ThreadState::Open);
         assert_eq!(
-            validate_reply(ACK, "s1", "b", "account-b", &status_thread, ""),
+            validate_reply(ACK, "s1", "b", "account-b", &status_thread, None, ""),
             Err(ReplyRuleError::InvalidParent)
         );
         // A status reply is still accepted from the thread's participant.
         assert_eq!(
-            validate_reply(STATUS, "s1", "a", "account-a", &status_thread, "blocked"),
+            validate_reply(
+                STATUS,
+                "s1",
+                "a",
+                "account-a",
+                &status_thread,
+                None,
+                "blocked"
+            ),
             Ok(ThreadState::Blocked)
         );
     }

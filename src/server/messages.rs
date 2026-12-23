@@ -21,6 +21,7 @@ use crate::server::membership::{
 };
 use crate::server::sessions;
 use crate::server::stream::StreamHub;
+use crate::server::work;
 use crate::threads::{self, ThreadMessage};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -380,12 +381,18 @@ pub fn publish_with_hints(
             &parent_thread,
             visible_from_seq,
         )?;
+        // F-036: the current work holder of the thread root may acknowledge and
+        // answer in place of the original recipient. A thread without a work row
+        // (a standalone status or a pre-008 thread) keeps the F-027 rule.
+        let work_holder =
+            work::holder(&transaction, &channel.channel_id, &parent_thread)?.flatten();
         threads::validate_reply(
             &input.kind,
             parent_id,
             &agent_id,
             &context.account_id,
             &thread,
+            work_holder.as_deref(),
             &input.subject,
         )
         .map_err(reply_error)?;

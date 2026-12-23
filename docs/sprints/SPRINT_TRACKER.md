@@ -41,3 +41,4 @@ Generated from done stories and completion records.
 | F-033 | Exclusive work claims | S06 | M | not measured | 2026-12-23 |
 | F-034 | Optional channel coordinator | S06 | M | not measured | 2026-12-23 |
 | F-035 | Transfer proposals and consent | S06 | M | not measured | 2026-12-23 |
+| F-036 | Transfer work and selected duties together | S06 | M | not measured | 2026-12-23 |

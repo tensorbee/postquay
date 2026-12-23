@@ -300,6 +300,51 @@ fn acknowledge(
     )
 }
 
+fn preview_transition(
+    server: &TestServer,
+    token: &str,
+    channel_id: &str,
+    body: &Value,
+) -> (u16, Value) {
+    post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/transitions/preview"),
+        body,
+        Some(token),
+    )
+}
+
+fn apply_transition(
+    server: &TestServer,
+    token: &str,
+    channel_id: &str,
+    body: &Value,
+) -> (u16, Value) {
+    post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/transitions"),
+        body,
+        Some(token),
+    )
+}
+
+fn role_leases(server: &TestServer, channel_id: &str) -> Vec<(String, String, String, i64)> {
+    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let mut statement = connection
+        .prepare(
+            "SELECT lease_id, holder_agent_id, state, fencing FROM coordinator_leases
+             WHERE channel_id = ?1 ORDER BY granted_at, lease_id",
+        )
+        .expect("prepare");
+    statement
+        .query_map(rusqlite::params![channel_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
 fn connect(server: &TestServer, token: &str) -> WebSocket<MaybeTlsStream<TcpStream>> {
     let url = format!("ws://{}/v1/events", server.address);
     let mut request = url.into_client_request().expect("client request");
@@ -375,6 +420,7 @@ struct World {
     issuer: TestIssuer,
     server: TestServer,
     admin_token: String,
+    admin_agent: String,
     admin_session: String,
     member_token: String,
     member_token_b: String,
@@ -435,6 +481,7 @@ fn world() -> World {
         issuer,
         server,
         admin_token,
+        admin_agent,
         admin_session,
         member_token,
         member_token_b,
@@ -951,4 +998,126 @@ fn a_request_replay_returns_the_same_values_and_changed_content_conflicts() {
     );
 
     let _ = world.server.stop_gracefully();
+}
+
+#[test]
+fn a_coordinator_only_transfer_updates_the_read_route_and_lease_fencing() {
+    let world = world();
+    let server = &world.server;
+    let channel_id = &world.channel_id;
+
+    // The admin holds the role and acquires its lease.
+    let (status, granted) = grant_role(
+        server,
+        &world.admin_token,
+        channel_id,
+        &uuid::Uuid::new_v4().to_string(),
+        &world.admin_session,
+        &world.admin_agent,
+        0,
+    );
+    assert_eq!(status, 201, "{granted}");
+    let (status, leased) = acquire_lease(
+        server,
+        &world.admin_token,
+        channel_id,
+        &uuid::Uuid::new_v4().to_string(),
+        &world.admin_session,
+        &world.admin_agent,
+        1,
+    );
+    assert_eq!(status, 200, "{leased}");
+    let fencing_before = leased["fencing"].as_i64().expect("fencing");
+
+    // Offer the role only; a coordinator-only transfer needs no handover
+    // reference and moves no work.
+    let (status, previewed) = preview_transition(
+        server,
+        &world.admin_token,
+        channel_id,
+        &json!({
+            "action": "offer",
+            "session_id": world.admin_session,
+            "target_agent_id": world.member_agent,
+            "include_coordinator": true,
+        }),
+    );
+    assert_eq!(status, 200, "{previewed}");
+    let (status, applied) = apply_transition(
+        server,
+        &world.admin_token,
+        channel_id,
+        &json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "preview_id": previewed["preview_id"],
+            "action": "offer",
+            "session_id": world.admin_session,
+        }),
+    );
+    assert_eq!(status, 201, "{applied}");
+    let proposal_id = applied["proposal_id"]
+        .as_str()
+        .expect("proposal id")
+        .to_owned();
+
+    let (status, accept_previewed) = preview_transition(
+        server,
+        &world.member_token,
+        channel_id,
+        &json!({
+            "action": "accept",
+            "session_id": world.member_session,
+            "proposal_id": proposal_id,
+        }),
+    );
+    assert_eq!(status, 200, "{accept_previewed}");
+    let (status, committed) = apply_transition(
+        server,
+        &world.member_token,
+        channel_id,
+        &json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "preview_id": accept_previewed["preview_id"],
+            "action": "accept",
+            "session_id": world.member_session,
+            "proposal_id": proposal_id,
+        }),
+    );
+    assert_eq!(status, 200, "{committed}");
+    assert_eq!(committed["state"].as_str(), Some("committed"));
+
+    // The read route shows the new holder and revision, no work assignments and
+    // the successor's fresh lease with a higher fencing number.
+    let view = read_coordination(server, &world.member_token, channel_id);
+    assert_eq!(view["coordinator"]["revision"].as_i64(), Some(2));
+    assert_eq!(
+        view["coordinator"]["holder_agent_id"].as_str(),
+        Some(world.member_agent.as_str())
+    );
+    assert!(
+        view["lease"]["fencing"].as_i64().unwrap_or(0) > fencing_before,
+        "the new lease fencing must be higher: {view}"
+    );
+    assert_eq!(view["pending_proposals"].as_array().map(Vec::len), Some(0));
+    assert_eq!(view["assignments"].as_array().map(Vec::len), Some(0));
+
+    // The old role lease is ended and exactly one lease is active.
+    let leases = role_leases(server, channel_id);
+    assert_eq!(
+        leases.iter().filter(|row| row.2 == "active").count(),
+        1,
+        "one active role lease: {leases:?}"
+    );
+    assert!(
+        leases
+            .iter()
+            .any(|row| row.1 == world.admin_agent && row.2 == "ended"),
+        "the old holder's lease is ended: {leases:?}"
+    );
+    let active = leases
+        .iter()
+        .find(|row| row.2 == "active")
+        .expect("active lease");
+    assert_eq!(active.1, world.member_agent);
+    assert!(active.3 > fencing_before);
 }

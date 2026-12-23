@@ -1281,7 +1281,7 @@ fn handover_is_warned_only_when_work_or_duties_move() {
 }
 
 #[test]
-fn an_accept_completes_both_sides_without_moving_ownership() {
+fn a_completing_accept_without_a_handover_reference_moves_nothing() {
     let world = world();
     let server = &world.server;
     let channel_id = &world.channel_id;
@@ -1373,10 +1373,14 @@ fn an_accept_completes_both_sides_without_moving_ownership() {
             "proposal_id": proposal_id,
         }),
     );
-    assert_eq!(status, 200, "{completed}");
-    assert_eq!(completed["state"].as_str(), Some("approved"));
-    assert_eq!(completed["approvals"].as_array().map(Vec::len), Some(2));
-    // Ownership is still intact until F-036 commits the transfer.
+    // F-036: the completing accept commits the transfer, so a work transfer
+    // without a committed handover reference is refused as a whole.
+    assert_eq!(status, 409, "{completed}");
+    assert_eq!(
+        completed["error"]["code"].as_str(),
+        Some("handover_required")
+    );
+    // Ownership is intact because the whole bundle rolled back.
     assert_eq!(
         work_row(server, channel_id, &work_id),
         (Some(world.admin_agent.clone()), 1)

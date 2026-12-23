@@ -1898,6 +1898,127 @@ pub fn end_leases_for_agent(
     Ok(())
 }
 
+/// Move the coordinator role to another active member inside F-036's single
+/// transfer transaction. The conditional update is the arbitration: the caller
+/// has already checked the recorded revision, and a zero-row update refuses the
+/// whole bundle. Every active role lease is ended, so no intermediate state has
+/// two coordinators. When the target has a live session the role gets a fresh
+/// lease whose fencing number comes from the durable channel counter; without
+/// one the role moves and the target acquires a lease later. Returns the new
+/// revision and the fresh lease.
+pub(crate) fn move_role(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    channel_id: &str,
+    target_agent_id: &str,
+    expected_revision: i64,
+    now: SystemTime,
+    now_text: &str,
+) -> Result<(i64, Option<LeaseView>), AuthError> {
+    let current = load_coordinator(transaction, channel_id)?;
+    if current.holder_agent_id.is_none() || current.revision != expected_revision {
+        return Err(AuthError::StaleRevision);
+    }
+    let (actor_agent, _) = caller_channel_agent(transaction, channel_id, &context.account_id)?;
+    let updated = transaction
+        .execute(
+            "UPDATE channel_coordinators
+             SET holder_agent_id = ?1, revision = revision + 1, updated_at = ?2,
+                 updated_by_agent_id = ?3, updated_by_account_id = ?4
+             WHERE channel_id = ?5 AND revision = ?6",
+            params![
+                target_agent_id,
+                now_text,
+                actor_agent,
+                context.account_id,
+                channel_id,
+                expected_revision
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if updated != 1 {
+        return Err(AuthError::StaleRevision);
+    }
+    end_all_active(transaction, channel_id, "ended")?;
+    let lease = match latest_live_session(transaction, channel_id, target_agent_id, now)? {
+        Some((session_id, session)) => Some(insert_lease_for_session(
+            transaction,
+            channel_id,
+            &session_id,
+            &session,
+            now_text,
+        )?),
+        None => None,
+    };
+    Ok((expected_revision + 1, lease))
+}
+
+/// Append the committed `coordinator_changed` event and one receipt per active
+/// member after `move_role` (F-036). The former holder gets `stand_down`, the
+/// successor `activation` and everyone else `change`; the notice grants
+/// nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_role_change(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    channel_id: &str,
+    from_agent_id: &str,
+    to_agent_id: &str,
+    old_revision: i64,
+    new_revision: i64,
+    now_text: &str,
+) -> Result<(String, i64), AuthError> {
+    append_change(
+        transaction,
+        context,
+        channel_id,
+        Some(from_agent_id),
+        Some(to_agent_id),
+        old_revision,
+        new_revision,
+        now_text,
+    )
+}
+
+/// The target's newest open, unrevoked session whose device grant is not
+/// revoked and whose derived status is active at `now`. A stale or offline
+/// session gets no fresh role lease.
+fn latest_live_session(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    agent_id: &str,
+    now: SystemTime,
+) -> Result<Option<(String, SessionRow)>, AuthError> {
+    let row: Option<(String, String, String, String)> = transaction
+        .query_row(
+            "SELECT s.session_id, s.agent_id, s.device_id, s.last_seen
+             FROM agent_sessions s
+             LEFT JOIN devices d ON d.device_id = s.device_id
+             WHERE s.channel_id = ?1 AND s.agent_id = ?2
+               AND s.ended_at IS NULL AND s.revoked_at IS NULL
+               AND d.revoked_at IS NULL
+             ORDER BY s.started_at DESC, s.session_id LIMIT 1",
+            params![channel_id, agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some((session_id, agent_id, device_id, last_seen)) = row else {
+        return Ok(None);
+    };
+    if sessions::status_at(now, &last_seen, None, None, None) != SessionStatus::Active {
+        return Ok(None);
+    }
+    Ok(Some((
+        session_id,
+        SessionRow {
+            agent_id,
+            device_id,
+            last_seen,
+        },
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

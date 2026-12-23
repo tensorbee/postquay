@@ -163,6 +163,11 @@ pub enum AuthError {
     },
     /// The coordinator revision in the request is not the current revision.
     StaleRevision,
+    /// A selected work, duty or coordinator item changed after the proposal was
+    /// created, so the transfer commit refuses the whole bundle (F-036).
+    StaleRevisionItems {
+        items: Vec<String>,
+    },
     /// The presented role lease or fencing is not the acting device's lease.
     CoordinatorLeaseConflict,
     /// The caller is not the channel coordinator for this action.
@@ -260,7 +265,7 @@ impl AuthError {
             Self::InvalidEffectState => "invalid_effect_state",
             Self::GrantRequired => "grant_required",
             Self::CoordinatorHeld { .. } => "coordinator_held",
-            Self::StaleRevision => "stale_revision",
+            Self::StaleRevision | Self::StaleRevisionItems { .. } => "stale_revision",
             Self::CoordinatorLeaseConflict => "coordinator_lease_conflict",
             Self::NotCoordinator => "not_coordinator",
             Self::StalePreview { .. } => "stale_preview",
@@ -327,6 +332,7 @@ impl AuthError {
             | Self::InvalidEffectState
             | Self::CoordinatorHeld { .. }
             | Self::StaleRevision
+            | Self::StaleRevisionItems { .. }
             | Self::CoordinatorLeaseConflict
             | Self::StalePreview { .. }
             | Self::ProposalClosed { .. }
@@ -496,6 +502,9 @@ impl AuthError {
             Self::StaleRevision => {
                 "The coordinator revision is stale; refresh the channel and retry."
             }
+            Self::StaleRevisionItems { .. } => {
+                "One or more selected items changed after the proposal was created; refresh and retry."
+            }
             Self::CoordinatorLeaseConflict => {
                 "The role lease belongs to another session or device of this agent."
             }
@@ -585,6 +594,9 @@ impl IntoResponse for AuthError {
             }
             Self::StalePreview { reason } | Self::ProposalClosed { reason } => {
                 body["reason"] = json!(reason);
+            }
+            Self::StaleRevisionItems { items } => {
+                body["items"] = json!(items);
             }
             _ => {}
         }
@@ -738,6 +750,13 @@ mod tests {
         );
         assert_eq!(AuthError::HandoverRequired.status(), StatusCode::CONFLICT);
         assert_eq!(
+            AuthError::StaleRevisionItems {
+                items: vec!["work-1".to_owned()],
+            }
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
             AuthError::ConfirmationRequired.status(),
             StatusCode::BAD_REQUEST
         );
@@ -755,6 +774,13 @@ mod tests {
             "proposal_closed"
         );
         assert_eq!(AuthError::HandoverRequired.code(), "handover_required");
+        assert_eq!(
+            AuthError::StaleRevisionItems {
+                items: vec!["work-1".to_owned()],
+            }
+            .code(),
+            "stale_revision"
+        );
         assert_eq!(
             AuthError::ConfirmationRequired.code(),
             "confirmation_required"
@@ -864,6 +890,9 @@ mod tests {
             },
             AuthError::ProposalClosed { reason: "expired" },
             AuthError::HandoverRequired,
+            AuthError::StaleRevisionItems {
+                items: vec!["work-1".to_owned()],
+            },
             AuthError::ConfirmationRequired,
             AuthError::OperatorForbidden,
             AuthError::DutyExists,

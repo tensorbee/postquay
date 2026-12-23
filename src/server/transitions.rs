@@ -23,6 +23,7 @@
 //! it only with `reconcile_required`, which is stored in the audit scope and
 //! later carried by F-036's `work_transferred` event.
 
+use crate::server::claims;
 use crate::server::context::AuthContext;
 use crate::server::coordination::{
     self, caller_is_admin, digest, resolve_open_channel, stored_receipt, write_receipt,
@@ -64,6 +65,11 @@ pub const ITEM_COORDINATOR: &str = "coordinator";
 /// Receipt kinds for `GET /v1/operations/{operation_id}`.
 pub const KIND_PROPOSAL: &str = "proposal";
 pub const KIND_OVERRIDE: &str = "override";
+/// F-036: the committed transfer receipt, readable by both parties' accounts.
+pub const KIND_TRANSFER: &str = "transfer";
+
+/// The notice word for a work change (schema 009's fixed vocabulary).
+pub const NOTICE_WORK_CHANGED: &str = "work_changed";
 
 /// The generic notice state word used for a proposal closure. The notice
 /// vocabulary is fixed by schema 009 (S6-R1); the proposal state is the durable
@@ -153,8 +159,43 @@ pub struct ApplyOutcome {
     pub approvals: Option<Vec<ApprovalView>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    /// The committed work, duty and coordinator revisions (F-036).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisions: Option<TransferRevisions>,
+    /// The `work_transferred` event, or the `coordinator_changed` event for a
+    /// coordinator-only commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    /// The recorded handover reference, present as `null` when none was used.
+    #[serde(default)]
+    pub handover_ref: Option<String>,
     #[serde(default)]
     pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRevisionView {
+    pub work_id: String,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DutyRevisionView {
+    pub duty_id: String,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorRevisionView {
+    pub revision: i64,
+}
+
+/// The revisions one committed transfer produced. IDs and integers only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferRevisions {
+    pub work: Vec<WorkRevisionView>,
+    pub duties: Vec<DutyRevisionView>,
+    pub coordinator: Option<CoordinatorRevisionView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +225,9 @@ struct StoredItem {
     kind: String,
     id: String,
     revision: i64,
+    /// The holder recorded when the proposal was created (F-036 re-checks it).
+    #[serde(default)]
+    holder_agent_id: Option<String>,
 }
 
 struct ItemSnapshot {
@@ -218,6 +262,7 @@ struct ProposalRow {
     handover_ref: Option<String>,
     state: String,
     expires_at: String,
+    override_id: Option<String>,
 }
 
 fn is_uuid(value: &str) -> bool {
@@ -410,6 +455,7 @@ fn items_json(items: &[ItemSnapshot]) -> String {
             kind: item.kind.clone(),
             id: item.id.clone(),
             revision: item.revision,
+            holder_agent_id: item.holder.clone(),
         })
         .collect();
     serde_json::to_string(&stored).unwrap_or_else(|_| "[]".to_owned())
@@ -711,7 +757,8 @@ fn load_proposal(
     let row: Option<ProposalRow> = transaction
         .query_row(
             "SELECT proposal_id, action, created_by_agent_id, created_by_account_id,
-                    target_agent_id, include_coordinator, handover_ref, state, expires_at
+                    target_agent_id, include_coordinator, handover_ref, state, expires_at,
+                    override_id
              FROM transfer_proposals
              WHERE channel_id = ?1 AND proposal_id = ?2",
             params![channel_id, proposal_id],
@@ -726,6 +773,7 @@ fn load_proposal(
                     handover_ref: row.get(6)?,
                     state: row.get(7)?,
                     expires_at: row.get(8)?,
+                    override_id: row.get(9)?,
                 })
             },
         )
@@ -784,7 +832,8 @@ fn load_proposal_items(
 ) -> Result<Vec<StoredItem>, AuthError> {
     let mut statement = connection
         .prepare(
-            "SELECT item_kind, item_id, expected_revision FROM proposal_items
+            "SELECT item_kind, item_id, expected_revision, holder_agent_id
+             FROM proposal_items
              WHERE channel_id = ?1 AND proposal_id = ?2 ORDER BY item_kind, item_id",
         )
         .map_err(|_| AuthError::Internal)?;
@@ -794,6 +843,7 @@ fn load_proposal_items(
                 kind: row.get(0)?,
                 id: row.get(1)?,
                 revision: row.get(2)?,
+                holder_agent_id: row.get(3)?,
             })
         })
         .map_err(|_| AuthError::Internal)?
@@ -855,6 +905,454 @@ fn terminal_state(state: &str) -> Option<&'static str> {
         "superseded" => Some("superseded"),
         _ => None,
     }
+}
+
+/// The raw work row without the preview-only name lookup, so a commit can tell
+/// a vanished or moved row from an unknown one and report it as a stale item.
+fn raw_work(
+    connection: &Connection,
+    channel_id: &str,
+    work_id: &str,
+) -> Result<Option<(Option<String>, i64)>, AuthError> {
+    connection
+        .query_row(
+            "SELECT holder_agent_id, revision FROM work_assignments
+             WHERE channel_id = ?1 AND work_id = ?2",
+            params![channel_id, work_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)
+}
+
+/// The raw active duty row for a commit re-check.
+fn raw_duty(
+    connection: &Connection,
+    channel_id: &str,
+    duty_id: &str,
+) -> Result<Option<(Option<String>, i64)>, AuthError> {
+    connection
+        .query_row(
+            "SELECT holder_agent_id, revision FROM named_duties
+             WHERE channel_id = ?1 AND duty_id = ?2 AND state = 'active'",
+            params![channel_id, duty_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)
+}
+
+/// The raw coordinator row for a commit re-check; a vacant role is reported as
+/// a stale item rather than as `coordinator_vacant`.
+fn raw_coordinator(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<Option<(Option<String>, i64)>, AuthError> {
+    connection
+        .query_row(
+            "SELECT holder_agent_id, revision FROM channel_coordinators
+             WHERE channel_id = ?1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)
+}
+
+/// The `reconcile_required` flag an operator recorded in the override audit
+/// scope (S6-R8). A proposal not created by an override reads false.
+fn override_reconcile_required(
+    connection: &Connection,
+    channel_id: &str,
+    override_id: &str,
+) -> Result<bool, AuthError> {
+    let scope: Option<String> = connection
+        .query_row(
+            "SELECT scope_json FROM override_audit
+             WHERE channel_id = ?1 AND override_id = ?2",
+            params![channel_id, override_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    Ok(scope
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("reconcile_required").and_then(Value::as_bool))
+        .unwrap_or(false))
+}
+
+/// The sender agent of one moved root question, used for its `work_changed`
+/// notice.
+fn root_sender(
+    connection: &Connection,
+    channel_id: &str,
+    work_id: &str,
+) -> Result<Option<String>, AuthError> {
+    connection
+        .query_row(
+            "SELECT sender_agent_id FROM messages
+             WHERE channel_id = ?1 AND message_id = ?2",
+            params![channel_id, work_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)
+}
+
+fn agent_account(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<Option<String>, AuthError> {
+    connection
+        .query_row(
+            "SELECT account_id FROM channel_agents
+             WHERE channel_id = ?1 AND agent_id = ?2",
+            params![channel_id, agent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)
+}
+
+fn insert_work_notice(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    event_id: &str,
+    recipient_agent_id: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    transaction
+        .execute(
+            "INSERT INTO notice_receipts
+             (channel_id, event_id, recipient_agent_id, revision, notice,
+              delivered_at, acknowledged_at, created_at)
+             VALUES (?1, ?2, ?3, 0, ?4, NULL, NULL, ?5)",
+            params![
+                channel_id,
+                event_id,
+                recipient_agent_id,
+                NOTICE_WORK_CHANGED,
+                now_text
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
+/// Commit one fully approved proposal: re-check every recorded revision and
+/// holder, require a committed handover reference exactly when work or duties
+/// move, refuse unresolved uncertain effects, move the items, supersede old
+/// claims, move the role and its lease, append the events and notices, and
+/// write one account-keyed transfer receipt per party. It runs inside the
+/// caller's `BEGIN IMMEDIATE` transaction; a refusal writes nothing. Returns
+/// the committed outcome and the event sequences to publish as hints after the
+/// commit.
+#[allow(clippy::too_many_arguments)] // The transaction inputs are explicit.
+fn commit_transfer(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    channel_id: &str,
+    proposal: &ProposalRow,
+    session: &coordination::SessionRow,
+    input: &ApplyInput,
+    digest: &str,
+    now: SystemTime,
+    now_text: &str,
+) -> Result<(ApplyOutcome, Vec<i64>), AuthError> {
+    let stored = load_proposal_items(transaction, channel_id, &proposal.proposal_id)?;
+    let mut work_items: Vec<(String, i64)> = Vec::new();
+    let mut duty_items: Vec<(String, i64)> = Vec::new();
+    let mut coordinator_expected: Option<i64> = None;
+    let mut stale: Vec<String> = Vec::new();
+
+    for item in &stored {
+        match item.kind.as_str() {
+            ITEM_WORK => match raw_work(transaction, channel_id, &item.id)? {
+                Some((holder, revision))
+                    if revision == item.revision && holder == item.holder_agent_id =>
+                {
+                    work_items.push((item.id.clone(), revision));
+                }
+                _ => stale.push(item.id.clone()),
+            },
+            ITEM_DUTY => match raw_duty(transaction, channel_id, &item.id)? {
+                Some((holder, revision))
+                    if revision == item.revision && holder == item.holder_agent_id =>
+                {
+                    duty_items.push((item.id.clone(), revision));
+                }
+                _ => stale.push(item.id.clone()),
+            },
+            ITEM_COORDINATOR => match raw_coordinator(transaction, channel_id)? {
+                Some((Some(holder), revision))
+                    if revision == item.revision
+                        && item.holder_agent_id.as_deref() == Some(holder.as_str()) =>
+                {
+                    coordinator_expected = Some(revision);
+                }
+                _ => stale.push(item.id.clone()),
+            },
+            _ => return Err(AuthError::Internal),
+        }
+    }
+    if !stale.is_empty() {
+        stale.sort();
+        stale.dedup();
+        return Err(AuthError::StaleRevisionItems { items: stale });
+    }
+
+    let work_ids: Vec<String> = work_items.iter().map(|(id, _)| id.clone()).collect();
+    let moves_work_or_duty = !work_items.is_empty() || !duty_items.is_empty();
+    let reconcile_required = match proposal.override_id.as_deref() {
+        Some(override_id) => override_reconcile_required(transaction, channel_id, override_id)?,
+        None => false,
+    };
+    if moves_work_or_duty {
+        match proposal.handover_ref.as_deref() {
+            Some(reference) => {
+                if !is_committed_status(transaction, channel_id, reference, &work_ids)? {
+                    return Err(AuthError::HandoverRequired);
+                }
+            }
+            None if !reconcile_required => return Err(AuthError::HandoverRequired),
+            None => {}
+        }
+    }
+
+    // An external action that may still be running holds the moved work: first
+    // promote every abandoned `intent`/`started` effect in each moved thread
+    // (the crashed-holder safety net), then refuse the whole bundle while any
+    // effect in a moved thread is an unresolved `uncertain` row or is still
+    // `intent`/`started` under a live claim. The promotion is part of this
+    // transaction, so a refusal writes nothing and the next claim promotes the
+    // abandoned row durably (F-036).
+    for work_id in &work_ids {
+        claims::promote_abandoned_effects_for_work(transaction, channel_id, work_id, now_text)?;
+        if let Some((effect_id, effect_ref)) =
+            claims::unreconciled_effect_for_work(transaction, channel_id, work_id)?
+        {
+            return Err(AuthError::EffectUncertain {
+                effect_id,
+                effect_ref,
+            });
+        }
+    }
+
+    let target = proposal.target_agent_id.clone();
+    let mut work_revisions = Vec::with_capacity(work_items.len());
+    for (work_id, expected) in &work_items {
+        let updated = transaction
+            .execute(
+                "UPDATE work_assignments
+                 SET holder_agent_id = ?1, revision = revision + 1, updated_at = ?2
+                 WHERE channel_id = ?3 AND work_id = ?4 AND revision = ?5",
+                params![target, now_text, channel_id, work_id, expected],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        if updated != 1 {
+            return Err(AuthError::StaleRevisionItems {
+                items: vec![work_id.clone()],
+            });
+        }
+        work_revisions.push(WorkRevisionView {
+            work_id: work_id.clone(),
+            revision: expected + 1,
+        });
+    }
+    let mut duty_revisions = Vec::with_capacity(duty_items.len());
+    for (duty_id, expected) in &duty_items {
+        let updated = transaction
+            .execute(
+                "UPDATE named_duties
+                 SET holder_agent_id = ?1, revision = revision + 1, updated_at = ?2
+                 WHERE channel_id = ?3 AND duty_id = ?4 AND revision = ?5
+                   AND state = 'active'",
+                params![target, now_text, channel_id, duty_id, expected],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        if updated != 1 {
+            return Err(AuthError::StaleRevisionItems {
+                items: vec![duty_id.clone()],
+            });
+        }
+        duty_revisions.push(DutyRevisionView {
+            duty_id: duty_id.clone(),
+            revision: expected + 1,
+        });
+    }
+
+    let mut coordinator_revision = None;
+    let mut role_from: Option<String> = None;
+    let mut role_old_revision = 0;
+    if let Some(expected) = coordinator_expected {
+        let (holder, _) = raw_coordinator(transaction, channel_id)?.ok_or(AuthError::Internal)?;
+        role_from = holder;
+        role_old_revision = expected;
+        let (revision, _lease) = coordination::move_role(
+            transaction,
+            context,
+            channel_id,
+            &target,
+            expected,
+            now,
+            now_text,
+        )?;
+        coordinator_revision = Some(CoordinatorRevisionView { revision });
+    }
+
+    for work_id in &work_ids {
+        claims::supersede_claims_for_work(transaction, channel_id, work_id, now_text)?;
+    }
+
+    let closed = transaction
+        .execute(
+            "UPDATE transfer_proposals SET state = 'committed', resolved_at = ?1
+             WHERE channel_id = ?2 AND proposal_id = ?3
+               AND state IN ('pending', 'approved')",
+            params![now_text, channel_id, proposal.proposal_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if closed != 1 {
+        return Err(AuthError::Internal);
+    }
+
+    let mut seqs = Vec::new();
+    let mut event_id: Option<String> = None;
+    if moves_work_or_duty {
+        let items: Vec<Value> = work_revisions
+            .iter()
+            .map(|item| {
+                json!({
+                    "kind": ITEM_WORK,
+                    "id": item.work_id,
+                    "revision": item.revision,
+                })
+            })
+            .chain(duty_revisions.iter().map(|item| {
+                json!({
+                    "kind": ITEM_DUTY,
+                    "id": item.duty_id,
+                    "revision": item.revision,
+                })
+            }))
+            .collect();
+        let payload = json!({
+            "to_agent_id": target,
+            "items": items,
+            "coordinator_revision": coordinator_revision.as_ref().map(|value| value.revision),
+            "reconcile_required": reconcile_required,
+        })
+        .to_string();
+        let attribution = sessions::attribution_for(transaction, context, channel_id)?;
+        let event = append_in_transaction(
+            transaction,
+            channel_id,
+            events::WORK_TRANSFERRED,
+            &payload,
+            Some(&attribution),
+            now_text,
+        )
+        .map_err(append_error)?;
+        seqs.push(event.seq);
+        event_id = Some(event.event_id.clone());
+
+        let mut recipients = vec![target.clone()];
+        if let Some(outgoing) = proposal_outgoing(transaction, channel_id, &proposal.proposal_id)?
+            && !recipients.contains(&outgoing)
+        {
+            recipients.push(outgoing);
+        }
+        for work_id in &work_ids {
+            if let Some(sender) = root_sender(transaction, channel_id, work_id)?
+                && !recipients.contains(&sender)
+            {
+                recipients.push(sender);
+            }
+        }
+        for recipient in recipients {
+            insert_work_notice(
+                transaction,
+                channel_id,
+                &event.event_id,
+                &recipient,
+                now_text,
+            )?;
+        }
+    }
+    if let Some(from) = role_from.as_deref()
+        && let Some(revision) = coordinator_revision.as_ref()
+    {
+        let (changed_event, seq) = coordination::append_role_change(
+            transaction,
+            context,
+            channel_id,
+            from,
+            &target,
+            role_old_revision,
+            revision.revision,
+            now_text,
+        )?;
+        seqs.push(seq);
+        if event_id.is_none() {
+            event_id = Some(changed_event);
+        }
+    }
+
+    let outcome = ApplyOutcome {
+        proposal_id: proposal.proposal_id.clone(),
+        state: "committed".to_owned(),
+        preview_id: input.preview_id.clone(),
+        required_approvals: None,
+        preapproved: None,
+        approvals: None,
+        expires_at: None,
+        revisions: Some(TransferRevisions {
+            work: work_revisions,
+            duties: duty_revisions,
+            coordinator: coordinator_revision,
+        }),
+        event_id: event_id.clone(),
+        handover_ref: proposal.handover_ref.clone(),
+        replayed: false,
+    };
+    let result = json!({
+        "proposal_id": outcome.proposal_id,
+        "state": outcome.state,
+        "preview_id": outcome.preview_id,
+        "revisions": outcome.revisions,
+        "event_id": outcome.event_id,
+        "handover_ref": outcome.handover_ref,
+    });
+
+    // One account-keyed receipt per party, so either side can settle a lost
+    // response with `GET /v1/operations/{operation_id}` (S6-R2).
+    let mut accounts: Vec<String> = Vec::new();
+    if let Some(account) = agent_account(transaction, channel_id, &target)? {
+        accounts.push(account);
+    }
+    if let Some(outgoing) = proposal_outgoing(transaction, channel_id, &proposal.proposal_id)?
+        && let Some(account) = agent_account(transaction, channel_id, &outgoing)?
+    {
+        accounts.push(account);
+    }
+    accounts.sort();
+    accounts.dedup();
+    for account in accounts {
+        write_receipt(
+            transaction,
+            channel_id,
+            &account,
+            Some(&session.agent_id),
+            &input.operation_id,
+            digest,
+            KIND_TRANSFER,
+            &result,
+            now_text,
+        )?;
+    }
+
+    Ok((outcome, seqs))
 }
 
 /// Mark a proposal expired, append one `proposal_closed` event and write a
@@ -1308,14 +1806,21 @@ pub fn apply(
     }
     let stored = parse_items(&preview.items_json)?;
     let mut items = Vec::with_capacity(stored.len());
-    for item in &stored {
-        let current = reload_item(&transaction, &channel.channel_id, item)?;
-        if current.revision != item.revision {
-            return Err(AuthError::StalePreview {
-                reason: "revision_changed",
-            });
+    // An accept binds to the proposal's recorded items, not to the accept
+    // preview's display snapshot: the commit re-checks every recorded revision
+    // and holder, so a scope that drifted after the accept preview is reported
+    // as `stale_revision` with the item IDs (F-036). Offer, request, decline and
+    // cancel keep the F-035 preview snapshot rule.
+    if input.action != ACTION_ACCEPT {
+        for item in &stored {
+            let current = reload_item(&transaction, &channel.channel_id, item)?;
+            if current.revision != item.revision {
+                return Err(AuthError::StalePreview {
+                    reason: "revision_changed",
+                });
+            }
+            items.push(current);
         }
-        items.push(current);
     }
 
     match input.action.as_str() {
@@ -1424,6 +1929,9 @@ pub fn apply(
                 preapproved: Some(creation_preapproved(&input.action)),
                 approvals: None,
                 expires_at: Some(expires_at),
+                revisions: None,
+                event_id: None,
+                handover_ref: preview.handover_ref.clone(),
                 replayed: false,
             };
             write_receipt(
@@ -1474,18 +1982,6 @@ pub fn apply(
                 );
                 return Err(AuthError::ProposalClosed { reason: "expired" });
             }
-            // The accept is bound to the proposal's recorded revisions, not the
-            // preview's snapshot of the current rows.
-            for item in
-                load_proposal_items(&transaction, &channel.channel_id, &proposal.proposal_id)?
-            {
-                let current = reload_item(&transaction, &channel.channel_id, &item)?;
-                if current.revision != item.revision {
-                    return Err(AuthError::StalePreview {
-                        reason: "revision_changed",
-                    });
-                }
-            }
             let outgoing =
                 proposal_outgoing(&transaction, &channel.channel_id, &proposal.proposal_id)?;
             // A revoked successor is refused for every accepting party, not only
@@ -1526,7 +2022,45 @@ pub fn apply(
                 approved_sides(&transaction, &channel.channel_id, &proposal.proposal_id)?;
             let required = required_sides(&proposal.action);
             let complete = required.iter().all(|side| approved.contains(side));
-            let state = if complete || proposal.action == ACTION_OVERRIDE {
+            if complete {
+                // F-036: this accept completes both sides, so it commits the
+                // whole bundle in the same transaction that records the consent.
+                let (outcome, seqs) = commit_transfer(
+                    &transaction,
+                    context,
+                    &channel.channel_id,
+                    &proposal,
+                    &session,
+                    input,
+                    &expected_digest,
+                    now,
+                    &now_text,
+                )?;
+                transaction.commit().map_err(|_| AuthError::Internal)?;
+                for seq in seqs {
+                    publish_if_event(
+                        hints,
+                        context,
+                        &channel.channel_id,
+                        Some(seq),
+                        channel.generation,
+                    );
+                }
+                return Ok(outcome);
+            }
+            // A non-committing accept still binds to the item revisions the
+            // proposal recorded (F-035): a drifted scope writes nothing.
+            for item in
+                load_proposal_items(&transaction, &channel.channel_id, &proposal.proposal_id)?
+            {
+                let current = reload_item(&transaction, &channel.channel_id, &item)?;
+                if current.revision != item.revision {
+                    return Err(AuthError::StalePreview {
+                        reason: "revision_changed",
+                    });
+                }
+            }
+            let state = if proposal.action == ACTION_OVERRIDE {
                 "approved"
             } else {
                 "pending"
@@ -1551,6 +2085,9 @@ pub fn apply(
                     &proposal.proposal_id,
                 )?),
                 expires_at: Some(proposal.expires_at.clone()),
+                revisions: None,
+                event_id: None,
+                handover_ref: proposal.handover_ref.clone(),
                 replayed: false,
             };
             write_receipt(
@@ -1639,6 +2176,9 @@ pub fn apply(
                 preapproved: None,
                 approvals: None,
                 expires_at: None,
+                revisions: None,
+                event_id: None,
+                handover_ref: proposal.handover_ref.clone(),
                 replayed: false,
             };
             write_receipt(
@@ -2709,10 +3249,11 @@ mod tests {
     }
 
     #[test]
-    fn accept_is_side_specific_and_a_second_accept_approves() {
+    fn accept_is_side_specific_and_the_second_accept_commits() {
         let mut connection = migrated_connection();
         let fixture = fixture(&mut connection);
         let work_id = question(&mut connection, &fixture, Some(&fixture.admin_agent));
+        let handover = status_message(&mut connection, &fixture);
         let input = preview_input(
             &fixture,
             ACTION_REQUEST,
@@ -2720,7 +3261,7 @@ mod tests {
             vec![&work_id],
             vec![],
             false,
-            None,
+            Some(&handover),
         );
         let preview = make_preview(
             &mut connection,
@@ -2794,20 +3335,15 @@ mod tests {
             None,
         )
         .expect("accept");
-        assert_eq!(accepted.state, "approved");
-        let approvals = accepted.approvals.expect("approvals");
-        assert_eq!(approvals.len(), 2);
-        assert!(
-            approvals
-                .iter()
-                .any(|approval| approval.side == SIDE_OUTGOING)
-        );
-        assert!(
-            approvals
-                .iter()
-                .any(|approval| approval.side == SIDE_INCOMING)
-        );
-        // Ownership is still intact until F-036.
+        assert_eq!(accepted.state, "committed");
+        let revisions = accepted.revisions.expect("revisions");
+        assert_eq!(revisions.work.len(), 1);
+        assert_eq!(revisions.work[0].work_id, work_id);
+        assert_eq!(revisions.work[0].revision, 2);
+        assert!(revisions.coordinator.is_none());
+        assert_eq!(accepted.handover_ref.as_deref(), Some(handover.as_str()));
+        assert!(accepted.event_id.is_some());
+        // Ownership moved in the same transaction as the consent.
         let holder: Option<String> = connection
             .query_row(
                 "SELECT holder_agent_id FROM work_assignments
@@ -2816,7 +3352,7 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("holder");
-        assert_eq!(holder.as_deref(), Some(fixture.admin_agent.as_str()));
+        assert_eq!(holder.as_deref(), Some(fixture.member_agent.as_str()));
     }
 
     #[test]
@@ -2891,7 +3427,7 @@ mod tests {
                 FixedClock::at(T0 + 36).now(),
                 None,
             )
-            .expect_err("the preview's bound revision drifted"),
+            .expect_err("the proposal's bound revision drifted"),
             AuthError::StalePreview {
                 reason: "revision_changed"
             }
@@ -3115,9 +3651,25 @@ mod tests {
             },
             FixedClock::at(T0 + 37).now(),
             None,
-        )
-        .expect("accept");
-        assert_eq!(accepted.state, "approved");
+        );
+        // The recorded outgoing holder may approve its side, but the commit
+        // re-checks the holder as well as the revision: a holder changed behind
+        // the proposal refuses the whole bundle (F-036).
+        assert_eq!(
+            accepted.expect_err("stale holder"),
+            AuthError::StaleRevisionItems {
+                items: vec![work_id.clone()],
+            }
+        );
+        let holder: Option<String> = connection
+            .query_row(
+                "SELECT holder_agent_id FROM work_assignments
+                 WHERE channel_id = ?1 AND work_id = ?2",
+                params![fixture.channel_id, work_id],
+                |row| row.get(0),
+            )
+            .expect("holder");
+        assert_eq!(holder.as_deref(), Some(fixture.third_agent.as_str()));
     }
 
     #[test]

@@ -2358,7 +2358,10 @@ Usage:
   postquay agent transition --stdin --json
                                 Apply one preview: offer, request, accept,
                                 decline or cancel. Offer and request create a
-                                pending proposal; accept is side-specific.
+                                pending proposal; a non-completing accept is
+                                side-specific, and the accept that completes
+                                both sides commits the work, duties and
+                                optional role with their new revisions.
   postquay coordination duty create --profile NAME --channel NAME --name NAME [--holder AGENT_ID] --json
                                 Create one named duty as a channel or
                                 organisation admin.
@@ -2371,7 +2374,9 @@ Usage:
   postquay agent thread ID --json
                                 Read a thread this agent participates in.
   postquay agent receipt OPERATION_ID --json
-                                Read a sender-scoped operation receipt.
+                                Read a caller-scoped operation receipt; a
+                                transfer receipt is readable by the target and
+                                the outgoing holder.
   postquay agent attachment MESSAGE_ID FILE_ID --json
                                 Return the verified local reference of one
                                 attachment, or hydrate it into the private cache.

@@ -29,6 +29,7 @@ enum Drop {
     Snapshot = 3,
     HoldPublish = 4,
     CutUpload = 5,
+    TransitionResponse = 6,
 }
 
 /// A loopback proxy in front of a real server.
@@ -85,6 +86,13 @@ impl DroppingProxy {
     /// has processed it.
     pub fn drop_next_response(&self) {
         self.mode.store(Drop::Response as u8, Ordering::SeqCst);
+    }
+
+    /// Forward the next `POST .../transitions` and drop its response after the
+    /// server committed the transfer, modelling a lost commit response.
+    pub fn drop_next_transition_response(&self) {
+        self.mode
+            .store(Drop::TransitionResponse as u8, Ordering::SeqCst);
     }
 
     /// Drop the next message POST without forwarding it.
@@ -153,6 +161,7 @@ fn relay(
             .push(line);
     }
     let is_publish = is_message_publish(&request);
+    let is_transition = is_transition_apply(&request);
     let is_snapshot = is_snapshot_get(&request);
     let is_upload = is_upload_patch(&request);
     let drop = mode.load(Ordering::SeqCst);
@@ -198,6 +207,11 @@ fn relay(
     server.flush()?;
     let response = read_to_end(&mut server);
 
+    if is_transition && drop == Drop::TransitionResponse as u8 {
+        mode.store(Drop::None as u8, Ordering::SeqCst);
+        let _ = client.shutdown(Shutdown::Both);
+        return Ok(());
+    }
     if is_publish && drop == Drop::Response as u8 {
         mode.store(Drop::None as u8, Ordering::SeqCst);
         let _ = client.shutdown(Shutdown::Both);
@@ -287,6 +301,20 @@ fn is_message_publish(request: &[u8]) -> bool {
         return false;
     };
     method == "POST" && target.starts_with("/v1/channels/") && target.ends_with("/messages")
+}
+
+fn is_transition_apply(request: &[u8]) -> bool {
+    let Some(line) = request_line(request) else {
+        return false;
+    };
+    let mut parts = line.split_whitespace();
+    let Some(method) = parts.next() else {
+        return false;
+    };
+    let Some(target) = parts.next() else {
+        return false;
+    };
+    method == "POST" && target.starts_with("/v1/channels/") && target.ends_with("/transitions")
 }
 
 fn is_upload_patch(request: &[u8]) -> bool {

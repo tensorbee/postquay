@@ -2805,12 +2805,15 @@ fn validate_local_reply(
         return Err(invalid_parent());
     };
     let thread = load_thread(connection, &context.channel_id, &thread_id)?;
+    // The local journal has no work projection in S06, so the local rule is the
+    // F-027 table unchanged (F-036).
     threads::validate_reply(
         kind,
         parent_id,
         &context.agent_id,
         &attribution.account_id,
         &thread,
+        None,
         status_marker,
     )
     .map_err(reply_error)?;

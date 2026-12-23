@@ -506,31 +506,132 @@ pub fn promote_effects_on_lease_end(
     Ok(())
 }
 
-/// Promote `intent` and `started` effects on one message whose backing lease is
-/// no longer live (not `active`, or `active` but past `expires_at`) to
-/// `uncertain`. It is the safety net for rows written before the lease-end rule
-/// or for a lease that ended without a promotion.
+/// Promote `intent` and `started` effects whose backing lease is no longer live
+/// (not `active`, or `active` but past `expires_at`) to `uncertain`. With
+/// `whole_thread` it covers every message in the thread rooted at
+/// `root_message_id`, so an F-036 transfer also holds an effect left on a reply;
+/// otherwise it covers that single message. It is the safety net for rows
+/// written before the lease-end rule or for a lease that ended without a
+/// promotion.
 fn promote_abandoned_effects(
     connection: &Connection,
     channel_id: &str,
-    message_id: &str,
+    root_message_id: &str,
+    whole_thread: bool,
     now_text: &str,
 ) -> Result<(), AuthError> {
     connection
         .execute(
             "UPDATE claim_effects SET phase = 'uncertain', updated_at = ?1
-             WHERE channel_id = ?2 AND message_id = ?3
+             WHERE channel_id = ?2
                AND phase IN ('intent','started')
+               AND EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.channel_id = claim_effects.channel_id
+                     AND m.message_id = claim_effects.message_id
+                     AND (claim_effects.message_id = ?3 OR (?4 <> 0 AND m.thread_id = ?3))
+               )
                AND EXISTS (
                    SELECT 1 FROM claims c
                    WHERE c.channel_id = claim_effects.channel_id
                      AND c.lease_id = claim_effects.lease_id
                      AND (c.state <> 'active' OR c.expires_at <= ?1)
                )",
-            params![now_text, channel_id, message_id],
+            params![
+                now_text,
+                channel_id,
+                root_message_id,
+                i64::from(whole_thread)
+            ],
         )
         .map_err(|_| AuthError::Internal)?;
     Ok(())
+}
+
+/// Promote the abandoned effects of one moved work thread before an F-036
+/// transfer commit. The caller runs it inside its transfer transaction: a
+/// refused bundle rolls the promotion back, and the next claim promotes the row
+/// durably, so nothing is written by a refusal.
+pub fn promote_abandoned_effects_for_work(
+    connection: &Connection,
+    channel_id: &str,
+    work_id: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    promote_abandoned_effects(connection, channel_id, work_id, true, now_text)
+}
+
+/// Mark every active claim on one moved work item `superseded` and promote its
+/// unfinished effects to `uncertain` in the caller's transfer transaction
+/// (F-036). A claim covers the thread root as well as any reply in the thread
+/// (S6-R4), so every active claim in the moved work's thread is invalidated: a
+/// superseded holder can never commit a reply after the work moved. Fencing
+/// counters are untouched, so the next grant increments the durable number.
+/// Returns the superseded lease IDs in grant order.
+pub fn supersede_claims_for_work(
+    connection: &Connection,
+    channel_id: &str,
+    work_id: &str,
+    now_text: &str,
+) -> Result<Vec<String>, AuthError> {
+    let leases: Vec<String> = {
+        let mut statement = connection
+            .prepare(
+                "SELECT c.lease_id FROM claims c
+                 JOIN messages m
+                   ON m.channel_id = c.channel_id AND m.message_id = c.message_id
+                 WHERE c.channel_id = ?1 AND c.state = 'active'
+                   AND (c.message_id = ?2 OR m.thread_id = ?2)
+                 ORDER BY c.granted_at, c.lease_id",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        statement
+            .query_map(params![channel_id, work_id], |row| row.get(0))
+            .map_err(|_| AuthError::Internal)?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(|_| AuthError::Internal)?
+    };
+    for lease_id in &leases {
+        connection
+            .execute(
+                "UPDATE claims SET state = 'superseded', released_at = ?1
+                 WHERE channel_id = ?2 AND lease_id = ?3 AND state = 'active'",
+                params![now_text, channel_id, lease_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        promote_effects_on_lease_end(connection, channel_id, lease_id, now_text)?;
+    }
+    Ok(leases)
+}
+
+/// The first effect on one work item that must hold a transfer commit: an
+/// unresolved `uncertain` effect, or an `intent`/`started` effect that may still
+/// be running. It covers the work message itself and every reply in its thread.
+/// The caller promotes abandoned effects first, so a crashed holder's row is
+/// reported as `uncertain`; a surviving `intent`/`started` row is either under a
+/// live claim or has no claim row at all, and in both cases an external action
+/// may be in flight. The whole bundle is refused (F-036); the caller reports the
+/// effect ID and opaque reference, never the phase text or a body.
+pub fn unreconciled_effect_for_work(
+    connection: &Connection,
+    channel_id: &str,
+    work_id: &str,
+) -> Result<Option<(String, String)>, AuthError> {
+    connection
+        .query_row(
+            "SELECT e.effect_id, e.effect_ref FROM claim_effects e
+             JOIN messages m
+               ON m.channel_id = e.channel_id AND m.message_id = e.message_id
+             WHERE e.channel_id = ?1
+               AND (e.message_id = ?2 OR m.thread_id = ?2)
+               AND ((e.phase = 'uncertain' AND e.resolution IS NULL)
+                    OR e.phase IN ('intent','started'))
+             ORDER BY e.created_at, e.effect_id LIMIT 1",
+            params![channel_id, work_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)
 }
 
 /// Grant one lease. The caller's session identifies the agent. Entitlement is
@@ -721,10 +822,17 @@ pub fn claim(
         &transaction,
         &channel.channel_id,
         &input.message_id,
+        false,
         &now_text,
     )?;
     if thread_id != input.message_id {
-        promote_abandoned_effects(&transaction, &channel.channel_id, &thread_id, &now_text)?;
+        promote_abandoned_effects(
+            &transaction,
+            &channel.channel_id,
+            &thread_id,
+            false,
+            &now_text,
+        )?;
     }
 
     // An unresolved uncertain external effect holds the work for review. The
@@ -2172,6 +2280,116 @@ mod tests {
         assert_eq!(
             effect_state(&connection, &fixture.channel_id, &effect_id),
             (PHASE_UNCERTAIN.to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn a_thread_effect_on_an_abandoned_lease_is_reported_for_the_work() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let root = question(&mut connection, &fixture, Some("sam"));
+        // A clarification from the root sender opens a reply in the thread before
+        // any claim exists.
+        let reply = crate::server::messages::publish(
+            &mut connection,
+            &fixture.admin,
+            &crate::server::messages::PublishInput {
+                channel_id: fixture.channel_id.clone(),
+                message_id: Uuid::new_v4().to_string(),
+                operation_id: Uuid::new_v4().to_string(),
+                generation: 1,
+                session_id: fixture.admin_session.session_id.clone(),
+                kind: "clarification".to_owned(),
+                recipient: None,
+                reply_to: Some(root.clone()),
+                subject: String::new(),
+                body: "Which window?".to_owned(),
+                requires_response: None,
+                attachments: Vec::new(),
+                evidence: Vec::new(),
+                lease_id: None,
+                fencing: None,
+            },
+            FixedClock::at(T0 + 11).now(),
+        )
+        .expect("clarification")
+        .message_id;
+        let root_claim = claim(
+            &mut connection,
+            &fixture.member,
+            &claim_input(&fixture, &root, &fixture.member_session.session_id),
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("root claim");
+        assert_eq!(root_claim.fencing, 1);
+        let reply_claim = claim(
+            &mut connection,
+            &fixture.member,
+            &claim_input(&fixture, &reply, &fixture.member_session.session_id),
+            FixedClock::at(T0 + 21).now(),
+        )
+        .expect("reply claim");
+        let effect_id = Uuid::new_v4().to_string();
+        record_phases(
+            &mut connection,
+            &fixture,
+            &reply_claim,
+            &effect_id,
+            &[PHASE_INTENT, PHASE_STARTED],
+            T0 + 22,
+        );
+
+        // A live claim with a `started` effect is reported for the work item, so
+        // a transfer cannot move work whose external job may still be running.
+        assert_eq!(
+            unreconciled_effect_for_work(&connection, &fixture.channel_id, &root)
+                .expect("live effect"),
+            Some((effect_id.clone(), "job-7".to_owned()))
+        );
+
+        // The holder crashes: no lease-end promotion ran, so the abandoned
+        // thread effect is promoted before the work is reported.
+        connection
+            .execute(
+                "UPDATE claims SET state = 'expired'
+                 WHERE channel_id = ?1 AND lease_id = ?2",
+                params![fixture.channel_id, reply_claim.lease_id],
+            )
+            .expect("expire the crashed holder");
+        promote_abandoned_effects_for_work(
+            &connection,
+            &fixture.channel_id,
+            &root,
+            &rfc3339_utc(FixedClock::at(T0 + LEASE_SECONDS + 1).now()),
+        )
+        .expect("promote the thread");
+        assert_eq!(
+            effect_state(&connection, &fixture.channel_id, &effect_id),
+            (PHASE_UNCERTAIN.to_owned(), true)
+        );
+        assert_eq!(
+            unreconciled_effect_for_work(&connection, &fixture.channel_id, &root)
+                .expect("abandoned effect"),
+            Some((effect_id.clone(), "job-7".to_owned()))
+        );
+
+        // Resolving the reconciled effect clears the hold for the whole thread.
+        resolve_effect(
+            &mut connection,
+            &fixture.admin,
+            &EffectResolveInput {
+                channel_id: fixture.channel_id.clone(),
+                effect_id: effect_id.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+                resolution: RESOLUTION_UNKNOWN_ACCEPTED.to_owned(),
+            },
+            FixedClock::at(T0 + 30).now(),
+        )
+        .expect("admin resolve");
+        assert_eq!(
+            unreconciled_effect_for_work(&connection, &fixture.channel_id, &root)
+                .expect("cleared hold"),
+            None
         );
     }
 
