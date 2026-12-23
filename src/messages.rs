@@ -4,8 +4,10 @@
 //! service derives author and channel from the binding context. Payloads are
 //! plaintext and local only; there is no lease, attachment or encryption yet.
 
+use crate::attachments::{self, ManifestEntry};
 use crate::bindings::Context;
 use crate::domain::ErrorBody;
+use crate::spool;
 use crate::threads::{self, ThreadMessage};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -70,6 +72,29 @@ pub fn send(
     attribution: &MessageAttribution,
     fields: &Map<String, Value>,
 ) -> Result<Value, ErrorBody> {
+    let prepared = prepare_send(connection, context, fields)?;
+    publish(connection, context, attribution, &prepared, &[])
+}
+
+/// Publish a local message with already-copied spool files. The caller reserved
+/// and staged them; this one transaction moves the rows to `staged`, writes the
+/// message, event, outbox and local attachment rows, and commits.
+pub fn send_with_attachments(
+    connection: &mut Connection,
+    context: &Context,
+    attribution: &MessageAttribution,
+    fields: &Map<String, Value>,
+    staged: &[ManifestEntry],
+) -> Result<Value, ErrorBody> {
+    let prepared = prepare_send(connection, context, fields)?;
+    publish(connection, context, attribution, &prepared, staged)
+}
+
+fn prepare_send(
+    connection: &Connection,
+    context: &Context,
+    fields: &Map<String, Value>,
+) -> Result<Prepared, ErrorBody> {
     reject_unknown(fields, SEND_FIELDS)?;
     let operation_id = operation_id(fields)?;
     let kind = string(fields, "kind")?;
@@ -98,22 +123,17 @@ pub fn send(
                 })
                 .to_string(),
             );
-            publish(
-                connection,
-                context,
-                attribution,
-                NewMessage {
-                    operation_id: &operation_id,
-                    digest: &digest,
-                    kind,
-                    subject,
-                    body,
-                    requires_response,
-                    parent_id: None,
-                    thread_id: None,
-                    recipient_id: Some(&recipient_id),
-                },
-            )
+            Ok(Prepared {
+                operation_id,
+                kind: kind.to_owned(),
+                subject: subject.to_owned(),
+                body: body.to_owned(),
+                requires_response,
+                parent_id: None,
+                thread_id: None,
+                recipient_id: Some(recipient_id),
+                digest,
+            })
         }
         threads::STATUS => {
             if optional_string(fields, "to")?.is_some() {
@@ -138,22 +158,17 @@ pub fn send(
                 })
                 .to_string(),
             );
-            publish(
-                connection,
-                context,
-                attribution,
-                NewMessage {
-                    operation_id: &operation_id,
-                    digest: &digest,
-                    kind,
-                    subject,
-                    body,
-                    requires_response: false,
-                    parent_id: None,
-                    thread_id: None,
-                    recipient_id: None,
-                },
-            )
+            Ok(Prepared {
+                operation_id,
+                kind: kind.to_owned(),
+                subject: subject.to_owned(),
+                body: body.to_owned(),
+                requires_response: false,
+                parent_id: None,
+                thread_id: None,
+                recipient_id: None,
+                digest,
+            })
         }
         _ => Err(invalid_payload()),
     }
@@ -165,6 +180,27 @@ pub fn reply(
     attribution: &MessageAttribution,
     fields: &Map<String, Value>,
 ) -> Result<Value, ErrorBody> {
+    let prepared = prepare_reply(connection, context, attribution, fields)?;
+    publish(connection, context, attribution, &prepared, &[])
+}
+
+pub fn reply_with_attachments(
+    connection: &mut Connection,
+    context: &Context,
+    attribution: &MessageAttribution,
+    fields: &Map<String, Value>,
+    staged: &[ManifestEntry],
+) -> Result<Value, ErrorBody> {
+    let prepared = prepare_reply(connection, context, attribution, fields)?;
+    publish(connection, context, attribution, &prepared, staged)
+}
+
+fn prepare_reply(
+    connection: &Connection,
+    context: &Context,
+    attribution: &MessageAttribution,
+    fields: &Map<String, Value>,
+) -> Result<Prepared, ErrorBody> {
     reject_unknown(fields, REPLY_FIELDS)?;
     let operation_id = operation_id(fields)?;
     let parent_id = operation_id_from(fields, "parent_id")?;
@@ -222,22 +258,17 @@ pub fn reply(
             .to_string(),
         )
     };
-    publish(
-        connection,
-        context,
-        attribution,
-        NewMessage {
-            operation_id: &operation_id,
-            digest: &digest,
-            kind,
-            subject,
-            body,
-            requires_response: false,
-            parent_id: Some(&parent_id),
-            thread_id: Some(&thread_id),
-            recipient_id: recipient_id.as_deref(),
-        },
-    )
+    Ok(Prepared {
+        operation_id,
+        kind: kind.to_owned(),
+        subject: subject.to_owned(),
+        body: body.to_owned(),
+        requires_response: false,
+        parent_id: Some(parent_id),
+        thread_id: Some(thread_id),
+        recipient_id,
+        digest,
+    })
 }
 
 /// Resolve one local thread. This is the only local path that writes a
@@ -274,22 +305,18 @@ pub fn resolve(
         })
         .to_string(),
     );
-    publish(
-        connection,
-        context,
-        attribution,
-        NewMessage {
-            operation_id: &operation_id,
-            digest: &digest,
-            kind: threads::RESOLUTION,
-            subject: "",
-            body,
-            requires_response: false,
-            parent_id: Some(&parent_id),
-            thread_id: Some(&thread_id),
-            recipient_id: recipient_id.as_deref(),
-        },
-    )
+    let prepared = Prepared {
+        operation_id,
+        kind: threads::RESOLUTION.to_owned(),
+        subject: String::new(),
+        body: body.to_owned(),
+        requires_response: false,
+        parent_id: Some(parent_id),
+        thread_id: Some(thread_id),
+        recipient_id,
+        digest,
+    };
+    publish(connection, context, attribution, &prepared, &[])
 }
 
 /// One validated remote message staged in the outbox. The service hands this to
@@ -974,6 +1001,23 @@ pub fn hold_draft(
 ) -> Result<(), ErrorBody> {
     let payload = entry.payload.clone().unwrap_or_default();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
+    let staged_files: Option<String> = transaction
+        .query_row(
+            "SELECT staged_files FROM outbox
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![
+                &entry.channel_id,
+                &entry.sender_agent_id,
+                &entry.operation_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let payload = match staged_files {
+        Some(staged_files) => spool::merge_manifest_into_payload(&payload, &staged_files),
+        None => payload,
+    };
     transaction
         .execute(
             "INSERT INTO held_drafts
@@ -1513,10 +1557,10 @@ pub fn resubmit_commit(
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, staged_files, state, allow_queue, queued_at, expires_at,
               payload, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'queued', 1,
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', 1,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?7),
-                     ?8,
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?8),
+                     ?9,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
             params![
@@ -1526,6 +1570,7 @@ pub fn resubmit_commit(
                 &source.message_id,
                 source.generation,
                 &source.digest,
+                spool::manifest_from_payload(&source.payload),
                 format!("+{QUEUE_EXPIRY_HOURS} hours"),
                 &source.payload,
             ],
@@ -1637,10 +1682,20 @@ pub fn inbox(connection: &Connection, context: &Context) -> Result<Value, ErrorB
     let mut summaries: HashMap<String, ThreadSummary> = HashMap::new();
     for row in rows {
         let mut value = row.map_err(|_| journal_error())?;
+        let message_id = value["message_id"]
+            .as_str()
+            .ok_or_else(journal_error)?
+            .to_owned();
         let thread_id = value["thread_id"]
             .as_str()
             .ok_or_else(journal_error)?
             .to_owned();
+        if let Some(target) = value.as_object_mut() {
+            target.insert(
+                "attachments".into(),
+                message_attachments(connection, &context.channel_id, &message_id)?,
+            );
+        }
         if !summaries.contains_key(&thread_id) {
             let summary = thread_summary(connection, &context.channel_id, &thread_id)?;
             summaries.insert(thread_id.clone(), summary);
@@ -1740,7 +1795,16 @@ pub fn thread(
 
     let mut messages = Vec::new();
     for row in rows {
-        messages.push(row.map_err(|_| journal_error())?);
+        let mut value = row.map_err(|_| journal_error())?;
+        if let Some(message_id) = value["message_id"].as_str().map(str::to_owned)
+            && let Some(target) = value.as_object_mut()
+        {
+            target.insert(
+                "attachments".into(),
+                message_attachments(connection, &context.channel_id, &message_id)?,
+            );
+        }
+        messages.push(value);
     }
     let summary = thread_summary(connection, &context.channel_id, &thread_id)?;
     if let Some(fields) = thread_fields(&summary).as_object() {
@@ -1772,44 +1836,60 @@ pub fn receipt(
     receipt_for_operation(connection, context, &operation_id)
 }
 
-struct NewMessage<'a> {
-    operation_id: &'a str,
-    digest: &'a str,
-    kind: &'a str,
-    subject: &'a str,
-    body: &'a str,
+struct Prepared {
+    operation_id: String,
+    kind: String,
+    subject: String,
+    body: String,
     requires_response: bool,
-    parent_id: Option<&'a str>,
-    thread_id: Option<&'a str>,
-    recipient_id: Option<&'a str>,
+    parent_id: Option<String>,
+    thread_id: Option<String>,
+    recipient_id: Option<String>,
+    /// The existing S04 digest before any manifest suffix.
+    digest: String,
 }
 
 fn publish(
     connection: &mut Connection,
     context: &Context,
     attribution: &MessageAttribution,
-    message: NewMessage<'_>,
+    message: &Prepared,
+    staged: &[ManifestEntry],
 ) -> Result<Value, ErrorBody> {
+    let digest = attachments::outbox_digest(&message.digest, staged);
+    let manifest_digest = if staged.is_empty() {
+        None
+    } else {
+        Some(attachments::manifest_digest(staged))
+    };
+    let staged_files = attachments::staged_files(staged);
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     let existing: Option<(String, String, i64)> = transaction
         .query_row(
             "SELECT message_id, digest, generation FROM outbox
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
-            params![&context.channel_id, &context.agent_id, message.operation_id],
+            params![
+                &context.channel_id,
+                &context.agent_id,
+                &message.operation_id
+            ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|_| journal_error())?;
-    if let Some((_, digest, _)) = existing {
-        if digest != message.digest {
+    if let Some((_, stored_digest, _)) = existing {
+        if stored_digest != digest {
             return Err(operation_conflict());
         }
         transaction.commit().map_err(|_| journal_error())?;
-        return receipt_for_operation(connection, context, message.operation_id);
+        return receipt_for_operation(connection, context, &message.operation_id);
     }
 
     let message_id = Uuid::new_v4().to_string();
-    let thread_id = message.thread_id.unwrap_or(&message_id).to_owned();
+    let thread_id = message
+        .thread_id
+        .clone()
+        .unwrap_or_else(|| message_id.clone());
     let event_id = Uuid::new_v4().to_string();
     let sequence: i64 = transaction
         .query_row(
@@ -1827,15 +1907,25 @@ fn publish(
     })
     .to_string();
 
+    if !staged.is_empty() {
+        spool::stage_rows(
+            &transaction,
+            staged,
+            &context.channel_id,
+            context.profile_id.as_deref(),
+        )
+        .map_err(|_| local_record_failed())?;
+    }
+
     transaction
         .execute(
             "INSERT INTO messages
              (channel_id, message_id, thread_id, parent_id, sender_agent_id,
               recipient_agent_id, kind, requires_response, subject, body,
-              actor_agent_name, actor_account_id, actor_username, actor_device_id,
-              actor_hostname, actor_session_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                     ?11, ?12, ?13, ?14, ?15, ?16,
+              manifest_digest, actor_agent_name, actor_account_id, actor_username,
+              actor_device_id, actor_hostname, actor_session_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                     ?12, ?13, ?14, ?15, ?16, ?17,
                      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
             params![
                 &context.channel_id,
@@ -1844,10 +1934,11 @@ fn publish(
                 message.parent_id,
                 &context.agent_id,
                 message.recipient_id,
-                message.kind,
+                &message.kind,
                 message.requires_response as i64,
-                message.subject,
-                message.body,
+                &message.subject,
+                &message.body,
+                manifest_digest,
                 &attribution.agent_name,
                 &attribution.account_id,
                 &attribution.username,
@@ -1879,23 +1970,47 @@ fn publish(
             "INSERT INTO outbox
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, staged_files, state, result, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'accepted', ?7,
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'accepted', ?8,
                      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
             params![
                 &context.channel_id,
                 &context.agent_id,
-                message.operation_id,
+                &message.operation_id,
                 &message_id,
                 context.generation,
-                message.digest,
+                digest,
+                staged_files,
                 &event_payload,
             ],
         )
         .map_err(|_| journal_error())?;
+
+    for entry in staged {
+        transaction
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, spool_id, blob_id, cache_path, verification_state, error,
+                  verified_at, created_at)
+                 VALUES (?1, ?2, ?3, 'local', ?4, ?5, ?6, ?7, NULL, NULL,
+                         'verified', NULL, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                params![
+                    &context.channel_id,
+                    &message_id,
+                    entry.index as i64,
+                    &entry.name,
+                    entry.size_bytes as i64,
+                    &entry.sha256,
+                    &entry.spool_id,
+                ],
+            )
+            .map_err(|_| local_record_failed())?;
+    }
     transaction.commit().map_err(|_| journal_error())?;
 
-    receipt_for_operation(connection, context, message.operation_id)
+    receipt_for_operation(connection, context, &message.operation_id)
 }
 
 fn receipt_for_operation(
@@ -2136,6 +2251,43 @@ fn thread_summary(
     })
 }
 
+/// Bounded local attachment metadata for one message. Names appear only in an
+/// authorised inbox/thread response, never in a log or event payload.
+pub(crate) fn message_attachments(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+) -> Result<Value, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT attachment_index, origin, name, size_bytes, sha256, verification_state
+             FROM message_attachments
+             WHERE channel_id = ?1 AND message_id = ?2
+             ORDER BY attachment_index
+             LIMIT ?3",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(
+            params![channel_id, message_id, attachments::MAX_ATTACHMENTS as i64],
+            |row| {
+                Ok(json!({
+                    "index": row.get::<_, i64>(0)?,
+                    "origin": row.get::<_, String>(1)?,
+                    "name": row.get::<_, String>(2)?,
+                    "size_bytes": row.get::<_, i64>(3)?,
+                    "sha256": row.get::<_, String>(4)?,
+                    "verification_state": row.get::<_, String>(5)?,
+                }))
+            },
+        )
+        .map_err(|_| journal_error())?;
+    let values = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())?;
+    Ok(Value::Array(values))
+}
+
 fn display_name(
     connection: &Connection,
     channel_id: &str,
@@ -2263,6 +2415,14 @@ fn remote_digest(
 
 fn journal_error() -> ErrorBody {
     ErrorBody::new("journal_error", false, "The journal operation failed.")
+}
+
+fn local_record_failed() -> ErrorBody {
+    ErrorBody::new(
+        "local_record_failed",
+        false,
+        "The local attachment record could not be committed.",
+    )
 }
 
 fn invalid_payload() -> ErrorBody {

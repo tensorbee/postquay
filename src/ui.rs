@@ -728,6 +728,16 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             if !message.body.is_empty() {
                 lines.push(Line::from(format!("  {}", message.body).fg(TEXT)));
             }
+            for attachment in &message.attachments {
+                lines.push(Line::from(
+                    format!(
+                        "  [file] {} ({})",
+                        fit(&attachment.name, 48),
+                        size_label(attachment.size_bytes)
+                    )
+                    .fg(MUTED),
+                ));
+            }
             if message.body_truncated {
                 lines.push(Line::from("  [body truncated]".fg(GOLD)));
             }
@@ -776,6 +786,17 @@ fn fit(text: &str, limit: usize) -> String {
     let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// A bounded attachment size label; never renders the digest.
+fn size_label(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KiB", bytes / 1024)
+    } else {
+        format!("{} MiB", bytes / (1024 * 1024))
+    }
 }
 
 /// A short age label for queued, uncertain and held items.

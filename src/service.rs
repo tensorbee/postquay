@@ -5,6 +5,7 @@
 //! peer UID and Windows clients verify the peer user SID before exchanging
 //! content. The same dispatch serves every platform.
 
+use crate::attachments;
 use crate::bindings;
 use crate::client::credential::{
     CredentialError, CredentialStore, KeyringStore, StoreStatus, credential_ref,
@@ -13,13 +14,15 @@ use crate::client::http::{AuthHttp, RemoteApi, UreqAuthHttp, UreqRemoteApi};
 use crate::client::ws::{MAX_FETCHES_PER_TICK, StreamClient, TungsteniteStreamClient};
 use crate::client::{self, ClientError};
 use crate::domain::{self, Envelope, ErrorBody};
+use crate::file_io::{CopyResult, FileFailure, FileOps, FilePool, RealFs, SourceInfo};
 use crate::ipc::{self, Connection, JOURNAL_FILE, PROTOCOL_VERSION, REQUEST_LIMIT, RESPONSE_LIMIT};
 use crate::journal::Journal;
 use crate::lifecycle::{Lifecycle, LifecycleError, Preferences};
 use crate::messages;
 use crate::profiles::{self, ProfileRow, ProfileRuntime, RuntimeProfile};
-use crate::session::{self, Sessions};
+use crate::session::{self, Grant, Sessions};
 use crate::snapshot;
+use crate::spool::{self, Spool};
 use crate::supervisor::{self, SupervisorError};
 use crate::sync::{self, SyncRuntime};
 use crate::workers::{
@@ -255,16 +258,23 @@ fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
     )
 }
 
-/// Process-local daemon tuning. Production uses the documented intervals;
-/// tests inject a smaller poll scale instead of an environment variable.
-#[derive(Debug, Clone, Copy)]
+/// Process-local daemon tuning. Production uses the documented intervals and
+/// the real filesystem; tests inject a smaller poll scale, a fault filesystem or
+/// a shorter sweep grace instead of an environment variable (ruling R1).
+#[derive(Clone)]
 struct DaemonTuning {
     poll_scale: f64,
+    sweep_grace: Duration,
+    files: Arc<dyn FileOps>,
 }
 
 impl Default for DaemonTuning {
     fn default() -> Self {
-        Self { poll_scale: 1.0 }
+        Self {
+            poll_scale: 1.0,
+            sweep_grace: spool::DEFAULT_SWEEP_GRACE,
+            files: Arc::new(RealFs),
+        }
     }
 }
 
@@ -288,6 +298,23 @@ fn run_daemon(
     ipc::refuse_reparse(&journal_path, "journal file")?;
     let mut journal = Journal::open(&journal_path)?;
     let schema_version = journal.schema_version()?;
+    let spool = Spool::open(&state)
+        .map_err(|error| ServiceError::InvalidStateDir(format!("spool directory: {error}")))?;
+    let files = FilePool::start(
+        crate::file_io::FILE_THREADS,
+        crate::file_io::FILE_QUEUE,
+        tuning.files.clone(),
+    )?;
+    // A crash mid-copy leaves a temp file and a pending row; a crash after the
+    // rename but before the commit leaves a staged row with no reference. The
+    // sweep removes both before any request is served.
+    let _ = spool::sweep(
+        journal.connection(),
+        &files,
+        tuning.files.as_ref(),
+        &spool,
+        tuning.sweep_grace,
+    );
     let mut profiles =
         ProfileRuntime::restore(journal.connection_mut(), store.as_ref(), SystemTime::now())
             .map_err(|error| {
@@ -398,6 +425,8 @@ fn run_daemon(
         &mut pending,
         &mut sync_runtime,
         &event_rx,
+        &files,
+        &spool,
     );
     accept.stop(&state);
     workers.stop_all();
@@ -407,6 +436,10 @@ fn run_daemon(
 /// The number of deferred remote commands one service holds. It bounds the
 /// connections and worker replies a single local user can pin at once.
 const MAX_PENDING_REMOTE: usize = 64;
+
+/// Bound the attachment commands one local user can pin. Each one holds a
+/// connection while its file jobs run on the bounded pool.
+const MAX_PENDING_ATTACHMENTS: usize = 16;
 
 /// One accepted local connection waiting for a profile worker. The connection
 /// is answered when the worker report arrives, so the accept loop never blocks
@@ -431,12 +464,49 @@ fn daemon_loop(
     pending: &mut Vec<PendingRemote>,
     sync_runtime: &mut SyncRuntime,
     events: &Receiver<WorkerEvent>,
+    files: &FilePool,
+    spool_dir: &Spool,
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
+    let mut pending_attachments: Vec<PendingAttach> = Vec::new();
     loop {
         // Hints and stream state changes are process-local; the service thread
         // remains the only journal writer and schedules the fetch here.
         drain_worker_events(journal, profiles, workers, events, sync_runtime);
+        // Attachment staging: the file pool copies while this thread answers
+        // other requests. The short reservation and commit transactions run
+        // here; no transaction is held across the copy.
+        let mut attach_index = 0;
+        while attach_index < pending_attachments.len() {
+            let done = pending_attachments[attach_index]
+                .poll(journal, files, spool_dir, sessions, lifecycle);
+            if done {
+                let entry = pending_attachments.remove(attach_index);
+                if let Some(mut connection) = entry.connection
+                    && let Some(outcome) = entry.outcome
+                {
+                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
+                    let _ = connection.flush();
+                }
+            } else if !pending_attachments[attach_index].timed_out
+                && Instant::now() >= pending_attachments[attach_index].deadline
+            {
+                pending_attachments[attach_index].timed_out = true;
+                if let Some(mut connection) = pending_attachments[attach_index].connection.take() {
+                    let error = ErrorBody::new(
+                        "remote_unavailable",
+                        true,
+                        "The attachment send did not answer in time and may still finish staging; check `agent receipt OPERATION_ID`.",
+                    );
+                    let envelope =
+                        failure(pending_attachments[attach_index].request_id.clone(), error);
+                    let _ = connection.send(limit_response(envelope).to_string().as_bytes());
+                    let _ = connection.flush();
+                }
+            } else {
+                attach_index += 1;
+            }
+        }
         // The accepting thread is the only place that can fail to accept. If
         // it died, stop instead of serving forever without new clients.
         if let Some(error) = accept.take_failure() {
@@ -549,6 +619,8 @@ fn daemon_loop(
                     workers,
                     preflight,
                     sync_runtime,
+                    files,
+                    spool_dir,
                 );
                 match result {
                     DispatchResult::Reply(envelope, stop) => {
@@ -571,6 +643,18 @@ fn daemon_loop(
                                 connection: Some(connection),
                                 deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
                             });
+                        }
+                    }
+                    DispatchResult::DeferredAttach(attach) => {
+                        if pending_attachments.len() >= MAX_PENDING_ATTACHMENTS {
+                            let envelope = failure(attach.request_id.clone(), service_busy());
+                            let _ =
+                                connection.send(limit_response(envelope).to_string().as_bytes());
+                            let _ = connection.flush();
+                        } else {
+                            let mut attach = *attach;
+                            attach.connection = Some(connection);
+                            pending_attachments.push(attach);
                         }
                     }
                     DispatchResult::ReplyThenBackground(envelope, stop, background) => {
@@ -1492,9 +1576,305 @@ impl DeferredRemote {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachCommand {
+    Send,
+    Reply,
+}
+
+enum AttachPhase {
+    /// Inspection jobs still running. `receivers` holds the live slots and
+    /// `results` the ones already answered, so a partial poll never loses a
+    /// finished result.
+    Inspect {
+        receivers: Vec<Option<Receiver<Result<SourceInfo, FileFailure>>>>,
+        results: Vec<Option<Result<SourceInfo, FileFailure>>>,
+    },
+    /// Copy jobs still running, with the same partial-result slots.
+    Copy {
+        receivers: Vec<Option<Receiver<Result<CopyResult, FileFailure>>>>,
+        results: Vec<Option<Result<CopyResult, FileFailure>>>,
+        submit_failed: bool,
+    },
+    Done,
+}
+
+/// One local `send --attach` or `reply --attach` in progress. The service
+/// thread polls it between requests; the copies run on the file pool.
+struct PendingAttach {
+    request_id: String,
+    connection: Option<Connection>,
+    deadline: Instant,
+    timed_out: bool,
+    context: bindings::Context,
+    grant: Grant,
+    attribution: messages::MessageAttribution,
+    command: AttachCommand,
+    fields: Map<String, Value>,
+    names: Vec<String>,
+    candidates: Vec<spool::Candidate>,
+    spool_ids: Vec<String>,
+    phase: AttachPhase,
+    outcome: Option<Envelope>,
+}
+
+impl PendingAttach {
+    fn poll(
+        &mut self,
+        journal: &mut Journal,
+        files: &FilePool,
+        spool_dir: &Spool,
+        sessions: &mut Sessions,
+        lifecycle: &Lifecycle,
+    ) -> bool {
+        if self.outcome.is_some() {
+            return true;
+        }
+        match std::mem::replace(&mut self.phase, AttachPhase::Done) {
+            AttachPhase::Inspect {
+                mut receivers,
+                mut results,
+            } => {
+                let mut complete = true;
+                for (index, slot) in receivers.iter_mut().enumerate() {
+                    if results[index].is_some() {
+                        continue;
+                    }
+                    let Some(receiver) = slot else {
+                        continue;
+                    };
+                    match receiver.try_recv() {
+                        Ok(result) => {
+                            results[index] = Some(result);
+                            *slot = None;
+                        }
+                        Err(TryRecvError::Empty) => complete = false,
+                        Err(TryRecvError::Disconnected) => {
+                            results[index] = Some(Err(FileFailure::Io));
+                            *slot = None;
+                        }
+                    }
+                }
+                if !complete {
+                    self.phase = AttachPhase::Inspect { receivers, results };
+                    return false;
+                }
+                let mut sources = Vec::with_capacity(results.len());
+                for result in results {
+                    match result {
+                        Some(Ok(source)) => sources.push(source),
+                        Some(Err(FileFailure::Changed)) => {
+                            self.fail(journal, files, spool_dir, attachments::attachment_changed());
+                            return true;
+                        }
+                        Some(Err(_)) | None => {
+                            self.fail(journal, files, spool_dir, attachments::invalid_name());
+                            return true;
+                        }
+                    }
+                }
+                // Inspection is stat-only. A single file over the per-file bound
+                // is refused here, before the pool reads a byte.
+                if sources
+                    .iter()
+                    .any(|source| source.size > spool::MAX_FILE_BYTES)
+                {
+                    self.fail(
+                        journal,
+                        files,
+                        spool_dir,
+                        attachments::attachment_too_large(),
+                    );
+                    return true;
+                }
+                self.candidates = self
+                    .names
+                    .iter()
+                    .zip(sources.iter())
+                    .map(|(name, source)| spool::Candidate::from_source(name.clone(), source))
+                    .collect();
+                let ids = match spool::reserve(
+                    journal.connection_mut(),
+                    &self.context.channel_id,
+                    self.context.profile_id.as_deref(),
+                    &self.candidates,
+                ) {
+                    Ok(ids) => ids,
+                    Err(error) => {
+                        self.fail(journal, files, spool_dir, error);
+                        return true;
+                    }
+                };
+                self.spool_ids = ids;
+                let mut copy_receivers: Vec<Option<Receiver<Result<CopyResult, FileFailure>>>> =
+                    Vec::with_capacity(sources.len());
+                let copy_results: Vec<Option<Result<CopyResult, FileFailure>>> =
+                    (0..sources.len()).map(|_| None).collect();
+                let mut submit_failed = false;
+                for (spool_id, source) in self.spool_ids.iter().zip(sources.iter()) {
+                    match files.copy(
+                        &source.canonical,
+                        &spool_dir.temp_path(spool_id),
+                        &spool_dir.file_path(spool_id),
+                        source,
+                    ) {
+                        Ok(receiver) => copy_receivers.push(Some(receiver)),
+                        Err(_) => {
+                            // Leave the remaining slots absent; the phase
+                            // still finishes once the submitted jobs answer.
+                            submit_failed = true;
+                            break;
+                        }
+                    }
+                }
+                while copy_receivers.len() < sources.len() {
+                    copy_receivers.push(None);
+                }
+                self.phase = AttachPhase::Copy {
+                    receivers: copy_receivers,
+                    results: copy_results,
+                    submit_failed,
+                };
+                false
+            }
+            AttachPhase::Copy {
+                mut receivers,
+                mut results,
+                submit_failed,
+            } => {
+                let mut complete = true;
+                for (index, slot) in receivers.iter_mut().enumerate() {
+                    if results[index].is_some() {
+                        continue;
+                    }
+                    let Some(receiver) = slot else {
+                        continue;
+                    };
+                    match receiver.try_recv() {
+                        Ok(result) => {
+                            results[index] = Some(result);
+                            *slot = None;
+                        }
+                        Err(TryRecvError::Empty) => complete = false,
+                        Err(TryRecvError::Disconnected) => {
+                            results[index] = Some(Err(FileFailure::Io));
+                            *slot = None;
+                        }
+                    }
+                }
+                if !complete {
+                    self.phase = AttachPhase::Copy {
+                        receivers,
+                        results,
+                        submit_failed,
+                    };
+                    return false;
+                }
+                if submit_failed {
+                    self.fail(journal, files, spool_dir, service_busy());
+                    return true;
+                }
+                let mut failure = None;
+                let mut copies = Vec::with_capacity(results.len());
+                for result in results {
+                    match result {
+                        Some(Ok(copy)) => copies.push(copy),
+                        Some(Err(error)) => failure = Some(error),
+                        None => failure = Some(FileFailure::Io),
+                    }
+                }
+                if let Some(failure) = failure {
+                    let error = match failure {
+                        FileFailure::Changed => attachments::attachment_changed(),
+                        FileFailure::Unsupported => attachments::invalid_name(),
+                        FileFailure::Io => attachments::local_write_failed(),
+                    };
+                    self.fail(journal, files, spool_dir, error);
+                    return true;
+                }
+                // The manifest comes from the copied bytes, never from the
+                // pre-copy stat.
+                let staged = spool::manifest(&self.spool_ids, &self.candidates, &copies);
+                // A session revoked, a binding or membership changed, or a
+                // service paused while the copy ran must not commit. Answer
+                // with the synchronous path's error.
+                if let Err(error) = sessions.check(&self.grant.session_id) {
+                    self.fail(journal, files, spool_dir, error);
+                    return true;
+                }
+                let action = match self.command {
+                    AttachCommand::Send => "send",
+                    AttachCommand::Reply => "reply",
+                };
+                if let Err(error) =
+                    bindings::validate_session_context(journal.connection(), &self.grant, action)
+                {
+                    self.fail(journal, files, spool_dir, error);
+                    return true;
+                }
+                if lifecycle.preferences().paused {
+                    self.fail(journal, files, spool_dir, service_paused());
+                    return true;
+                }
+                let result = match self.command {
+                    AttachCommand::Send => messages::send_with_attachments(
+                        journal.connection_mut(),
+                        &self.context,
+                        &self.attribution,
+                        &self.fields,
+                        &staged,
+                    ),
+                    AttachCommand::Reply => messages::reply_with_attachments(
+                        journal.connection_mut(),
+                        &self.context,
+                        &self.attribution,
+                        &self.fields,
+                        &staged,
+                    ),
+                };
+                match result {
+                    Ok(data) => {
+                        // A repeated operation with the same digest replays the
+                        // receipt; its fresh reservation was never staged, so it
+                        // is released here.
+                        let pending = spool::pending_ids(journal.connection(), &self.spool_ids);
+                        if !pending.is_empty() {
+                            spool::release(journal.connection(), files, spool_dir, &pending);
+                        }
+                        self.outcome = Some(Envelope::success(
+                            self.request_id.clone(),
+                            context_with_session(&self.context, &self.grant),
+                            data,
+                        ));
+                        self.phase = AttachPhase::Done;
+                        true
+                    }
+                    Err(error) => {
+                        self.fail(journal, files, spool_dir, error);
+                        true
+                    }
+                }
+            }
+            AttachPhase::Done => true,
+        }
+    }
+
+    fn fail(&mut self, journal: &Journal, files: &FilePool, spool_dir: &Spool, error: ErrorBody) {
+        if !self.spool_ids.is_empty() {
+            spool::release(journal.connection(), files, spool_dir, &self.spool_ids);
+            self.spool_ids.clear();
+        }
+        self.outcome = Some(failure(self.request_id.clone(), error));
+        self.phase = AttachPhase::Done;
+    }
+}
+
 enum DispatchResult {
     Reply(Envelope, bool),
     Deferred(Box<DeferredRemote>),
+    /// A local attachment send: the file pool copies while the accept loop
+    /// keeps answering other requests.
+    DeferredAttach(Box<PendingAttach>),
     /// Answer the local command now, then poll background session jobs.
     ReplyThenBackground(Envelope, bool, Vec<DeferredRemote>),
 }
@@ -1510,6 +1890,8 @@ fn handle_connection(
     workers: &mut WorkerRegistry,
     preflight: &mut HashMap<String, Preflight>,
     sync_runtime: &mut SyncRuntime,
+    files: &FilePool,
+    spool_dir: &Spool,
 ) -> DispatchResult {
     let buffer = match connection.recv(REQUEST_LIMIT) {
         Ok(buffer) => buffer,
@@ -1539,6 +1921,8 @@ fn handle_connection(
         workers,
         preflight,
         sync_runtime,
+        files,
+        spool_dir,
     )
 }
 
@@ -1553,6 +1937,8 @@ fn dispatch_async(
     workers: &mut WorkerRegistry,
     preflight: &mut HashMap<String, Preflight>,
     sync_runtime: &mut SyncRuntime,
+    files: &FilePool,
+    spool_dir: &Spool,
 ) -> DispatchResult {
     let request_id = match value.get("request_id").and_then(Value::as_str) {
         Some(id) => match Uuid::parse_str(id) {
@@ -1629,6 +2015,7 @@ fn dispatch_async(
                     return Err(profile_invalid());
                 }
                 let _ = messages::expire_queued(journal.connection());
+                spool::reclaim(journal.connection(), files, spool_dir);
                 messages::queue_values(journal.connection(), channel.as_deref(), profile.as_deref())
             })();
             (command_result(request_id, result), false)
@@ -1637,7 +2024,11 @@ fn dispatch_async(
             let result = (|| {
                 reject_fields(value, &["version", "request_id", "command", "operation_id"])?;
                 let operation_id = field(value, "operation_id")?;
-                messages::discard(journal.connection_mut(), operation_id)
+                let value = messages::discard(journal.connection_mut(), operation_id)?;
+                // A discarded held draft or queued row loses its spool rows and
+                // files; a local message keeps them through message_attachments.
+                spool::reclaim(journal.connection(), files, spool_dir);
+                Ok(value)
             })();
             (command_result(request_id, result), false)
         }
@@ -2291,6 +2682,7 @@ fn dispatch_async(
                         "body",
                         "requires_response",
                         "allow_queue",
+                        "attachments",
                     ],
                 )?;
                 let (context, grant) =
@@ -2298,15 +2690,33 @@ fn dispatch_async(
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
+                let mut fields = payload(value);
+                let (paths, names) = parse_attachment_fields(&mut fields)?;
                 let profile_id = remote_profile(journal.connection(), profiles, &context)?;
-                Ok((context, grant, payload(value), profile_id))
+                if profile_id.is_some() && !paths.is_empty() {
+                    return Err(attachments::unsupported_remote());
+                }
+                Ok((context, grant, fields, profile_id, paths, names))
             })();
             match parsed {
                 Err(error) => {
                     pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
                     (success(domain::request_id(), Value::Null), false)
                 }
-                Ok((context, grant, fields, None)) => {
+                Ok((context, grant, fields, None, paths, names)) if !paths.is_empty() => {
+                    pending_result = Some(start_attachment(
+                        request_id,
+                        context,
+                        grant,
+                        AttachCommand::Send,
+                        fields,
+                        paths,
+                        names,
+                        files,
+                    ));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Ok((context, grant, fields, None, _, _)) => {
                     match messages::send(
                         journal.connection_mut(),
                         &context,
@@ -2328,7 +2738,7 @@ fn dispatch_async(
                         }
                     }
                 }
-                Ok((context, grant, fields, Some(profile_id))) => {
+                Ok((context, grant, fields, Some(profile_id), _, _)) => {
                     let allow_queue = fields
                         .get("allow_queue")
                         .and_then(Value::as_bool)
@@ -2400,6 +2810,7 @@ fn dispatch_async(
                         "body",
                         "requires_response",
                         "allow_queue",
+                        "attachments",
                     ],
                 )?;
                 let (context, grant) =
@@ -2407,15 +2818,33 @@ fn dispatch_async(
                 if lifecycle.preferences().paused {
                     return Err(service_paused());
                 }
+                let mut fields = payload(value);
+                let (paths, names) = parse_attachment_fields(&mut fields)?;
                 let profile_id = remote_profile(journal.connection(), profiles, &context)?;
-                Ok((context, grant, payload(value), profile_id))
+                if profile_id.is_some() && !paths.is_empty() {
+                    return Err(attachments::unsupported_remote());
+                }
+                Ok((context, grant, fields, profile_id, paths, names))
             })();
             match parsed {
                 Err(error) => {
                     pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
                     (success(domain::request_id(), Value::Null), false)
                 }
-                Ok((context, grant, fields, None)) => {
+                Ok((context, grant, fields, None, paths, names)) if !paths.is_empty() => {
+                    pending_result = Some(start_attachment(
+                        request_id,
+                        context,
+                        grant,
+                        AttachCommand::Reply,
+                        fields,
+                        paths,
+                        names,
+                        files,
+                    ));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Ok((context, grant, fields, None, _, _)) => {
                     match messages::reply(
                         journal.connection_mut(),
                         &context,
@@ -2437,7 +2866,7 @@ fn dispatch_async(
                         }
                     }
                 }
-                Ok((context, grant, fields, Some(profile_id))) => {
+                Ok((context, grant, fields, Some(profile_id), _, _)) => {
                     let allow_queue = fields
                         .get("allow_queue")
                         .and_then(Value::as_bool)
@@ -2772,6 +3201,41 @@ fn dispatch(
     preflight: &mut HashMap<String, Preflight>,
     sync_runtime: &mut SyncRuntime,
 ) -> (Envelope, bool) {
+    let directory = tempfile::tempdir().expect("dispatch spool");
+    let spool_dir = Spool::open(directory.path()).expect("spool");
+    let ops: Arc<dyn FileOps> = Arc::new(RealFs);
+    let files = FilePool::start(2, 8, ops.clone()).expect("file pool");
+    dispatch_with(
+        value,
+        journal,
+        lifecycle,
+        sessions,
+        store,
+        profiles,
+        workers,
+        preflight,
+        sync_runtime,
+        &files,
+        &spool_dir,
+    )
+}
+
+/// Dispatch with an injected spool and file pool, used by attachment tests.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_with(
+    value: &Value,
+    journal: &mut Journal,
+    lifecycle: &mut Lifecycle,
+    sessions: &mut Sessions,
+    store: &dyn CredentialStore,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    preflight: &mut HashMap<String, Preflight>,
+    sync_runtime: &mut SyncRuntime,
+    files: &FilePool,
+    spool_dir: &Spool,
+) -> (Envelope, bool) {
     match dispatch_async(
         value,
         journal,
@@ -2782,6 +3246,8 @@ fn dispatch(
         workers,
         preflight,
         sync_runtime,
+        files,
+        spool_dir,
     ) {
         DispatchResult::Reply(envelope, stop) => (envelope, stop),
         DispatchResult::Deferred(deferred) => {
@@ -2792,6 +3258,26 @@ fn dispatch(
             }
             let envelope =
                 resolve_deferred(deferred, journal, profiles, workers, store, sync_runtime);
+            (envelope, false)
+        }
+        DispatchResult::DeferredAttach(mut attach) => {
+            let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
+            while !attach.poll(journal, files, spool_dir, sessions, lifecycle)
+                && Instant::now() < deadline
+            {
+                thread::sleep(WORKER_POLL);
+            }
+            let request_id = attach.request_id.clone();
+            let envelope = attach.outcome.unwrap_or_else(|| {
+                failure(
+                    request_id,
+                    ErrorBody::new(
+                        "remote_unavailable",
+                        true,
+                        "The attachment send did not answer in time and may still finish staging; check `agent receipt OPERATION_ID`.",
+                    ),
+                )
+            });
             (envelope, false)
         }
         DispatchResult::ReplyThenBackground(envelope, stop, background) => {
@@ -5838,6 +6324,71 @@ fn payload(value: &Value) -> Map<String, Value> {
     object
 }
 
+/// Merge and validate the optional `attachments` path list. Lexical path and
+/// portable-name rules run here, before any spool write; the file thread
+/// resolves the canonical path and refuses a symlink escape.
+fn parse_attachment_fields(
+    fields: &mut Map<String, Value>,
+) -> Result<(Vec<String>, Vec<String>), ErrorBody> {
+    match fields.remove("attachments") {
+        None => Ok((Vec::new(), Vec::new())),
+        Some(Value::Array(items)) => {
+            let mut paths = Vec::with_capacity(items.len());
+            for item in items {
+                let path = item.as_str().ok_or_else(ErrorBody::invalid_payload)?;
+                paths.push(path.to_owned());
+            }
+            let names = attachments::validate_names(&paths)?;
+            Ok((paths, names))
+        }
+        Some(_) => Err(ErrorBody::invalid_payload()),
+    }
+}
+
+/// Submit the source inspections to the file pool and return a deferred
+/// command. The caller keeps answering other IPC requests while they run.
+#[allow(clippy::too_many_arguments)]
+fn start_attachment(
+    request_id: String,
+    context: bindings::Context,
+    grant: Grant,
+    command: AttachCommand,
+    fields: Map<String, Value>,
+    paths: Vec<String>,
+    names: Vec<String>,
+    files: &FilePool,
+) -> DispatchResult {
+    let attribution = message_attribution(&grant);
+    let root = PathBuf::from(&grant.root);
+    let mut receivers: Vec<Option<Receiver<Result<SourceInfo, FileFailure>>>> =
+        Vec::with_capacity(paths.len());
+    for path in &paths {
+        match files.inspect(&root, path) {
+            Ok(receiver) => receivers.push(Some(receiver)),
+            Err(_) => {
+                return DispatchResult::Reply(failure(request_id, service_busy()), false);
+            }
+        }
+    }
+    let results = (0..paths.len()).map(|_| None).collect();
+    DispatchResult::DeferredAttach(Box::new(PendingAttach {
+        request_id,
+        connection: None,
+        deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+        timed_out: false,
+        context,
+        grant,
+        attribution,
+        command,
+        fields,
+        names,
+        candidates: Vec::new(),
+        spool_ids: Vec::new(),
+        phase: AttachPhase::Inspect { receivers, results },
+        outcome: None,
+    }))
+}
+
 fn success(request_id: String, data: Value) -> Envelope {
     Envelope::success(request_id, json!({"service": "local"}), data)
 }
@@ -7276,6 +7827,1122 @@ mod tests {
         assert_eq!(payload, None);
     }
 
+    /// Dispatch harness for attachment tests. It holds one persistent spool so
+    /// a send, inbox read and discard observe the same files.
+    struct Harness {
+        journal: Journal,
+        lifecycle: Lifecycle,
+        sessions: Sessions,
+        store: Arc<MemoryStore>,
+        workers: WorkerRegistry,
+        runtime: ProfileRuntime,
+        preflight: HashMap<String, Preflight>,
+        sync_runtime: SyncRuntime,
+        spool_dir: Spool,
+        files: FilePool,
+        state: tempfile::TempDir,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            Self::with_ops(Arc::new(RealFs))
+        }
+
+        fn with_ops(ops: Arc<dyn FileOps>) -> Self {
+            let state = tempfile::tempdir().expect("state dir");
+            let journal = Journal::open_in_memory().expect("journal");
+            let lifecycle = Lifecycle::load(state.path()).expect("lifecycle");
+            let sessions = Sessions::default();
+            let store = Arc::new(MemoryStore::new());
+            let auth_http = Arc::new(RecordingAuthHttp::default());
+            let remote: Arc<dyn RemoteApi> = Arc::new(UnusedRemote);
+            let (events, _receiver) = mpsc::channel();
+            let workers =
+                WorkerRegistry::new(store.clone(), auth_http, remote, Arc::new(NoStream), events);
+            let spool_dir = Spool::open(state.path()).expect("spool");
+            let files = FilePool::start(2, 8, ops).expect("file pool");
+            Self {
+                journal,
+                lifecycle,
+                sessions,
+                store,
+                workers,
+                runtime: ProfileRuntime::empty(),
+                preflight: HashMap::new(),
+                sync_runtime: SyncRuntime::default(),
+                spool_dir,
+                files,
+                state,
+            }
+        }
+
+        fn dispatch(&mut self, value: &Value) -> Envelope {
+            let (envelope, _) = dispatch_with(
+                value,
+                &mut self.journal,
+                &mut self.lifecycle,
+                &mut self.sessions,
+                self.store.as_ref(),
+                &mut self.runtime,
+                &mut self.workers,
+                &mut self.preflight,
+                &mut self.sync_runtime,
+                &self.files,
+                &self.spool_dir,
+            );
+            envelope
+        }
+
+        fn local_capability(&mut self, workspace: &Path) -> String {
+            self.local_capabilities(workspace).0
+        }
+
+        fn local_capabilities(&mut self, workspace: &Path) -> (String, String) {
+            bindings::create_channel(self.journal.connection_mut(), "local", "alpha")
+                .expect("local channel");
+            bindings::set_channel_state(self.journal.connection(), "local", None, "running")
+                .expect("running");
+            let sender = bindings::bind_path(
+                self.journal.connection_mut(),
+                workspace.to_str().expect("utf8 workspace"),
+                "local",
+                "alpha",
+                None,
+            )
+            .expect("sender");
+            let recipient = bindings::bind_path(
+                self.journal.connection_mut(),
+                workspace.to_str().expect("utf8 workspace"),
+                "local",
+                "beta",
+                None,
+            )
+            .expect("recipient");
+            let identity = session::Identity::local(self.state.path());
+            let mut capability = |bound: &Value| {
+                let context = bindings::binding_context(
+                    self.journal.connection(),
+                    bound["binding_id"].as_str().expect("binding id"),
+                )
+                .expect("context");
+                self.sessions
+                    .create(&context, &identity, 600)
+                    .expect("session")
+                    .1
+            };
+            (capability(&sender), capability(&recipient))
+        }
+
+        fn remote_capability(&mut self, workspace: &Path) -> String {
+            let profile_id = Uuid::new_v4().to_string();
+            profiles::upsert_signed_in(
+                self.journal.connection_mut(),
+                &NewProfile {
+                    profile_id: &profile_id,
+                    name: "engineering",
+                    origin: "https://comms.example.test",
+                    organisation_id: Some("org-synthetic"),
+                    organisation_name: Some("Synthetic"),
+                    subject: Some("subject-synthetic"),
+                    account_id: "account-synthetic",
+                    device_id: "00000000-0000-4000-8000-0000000000d1",
+                    credential_ref: "synthetic",
+                    now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
+                },
+            )
+            .expect("profile");
+            let agent_id = Uuid::new_v4().to_string();
+            bindings::adopt_remote_channel(
+                self.journal.connection_mut(),
+                &profile_id,
+                &Uuid::new_v4().to_string(),
+                "remote",
+                1,
+                1,
+                Some((&agent_id, "alpha")),
+            )
+            .expect("remote channel");
+            bindings::set_channel_state(
+                self.journal.connection(),
+                "remote",
+                Some("engineering"),
+                "running",
+            )
+            .expect("running");
+            let bound = bindings::bind_path(
+                self.journal.connection_mut(),
+                workspace.to_str().expect("utf8 workspace"),
+                "remote",
+                "alpha",
+                Some("engineering"),
+            )
+            .expect("binding");
+            let context = bindings::binding_context(
+                self.journal.connection(),
+                bound["binding_id"].as_str().expect("binding id"),
+            )
+            .expect("context");
+            let identity = session::Identity::remote(
+                Some("account-synthetic"),
+                Some("00000000-0000-4000-8000-0000000000d1"),
+            );
+            let (_grant, capability) = self
+                .sessions
+                .create(&context, &identity, 600)
+                .expect("session");
+            capability
+        }
+
+        fn send(&mut self, capability: &str, operation_id: &str, attachments: &[&str]) -> Envelope {
+            self.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "send",
+                "session": capability,
+                "operation_id": operation_id,
+                "to": "beta",
+                "kind": "question",
+                "subject": "evidence",
+                "body": "see attached",
+                "attachments": attachments,
+            }))
+        }
+
+        fn reply(
+            &mut self,
+            capability: &str,
+            operation_id: &str,
+            parent_id: &str,
+            attachments: &[&str],
+        ) -> Envelope {
+            self.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "reply",
+                "session": capability,
+                "operation_id": operation_id,
+                "parent_id": parent_id,
+                "kind": "answer",
+                "subject": "",
+                "body": "attached answer",
+                "attachments": attachments,
+            }))
+        }
+
+        fn inbox(&mut self, capability: &str) -> Envelope {
+            self.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "inbox",
+                "session": capability,
+            }))
+        }
+
+        fn thread(&mut self, capability: &str, thread_id: &str) -> Envelope {
+            self.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "thread",
+                "session": capability,
+                "thread_id": thread_id,
+            }))
+        }
+
+        fn spool_rows(&self) -> Vec<(String, String, String, u64)> {
+            let mut statement = self
+                .journal
+                .connection()
+                .prepare("SELECT spool_id, name, state, size_bytes FROM spool_files ORDER BY name")
+                .expect("spool rows");
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)? as u64,
+                    ))
+                })
+                .expect("rows")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect")
+        }
+
+        fn attachment_rows(&self) -> Vec<(u32, String, String, u64, String)> {
+            let mut statement = self
+                .journal
+                .connection()
+                .prepare(
+                    "SELECT attachment_index, origin, name, size_bytes, sha256
+                     FROM message_attachments ORDER BY attachment_index",
+                )
+                .expect("attachment rows");
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as u32,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)? as u64,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
+                .expect("rows")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect")
+        }
+
+        fn count(&self, table: &str) -> i64 {
+            self.journal
+                .connection()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count")
+        }
+    }
+
+    fn write_file(root: &Path, relative: &str, bytes: &[u8]) -> PathBuf {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("parent");
+        }
+        std::fs::write(&path, bytes).expect("write");
+        path
+    }
+
+    fn digest(path: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(std::fs::read(path).expect("read"));
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// A file pool that records whether a copy (the only operation that reads
+    /// bytes) was ever submitted, while delegating inspection to `RealFs`.
+    #[derive(Default)]
+    struct CountingFs {
+        copies: AtomicUsize,
+        inspects: AtomicUsize,
+    }
+
+    impl FileOps for CountingFs {
+        fn inspect(&self, root: &Path, relative: &str) -> Result<SourceInfo, FileFailure> {
+            self.inspects.fetch_add(1, Ordering::SeqCst);
+            RealFs.inspect(root, relative)
+        }
+        fn copy(
+            &self,
+            source: &Path,
+            temp: &Path,
+            final_path: &Path,
+            expected: &SourceInfo,
+        ) -> Result<CopyResult, FileFailure> {
+            self.copies.fetch_add(1, Ordering::SeqCst);
+            RealFs.copy(source, temp, final_path, expected)
+        }
+        fn remove(&self, path: &Path) {
+            RealFs.remove(path)
+        }
+        fn list(&self, dir: &Path) -> Result<Vec<PathBuf>, FileFailure> {
+            RealFs.list(dir)
+        }
+    }
+
+    /// A copy that signals when it starts and waits for a test to release it,
+    /// so a session or lifecycle change lands while the copy is in flight.
+    struct GatedFs {
+        started: Arc<AtomicBool>,
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl GatedFs {
+        fn gate() -> (Arc<AtomicBool>, Arc<(Mutex<bool>, std::sync::Condvar)>) {
+            (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            )
+        }
+
+        fn release(gate: &Arc<(Mutex<bool>, std::sync::Condvar)>) {
+            let (lock, condvar) = &**gate;
+            *lock.lock().unwrap() = true;
+            condvar.notify_all();
+        }
+    }
+
+    impl FileOps for GatedFs {
+        fn inspect(&self, root: &Path, relative: &str) -> Result<SourceInfo, FileFailure> {
+            RealFs.inspect(root, relative)
+        }
+        fn copy(
+            &self,
+            source: &Path,
+            temp: &Path,
+            final_path: &Path,
+            expected: &SourceInfo,
+        ) -> Result<CopyResult, FileFailure> {
+            self.started.store(true, Ordering::SeqCst);
+            let (lock, condvar) = &*self.gate;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = condvar.wait(released).unwrap();
+            }
+            RealFs.copy(source, temp, final_path, expected)
+        }
+        fn remove(&self, path: &Path) {
+            RealFs.remove(path)
+        }
+        fn list(&self, dir: &Path) -> Result<Vec<PathBuf>, FileFailure> {
+            RealFs.list(dir)
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn a_local_send_with_two_files_commits_one_manifest_and_shows_metadata() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (capability, recipient) = harness.local_capabilities(workspace.path());
+        let report = write_file(workspace.path(), "Report.txt", &[b'a'; 2048]);
+        let notes = write_file(workspace.path(), "docs/notes.txt", b"notes");
+        let expected_report = digest(&report);
+        let expected_notes = digest(&notes);
+
+        let response = harness.send(
+            &capability,
+            &Uuid::new_v4().to_string(),
+            &["Report.txt", "docs/notes.txt"],
+        );
+        assert!(response.error.is_none(), "{response:?}");
+        let thread_id = response.data.as_ref().expect("data")["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+
+        let rows = harness.spool_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, "Report.txt");
+        assert_eq!(rows[0].2, "staged");
+        assert_eq!(rows[0].3, 2048);
+        assert_eq!(rows[1].1, "notes.txt");
+        assert_eq!(rows[1].3, 5);
+        assert_eq!(harness.count("messages"), 1);
+        assert_eq!(harness.count("events"), 1);
+        assert_eq!(harness.count("outbox"), 1);
+
+        let attachments = harness.attachment_rows();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(
+            attachments[0],
+            (
+                1,
+                "local".into(),
+                "Report.txt".into(),
+                2048,
+                expected_report.clone()
+            )
+        );
+        assert_eq!(
+            attachments[1],
+            (2, "local".into(), "notes.txt".into(), 5, expected_notes)
+        );
+
+        let (manifest_digest, staged_files): (Option<String>, String) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT m.manifest_digest, o.staged_files FROM messages m
+                 JOIN outbox o ON o.message_id = m.message_id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("manifest");
+        assert!(
+            manifest_digest
+                .as_deref()
+                .is_some_and(|digest| digest.len() == 64)
+        );
+        let staged: Value = serde_json::from_str(&staged_files).expect("manifest json");
+        assert_eq!(staged.as_array().expect("array").len(), 2);
+        assert_eq!(staged[0]["name"].as_str(), Some("Report.txt"));
+        assert_eq!(staged[0]["index"].as_u64(), Some(1));
+
+        // The files themselves are private, non-executable and opaque.
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(harness.spool_dir.root()), 0o700);
+            assert_eq!(mode(harness.spool_dir.temp()), 0o700);
+            for (spool_id, ..) in &rows {
+                assert_eq!(mode(&harness.spool_dir.file_path(spool_id)), 0o600);
+                assert_eq!(spool_id.len(), 36, "the disk name is an opaque UUID");
+            }
+        }
+
+        let inbox = harness.inbox(&recipient);
+        assert!(inbox.error.is_none(), "{inbox:?}");
+        let messages = inbox.data.as_ref().expect("data")["messages"]
+            .as_array()
+            .expect("messages");
+        let message = messages
+            .iter()
+            .find(|message| message["thread_id"] == thread_id)
+            .expect("thread message");
+        let shown = message["attachments"].as_array().expect("attachments");
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0]["name"].as_str(), Some("Report.txt"));
+        assert_eq!(shown[0]["origin"].as_str(), Some("local"));
+        assert_eq!(shown[0]["size_bytes"].as_u64(), Some(2048));
+        assert_eq!(shown[0]["sha256"].as_str(), Some(expected_report.as_str()));
+        assert_eq!(shown[0]["verification_state"].as_str(), Some("verified"));
+
+        let thread = harness.thread(&capability, &thread_id);
+        assert!(thread.error.is_none(), "{thread:?}");
+        let messages = thread.data.as_ref().expect("data")["messages"]
+            .as_array()
+            .expect("messages");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0]["attachments"]
+                .as_array()
+                .expect("attachments")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_local_reply_with_an_attachment_commits_and_reads_back() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (capability, recipient) = harness.local_capabilities(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"first");
+        let response = harness.send(&capability, &Uuid::new_v4().to_string(), &["Report.txt"]);
+        assert!(response.error.is_none(), "{response:?}");
+        let parent_id = response.data.as_ref().expect("data")["message_id"]
+            .as_str()
+            .expect("message id")
+            .to_owned();
+        let thread_id = response.data.as_ref().expect("data")["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+
+        write_file(workspace.path(), "Answer.txt", b"second");
+        let reply = harness.reply(
+            &recipient,
+            &Uuid::new_v4().to_string(),
+            &parent_id,
+            &["Answer.txt"],
+        );
+        assert!(reply.error.is_none(), "{reply:?}");
+        assert_eq!(harness.count("message_attachments"), 2);
+        assert_eq!(harness.spool_rows().len(), 2);
+
+        let thread = harness.thread(&capability, &thread_id);
+        let messages = thread.data.as_ref().expect("data")["messages"]
+            .as_array()
+            .expect("messages");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[1]["attachments"][0]["name"].as_str(),
+            Some("Answer.txt")
+        );
+    }
+
+    #[test]
+    fn a_remote_send_with_attachments_is_refused_before_any_spool_write() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        let response = harness.send(&capability, &Uuid::new_v4().to_string(), &["Report.txt"]);
+        assert_eq!(
+            response.error.as_ref().map(|error| error.code),
+            Some("unsupported_remote")
+        );
+        assert_eq!(
+            response.error.as_ref().map(|error| error.retryable),
+            Some(false)
+        );
+        assert_eq!(harness.count("spool_files"), 0);
+        assert_eq!(harness.count("messages"), 0);
+        assert_eq!(harness.count("outbox"), 0);
+        assert!(
+            std::fs::read_dir(harness.spool_dir.root())
+                .expect("spool")
+                .all(|entry| entry.expect("entry").file_name().to_string_lossy() == "tmp")
+        );
+    }
+
+    #[test]
+    fn quota_is_refused_before_the_source_is_read() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let ops = Arc::new(CountingFs::default());
+        let mut harness = Harness::with_ops(ops.clone());
+        let capability = harness.local_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"small");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO spool_files
+                 (spool_id, channel_id, profile_id, name, size_bytes, sha256,
+                  state, created_at, staged_at)
+                 SELECT ?1, channel_id, NULL, 'Existing.bin', ?2, ?3,
+                        'staged', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                        strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 FROM channels WHERE name = 'local' AND profile_id IS NULL",
+                rusqlite::params![
+                    Uuid::new_v4().to_string(),
+                    crate::spool::MAX_SCOPE_BYTES as i64,
+                    "a".repeat(64),
+                ],
+            )
+            .expect("scope filler");
+
+        let response = harness.send(&capability, &Uuid::new_v4().to_string(), &["Report.txt"]);
+        assert_eq!(
+            response.error.as_ref().map(|error| error.code),
+            Some("attachment_quota_exceeded")
+        );
+        assert_eq!(harness.count("spool_files"), 1, "no reservation was kept");
+        assert_eq!(harness.count("messages"), 0);
+        assert_eq!(harness.count("outbox"), 0);
+        assert_eq!(
+            ops.copies.load(Ordering::SeqCst),
+            0,
+            "a refused quota must not read the source"
+        );
+        assert_eq!(
+            ops.inspects.load(Ordering::SeqCst),
+            1,
+            "the source is stat-inspected before the quota decision"
+        );
+    }
+
+    #[test]
+    fn an_oversized_file_is_refused_before_any_read() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let ops = Arc::new(CountingFs::default());
+        let mut harness = Harness::with_ops(ops.clone());
+        let capability = harness.local_capability(workspace.path());
+        let path = workspace.path().join("Huge.bin");
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(crate::spool::MAX_FILE_BYTES + 1)
+            .expect("sparse size");
+        drop(file);
+
+        let response = harness.send(&capability, &Uuid::new_v4().to_string(), &["Huge.bin"]);
+        assert_eq!(
+            response.error.as_ref().map(|error| error.code),
+            Some("attachment_too_large")
+        );
+        assert_eq!(
+            response.error.as_ref().map(|error| error.retryable),
+            Some(false)
+        );
+        assert_eq!(
+            ops.copies.load(Ordering::SeqCst),
+            0,
+            "the oversized file must be refused without being read"
+        );
+        assert_eq!(harness.count("spool_files"), 0);
+        assert_eq!(harness.count("messages"), 0);
+        assert_eq!(harness.count("outbox"), 0);
+    }
+
+    #[test]
+    fn unsafe_paths_duplicates_and_changed_sources_leave_no_reference() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.local_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"report");
+
+        for attachments in [
+            vec!["../escape"],
+            vec!["/etc/passwd"],
+            vec!["Report.txt", "report.TXT"],
+            vec!["notes.txt", "notes.txt"],
+        ] {
+            let response = harness.send(&capability, &Uuid::new_v4().to_string(), &attachments);
+            assert_eq!(
+                response.error.as_ref().map(|error| error.code),
+                Some("invalid_attachment_name"),
+                "{attachments:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().expect("outside");
+            let secret = write_file(outside.path(), "secret.txt", b"secret");
+            std::os::unix::fs::symlink(&secret, workspace.path().join("link.txt"))
+                .expect("symlink");
+            let fifo = workspace.path().join("pipe.txt");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            for attachments in [vec!["link.txt"], vec!["pipe.txt"]] {
+                let response = harness.send(&capability, &Uuid::new_v4().to_string(), &attachments);
+                assert_eq!(
+                    response.error.as_ref().map(|error| error.code),
+                    Some("invalid_attachment_name"),
+                    "{attachments:?}"
+                );
+            }
+        }
+
+        // A copy that observes a changed source is refused with no reference.
+        struct ChangedFs;
+        impl FileOps for ChangedFs {
+            fn inspect(&self, root: &Path, relative: &str) -> Result<SourceInfo, FileFailure> {
+                RealFs.inspect(root, relative)
+            }
+            fn copy(
+                &self,
+                _source: &Path,
+                _temp: &Path,
+                _final_path: &Path,
+                _expected: &SourceInfo,
+            ) -> Result<CopyResult, FileFailure> {
+                Err(FileFailure::Changed)
+            }
+            fn remove(&self, path: &Path) {
+                RealFs.remove(path);
+            }
+            fn list(&self, dir: &Path) -> Result<Vec<PathBuf>, FileFailure> {
+                RealFs.list(dir)
+            }
+        }
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::with_ops(Arc::new(ChangedFs));
+        let capability = harness.local_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"report");
+        let response = harness.send(&capability, &Uuid::new_v4().to_string(), &["Report.txt"]);
+        assert_eq!(
+            response.error.as_ref().map(|error| error.code),
+            Some("attachment_changed")
+        );
+        assert_eq!(harness.count("spool_files"), 0);
+        assert_eq!(harness.count("messages"), 0);
+        assert_eq!(harness.count("outbox"), 0);
+        assert_eq!(harness.count("message_attachments"), 0);
+    }
+
+    #[test]
+    fn a_session_revoked_mid_copy_is_refused_like_the_synchronous_path() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let (started, gate) = GatedFs::gate();
+        let mut harness = Harness::with_ops(Arc::new(GatedFs {
+            started: started.clone(),
+            gate: gate.clone(),
+        }));
+        let (capability, other) = harness.local_capabilities(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"report");
+        let session_id = harness
+            .sessions
+            .session_id_for(&capability)
+            .expect("session id");
+
+        let value = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "send",
+            "session": capability,
+            "operation_id": Uuid::new_v4().to_string(),
+            "to": "beta",
+            "kind": "question",
+            "subject": "evidence",
+            "body": "attached",
+            "attachments": ["Report.txt"],
+        });
+        let DispatchResult::DeferredAttach(mut attach) = dispatch_async(
+            &value,
+            &mut harness.journal,
+            &mut harness.lifecycle,
+            &mut harness.sessions,
+            harness.store.as_ref(),
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.preflight,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &harness.spool_dir,
+        ) else {
+            panic!("an attachment send must be deferred");
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.load(Ordering::SeqCst) && Instant::now() < deadline {
+            attach.poll(
+                &mut harness.journal,
+                &harness.files,
+                &harness.spool_dir,
+                &mut harness.sessions,
+                &harness.lifecycle,
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(started.load(Ordering::SeqCst), "the copy never started");
+        // Revoke while the copy is gated, then let it finish.
+        assert!(harness.sessions.revoke(&session_id).expect("revoke"));
+        GatedFs::release(&gate);
+        while !attach.poll(
+            &mut harness.journal,
+            &harness.files,
+            &harness.spool_dir,
+            &mut harness.sessions,
+            &harness.lifecycle,
+        ) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let envelope = attach.outcome.expect("outcome");
+        let error = envelope.error.expect("error");
+        assert_eq!(error.code, "session_revoked");
+        assert!(!error.retryable);
+        assert_eq!(
+            harness.count("spool_files"),
+            0,
+            "the reservation is released"
+        );
+        assert_eq!(harness.count("messages"), 0);
+        assert_eq!(harness.count("outbox"), 0);
+        assert_eq!(harness.count("message_attachments"), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while std::fs::read_dir(harness.spool_dir.root())
+            .expect("spool")
+            .any(|entry| entry.expect("entry").file_name() != "tmp")
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            std::fs::read_dir(harness.spool_dir.root())
+                .expect("spool")
+                .all(|entry| entry.expect("entry").file_name() == "tmp"),
+            "a refused commit leaves no spool file"
+        );
+
+        // The synchronous path answers the same code for a revoked session.
+        let other_id = harness
+            .sessions
+            .session_id_for(&other)
+            .expect("other session id");
+        assert!(harness.sessions.revoke(&other_id).expect("revoke"));
+        let sync = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "send",
+            "session": other,
+            "operation_id": Uuid::new_v4().to_string(),
+            "to": "beta",
+            "kind": "question",
+            "subject": "evidence",
+            "body": "plain",
+        }));
+        assert_eq!(
+            sync.error.as_ref().map(|error| error.code),
+            Some(error.code)
+        );
+    }
+
+    #[test]
+    fn a_service_pause_mid_copy_does_not_commit() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let (started, gate) = GatedFs::gate();
+        let mut harness = Harness::with_ops(Arc::new(GatedFs {
+            started: started.clone(),
+            gate: gate.clone(),
+        }));
+        let capability = harness.local_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"report");
+
+        let value = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "send",
+            "session": capability,
+            "operation_id": Uuid::new_v4().to_string(),
+            "to": "beta",
+            "kind": "question",
+            "subject": "evidence",
+            "body": "attached",
+            "attachments": ["Report.txt"],
+        });
+        let DispatchResult::DeferredAttach(mut attach) = dispatch_async(
+            &value,
+            &mut harness.journal,
+            &mut harness.lifecycle,
+            &mut harness.sessions,
+            harness.store.as_ref(),
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.preflight,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &harness.spool_dir,
+        ) else {
+            panic!("an attachment send must be deferred");
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.load(Ordering::SeqCst) && Instant::now() < deadline {
+            attach.poll(
+                &mut harness.journal,
+                &harness.files,
+                &harness.spool_dir,
+                &mut harness.sessions,
+                &harness.lifecycle,
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(started.load(Ordering::SeqCst), "the copy never started");
+        harness.lifecycle.set_paused(true).expect("pause");
+        GatedFs::release(&gate);
+        while !attach.poll(
+            &mut harness.journal,
+            &harness.files,
+            &harness.spool_dir,
+            &mut harness.sessions,
+            &harness.lifecycle,
+        ) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let envelope = attach.outcome.expect("outcome");
+        let error = envelope.error.expect("error");
+        assert_eq!(error.code, "service_paused");
+        assert!(error.retryable);
+        assert_eq!(harness.count("spool_files"), 0);
+        assert_eq!(harness.count("messages"), 0);
+        assert_eq!(harness.count("outbox"), 0);
+        assert_eq!(harness.count("message_attachments"), 0);
+    }
+
+    #[test]
+    fn a_binding_disabled_mid_copy_is_refused_before_the_commit() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let (started, gate) = GatedFs::gate();
+        let mut harness = Harness::with_ops(Arc::new(GatedFs {
+            started: started.clone(),
+            gate: gate.clone(),
+        }));
+        let capability = harness.local_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"report");
+
+        let value = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "send",
+            "session": capability,
+            "operation_id": Uuid::new_v4().to_string(),
+            "to": "beta",
+            "kind": "question",
+            "subject": "evidence",
+            "body": "attached",
+            "attachments": ["Report.txt"],
+        });
+        let DispatchResult::DeferredAttach(mut attach) = dispatch_async(
+            &value,
+            &mut harness.journal,
+            &mut harness.lifecycle,
+            &mut harness.sessions,
+            harness.store.as_ref(),
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.preflight,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &harness.spool_dir,
+        ) else {
+            panic!("an attachment send must be deferred");
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.load(Ordering::SeqCst) && Instant::now() < deadline {
+            attach.poll(
+                &mut harness.journal,
+                &harness.files,
+                &harness.spool_dir,
+                &mut harness.sessions,
+                &harness.lifecycle,
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(started.load(Ordering::SeqCst), "the copy never started");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE bindings SET enabled = 0 WHERE binding_id = ?1",
+                rusqlite::params![&attach.grant.binding_id],
+            )
+            .expect("disable binding");
+        GatedFs::release(&gate);
+        while !attach.poll(
+            &mut harness.journal,
+            &harness.files,
+            &harness.spool_dir,
+            &mut harness.sessions,
+            &harness.lifecycle,
+        ) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let envelope = attach.outcome.expect("outcome");
+        let error = envelope.error.expect("error");
+        assert_eq!(error.code, "binding_disabled");
+        assert!(!error.retryable);
+        assert_eq!(harness.count("spool_files"), 0);
+        assert_eq!(harness.count("messages"), 0);
+        assert_eq!(harness.count("outbox"), 0);
+        assert_eq!(harness.count("message_attachments"), 0);
+    }
+
+    #[test]
+    fn a_held_draft_keeps_its_spool_references_and_a_discard_removes_them() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.local_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"held");
+        let operation_id = Uuid::new_v4().to_string();
+        let response = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(response.error.is_none(), "{response:?}");
+        let message_id = response.data.as_ref().expect("data")["message_id"]
+            .as_str()
+            .expect("message id")
+            .to_owned();
+        let (spool_id, ..) = harness.spool_rows()[0].clone();
+        assert!(harness.spool_dir.file_path(&spool_id).exists());
+
+        // Simulate the remote queue path by moving the accepted local row to a
+        // queued row and then holding it. This exercises the S5-R4 lifetime
+        // without contacting a server. A remote send has no local message or
+        // attachment row until it is accepted, so remove the local ones.
+        harness
+            .journal
+            .connection()
+            .execute("DELETE FROM message_attachments", [])
+            .expect("attachments");
+        harness
+            .journal
+            .connection()
+            .execute("DELETE FROM messages", [])
+            .expect("messages");
+        harness
+            .journal
+            .connection()
+            .execute("DELETE FROM events", [])
+            .expect("events");
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels WHERE name = 'local' AND profile_id IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("channel");
+        let sender: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE display_name = 'alpha'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("agent");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET state = 'queued',
+                 payload = '{\"to\":\"beta\",\"kind\":\"question\",\"body\":\"held\"}'
+                 WHERE operation_id = ?1",
+                rusqlite::params![&operation_id],
+            )
+            .expect("queued");
+        // A queued row keeps its files across a sweep.
+        crate::spool::reclaim(
+            harness.journal.connection(),
+            &harness.files,
+            &harness.spool_dir,
+        );
+        assert!(harness.spool_dir.file_path(&spool_id).exists());
+
+        let entry = messages::QueueEntry {
+            channel_id: channel_id.clone(),
+            remote_channel_id: String::new(),
+            profile_id: String::new(),
+            sender_agent_id: sender.clone(),
+            operation_id: operation_id.clone(),
+            message_id: message_id.clone(),
+            generation: 1,
+            digest: String::new(),
+            payload: Some("{\"to\":\"beta\",\"kind\":\"question\",\"body\":\"held\"}".into()),
+            allow_queue: true,
+            state: "queued".into(),
+            queued_at: None,
+            expires_at: None,
+            uncertain_since: None,
+            remote_seq: None,
+        };
+        messages::hold_draft(
+            harness.journal.connection_mut(),
+            &entry,
+            "membership_revoked",
+        )
+        .expect("hold");
+        let payload: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT payload FROM held_drafts WHERE operation_id = ?1",
+                rusqlite::params![&operation_id],
+                |row| row.get(0),
+            )
+            .expect("payload");
+        let payload: Value = serde_json::from_str(&payload).expect("payload json");
+        assert_eq!(
+            payload["staged_files"][0]["spool_id"].as_str(),
+            Some(spool_id.as_str())
+        );
+        // A held draft keeps its file across a sweep.
+        crate::spool::reclaim(
+            harness.journal.connection(),
+            &harness.files,
+            &harness.spool_dir,
+        );
+        assert!(harness.spool_dir.file_path(&spool_id).exists());
+
+        let discard = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "queue_discard",
+            "operation_id": operation_id,
+        }));
+        assert!(discard.error.is_none(), "{discard:?}");
+        assert_eq!(harness.count("held_drafts"), 0);
+        assert_eq!(harness.count("spool_files"), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while harness.spool_dir.file_path(&spool_id).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!harness.spool_dir.file_path(&spool_id).exists());
+    }
+
     /// End-to-end daemon tests over the real local IPC endpoint. They use a
     /// disposable state directory and synthetic credentials only.
     #[cfg(unix)]
@@ -8559,7 +10226,10 @@ mod tests {
                 auth_http,
                 remote,
                 stream,
-                DaemonTuning { poll_scale: 0.01 },
+                DaemonTuning {
+                    poll_scale: 0.01,
+                    ..DaemonTuning::default()
+                },
             )
         }
 

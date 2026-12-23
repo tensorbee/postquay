@@ -71,8 +71,8 @@ enum Route {
     Tui,
     Help,
     AgentContext,
-    AgentSend,
-    AgentReply,
+    AgentSend(Vec<String>),
+    AgentReply(Vec<String>),
     AgentResolve,
     AgentInbox,
     AgentThread(String),
@@ -156,9 +156,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Route::AgentContext => agent_context(session.as_deref()),
-        Route::AgentSend => agent_message(session.as_deref(), "send"),
-        Route::AgentReply => agent_message(session.as_deref(), "reply"),
-        Route::AgentResolve => agent_message(session.as_deref(), "resolve"),
+        Route::AgentSend(attachments) => agent_message(session.as_deref(), "send", &attachments),
+        Route::AgentReply(attachments) => agent_message(session.as_deref(), "reply", &attachments),
+        Route::AgentResolve => agent_message(session.as_deref(), "resolve", &[]),
         Route::AgentInbox => agent_inbox(session.as_deref()),
         Route::AgentThread(thread_id) => agent_thread(session.as_deref(), &thread_id),
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
@@ -772,12 +772,59 @@ fn route_agent(args: &[String]) -> Route {
         "inbox" if exact(args, &["inbox", "--json"]) => Route::AgentInbox,
         "thread" if args.len() == 3 && args[2] == "--json" => Route::AgentThread(args[1].clone()),
         "receipt" if args.len() == 3 && args[2] == "--json" => Route::AgentReceipt(args[1].clone()),
-        "send" if exact(args, &["send", "--stdin", "--json"]) => Route::AgentSend,
-        "reply" if exact(args, &["reply", "--stdin", "--json"]) => Route::AgentReply,
+        "send" | "reply" => match parse_message_args(args) {
+            Ok(attachments) if operation == "send" => Route::AgentSend(attachments),
+            Ok(attachments) => Route::AgentReply(attachments),
+            Err(error) => Route::Failure(error),
+        },
         "resolve" if exact(args, &["resolve", "--stdin", "--json"]) => Route::AgentResolve,
-        "send" | "reply" | "resolve" => Route::Failure(ErrorBody::stdin_required()),
+        "resolve" => Route::Failure(ErrorBody::stdin_required()),
         _ => Route::AgentOther,
     }
+}
+
+/// Parse `send`/`reply` arguments: `--stdin`, `--json` and repeatable
+/// `--attach PATH`. Paths are validated lexically here so an absolute path or a
+/// `..` escape is refused before dispatch; the daemon resolves the canonical
+/// path and refuses a symlink escape.
+fn parse_message_args(args: &[String]) -> Result<Vec<String>, ErrorBody> {
+    let mut stdin = false;
+    let mut json = false;
+    let mut attachments = Vec::new();
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--stdin" => stdin = true,
+            "--json" => json = true,
+            "--attach" => {
+                let Some(path) = args.get(index + 1) else {
+                    return Err(ErrorBody::invalid_attachment_name());
+                };
+                if matches!(path.as_str(), "--stdin" | "--json" | "--attach") {
+                    return Err(ErrorBody::invalid_attachment_name());
+                }
+                validate_attachment_path(path)?;
+                attachments.push(path.clone());
+                index += 1;
+            }
+            _ => return Err(ErrorBody::unsupported()),
+        }
+        index += 1;
+    }
+    if !stdin || !json {
+        return Err(ErrorBody::stdin_required());
+    }
+    if attachments.len() > crate::attachments::MAX_ATTACHMENTS {
+        return Err(ErrorBody::invalid_payload());
+    }
+    crate::attachments::validate_names(&attachments)
+        .map_err(|_| ErrorBody::invalid_attachment_name())?;
+    Ok(attachments)
+}
+
+fn validate_attachment_path(path: &str) -> Result<(), ErrorBody> {
+    crate::attachments::validate_relative_path(path)
+        .map_err(|_| ErrorBody::invalid_attachment_name())
 }
 
 fn exact(args: &[String], expected: &[&str]) -> bool {
@@ -992,15 +1039,42 @@ fn agent_context(session: Option<&str>) -> ExitCode {
     service_result(service::context(session))
 }
 
-fn agent_message(session: Option<&str>, command: &str) -> ExitCode {
+fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -> ExitCode {
     let payload = match stdin_payload() {
         Ok(payload) => payload,
         Err(error) => return failure(error),
     };
+    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    let mut merged = match fields.remove("attachments") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut paths = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(path) = item.as_str() else {
+                    return failure(ErrorBody::invalid_payload());
+                };
+                if validate_attachment_path(path).is_err() {
+                    return failure(ErrorBody::invalid_attachment_name());
+                }
+                paths.push(path.to_owned());
+            }
+            paths
+        }
+        Some(_) => return failure(ErrorBody::invalid_payload()),
+    };
+    merged.extend_from_slice(attachments);
+    if merged.len() > crate::attachments::MAX_ATTACHMENTS {
+        return failure(ErrorBody::invalid_payload());
+    }
+    if crate::attachments::validate_names(&merged).is_err() {
+        return failure(ErrorBody::invalid_attachment_name());
+    }
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
     };
-    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    if !merged.is_empty() {
+        fields.insert("attachments".into(), serde_json::json!(merged));
+    }
     fields.insert("session".into(), serde_json::json!(session));
     let fields = serde_json::Value::Object(fields);
     let result = match command {
@@ -1687,11 +1761,12 @@ Usage:
   postquay session revoke SESSION_ID
                                 Revoke an approved local session.
   postquay agent context --json Read the session binding.
-  postquay agent send --stdin --json
+  postquay agent send --stdin --json [--attach PATH]...
                                 Publish a question or standalone status from
-                                JSON on stdin; local channels commit locally,
-                                profile channels defer.
-  postquay agent reply --stdin --json
+                                JSON on stdin; local channels commit locally and
+                                may attach workspace files, profile channels
+                                defer.
+  postquay agent reply --stdin --json [--attach PATH]...
                                 Publish an acknowledgement, clarification,
                                 answer or status reply from JSON on stdin.
   postquay agent resolve --stdin --json
@@ -1728,6 +1803,11 @@ publishes through the profile worker and records the server sequence, or stays
 `uncertain` after an exhausted receipt lookup and two identical re-posts.
 `allow_queue` is explicit per send and defaults to false; with it, a
 disconnected profile commits an expiring `queued` row instead of failing.
+`send --attach` and `reply --attach` accept workspace-relative paths on a local
+channel; the daemon snapshots them into a private spool on a dedicated file
+thread, records a portable-name/size/SHA-256 manifest and commits the message,
+event, outbox, spool and attachment rows in one transaction. Remote attachment
+sends are refused `unsupported_remote` until F-029.
 `queue list` shows queued, uncertain, held and recently expired drafts without
 bodies, subjects or payloads; `queue discard` removes a held draft or queued row locally;
 `queue resubmit` reconciles first, rechecks server-observed barriers and queues

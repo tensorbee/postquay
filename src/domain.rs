@@ -319,6 +319,14 @@ impl ErrorBody {
         )
     }
 
+    pub fn invalid_attachment_name() -> Self {
+        Self::new(
+            "invalid_attachment_name",
+            false,
+            "An attachment path or portable name is invalid.",
+        )
+    }
+
     pub fn channel_create_conflict() -> Self {
         Self::new(
             "channel_create_conflict",

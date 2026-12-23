@@ -204,6 +204,31 @@ impl Sessions {
         Ok(true)
     }
 
+    /// Recheck one live session by ID for a deferred command that captured its
+    /// grant before a long copy. The service never keeps the capability, so the
+    /// lookup is by session ID; the errors match `authorize`.
+    pub fn check(&mut self, session_id: &str) -> Result<(), ErrorBody> {
+        let Some(hash) = self.by_id.get(session_id).cloned() else {
+            self.prune();
+            return Err(session_invalid());
+        };
+        let Some(grant) = self.grants.get(&hash) else {
+            self.prune();
+            return Err(session_invalid());
+        };
+        if grant.revoked() {
+            self.prune();
+            return Err(session_revoked());
+        }
+        if Instant::now() >= grant.expires_at {
+            self.remove(session_id);
+            self.prune();
+            return Err(session_expired());
+        }
+        self.prune();
+        Ok(())
+    }
+
     fn remove(&mut self, session_id: &str) {
         if let Some(hash) = self.by_id.remove(session_id) {
             self.grants.remove(&hash);
@@ -233,6 +258,15 @@ impl Sessions {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.grants.len()
+    }
+
+    /// The session ID behind one capability, used by deferred-command tests to
+    /// revoke or expire the session mid-copy without keeping the capability.
+    #[cfg(test)]
+    pub fn session_id_for(&self, capability: &str) -> Option<String> {
+        self.grants
+            .get(&capability_hash(capability))
+            .map(|grant| grant.session_id.clone())
     }
 }
 
@@ -546,6 +580,35 @@ mod tests {
             Some(Instant::now() - Duration::from_secs(REVOKED_GRACE_SECONDS + 1));
         sessions.prune();
         assert_eq!(sessions.len(), 0);
+    }
+
+    #[test]
+    fn check_reports_the_same_errors_as_authorize() {
+        let mut sessions = Sessions::default();
+        let (grant, capability) = sessions.create(&context(), &identity(), 60).unwrap();
+        assert!(sessions.check(&grant.session_id).is_ok());
+
+        sessions.revoke(&grant.session_id).unwrap();
+        assert_eq!(
+            sessions.check(&grant.session_id).unwrap_err().code,
+            sessions.authorize(&capability).unwrap_err().code,
+        );
+        assert_eq!(
+            sessions
+                .check(&Uuid::new_v4().to_string())
+                .unwrap_err()
+                .code,
+            "session_invalid"
+        );
+
+        let (expired, _) = sessions.create(&context(), &identity(), 60).unwrap();
+        let expired_hash = sessions.by_id.get(&expired.session_id).cloned().unwrap();
+        sessions.grants.get_mut(&expired_hash).unwrap().expires_at =
+            Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            sessions.check(&expired.session_id).unwrap_err().code,
+            "session_expired"
+        );
     }
 
     #[test]

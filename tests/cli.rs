@@ -58,6 +58,7 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("postquay agent <command> --json"));
     assert!(help.contains("postquay agent send --stdin --json"));
     assert!(help.contains("postquay agent reply --stdin --json"));
+    assert!(help.contains("--attach PATH"));
     assert!(help.contains("postquay agent inbox --json"));
     assert!(help.contains("postquay agent thread ID --json"));
     assert!(help.contains("postquay agent receipt OPERATION_ID --json"));
@@ -248,6 +249,98 @@ fn demo_requires_an_interactive_terminal_and_opens_no_sample_data() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("interactive terminal"));
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn attachment_arguments_are_parsed_and_unsafe_paths_are_refused() {
+    let payload = format!(
+        r#"{{"operation_id":"{}","kind":"question","body":"hello","to":"owner"}}"#,
+        Uuid::new_v4()
+    );
+
+    // A repeatable flag is accepted; without a session it stops at the
+    // documented session boundary rather than a usage error.
+    let output = postquay_stdin(
+        &[
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+            "--attach",
+            "Report.txt",
+            "--attach",
+            "docs/notes.txt",
+        ],
+        payload.as_bytes(),
+    );
+    assert_session_required(&output, "send");
+
+    // A missing flag value, an absolute path, a traversal and an ambiguous
+    // portable name are usage errors before dispatch.
+    for args in [
+        vec!["agent", "send", "--stdin", "--json", "--attach"],
+        vec![
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+            "--attach",
+            "/etc/passwd",
+        ],
+        vec![
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+            "--attach",
+            "../escape",
+        ],
+        vec![
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+            "--attach",
+            "Report.txt",
+            "--attach",
+            "report.TXT",
+        ],
+        vec!["agent", "reply", "--stdin", "--json", "--attach", "CON"],
+    ] {
+        let output = postquay_stdin(&args, payload.as_bytes());
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let value = envelope(&output);
+        assert_eq!(
+            value["error"]["code"].as_str(),
+            Some("invalid_attachment_name"),
+            "{args:?}"
+        );
+        assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+        assert_uuid(&value);
+    }
+
+    // The JSON list merges with the flags; duplicate names across both are
+    // refused before dispatch.
+    let payload = format!(
+        r#"{{"operation_id":"{}","kind":"question","body":"hello","to":"owner","attachments":["notes.txt"]}}"#,
+        Uuid::new_v4()
+    );
+    let output = postquay_stdin(
+        &[
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+            "--attach",
+            "notes.txt",
+        ],
+        payload.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("invalid_attachment_name")
+    );
 }
 
 #[test]
