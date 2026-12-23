@@ -55,6 +55,12 @@ enum ChannelCommand {
         stdin: bool,
         yes: bool,
     },
+    Leave {
+        profile: String,
+        channel: String,
+        successor: Option<String>,
+        yes: bool,
+    },
     ListAll,
     Start {
         name: String,
@@ -757,6 +763,26 @@ fn route_channel(args: &[String]) -> Route {
             }
             _ => Route::Failure(ErrorBody::unsupported()),
         },
+        "leave" => match parse_command_args(
+            &args[1..],
+            &["profile", "channel", "successor"],
+            &["yes", "json"],
+        ) {
+            Ok((positionals, mut values, switches)) if positionals.is_empty() => {
+                let (Some(profile), Some(channel)) =
+                    (values.remove("profile"), values.remove("channel"))
+                else {
+                    return Route::Failure(ErrorBody::unsupported());
+                };
+                Route::Channel(ChannelCommand::Leave {
+                    profile,
+                    channel,
+                    successor: values.remove("successor"),
+                    yes: switches.contains("yes"),
+                })
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
         "list" => match parse_command_args(&args[1..], &[], &["all", "json"]) {
             Ok((positionals, _, switches))
                 if positionals.is_empty() && switches.contains("all") =>
@@ -1260,6 +1286,12 @@ fn channel_command(command: ChannelCommand) -> ExitCode {
             stdin,
             yes,
         } => channel_join(&profile, stdin, yes),
+        ChannelCommand::Leave {
+            profile,
+            channel,
+            successor,
+            yes,
+        } => channel_leave(&profile, &channel, successor.as_deref(), yes),
         ChannelCommand::ListAll => service_result(service::channel_list()),
         ChannelCommand::Start { name, profile } => {
             service_result(service::channel_start(&name, profile.as_deref()))
@@ -1421,6 +1453,116 @@ fn channel_join(profile: &str, from_stdin: bool, yes: bool) -> ExitCode {
         }
     }
     service_result(service::channel_join(profile, &invitation))
+}
+
+fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: bool) -> ExitCode {
+    let preview = match service::channel_leave_preview(profile, channel, successor) {
+        Ok(value) => value,
+        Err(error) => return service_failure(error),
+    };
+    if preview.get("ok").and_then(Value::as_bool) != Some(true) {
+        return print_service_value(&preview);
+    }
+    let data = preview.get("data").cloned().unwrap_or(Value::Null);
+    let preview_id = data
+        .get("preview_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let proposal_id = data
+        .get("proposal_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let count = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_array)
+            .map(|items| items.len())
+            .unwrap_or(0)
+    };
+    let successor_name = data
+        .get("target_agent_id")
+        .and_then(Value::as_str)
+        .unwrap_or("unassigned");
+    let coordinator = match data.get("coordinator").and_then(Value::as_object) {
+        Some(coordinator) => format!(
+            "{} (revision {})",
+            coordinator
+                .get("disposition")
+                .and_then(Value::as_str)
+                .unwrap_or("vacant"),
+            coordinator
+                .get("revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        ),
+        None => "not held".to_owned(),
+    };
+    eprintln!(
+        "Leave {channel} as agent {} on profile {profile}; successor {successor_name}.",
+        data.get("agent_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+    );
+    eprintln!(
+        "Held work {}; duties {}; returned to unassigned {}; coordinator {coordinator}.",
+        data.get("impact")
+            .and_then(|impact| impact.get("work_count"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        data.get("impact")
+            .and_then(|impact| impact.get("duty_count"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        count("will_be_unassigned"),
+    );
+    if let Some(local) = data.get("local").and_then(Value::as_object) {
+        eprintln!(
+            "Local queue: {} queued, {} uncertain, {} held, {} spool bytes; barriers {}.",
+            local.get("queued").and_then(Value::as_i64).unwrap_or(0),
+            local.get("uncertain").and_then(Value::as_i64).unwrap_or(0),
+            local.get("held").and_then(Value::as_i64).unwrap_or(0),
+            local
+                .get("spool_bytes")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            local
+                .get("barriers")
+                .and_then(Value::as_array)
+                .map(|barriers| barriers.len())
+                .unwrap_or(0),
+        );
+    }
+    if let Some(warnings) = data.get("warnings").and_then(Value::as_array)
+        && !warnings.is_empty()
+    {
+        for warning in warnings {
+            if let Some(warning) = warning.as_str() {
+                eprintln!("Warning: {warning}");
+            }
+        }
+    }
+    if !yes {
+        if !io::stdin().is_terminal() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        eprint!("Type the channel name to confirm leaving {channel}: ");
+        if io::stderr().flush().is_err() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_err() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        if answer.trim() != channel {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+    }
+    service_result(service::channel_leave(
+        profile,
+        channel,
+        &preview_id,
+        proposal_id.as_deref(),
+    ))
 }
 
 fn bind_command(path: String, channel: String, agent: String, profile: Option<String>) -> ExitCode {
@@ -2063,7 +2205,14 @@ fn service_exit_code(code: &str) -> u8 {
         | "invalid_effect_state"
         | "coordinator_held"
         | "stale_revision"
-        | "coordinator_lease_conflict" => 6,
+        | "coordinator_lease_conflict"
+        | "stale_preview"
+        | "proposal_closed"
+        | "handover_required"
+        | "consent_required"
+        | "duty_exists"
+        | "successor_revoked"
+        | "coordinator_vacant" => 6,
         "uncertain_outcome" => 7,
         "channel_not_open"
         | "invalid_recipient"
@@ -2263,6 +2412,12 @@ Usage:
                                 --profile is given.
   postquay channel join --profile NAME [--stdin] [--yes]
                                 Preview and redeem a masked invitation.
+  postquay channel leave --profile NAME --channel NAME [--successor AGENT_ID] [--yes]
+                                Preview and confirm this agent's own departure;
+                                transfer a consenting successor's selected work
+                                or return it to unassigned, clear or transfer
+                                the coordinator role, revoke the membership and
+                                keep held drafts and spool copies.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -2351,17 +2506,23 @@ Usage:
                                 current authority.
   postquay agent transition-preview --stdin --json
                                 Create an expiring, actor-bound transfer preview
-                                over exact work, duty and coordinator items.
-                                The body carries action, target_agent_id,
-                                work_ids, duty_ids, include_coordinator,
+                                over exact work, duty and coordinator items, or
+                                a departure preview with action \"leave\" and an
+                                optional successor_agent_id. The body carries
+                                target_agent_id (transfers), successor_agent_id
+                                (leave), work_ids, duty_ids, include_coordinator,
                                 handover_ref and proposal_id as needed.
   postquay agent transition --stdin --json
                                 Apply one preview: offer, request, accept,
-                                decline or cancel. Offer and request create a
-                                pending proposal; a non-completing accept is
-                                side-specific, and the accept that completes
-                                both sides commits the work, duties and
-                                optional role with their new revisions.
+                                decline, cancel or leave. Offer and request
+                                create a pending proposal; a non-completing
+                                accept is side-specific, and the accept that
+                                completes both sides commits the work, duties
+                                and optional role with their new revisions.
+                                Leave ends this agent's session and membership;
+                                a successor is named only through a consenting
+                                approved proposal, and the coordinator role
+                                moves only when that proposal includes it.
   postquay coordination duty create --profile NAME --channel NAME --name NAME [--holder AGENT_ID] --json
                                 Create one named duty as a channel or
                                 organisation admin.

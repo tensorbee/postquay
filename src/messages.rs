@@ -1496,8 +1496,45 @@ pub fn hold_draft(
     entry: &QueueEntry,
     reason: &str,
 ) -> Result<(), ErrorBody> {
-    let payload = entry.payload.clone().unwrap_or_default();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
+    move_to_held(&transaction, entry, reason)?;
+    if reason == "membership_revoked" {
+        mark_membership_revoked(&transaction, &entry.channel_id)?;
+    }
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Move every queued or uncertain row of one channel to `held_drafts` in one
+/// journal transaction (F-037). Held drafts, their staged-file manifest,
+/// `upload_progress` rows and spool copies survive; no row is marked `failed`
+/// and no replay is attempted. The channel records the server-observed
+/// `membership_revoked` state so later sends are held by the barrier.
+pub fn hold_channel_drafts(
+    connection: &mut Connection,
+    channel_id: &str,
+    reason: &str,
+) -> Result<usize, ErrorBody> {
+    let entries = channel_queue_entries(connection, channel_id)?;
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    for entry in &entries {
+        move_to_held(&transaction, entry, reason)?;
+    }
+    if reason == "membership_revoked" {
+        mark_membership_revoked(&transaction, channel_id)?;
+    }
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(entries.len())
+}
+
+fn move_to_held(
+    transaction: &rusqlite::Transaction<'_>,
+    entry: &QueueEntry,
+    reason: &str,
+) -> Result<(), ErrorBody> {
+    let payload = entry.payload.clone().unwrap_or_default();
+    // Read the stored manifest from the outbox row, so a caller that built a
+    // QueueEntry without the staged files still keeps the spool references.
     let staged_files: Option<String> = transaction
         .query_row(
             "SELECT staged_files FROM outbox
@@ -1545,20 +1582,67 @@ pub fn hold_draft(
             ],
         )
         .map_err(|_| journal_error())?;
-    if reason == "membership_revoked" {
-        transaction
-            .execute(
-                "UPDATE channels
-                 SET observed_state = 'membership_revoked',
-                     last_error = 'membership_revoked',
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                 WHERE channel_id = ?1",
-                params![&entry.channel_id],
-            )
-            .map_err(|_| journal_error())?;
-    }
-    transaction.commit().map_err(|_| journal_error())?;
     Ok(())
+}
+
+fn mark_membership_revoked(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+) -> Result<(), ErrorBody> {
+    transaction
+        .execute(
+            "UPDATE channels
+             SET observed_state = 'membership_revoked',
+                 last_error = 'membership_revoked',
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1",
+            params![channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Every queued or uncertain row for one channel, for the departure hold.
+pub fn channel_queue_entries(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<Vec<QueueEntry>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT o.channel_id, c.remote_channel_id, c.profile_id,
+                    o.sender_agent_id, o.operation_id, o.message_id, o.generation,
+                    o.digest, o.staged_files, o.payload, o.allow_queue, o.state,
+                    o.queued_at, o.expires_at, o.uncertain_since, o.remote_seq
+             FROM outbox o
+             JOIN channels c ON c.channel_id = o.channel_id
+             WHERE o.channel_id = ?1 AND o.state IN ('queued','uncertain')
+             ORDER BY o.created_at, o.operation_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id], |row| {
+            Ok(QueueEntry {
+                channel_id: row.get(0)?,
+                remote_channel_id: row.get(1)?,
+                profile_id: row.get(2)?,
+                sender_agent_id: row.get(3)?,
+                operation_id: row.get(4)?,
+                message_id: row.get(5)?,
+                generation: row.get(6)?,
+                digest: row.get(7)?,
+                staged_files: row.get(8)?,
+                payload: row.get(9)?,
+                allow_queue: row.get::<_, i64>(10)? != 0,
+                state: row.get(11)?,
+                queued_at: row.get(12)?,
+                expires_at: row.get(13)?,
+                uncertain_since: row.get(14)?,
+                remote_seq: row.get(15)?,
+            })
+        })
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
 }
 
 fn age_seconds(timestamp: Option<&str>) -> Option<i64> {
@@ -4110,6 +4194,124 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outbox, 1);
+    }
+
+    #[test]
+    fn a_channel_departure_holds_queued_rows_and_keeps_held_progress() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let queued = Uuid::new_v4().to_string();
+        let spool_id = Uuid::new_v4().to_string();
+        let sha = "c".repeat(64);
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO spool_files
+                 (spool_id, channel_id, profile_id, name, size_bytes, sha256,
+                  state, created_at, staged_at)
+                 VALUES (?1, ?2, ?3, 'departure.bin', 8, ?4, 'pending',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), NULL)",
+                params![
+                    &spool_id,
+                    &context.channel_id,
+                    context.profile_id.as_deref(),
+                    &sha
+                ],
+            )
+            .unwrap();
+        let manifest =
+            ManifestEntry::new(spool_id.clone(), 1, "departure.bin".into(), 8, sha.clone());
+        send_remote_with_attachments(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&queued, true, "queued body"),
+            std::slice::from_ref(&manifest),
+        )
+        .unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE upload_progress SET upload_id = ?4, offset = 3, state = 'uploading'
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+                params![
+                    &context.channel_id,
+                    &context.agent_id,
+                    &queued,
+                    Uuid::new_v4().to_string()
+                ],
+            )
+            .unwrap();
+
+        // A draft held earlier by another barrier survives untouched.
+        let held = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&held, true, "held body"),
+        )
+        .unwrap();
+        let entry = queue_entry(journal.connection(), &held)
+            .unwrap()
+            .expect("held source");
+        hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+
+        let moved = hold_channel_drafts(
+            journal.connection_mut(),
+            &context.channel_id,
+            "membership_revoked",
+        )
+        .unwrap();
+        assert_eq!(moved, 1);
+
+        let outbox: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(outbox, 0, "every queued row left the sync queue");
+        let mut statement = journal
+            .connection()
+            .prepare("SELECT operation_id, reason FROM held_drafts ORDER BY operation_id")
+            .unwrap();
+        let rows: Vec<(String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().any(|(operation, reason)| {
+                operation == &queued && reason == "membership_revoked"
+            })
+        );
+        assert!(
+            rows.iter()
+                .any(|(operation, reason)| { operation == &held && reason == "stale_generation" })
+        );
+        let (offset, state): (i64, String) = journal
+            .connection()
+            .query_row(
+                "SELECT offset, state FROM upload_progress WHERE operation_id = ?1",
+                params![&queued],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("upload progress survives the departure");
+        assert_eq!(offset, 3);
+        assert_eq!(state, "uploading");
+        let spool: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM spool_files", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(spool, 1, "the spool copy survives the departure");
+        let (observed, last_error): (String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state, last_error FROM channels WHERE channel_id = ?1",
+                params![&context.channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(observed, "membership_revoked");
+        assert_eq!(last_error.as_deref(), Some("membership_revoked"));
     }
 
     #[test]

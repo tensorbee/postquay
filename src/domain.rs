@@ -386,6 +386,15 @@ impl ErrorBody {
         )
     }
 
+    /// Leaving a channel is a remote membership operation (F-037).
+    pub fn unsupported_leave() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "Leaving a channel is available only on remote profile channels.",
+        )
+    }
+
     #[allow(dead_code)] // Used by the exit-code unit test and future callers.
     pub fn cursor_expired() -> Self {
         Self::new(
@@ -609,6 +618,10 @@ impl ErrorBody {
                 false,
                 "A work or duty transfer needs a committed status handover reference.",
             ),
+            "consent_required" => (
+                false,
+                "The selected successor has not consented to a fully approved transfer of these responsibilities.",
+            ),
             "confirmation_required" => (
                 false,
                 "The operator override requires the exact confirmation phrase.",
@@ -704,6 +717,7 @@ impl ErrorBody {
             "stale_preview" => "stale_preview",
             "proposal_closed" => "proposal_closed",
             "handover_required" => "handover_required",
+            "consent_required" => "consent_required",
             "confirmation_required" => "confirmation_required",
             "operator_forbidden" => "operator_forbidden",
             "duty_exists" => "duty_exists",
@@ -777,6 +791,7 @@ impl ErrorBody {
             | "stale_preview"
             | "proposal_closed"
             | "handover_required"
+            | "consent_required"
             | "duty_exists"
             | "successor_revoked"
             | "coordinator_vacant" => 6,

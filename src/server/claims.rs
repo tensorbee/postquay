@@ -604,6 +604,56 @@ pub fn supersede_claims_for_work(
     Ok(leases)
 }
 
+/// Mark every active claim held by one departing agent in one channel
+/// `revoked` and promote its unfinished effects to `uncertain` in the caller's
+/// leave transaction (F-037). A revoked claim can never commit a reply after the
+/// departure, and an external action that may still be running is held for
+/// review even when the departing client never returns. Fencing counters are
+/// untouched, so a later grant increments the durable number. Returns the
+/// revoked lease IDs in grant order.
+pub fn revoke_claims_for_agent(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    now_text: &str,
+) -> Result<Vec<String>, AuthError> {
+    let leases: Vec<String> = {
+        let mut statement = connection
+            .prepare(
+                "SELECT lease_id FROM claims
+                 WHERE channel_id = ?1 AND holder_agent_id = ?2 AND state = 'active'
+                 ORDER BY granted_at, lease_id",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        statement
+            .query_map(params![channel_id, agent_id], |row| row.get(0))
+            .map_err(|_| AuthError::Internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| AuthError::Internal)?
+    };
+    for lease_id in &leases {
+        connection
+            .execute(
+                "UPDATE claims SET state = 'revoked', released_at = ?1
+                 WHERE channel_id = ?2 AND lease_id = ?3 AND state = 'active'",
+                params![now_text, channel_id, lease_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        promote_effects_on_lease_end(connection, channel_id, lease_id, now_text)?;
+    }
+    // A row left under a lease that already ended without a promotion is still
+    // the departing agent's unfinished action; hold it too.
+    connection
+        .execute(
+            "UPDATE claim_effects SET phase = 'uncertain', updated_at = ?1
+             WHERE channel_id = ?2 AND holder_agent_id = ?3
+               AND phase IN ('intent','started')",
+            params![now_text, channel_id, agent_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(leases)
+}
+
 /// The first effect on one work item that must hold a transfer commit: an
 /// unresolved `uncertain` effect, or an `intent`/`started` effect that may still
 /// be running. It covers the work message itself and every reply in its thread.

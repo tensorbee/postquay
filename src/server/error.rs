@@ -182,6 +182,9 @@ pub enum AuthError {
     },
     /// A work or duty transfer needs a committed status handover reference.
     HandoverRequired,
+    /// A leave names a successor without a fully consenting transfer proposal
+    /// (F-037).
+    ConsentRequired,
     /// An operator override phrase is missing or wrong.
     ConfirmationRequired,
     /// An operator-only route was called inside an approved agent session.
@@ -271,6 +274,7 @@ impl AuthError {
             Self::StalePreview { .. } => "stale_preview",
             Self::ProposalClosed { .. } => "proposal_closed",
             Self::HandoverRequired => "handover_required",
+            Self::ConsentRequired => "consent_required",
             Self::ConfirmationRequired => "confirmation_required",
             Self::OperatorForbidden => "operator_forbidden",
             Self::DutyExists => "duty_exists",
@@ -337,6 +341,7 @@ impl AuthError {
             | Self::StalePreview { .. }
             | Self::ProposalClosed { .. }
             | Self::HandoverRequired
+            | Self::ConsentRequired
             | Self::DutyExists
             | Self::SuccessorRevoked
             | Self::CoordinatorVacant => StatusCode::CONFLICT,
@@ -515,6 +520,9 @@ impl AuthError {
             Self::ProposalClosed { .. } => "The transfer proposal is expired or already resolved.",
             Self::HandoverRequired => {
                 "A work or duty transfer needs a committed status handover reference."
+            }
+            Self::ConsentRequired => {
+                "The selected successor has not consented to a fully approved transfer of these responsibilities."
             }
             Self::ConfirmationRequired => {
                 "The operator override requires the exact confirmation phrase."
@@ -890,6 +898,7 @@ mod tests {
             },
             AuthError::ProposalClosed { reason: "expired" },
             AuthError::HandoverRequired,
+            AuthError::ConsentRequired,
             AuthError::StaleRevisionItems {
                 items: vec!["work-1".to_owned()],
             },

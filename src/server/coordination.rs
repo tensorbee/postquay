@@ -490,6 +490,106 @@ pub(crate) fn open_session(
     })
 }
 
+/// Validate one open session for the departure and role-lease routes (F-037).
+/// A session that exists but is ended, revoked or backed by a revoked device is
+/// `session_closed`, not the uniform 404, so a detached client learns that it
+/// must enrol again. A revoked or retired agent or membership is also
+/// `session_closed`; a missing session or membership row stays `not_found`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn open_session_strict(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    channel_id: &str,
+    session_id: &str,
+) -> Result<SessionRow, AuthError> {
+    let row: Option<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    )> = transaction
+        .query_row(
+            "SELECT agent_id, account_id, device_id, org_id, last_seen, ended_at, revoked_at
+                 FROM agent_sessions
+                 WHERE session_id = ?1 AND channel_id = ?2
+                 ORDER BY started_at DESC, session_id LIMIT 1",
+            params![session_id, channel_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some((agent_id, account_id, device_id, org_id, last_seen, ended_at, revoked_at)) = row
+    else {
+        return Err(AuthError::NotFound);
+    };
+    if account_id != context.account_id
+        || device_id != context.device_id
+        || org_id != context.org.org_id
+    {
+        return Err(AuthError::NotFound);
+    }
+    if ended_at.is_some() || revoked_at.is_some() {
+        return Err(AuthError::SessionClosed);
+    }
+    let device_revoked: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE device_id = ?1 AND revoked_at IS NOT NULL)",
+            params![device_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if device_revoked {
+        return Err(AuthError::SessionClosed);
+    }
+    let agent: Option<(String, String)> = transaction
+        .query_row(
+            "SELECT state, account_id FROM channel_agents
+             WHERE agent_id = ?1 AND channel_id = ?2",
+            params![agent_id, channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some((agent_state, agent_account)) = agent else {
+        return Err(AuthError::NotFound);
+    };
+    if agent_account != context.account_id || agent_state != "active" {
+        return Err(AuthError::SessionClosed);
+    }
+    let membership_state: Option<String> = transaction
+        .query_row(
+            "SELECT state FROM channel_memberships
+             WHERE channel_id = ?1 AND agent_id = ?2 AND account_id = ?3",
+            params![channel_id, agent_id, context.account_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    match membership_state.as_deref() {
+        Some("active") => {}
+        Some(_) => return Err(AuthError::SessionClosed),
+        None => return Err(AuthError::NotFound),
+    }
+    Ok(SessionRow {
+        agent_id,
+        device_id,
+        last_seen,
+    })
+}
+
 pub(crate) fn caller_is_admin(
     transaction: &Transaction<'_>,
     context: &AuthContext,
@@ -1200,13 +1300,12 @@ pub fn lease(
         .map_err(|_| AuthError::Internal)?;
     require_active_member(&transaction, context)?;
     let channel = resolve_open_channel(&transaction, context, &input.channel_id)?;
-    let session = open_session(
+    let session = open_session_strict(
         &transaction,
         context,
         &channel.channel_id,
         &input.session_id,
     )?;
-
     let digest = lease_digest(input);
     if let Some(result_json) = stored_receipt(
         &transaction,
@@ -1978,6 +2077,92 @@ pub(crate) fn append_role_change(
         new_revision,
         now_text,
     )
+}
+
+/// Clear the coordinator role to vacant inside F-037's leave transaction. The
+/// conditional update is the arbitration; a zero-row update refuses the whole
+/// departure with 409 `stale_revision`. Every active role lease of the
+/// departing holder is ended, so no departed agent keeps a live role lease.
+/// Returns the new revision.
+pub(crate) fn clear_role(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    channel_id: &str,
+    departing_agent_id: &str,
+    expected_revision: i64,
+    now_text: &str,
+) -> Result<i64, AuthError> {
+    let updated = transaction
+        .execute(
+            "UPDATE channel_coordinators
+             SET holder_agent_id = NULL, revision = revision + 1, updated_at = ?1,
+                 updated_by_agent_id = ?2, updated_by_account_id = ?3
+             WHERE channel_id = ?4 AND revision = ?5 AND holder_agent_id = ?2",
+            params![
+                now_text,
+                departing_agent_id,
+                context.account_id,
+                channel_id,
+                expected_revision
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if updated != 1 {
+        return Err(AuthError::StaleRevision);
+    }
+    transaction
+        .execute(
+            "UPDATE coordinator_leases SET state = 'ended'
+             WHERE channel_id = ?1 AND holder_agent_id = ?2 AND state = 'active'",
+            params![channel_id, departing_agent_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(expected_revision + 1)
+}
+
+/// Append the committed `coordinator_changed` event for a role cleared to
+/// vacant and one receipt per active member (F-037). The departing holder gets
+/// `stand_down` and everyone else `change`.
+pub(crate) fn append_role_cleared(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    channel_id: &str,
+    from_agent_id: &str,
+    old_revision: i64,
+    new_revision: i64,
+    now_text: &str,
+) -> Result<(String, i64), AuthError> {
+    append_change(
+        transaction,
+        context,
+        channel_id,
+        Some(from_agent_id),
+        None,
+        old_revision,
+        new_revision,
+        now_text,
+    )
+}
+
+/// A voluntary departure counts as stand-down for the departing role
+/// (docs/coordination.md step 5). The receipt inserted by the role change is
+/// acknowledged in the same transaction as the departure.
+pub(crate) fn acknowledge_stand_down(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    event_id: &str,
+    agent_id: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    transaction
+        .execute(
+            "UPDATE notice_receipts SET acknowledged_at = ?1
+             WHERE channel_id = ?2 AND event_id = ?3 AND recipient_agent_id = ?4
+               AND notice = ?5 AND acknowledged_at IS NULL",
+            params![now_text, channel_id, event_id, agent_id, NOTICE_STAND_DOWN],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(())
 }
 
 /// The target's newest open, unrevoked session whose device grant is not

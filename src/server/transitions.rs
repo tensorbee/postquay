@@ -54,6 +54,8 @@ pub const ACTION_ACCEPT: &str = "accept";
 pub const ACTION_DECLINE: &str = "decline";
 pub const ACTION_CANCEL: &str = "cancel";
 pub const ACTION_OVERRIDE: &str = "override";
+/// F-037: self-service departure of the caller's own agent.
+pub const ACTION_LEAVE: &str = "leave";
 
 pub const SIDE_OUTGOING: &str = "outgoing";
 pub const SIDE_INCOMING: &str = "incoming";
@@ -67,6 +69,8 @@ pub const KIND_PROPOSAL: &str = "proposal";
 pub const KIND_OVERRIDE: &str = "override";
 /// F-036: the committed transfer receipt, readable by both parties' accounts.
 pub const KIND_TRANSFER: &str = "transfer";
+/// F-037: the committed departure receipt, readable by the departing account.
+pub const KIND_LEAVE: &str = "leave";
 
 /// The notice word for a work change (schema 009's fixed vocabulary).
 pub const NOTICE_WORK_CHANGED: &str = "work_changed";
@@ -110,6 +114,18 @@ pub struct Impact {
     pub requester_agent_ids: Vec<String>,
 }
 
+/// The coordinator disposition a departure will commit (F-037/S6-R9). A
+/// departing holder either transfers the role to a successor that accepted it
+/// in a transfer proposal, or clears it to vacant. The role never moves to an
+/// agent that did not accept it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaveCoordinatorView {
+    pub held: bool,
+    pub revision: i64,
+    pub disposition: String,
+    pub successor_agent_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewOutcome {
     pub preview_id: String,
@@ -124,6 +140,19 @@ pub struct PreviewOutcome {
     pub preapproved: Vec<String>,
     pub warnings: Vec<String>,
     pub impact: Impact,
+    /// F-037: the departing agent, derived from the session, never the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// F-037: work and duty IDs that return to the unassigned queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub will_be_unassigned: Option<Vec<String>>,
+    /// F-037: the coordinator disposition, present only when the caller holds
+    /// the role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator: Option<LeaveCoordinatorView>,
+    /// F-037: the consenting transfer proposal the leave completes, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +165,11 @@ pub struct ApplyInput {
     pub proposal_id: Option<String>,
     pub lease_id: Option<String>,
     pub fencing: Option<i64>,
+    /// F-037: the successor named by a departure (leave only).
+    pub successor_agent_id: Option<String>,
+    /// F-037: the transfer scope a departure applies (leave only).
+    pub work_ids: Vec<String>,
+    pub duty_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,7 +182,10 @@ pub struct ApprovalView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyOutcome {
-    pub proposal_id: String,
+    /// The transfer proposal this outcome belongs to. A departure has no
+    /// proposal of its own (it may complete one), so the field is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
     pub state: String,
     pub preview_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,6 +208,16 @@ pub struct ApplyOutcome {
     pub handover_ref: Option<String>,
     #[serde(default)]
     pub replayed: bool,
+    /// F-037: the departed agent, derived from the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// F-037: the consenting successor, or null when the responsibilities
+    /// returned to the unassigned queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor_agent_id: Option<String>,
+    /// F-037: `transfer` or `vacant` when the caller held the role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_disposition: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,7 +319,12 @@ fn is_uuid(value: &str) -> bool {
 fn is_agent_action(action: &str) -> bool {
     matches!(
         action,
-        ACTION_OFFER | ACTION_REQUEST | ACTION_ACCEPT | ACTION_DECLINE | ACTION_CANCEL
+        ACTION_OFFER
+            | ACTION_REQUEST
+            | ACTION_ACCEPT
+            | ACTION_DECLINE
+            | ACTION_CANCEL
+            | ACTION_LEAVE
     )
 }
 
@@ -335,6 +387,15 @@ pub fn validate_preview_input(input: &PreviewInput) -> Result<(), AuthError> {
                 return Err(AuthError::InvalidPayload);
             }
         }
+        ACTION_LEAVE => {
+            // The departing agent comes from the session. The optional target
+            // is the named successor, never the leaver; the role disposition is
+            // derived from a consenting proposal, so `include_coordinator` is
+            // not a caller choice.
+            if input.session_id.is_none() || input.include_coordinator || input.reconcile_required {
+                return Err(AuthError::InvalidPayload);
+            }
+        }
         _ => return Err(AuthError::InvalidPayload),
     }
     Ok(())
@@ -349,14 +410,39 @@ pub fn validate_apply_input(input: &ApplyInput) -> Result<(), AuthError> {
     {
         return Err(AuthError::InvalidPayload);
     }
+    if input.work_ids.iter().any(|id| !is_uuid(id))
+        || input.duty_ids.iter().any(|id| !is_uuid(id))
+        || input
+            .successor_agent_id
+            .as_deref()
+            .is_some_and(|id| !is_uuid(id))
+        || input.proposal_id.as_deref().is_some_and(|id| !is_uuid(id))
+        || has_duplicates(&input.work_ids)
+        || has_duplicates(&input.duty_ids)
+    {
+        return Err(AuthError::InvalidPayload);
+    }
     match input.action.as_str() {
         ACTION_OFFER | ACTION_REQUEST => {
-            if input.proposal_id.is_some() {
+            if input.proposal_id.is_some()
+                || input.successor_agent_id.is_some()
+                || !input.work_ids.is_empty()
+                || !input.duty_ids.is_empty()
+            {
                 return Err(AuthError::InvalidPayload);
             }
         }
         ACTION_ACCEPT | ACTION_DECLINE | ACTION_CANCEL => {
-            if input.proposal_id.as_deref().is_none_or(|id| !is_uuid(id)) {
+            if input.proposal_id.as_deref().is_none_or(|id| !is_uuid(id))
+                || input.successor_agent_id.is_some()
+                || !input.work_ids.is_empty()
+                || !input.duty_ids.is_empty()
+            {
+                return Err(AuthError::InvalidPayload);
+            }
+        }
+        ACTION_LEAVE => {
+            if input.lease_id.is_some() || input.fencing.is_some() {
                 return Err(AuthError::InvalidPayload);
             }
         }
@@ -408,15 +494,24 @@ fn preview_digest(input: &PreviewInput) -> String {
 }
 
 fn apply_digest(input: &ApplyInput) -> String {
-    digest(&[
-        &input.channel_id,
-        &input.action,
-        &input.preview_id,
-        input.session_id.as_deref().unwrap_or(""),
-        input.proposal_id.as_deref().unwrap_or(""),
-        input.lease_id.as_deref().unwrap_or(""),
-        &input.fencing.unwrap_or(0).to_string(),
-    ])
+    let mut work = input.work_ids.clone();
+    work.sort();
+    let mut duty = input.duty_ids.clone();
+    duty.sort();
+    let mut parts = vec![
+        input.channel_id.clone(),
+        input.action.clone(),
+        input.preview_id.clone(),
+        input.session_id.clone().unwrap_or_default(),
+        input.proposal_id.clone().unwrap_or_default(),
+        input.successor_agent_id.clone().unwrap_or_default(),
+        input.lease_id.clone().unwrap_or_default(),
+        input.fencing.unwrap_or(0).to_string(),
+    ];
+    parts.extend(work);
+    parts.extend(duty);
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    digest(&refs)
 }
 
 fn override_digest(input: &OverrideInput) -> String {
@@ -1300,7 +1395,7 @@ fn commit_transfer(
     }
 
     let outcome = ApplyOutcome {
-        proposal_id: proposal.proposal_id.clone(),
+        proposal_id: Some(proposal.proposal_id.clone()),
         state: "committed".to_owned(),
         preview_id: input.preview_id.clone(),
         required_approvals: None,
@@ -1315,6 +1410,9 @@ fn commit_transfer(
         event_id: event_id.clone(),
         handover_ref: proposal.handover_ref.clone(),
         replayed: false,
+        agent_id: None,
+        successor_agent_id: None,
+        coordinator_disposition: None,
     };
     let result = json!({
         "proposal_id": outcome.proposal_id,
@@ -1459,6 +1557,1162 @@ fn proposal_is_expired(proposal: &ProposalRow, now_text: &str) -> bool {
 /// Create an expiring, actor-bound preview. The transaction writes only the
 /// preview row unless a referenced proposal is past its expiry, in which case it
 /// is marked expired in the same transaction (reads never write).
+/// The responsibilities one departing agent holds in a channel (F-037).
+struct LeaveScope {
+    work: Vec<ItemSnapshot>,
+    duty: Vec<ItemSnapshot>,
+    coordinator: Option<ItemSnapshot>,
+}
+
+/// The approved transfer proposal a departure completes, when one applies.
+struct LeaveProposal {
+    proposal: ProposalRow,
+    items: Vec<StoredItem>,
+}
+
+fn epoch_millis(now: SystemTime) -> u64 {
+    now.duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn hex_value(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => 0,
+    }
+}
+
+fn hex_bytes(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let source = hex.as_bytes();
+    for (index, slot) in out.iter_mut().enumerate() {
+        let high = hex_value(source.get(index * 2).copied().unwrap_or(b'0'));
+        let low = hex_value(source.get(index * 2 + 1).copied().unwrap_or(b'0'));
+        *slot = (high << 4) | low;
+    }
+    out
+}
+
+/// The 74 bits of a UUIDv7-layout preview token that are not the creation
+/// timestamp, the version nibble or the variant bits. They carry a truncated
+/// SHA-256 digest of the preview binding, so a stateless leave preview can still
+/// refuse a drifted scope without a database row (S6-R1 forbids a migration).
+fn leave_free_position(index: usize) -> u32 {
+    if index < 4 {
+        75 - index as u32
+    } else if index < 12 {
+        71 - (index - 4) as u32
+    } else if index < 18 {
+        61 - (index - 12) as u32
+    } else {
+        55 - (index - 18) as u32
+    }
+}
+
+fn leave_digest_bits(digest_hex: &str) -> u128 {
+    let bytes = hex_bytes(digest_hex);
+    let mut value = 0u128;
+    for index in 0..74 {
+        let bit = (bytes[index / 8] >> (7 - (index % 8))) & 1;
+        value |= (bit as u128) << leave_free_position(index);
+    }
+    value
+}
+
+fn leave_free_mask() -> u128 {
+    let mut mask = 0u128;
+    for index in 0..74 {
+        mask |= 1u128 << leave_free_position(index);
+    }
+    mask
+}
+
+fn leave_preview_id(now: SystemTime, digest_hex: &str) -> String {
+    let millis = epoch_millis(now) & ((1u64 << 48) - 1);
+    let token = ((millis as u128) << 80)
+        | (0x7u128 << 76)
+        | (0b10u128 << 62)
+        | leave_digest_bits(digest_hex);
+    Uuid::from_u128(token).to_string()
+}
+
+/// Parse a leave preview token, returning its creation milliseconds and the
+/// raw 128-bit value. A malformed or non-v7 token is `invalid_payload`.
+fn parse_leave_token(token: &str) -> Result<(u64, u128), AuthError> {
+    let uuid = Uuid::parse_str(token).map_err(|_| AuthError::InvalidPayload)?;
+    let value = uuid.as_u128();
+    if ((value >> 76) & 0xF) != 7 || ((value >> 62) & 0x3) != 0b10 {
+        return Err(AuthError::InvalidPayload);
+    }
+    Ok((((value >> 80) & ((1u128 << 48) - 1)) as u64, value))
+}
+
+fn leave_scope(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<LeaveScope, AuthError> {
+    let name = holder_name(transaction, channel_id, agent_id)?;
+    let mut work = Vec::new();
+    {
+        let mut statement = transaction
+            .prepare(
+                "SELECT work_id, revision FROM work_assignments
+                 WHERE channel_id = ?1 AND holder_agent_id = ?2 ORDER BY work_id",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let rows = statement
+            .query_map(params![channel_id, agent_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|_| AuthError::Internal)?;
+        for row in rows {
+            let (id, revision) = row.map_err(|_| AuthError::Internal)?;
+            work.push(ItemSnapshot {
+                kind: ITEM_WORK.to_owned(),
+                id,
+                revision,
+                holder: Some(agent_id.to_owned()),
+                name: name.clone(),
+            });
+        }
+    }
+    let mut duty = Vec::new();
+    {
+        let mut statement = transaction
+            .prepare(
+                "SELECT duty_id, revision FROM named_duties
+                 WHERE channel_id = ?1 AND holder_agent_id = ?2 AND state = 'active'
+                 ORDER BY duty_id",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let rows = statement
+            .query_map(params![channel_id, agent_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|_| AuthError::Internal)?;
+        for row in rows {
+            let (id, revision) = row.map_err(|_| AuthError::Internal)?;
+            duty.push(ItemSnapshot {
+                kind: ITEM_DUTY.to_owned(),
+                id,
+                revision,
+                holder: Some(agent_id.to_owned()),
+                name: name.clone(),
+            });
+        }
+    }
+    let coordinator = match raw_coordinator(transaction, channel_id)? {
+        Some((Some(holder), revision)) if holder == agent_id => Some(ItemSnapshot {
+            kind: ITEM_COORDINATOR.to_owned(),
+            id: channel_id.to_owned(),
+            revision,
+            holder: Some(agent_id.to_owned()),
+            name: name.clone(),
+        }),
+        _ => None,
+    };
+    Ok(LeaveScope {
+        work,
+        duty,
+        coordinator,
+    })
+}
+
+fn item_ids(items: &[StoredItem], kind: &str) -> Vec<String> {
+    items
+        .iter()
+        .filter(|item| item.kind == kind)
+        .map(|item| item.id.clone())
+        .collect()
+}
+
+/// Resolve the approved transfer proposal a departure completes. A named
+/// successor must be backed by an approved, unexpired proposal whose work and
+/// duty items exactly cover the requested transfer scope; a proposal may also
+/// include the coordinator role (S6-R9). Without a proposal the departure
+/// unassigns everything the caller holds.
+#[allow(clippy::too_many_arguments)]
+fn resolve_leave_proposal(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    agent_id: &str,
+    proposal_id: Option<&str>,
+    successor: Option<&str>,
+    requested_work: &[String],
+    requested_duty: &[String],
+    scope: &LeaveScope,
+    now_text: &str,
+) -> Result<Option<LeaveProposal>, AuthError> {
+    let held_work: Vec<String> = scope.work.iter().map(|item| item.id.clone()).collect();
+    let held_duty: Vec<String> = scope.duty.iter().map(|item| item.id.clone()).collect();
+    let wanted_work = if requested_work.is_empty() {
+        held_work.clone()
+    } else {
+        requested_work.to_vec()
+    };
+    let wanted_duty = if requested_duty.is_empty() {
+        held_duty.clone()
+    } else {
+        requested_duty.to_vec()
+    };
+
+    let proposal = match proposal_id {
+        Some(id) => Some(load_proposal(transaction, channel_id, id)?),
+        None => match successor {
+            Some(target) => find_matching_leave_proposal(
+                transaction,
+                channel_id,
+                agent_id,
+                target,
+                &wanted_work,
+                &wanted_duty,
+                scope,
+                now_text,
+            )?,
+            None => None,
+        },
+    };
+
+    let Some(proposal) = proposal else {
+        if successor.is_some() {
+            return Err(AuthError::ConsentRequired);
+        }
+        // A caller-selected scope without a proposal must be the complete set
+        // of held responsibilities: leaving ends the membership, so nothing
+        // may be silently left behind.
+        if (!requested_work.is_empty() && wanted_work != held_work)
+            || (!requested_duty.is_empty() && wanted_duty != held_duty)
+        {
+            return Err(AuthError::InvalidPayload);
+        }
+        return Ok(None);
+    };
+
+    if proposal.target_agent_id == agent_id || successor == Some(agent_id) {
+        return Err(AuthError::InvalidPayload);
+    }
+    if terminal_state(&proposal.state).is_some() || proposal_is_expired(&proposal, now_text) {
+        return Err(AuthError::ConsentRequired);
+    }
+    // The successor's consent is the incoming approval recorded when it
+    // requested the responsibilities. The departure supplies the outgoing
+    // acceptance in its own transaction, so a pending request is usable while
+    // an offer whose incoming side never accepted is not (S6-R9).
+    let approved = approved_sides(transaction, channel_id, &proposal.proposal_id)?;
+    if !approved.iter().any(|side| side == SIDE_INCOMING) {
+        return Err(AuthError::ConsentRequired);
+    }
+    if proposal_outgoing(transaction, channel_id, &proposal.proposal_id)?.as_deref()
+        != Some(agent_id)
+    {
+        return Err(AuthError::ConsentRequired);
+    }
+    if let Some(named) = successor
+        && named != proposal.target_agent_id
+    {
+        return Err(AuthError::ConsentRequired);
+    }
+    if !target_active(transaction, channel_id, &proposal.target_agent_id)? {
+        return Err(AuthError::SuccessorRevoked);
+    }
+
+    let items = load_proposal_items(transaction, channel_id, &proposal.proposal_id)?;
+    let proposal_work = item_ids(&items, ITEM_WORK);
+    let proposal_duty = item_ids(&items, ITEM_DUTY);
+    if proposal_id.is_some() {
+        // An explicit proposal defines the transfer scope. Caller-supplied IDs,
+        // when present, must match it exactly.
+        if (!requested_work.is_empty() && proposal_work != requested_work)
+            || (!requested_duty.is_empty() && proposal_duty != requested_duty)
+        {
+            return Err(AuthError::ConsentRequired);
+        }
+    } else if proposal_work != wanted_work || proposal_duty != wanted_duty {
+        return Err(AuthError::ConsentRequired);
+    }
+
+    let mut stale = Vec::new();
+    for item in &items {
+        match item.kind.as_str() {
+            ITEM_WORK => match raw_work(transaction, channel_id, &item.id)? {
+                Some((holder, revision))
+                    if holder.as_deref() == Some(agent_id) && revision == item.revision => {}
+                _ => stale.push(item.id.clone()),
+            },
+            ITEM_DUTY => match raw_duty(transaction, channel_id, &item.id)? {
+                Some((holder, revision))
+                    if holder.as_deref() == Some(agent_id) && revision == item.revision => {}
+                _ => stale.push(item.id.clone()),
+            },
+            ITEM_COORDINATOR => {
+                if scope.coordinator.is_none() {
+                    return Err(AuthError::ConsentRequired);
+                }
+                match raw_coordinator(transaction, channel_id)? {
+                    Some((Some(holder), revision))
+                        if holder == agent_id && revision == item.revision => {}
+                    _ => stale.push(item.id.clone()),
+                }
+            }
+            _ => return Err(AuthError::Internal),
+        }
+    }
+    if !stale.is_empty() {
+        stale.sort();
+        stale.dedup();
+        return Err(AuthError::StaleRevisionItems { items: stale });
+    }
+    Ok(Some(LeaveProposal { proposal, items }))
+}
+
+/// Find an unexpired proposal to one successor whose incoming side already
+/// consented and whose work and duty items exactly match the requested transfer
+/// scope. A proposal that includes the coordinator role is preferred when the
+/// caller holds it.
+#[allow(clippy::too_many_arguments)]
+fn find_matching_leave_proposal(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    agent_id: &str,
+    target: &str,
+    wanted_work: &[String],
+    wanted_duty: &[String],
+    scope: &LeaveScope,
+    now_text: &str,
+) -> Result<Option<ProposalRow>, AuthError> {
+    let mut candidates: Vec<(i64, String, String)> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT include_coordinator, created_at, proposal_id FROM transfer_proposals
+                 WHERE channel_id = ?1 AND target_agent_id = ?2
+                   AND state IN ('pending', 'approved')
+                 ORDER BY include_coordinator DESC, created_at DESC, proposal_id DESC",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        statement
+            .query_map(params![channel_id, target], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| AuthError::Internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| AuthError::Internal)?
+    };
+    candidates.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| right.2.cmp(&left.2))
+    });
+    for (include_coordinator, _, proposal_id) in candidates {
+        if include_coordinator == 1 && scope.coordinator.is_none() {
+            continue;
+        }
+        let proposal = load_proposal(transaction, channel_id, &proposal_id)?;
+        if proposal_is_expired(&proposal, now_text) {
+            continue;
+        }
+        let approved = approved_sides(transaction, channel_id, &proposal.proposal_id)?;
+        if !approved.iter().any(|side| side == SIDE_INCOMING) {
+            continue;
+        }
+        if proposal_outgoing(transaction, channel_id, &proposal.proposal_id)?.as_deref()
+            != Some(agent_id)
+        {
+            continue;
+        }
+        let items = load_proposal_items(transaction, channel_id, &proposal.proposal_id)?;
+        if item_ids(&items, ITEM_WORK) == wanted_work && item_ids(&items, ITEM_DUTY) == wanted_duty
+        {
+            return Ok(Some(proposal));
+        }
+    }
+    Ok(None)
+}
+
+/// The canonical binding a stateless leave preview token commits to: the actor
+/// session, the resolved proposal and successor, the requested transfer scope
+/// and every held item revision. A drift in any of them invalidates the token.
+#[allow(clippy::too_many_arguments)]
+fn leave_binding_digest(
+    channel_id: &str,
+    session_id: &str,
+    agent_id: &str,
+    proposal_id: Option<&str>,
+    successor: Option<&str>,
+    requested_work: &[String],
+    requested_duty: &[String],
+    scope: &LeaveScope,
+) -> String {
+    let mut work = requested_work.to_vec();
+    work.sort();
+    let mut duty = requested_duty.to_vec();
+    duty.sort();
+    let mut parts = vec![
+        channel_id.to_owned(),
+        ACTION_LEAVE.to_owned(),
+        session_id.to_owned(),
+        agent_id.to_owned(),
+        proposal_id.unwrap_or_default().to_owned(),
+        successor.unwrap_or_default().to_owned(),
+    ];
+    parts.extend(work);
+    parts.extend(duty);
+    for item in &scope.work {
+        parts.push(format!("{}:{}:{}", item.kind, item.id, item.revision));
+    }
+    for item in &scope.duty {
+        parts.push(format!("{}:{}:{}", item.kind, item.id, item.revision));
+    }
+    match &scope.coordinator {
+        Some(item) => parts.push(format!("{}:{}:{}", item.kind, item.id, item.revision)),
+        None => parts.push("coordinator:-".to_owned()),
+    }
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    digest(&refs)
+}
+
+fn leave_preview(
+    connection: &mut Connection,
+    context: &AuthContext,
+    input: &PreviewInput,
+    now: SystemTime,
+) -> Result<PreviewOutcome, AuthError> {
+    validate_preview_input(input)?;
+    let now_text = rfc3339_utc(now);
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    require_active_member(&transaction, context)?;
+    let channel = resolve_open_channel(&transaction, context, &input.channel_id)?;
+    let session_id = input
+        .session_id
+        .as_deref()
+        .ok_or(AuthError::InvalidPayload)?;
+    let session =
+        coordination::open_session_strict(&transaction, context, &channel.channel_id, session_id)?;
+    let agent_id = session.agent_id.clone();
+    let scope = leave_scope(&transaction, &channel.channel_id, &agent_id)?;
+    let resolved = resolve_leave_proposal(
+        &transaction,
+        &channel.channel_id,
+        &agent_id,
+        input.proposal_id.as_deref(),
+        input.target_agent_id.as_deref(),
+        &input.work_ids,
+        &input.duty_ids,
+        &scope,
+        &now_text,
+    )?;
+    let proposal = resolved.as_ref();
+    let successor = proposal.map(|value| value.proposal.target_agent_id.clone());
+    let transferred_work: Vec<String> = proposal
+        .map(|value| item_ids(&value.items, ITEM_WORK))
+        .unwrap_or_default();
+    let transferred_duty: Vec<String> = proposal
+        .map(|value| item_ids(&value.items, ITEM_DUTY))
+        .unwrap_or_default();
+    let mut will_be_unassigned: Vec<String> = scope
+        .work
+        .iter()
+        .filter(|item| !transferred_work.iter().any(|id| id == &item.id))
+        .map(|item| item.id.clone())
+        .chain(
+            scope
+                .duty
+                .iter()
+                .filter(|item| !transferred_duty.iter().any(|id| id == &item.id))
+                .map(|item| item.id.clone()),
+        )
+        .collect();
+    will_be_unassigned.sort();
+
+    let coordinator = scope.coordinator.as_ref().map(|item| {
+        let transfer = proposal.is_some_and(|value| value.proposal.include_coordinator);
+        LeaveCoordinatorView {
+            held: true,
+            revision: item.revision,
+            disposition: if transfer { "transfer" } else { "vacant" }.to_owned(),
+            successor_agent_id: if transfer { successor.clone() } else { None },
+        }
+    });
+
+    let mut warnings = Vec::new();
+    let moves_work_or_duty = !transferred_work.is_empty() || !transferred_duty.is_empty();
+    if moves_work_or_duty {
+        let handover_ok = match proposal.and_then(|value| value.proposal.handover_ref.as_deref()) {
+            Some(reference) => is_committed_status(
+                &transaction,
+                &channel.channel_id,
+                reference,
+                &transferred_work,
+            )?,
+            None => false,
+        };
+        if !handover_ok {
+            warnings.push(WARNING_HANDOVER_MISSING.to_owned());
+        }
+    }
+
+    let binding = leave_binding_digest(
+        &channel.channel_id,
+        session_id,
+        &agent_id,
+        proposal.map(|value| value.proposal.proposal_id.as_str()),
+        successor.as_deref(),
+        &input.work_ids,
+        &input.duty_ids,
+        &scope,
+    );
+    let preview_id = leave_preview_id(now, &binding);
+    let expires_at = rfc3339_utc(now + Duration::from_secs(PREVIEW_SECONDS));
+
+    let items: Vec<PreviewItem> = scope
+        .work
+        .iter()
+        .chain(scope.duty.iter())
+        .chain(scope.coordinator.iter())
+        .map(|item| PreviewItem {
+            kind: item.kind.clone(),
+            id: item.id.clone(),
+            revision: item.revision,
+            current_holder_agent_id: item.holder.clone(),
+            agent_name: item.name.clone(),
+        })
+        .collect();
+
+    let outcome = PreviewOutcome {
+        preview_id,
+        action: ACTION_LEAVE.to_owned(),
+        expires_at,
+        channel_id: channel.channel_id.clone(),
+        generation: channel.generation,
+        actor_agent_id: Some(agent_id.clone()),
+        target_agent_id: successor.clone(),
+        items,
+        required_approvals: Vec::new(),
+        preapproved: Vec::new(),
+        warnings,
+        impact: Impact {
+            work_count: scope.work.len() as i64,
+            duty_count: scope.duty.len() as i64,
+            coordinator: scope.coordinator.is_some(),
+            requester_agent_ids: vec![agent_id.clone()],
+        },
+        agent_id: Some(agent_id),
+        will_be_unassigned: Some(will_be_unassigned),
+        coordinator,
+        proposal_id: proposal.map(|value| value.proposal.proposal_id.clone()),
+    };
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(outcome)
+}
+
+/// Commit one voluntary departure. The caller's own agent is derived from its
+/// open session, never from the body. Everything the agent holds is resolved in
+/// this transaction: the approved proposal's items move to the consenting
+/// successor, everything else returns to the unassigned queue, the role moves
+/// only with a consenting proposal that includes it and is otherwise cleared to
+/// vacant (S6-R9), and no step writes the channel `admin` role (S6-R10).
+#[allow(clippy::too_many_arguments)]
+fn commit_leave(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    channel: &crate::server::membership::ChannelRow,
+    session: &coordination::SessionRow,
+    input: &ApplyInput,
+    digest: &str,
+    now: SystemTime,
+    now_text: &str,
+) -> Result<(ApplyOutcome, Vec<i64>), AuthError> {
+    let channel_id = channel.channel_id.as_str();
+    let agent_id = session.agent_id.as_str();
+    let scope = leave_scope(transaction, channel_id, agent_id)?;
+    let resolved = resolve_leave_proposal(
+        transaction,
+        channel_id,
+        agent_id,
+        input.proposal_id.as_deref(),
+        input.successor_agent_id.as_deref(),
+        &input.work_ids,
+        &input.duty_ids,
+        &scope,
+        now_text,
+    )?;
+    let proposal = resolved.as_ref();
+    let successor = proposal.map(|value| value.proposal.target_agent_id.clone());
+    let transferred_work: Vec<(String, i64)> = proposal
+        .map(|value| {
+            value
+                .items
+                .iter()
+                .filter(|item| item.kind == ITEM_WORK)
+                .map(|item| (item.id.clone(), item.revision))
+                .collect()
+        })
+        .unwrap_or_default();
+    let transferred_duty: Vec<(String, i64)> = proposal
+        .map(|value| {
+            value
+                .items
+                .iter()
+                .filter(|item| item.kind == ITEM_DUTY)
+                .map(|item| (item.id.clone(), item.revision))
+                .collect()
+        })
+        .unwrap_or_default();
+    let transferred_work_ids: Vec<String> =
+        transferred_work.iter().map(|(id, _)| id.clone()).collect();
+    let transferred_duty_ids: Vec<String> =
+        transferred_duty.iter().map(|(id, _)| id.clone()).collect();
+    let unassigned_work: Vec<(String, i64)> = scope
+        .work
+        .iter()
+        .filter(|item| !transferred_work_ids.iter().any(|id| id == &item.id))
+        .map(|item| (item.id.clone(), item.revision))
+        .collect();
+    let unassigned_duty: Vec<(String, i64)> = scope
+        .duty
+        .iter()
+        .filter(|item| !transferred_duty_ids.iter().any(|id| id == &item.id))
+        .map(|item| (item.id.clone(), item.revision))
+        .collect();
+    let coordinator_transfer = proposal.is_some_and(|value| value.proposal.include_coordinator);
+
+    // The stateless preview token binds the session, the resolved proposal, the
+    // requested scope and every held revision. A stale token refuses the whole
+    // departure before any write.
+    let (created_millis, token_value) = parse_leave_token(&input.preview_id)?;
+    let now_millis = epoch_millis(now);
+    if created_millis > now_millis.saturating_add(60_000)
+        || now_millis.saturating_sub(created_millis) > PREVIEW_SECONDS * 1_000
+    {
+        return Err(AuthError::StalePreview { reason: "expired" });
+    }
+    let binding = leave_binding_digest(
+        channel_id,
+        input.session_id.as_deref().unwrap_or_default(),
+        agent_id,
+        proposal.map(|value| value.proposal.proposal_id.as_str()),
+        successor.as_deref(),
+        &input.work_ids,
+        &input.duty_ids,
+        &scope,
+    );
+    if (token_value & leave_free_mask()) != leave_digest_bits(&binding) {
+        let mut stale: Vec<String> = scope
+            .work
+            .iter()
+            .map(|item| item.id.clone())
+            .chain(scope.duty.iter().map(|item| item.id.clone()))
+            .chain(input.work_ids.iter().cloned())
+            .chain(input.duty_ids.iter().cloned())
+            .collect();
+        if scope.coordinator.is_some() {
+            stale.push(channel_id.to_owned());
+        }
+        stale.sort();
+        stale.dedup();
+        return Err(AuthError::StaleRevisionItems { items: stale });
+    }
+
+    // Every held work thread is checked before anything moves. An abandoned
+    // effect is promoted first (the crashed-holder safety net), then any
+    // unresolved uncertain effect refuses the whole departure.
+    for item in &scope.work {
+        claims::promote_abandoned_effects_for_work(transaction, channel_id, &item.id, now_text)?;
+        if let Some((effect_id, effect_ref)) =
+            claims::unreconciled_effect_for_work(transaction, channel_id, &item.id)?
+        {
+            return Err(AuthError::EffectUncertain {
+                effect_id,
+                effect_ref,
+            });
+        }
+    }
+
+    let reconcile_required = proposal
+        .and_then(|value| value.proposal.override_id.as_deref())
+        .map(|override_id| override_reconcile_required(transaction, channel_id, override_id))
+        .transpose()?
+        .unwrap_or(false);
+    if !transferred_work.is_empty() || !transferred_duty.is_empty() {
+        match proposal.and_then(|value| value.proposal.handover_ref.as_deref()) {
+            Some(reference) => {
+                if !is_committed_status(transaction, channel_id, reference, &transferred_work_ids)?
+                {
+                    return Err(AuthError::HandoverRequired);
+                }
+            }
+            None if !reconcile_required => return Err(AuthError::HandoverRequired),
+            None => {}
+        }
+    }
+
+    // The departure supplies the outgoing acceptance for the successor's
+    // request and closes the proposal in this transaction. An offer whose
+    // outgoing side was already recorded keeps its approval row.
+    if let Some(value) = proposal {
+        let approved = approved_sides(transaction, channel_id, &value.proposal.proposal_id)?;
+        if !approved.iter().any(|side| side == SIDE_OUTGOING) {
+            transaction
+                .execute(
+                    "INSERT INTO proposal_approvals
+                     (channel_id, proposal_id, side, agent_id, account_id, kind, approved_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'self', ?6)",
+                    params![
+                        channel_id,
+                        value.proposal.proposal_id,
+                        SIDE_OUTGOING,
+                        agent_id,
+                        context.account_id,
+                        now_text
+                    ],
+                )
+                .map_err(|_| AuthError::Internal)?;
+        }
+        transaction
+            .execute(
+                "UPDATE transfer_proposals SET state = 'committed', resolved_at = ?1
+                 WHERE channel_id = ?2 AND proposal_id = ?3
+                   AND state IN ('pending', 'approved')",
+                params![now_text, channel_id, value.proposal.proposal_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
+
+    let mut work_revisions = Vec::with_capacity(scope.work.len());
+    let mut duty_revisions = Vec::with_capacity(scope.duty.len());
+    let mut work_transfer_revisions = Vec::with_capacity(transferred_work.len());
+    let mut duty_transfer_revisions = Vec::with_capacity(transferred_duty.len());
+    let mut work_unassign_revisions = Vec::with_capacity(unassigned_work.len());
+    let mut duty_unassign_revisions = Vec::with_capacity(unassigned_duty.len());
+
+    if let Some(target) = successor.as_deref() {
+        for (work_id, expected) in &transferred_work {
+            let updated = transaction
+                .execute(
+                    "UPDATE work_assignments
+                     SET holder_agent_id = ?1, revision = revision + 1, updated_at = ?2
+                     WHERE channel_id = ?3 AND work_id = ?4 AND revision = ?5",
+                    params![target, now_text, channel_id, work_id, expected],
+                )
+                .map_err(|_| AuthError::Internal)?;
+            if updated != 1 {
+                return Err(AuthError::StaleRevisionItems {
+                    items: vec![work_id.clone()],
+                });
+            }
+            work_transfer_revisions.push(WorkRevisionView {
+                work_id: work_id.clone(),
+                revision: expected + 1,
+            });
+            work_revisions.push(WorkRevisionView {
+                work_id: work_id.clone(),
+                revision: expected + 1,
+            });
+        }
+        for (duty_id, expected) in &transferred_duty {
+            let updated = transaction
+                .execute(
+                    "UPDATE named_duties
+                     SET holder_agent_id = ?1, revision = revision + 1, updated_at = ?2
+                     WHERE channel_id = ?3 AND duty_id = ?4 AND revision = ?5
+                       AND state = 'active'",
+                    params![target, now_text, channel_id, duty_id, expected],
+                )
+                .map_err(|_| AuthError::Internal)?;
+            if updated != 1 {
+                return Err(AuthError::StaleRevisionItems {
+                    items: vec![duty_id.clone()],
+                });
+            }
+            duty_transfer_revisions.push(DutyRevisionView {
+                duty_id: duty_id.clone(),
+                revision: expected + 1,
+            });
+            duty_revisions.push(DutyRevisionView {
+                duty_id: duty_id.clone(),
+                revision: expected + 1,
+            });
+        }
+    }
+
+    for (work_id, expected) in &unassigned_work {
+        let updated = transaction
+            .execute(
+                "UPDATE work_assignments
+                 SET holder_agent_id = NULL, revision = revision + 1, updated_at = ?1
+                 WHERE channel_id = ?2 AND work_id = ?3 AND revision = ?4",
+                params![now_text, channel_id, work_id, expected],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        if updated != 1 {
+            return Err(AuthError::StaleRevisionItems {
+                items: vec![work_id.clone()],
+            });
+        }
+        work_unassign_revisions.push(WorkRevisionView {
+            work_id: work_id.clone(),
+            revision: expected + 1,
+        });
+        work_revisions.push(WorkRevisionView {
+            work_id: work_id.clone(),
+            revision: expected + 1,
+        });
+    }
+    for (duty_id, expected) in &unassigned_duty {
+        let updated = transaction
+            .execute(
+                "UPDATE named_duties
+                 SET holder_agent_id = NULL, revision = revision + 1, updated_at = ?1
+                 WHERE channel_id = ?2 AND duty_id = ?3 AND revision = ?4
+                   AND state = 'active'",
+                params![now_text, channel_id, duty_id, expected],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        if updated != 1 {
+            return Err(AuthError::StaleRevisionItems {
+                items: vec![duty_id.clone()],
+            });
+        }
+        duty_unassign_revisions.push(DutyRevisionView {
+            duty_id: duty_id.clone(),
+            revision: expected + 1,
+        });
+        duty_revisions.push(DutyRevisionView {
+            duty_id: duty_id.clone(),
+            revision: expected + 1,
+        });
+    }
+
+    let mut coordinator_revision = None;
+    let mut coordinator_disposition = None;
+    let mut role_old_revision = 0;
+    if let Some(coordinator) = &scope.coordinator {
+        role_old_revision = coordinator.revision;
+        if coordinator_transfer {
+            let target = successor.as_deref().ok_or(AuthError::Internal)?;
+            let (revision, _lease) = coordination::move_role(
+                transaction,
+                context,
+                channel_id,
+                target,
+                coordinator.revision,
+                now,
+                now_text,
+            )?;
+            coordinator_revision = Some(CoordinatorRevisionView { revision });
+            coordinator_disposition = Some("transfer".to_owned());
+        } else {
+            let revision = coordination::clear_role(
+                transaction,
+                context,
+                channel_id,
+                agent_id,
+                coordinator.revision,
+                now_text,
+            )?;
+            coordinator_revision = Some(CoordinatorRevisionView { revision });
+            coordinator_disposition = Some("vacant".to_owned());
+        }
+    }
+
+    // The departing agent's own claims are revoked first, so they are reported
+    // as `revoked` rather than `superseded`; any other agent's claim on a
+    // returned or transferred work item is superseded by the ownership change.
+    claims::revoke_claims_for_agent(transaction, channel_id, agent_id, now_text)?;
+    for item in &scope.work {
+        claims::supersede_claims_for_work(transaction, channel_id, &item.id, now_text)?;
+    }
+
+    let mut seqs = Vec::new();
+    let attribution = sessions::attribution_for(transaction, context, channel_id)?;
+    if !transferred_work.is_empty() || !transferred_duty.is_empty() {
+        let items: Vec<Value> = work_transfer_revisions
+            .iter()
+            .map(|item| {
+                json!({
+                    "kind": ITEM_WORK,
+                    "id": item.work_id,
+                    "revision": item.revision,
+                })
+            })
+            .chain(duty_transfer_revisions.iter().map(|item| {
+                json!({
+                    "kind": ITEM_DUTY,
+                    "id": item.duty_id,
+                    "revision": item.revision,
+                })
+            }))
+            .collect();
+        let payload = json!({
+            "to_agent_id": successor,
+            "items": items,
+            "coordinator_revision": coordinator_revision.as_ref().map(|value| value.revision),
+            "reconcile_required": reconcile_required,
+        })
+        .to_string();
+        let event = append_in_transaction(
+            transaction,
+            channel_id,
+            events::WORK_TRANSFERRED,
+            &payload,
+            Some(&attribution),
+            now_text,
+        )
+        .map_err(append_error)?;
+        seqs.push(event.seq);
+        let mut recipients: Vec<String> = successor.iter().cloned().collect();
+        recipients.push(agent_id.to_owned());
+        for work_id in &transferred_work_ids {
+            if let Some(sender) = root_sender(transaction, channel_id, work_id)?
+                && !recipients.iter().any(|id| id == &sender)
+            {
+                recipients.push(sender);
+            }
+        }
+        for recipient in recipients {
+            insert_work_notice(
+                transaction,
+                channel_id,
+                &event.event_id,
+                &recipient,
+                now_text,
+            )?;
+        }
+    }
+    if !unassigned_work.is_empty() || !unassigned_duty.is_empty() {
+        let items: Vec<Value> = work_unassign_revisions
+            .iter()
+            .map(|item| {
+                json!({
+                    "kind": ITEM_WORK,
+                    "id": item.work_id,
+                    "revision": item.revision,
+                })
+            })
+            .chain(duty_unassign_revisions.iter().map(|item| {
+                json!({
+                    "kind": ITEM_DUTY,
+                    "id": item.duty_id,
+                    "revision": item.revision,
+                })
+            }))
+            .collect();
+        let payload = json!({
+            "to_agent_id": Value::Null,
+            "items": items,
+            "coordinator_revision": coordinator_revision.as_ref().map(|value| value.revision),
+            "reconcile_required": false,
+        })
+        .to_string();
+        let event = append_in_transaction(
+            transaction,
+            channel_id,
+            events::WORK_TRANSFERRED,
+            &payload,
+            Some(&attribution),
+            now_text,
+        )
+        .map_err(append_error)?;
+        seqs.push(event.seq);
+        let mut recipients = vec![agent_id.to_owned()];
+        for work_id in unassigned_work.iter().map(|(id, _)| id) {
+            if let Some(sender) = root_sender(transaction, channel_id, work_id)?
+                && !recipients.iter().any(|id| id == &sender)
+            {
+                recipients.push(sender);
+            }
+        }
+        for recipient in recipients {
+            insert_work_notice(
+                transaction,
+                channel_id,
+                &event.event_id,
+                &recipient,
+                now_text,
+            )?;
+        }
+    }
+
+    if let Some(disposition) = coordinator_disposition.as_deref()
+        && let Some(revision) = coordinator_revision.as_ref()
+    {
+        let (event_id, seq) = if disposition == "transfer" {
+            coordination::append_role_change(
+                transaction,
+                context,
+                channel_id,
+                agent_id,
+                successor.as_deref().ok_or(AuthError::Internal)?,
+                role_old_revision,
+                revision.revision,
+                now_text,
+            )?
+        } else {
+            coordination::append_role_cleared(
+                transaction,
+                context,
+                channel_id,
+                agent_id,
+                role_old_revision,
+                revision.revision,
+                now_text,
+            )?
+        };
+        seqs.push(seq);
+        coordination::acknowledge_stand_down(
+            transaction,
+            channel_id,
+            &event_id,
+            agent_id,
+            now_text,
+        )?;
+    }
+
+    // The departing membership is revoked only after the coordinator change has
+    // written its stand-down receipt, so the voluntary departure can acknowledge
+    // it in the same transaction (docs/coordination.md step 5).
+    transaction
+        .execute(
+            "UPDATE agent_sessions SET ended_at = ?1
+             WHERE channel_id = ?2 AND agent_id = ?3
+               AND ended_at IS NULL AND revoked_at IS NULL",
+            params![now_text, channel_id, agent_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction
+        .execute(
+            "UPDATE channel_agents SET state = 'retired'
+             WHERE channel_id = ?1 AND agent_id = ?2",
+            params![channel_id, agent_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction
+        .execute(
+            "UPDATE channel_memberships SET state = 'revoked'
+             WHERE channel_id = ?1 AND agent_id = ?2",
+            params![channel_id, agent_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction
+        .execute(
+            "UPDATE channel_agent_names SET retired_at = ?1
+             WHERE channel_id = ?2 AND agent_id = ?3 AND retired_at IS NULL",
+            params![now_text, channel_id, agent_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+
+    let member_payload = json!({
+        "agent_id": agent_id,
+        "successor_agent_id": successor,
+        "work_count": scope.work.len() as i64,
+        "duty_count": scope.duty.len() as i64,
+        "coordinator_cleared": coordinator_disposition.as_deref() == Some("vacant"),
+        "coordinator_transferred": coordinator_disposition.as_deref() == Some("transfer"),
+    })
+    .to_string();
+    let member_event = append_in_transaction(
+        transaction,
+        channel_id,
+        events::MEMBER_LEFT,
+        &member_payload,
+        Some(&attribution),
+        now_text,
+    )
+    .map_err(append_error)?;
+    seqs.push(member_event.seq);
+    let remaining: Vec<String> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT m.agent_id FROM channel_memberships m
+                 JOIN channel_agents a ON a.agent_id = m.agent_id AND a.state = 'active'
+                 WHERE m.channel_id = ?1 AND m.state = 'active'
+                 ORDER BY m.agent_id",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        statement
+            .query_map(params![channel_id], |row| row.get(0))
+            .map_err(|_| AuthError::Internal)?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(|_| AuthError::Internal)?
+    };
+    for recipient in remaining {
+        transaction
+            .execute(
+                "INSERT INTO notice_receipts
+                 (channel_id, event_id, recipient_agent_id, revision, notice,
+                  delivered_at, acknowledged_at, created_at)
+                 VALUES (?1, ?2, ?3, 0, ?4, NULL, NULL, ?5)",
+                params![
+                    channel_id,
+                    member_event.event_id,
+                    recipient,
+                    coordination::NOTICE_CHANGE,
+                    now_text
+                ],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
+
+    let outcome = ApplyOutcome {
+        proposal_id: proposal.map(|value| value.proposal.proposal_id.clone()),
+        state: "left".to_owned(),
+        preview_id: input.preview_id.clone(),
+        required_approvals: None,
+        preapproved: None,
+        approvals: None,
+        expires_at: None,
+        revisions: Some(TransferRevisions {
+            work: work_revisions,
+            duties: duty_revisions,
+            coordinator: coordinator_revision,
+        }),
+        event_id: Some(member_event.event_id.clone()),
+        handover_ref: proposal.and_then(|value| value.proposal.handover_ref.clone()),
+        replayed: false,
+        agent_id: Some(agent_id.to_owned()),
+        successor_agent_id: successor.clone(),
+        coordinator_disposition: coordinator_disposition.clone(),
+    };
+    let result = json!({
+        "proposal_id": outcome.proposal_id,
+        "state": outcome.state,
+        "preview_id": outcome.preview_id,
+        "revisions": outcome.revisions,
+        "event_id": outcome.event_id,
+        "handover_ref": outcome.handover_ref,
+        "agent_id": outcome.agent_id,
+        "successor_agent_id": outcome.successor_agent_id,
+        "coordinator_disposition": outcome.coordinator_disposition,
+        "work_count": scope.work.len() as i64,
+        "duty_count": scope.duty.len() as i64,
+        "coordinator_cleared": coordinator_disposition.as_deref() == Some("vacant"),
+        "coordinator_transferred": coordinator_disposition.as_deref() == Some("transfer"),
+    });
+    write_receipt(
+        transaction,
+        channel_id,
+        &context.account_id,
+        Some(agent_id),
+        &input.operation_id,
+        digest,
+        KIND_LEAVE,
+        &result,
+        now_text,
+    )?;
+    Ok((outcome, seqs))
+}
+
 pub fn preview(
     connection: &mut Connection,
     context: &AuthContext,
@@ -1467,6 +2721,9 @@ pub fn preview(
     hints: Option<&StreamHub>,
 ) -> Result<PreviewOutcome, AuthError> {
     validate_preview_input(input)?;
+    if input.action == ACTION_LEAVE {
+        return leave_preview(connection, context, input, now);
+    }
     let now_text = rfc3339_utc(now);
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1735,6 +2992,10 @@ pub fn preview(
             coordinator: include_coordinator,
             requester_agent_ids,
         },
+        agent_id: None,
+        will_be_unassigned: None,
+        coordinator: None,
+        proposal_id: None,
     };
     transaction.commit().map_err(|_| AuthError::Internal)?;
     publish_if_event(
@@ -1762,6 +3023,37 @@ pub fn apply(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
+    let expected_digest = apply_digest(input);
+    // A departure ends the caller's session, so an identical retry after a
+    // lost response cannot open it again. Settle it from the account-keyed
+    // receipt before the membership and session checks; another organisation
+    // still gets the uniform 404 and a changed payload is `operation_conflict`.
+    if input.action == ACTION_LEAVE {
+        let org: Option<String> = transaction
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![input.channel_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| AuthError::Internal)?;
+        if org.as_deref() != Some(context.org.org_id.as_str()) {
+            return Err(AuthError::NotFound);
+        }
+        if let Some(result_json) = stored_receipt(
+            &transaction,
+            &input.channel_id,
+            &context.account_id,
+            &input.operation_id,
+            &expected_digest,
+        )? {
+            let mut outcome: ApplyOutcome =
+                serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
+            outcome.replayed = true;
+            transaction.commit().map_err(|_| AuthError::Internal)?;
+            return Ok(outcome);
+        }
+    }
     require_active_member(&transaction, context)?;
     let channel = resolve_open_channel(&transaction, context, &input.channel_id)?;
     let session_id = input
@@ -1770,11 +3062,12 @@ pub fn apply(
         .ok_or(AuthError::InvalidPayload)?;
     let session = if input.action == ACTION_ACCEPT {
         open_session_lenient(&transaction, context, &channel.channel_id, session_id)?
+    } else if input.action == ACTION_LEAVE {
+        coordination::open_session_strict(&transaction, context, &channel.channel_id, session_id)?
     } else {
         coordination::open_session(&transaction, context, &channel.channel_id, session_id)?
     };
 
-    let expected_digest = apply_digest(input);
     if let Some(result_json) = stored_receipt(
         &transaction,
         &channel.channel_id,
@@ -1786,6 +3079,30 @@ pub fn apply(
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
         outcome.replayed = true;
         transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(outcome);
+    }
+
+    if input.action == ACTION_LEAVE {
+        let (outcome, seqs) = commit_leave(
+            &transaction,
+            context,
+            &channel,
+            &session,
+            input,
+            &expected_digest,
+            now,
+            &now_text,
+        )?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        for seq in seqs {
+            publish_if_event(
+                hints,
+                context,
+                &channel.channel_id,
+                Some(seq),
+                channel.generation,
+            );
+        }
         return Ok(outcome);
     }
 
@@ -1922,7 +3239,7 @@ pub fn apply(
                 )
                 .map_err(|_| AuthError::Internal)?;
             let outcome = ApplyOutcome {
-                proposal_id: proposal_id.clone(),
+                proposal_id: Some(proposal_id.clone()),
                 state: "pending".to_owned(),
                 preview_id: input.preview_id.clone(),
                 required_approvals: Some(required_sides(&input.action)),
@@ -1933,6 +3250,9 @@ pub fn apply(
                 event_id: None,
                 handover_ref: preview.handover_ref.clone(),
                 replayed: false,
+                agent_id: None,
+                successor_agent_id: None,
+                coordinator_disposition: None,
             };
             write_receipt(
                 &transaction,
@@ -2074,7 +3394,7 @@ pub fn apply(
                 )
                 .map_err(|_| AuthError::Internal)?;
             let outcome = ApplyOutcome {
-                proposal_id: proposal.proposal_id.clone(),
+                proposal_id: Some(proposal.proposal_id.clone()),
                 state: state.to_owned(),
                 preview_id: input.preview_id.clone(),
                 required_approvals: Some(required),
@@ -2089,6 +3409,9 @@ pub fn apply(
                 event_id: None,
                 handover_ref: proposal.handover_ref.clone(),
                 replayed: false,
+                agent_id: None,
+                successor_agent_id: None,
+                coordinator_disposition: None,
             };
             write_receipt(
                 &transaction,
@@ -2169,7 +3492,7 @@ pub fn apply(
                 )
                 .map_err(|_| AuthError::Internal)?;
             let outcome = ApplyOutcome {
-                proposal_id: proposal.proposal_id.clone(),
+                proposal_id: Some(proposal.proposal_id.clone()),
                 state: state.to_owned(),
                 preview_id: input.preview_id.clone(),
                 required_approvals: None,
@@ -2180,6 +3503,9 @@ pub fn apply(
                 event_id: None,
                 handover_ref: proposal.handover_ref.clone(),
                 replayed: false,
+                agent_id: None,
+                successor_agent_id: None,
+                coordinator_disposition: None,
             };
             write_receipt(
                 &transaction,
@@ -2966,6 +4292,9 @@ mod tests {
             proposal_id: proposal_id.map(str::to_owned),
             lease_id: None,
             fencing: None,
+            successor_agent_id: None,
+            work_ids: Vec::new(),
+            duty_ids: Vec::new(),
         }
     }
 
@@ -3225,7 +4554,7 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("preview link");
-        assert_eq!(linked.as_deref(), Some(first.proposal_id.as_str()));
+        assert_eq!(linked.as_deref(), first.proposal_id.as_deref());
         let second = apply(
             &mut connection,
             &fixture.admin,
@@ -3292,7 +4621,7 @@ mod tests {
             include_coordinator: false,
             handover_ref: None,
             reconcile_required: false,
-            proposal_id: Some(proposal_id.clone()),
+            proposal_id: proposal_id.clone(),
         };
         assert_eq!(
             make_preview(
@@ -3328,7 +4657,7 @@ mod tests {
                     &fixture,
                     ACTION_ACCEPT,
                     &holder_preview.preview_id,
-                    Some(&proposal_id),
+                    proposal_id.as_deref(),
                 )
             },
             FixedClock::at(T0 + 41).now(),
@@ -3395,7 +4724,7 @@ mod tests {
             include_coordinator: false,
             handover_ref: None,
             reconcile_required: false,
-            proposal_id: Some(applied.proposal_id.clone()),
+            proposal_id: applied.proposal_id.clone(),
         };
         let accept_preview = make_preview(
             &mut connection,
@@ -3422,7 +4751,7 @@ mod tests {
                     &fixture,
                     ACTION_ACCEPT,
                     &accept_preview.preview_id,
-                    Some(&applied.proposal_id),
+                    applied.proposal_id.as_deref(),
                 ),
                 FixedClock::at(T0 + 36).now(),
                 None,
@@ -3513,7 +4842,7 @@ mod tests {
             include_coordinator: false,
             handover_ref: None,
             reconcile_required: false,
-            proposal_id: Some(applied.proposal_id.clone()),
+            proposal_id: applied.proposal_id.clone(),
         };
         assert_eq!(
             make_preview(
@@ -3611,7 +4940,7 @@ mod tests {
             include_coordinator: false,
             handover_ref: None,
             reconcile_required: false,
-            proposal_id: Some(applied.proposal_id.clone()),
+            proposal_id: applied.proposal_id.clone(),
         };
         assert_eq!(
             make_preview(
@@ -3646,7 +4975,7 @@ mod tests {
                     &fixture,
                     ACTION_ACCEPT,
                     &admin_preview.preview_id,
-                    Some(&applied.proposal_id),
+                    applied.proposal_id.as_deref(),
                 )
             },
             FixedClock::at(T0 + 37).now(),
@@ -3714,7 +5043,7 @@ mod tests {
             include_coordinator: false,
             handover_ref: None,
             reconcile_required: false,
-            proposal_id: Some(applied.proposal_id.clone()),
+            proposal_id: applied.proposal_id.clone(),
         };
         let outgoing_preview = make_preview(
             &mut connection,
@@ -3742,7 +5071,7 @@ mod tests {
                         &fixture,
                         ACTION_ACCEPT,
                         &outgoing_preview.preview_id,
-                        Some(&applied.proposal_id),
+                        applied.proposal_id.as_deref(),
                     )
                 },
                 FixedClock::at(T0 + 41).now(),
@@ -3761,7 +5090,7 @@ mod tests {
             include_coordinator: false,
             handover_ref: None,
             reconcile_required: false,
-            proposal_id: Some(applied.proposal_id.clone()),
+            proposal_id: applied.proposal_id.clone(),
         };
         assert_eq!(
             make_preview(
@@ -3818,7 +5147,7 @@ mod tests {
             .as_array()
             .expect("proposals")
             .iter()
-            .find(|proposal| proposal["proposal_id"].as_str() == Some(applied.proposal_id.as_str()))
+            .find(|proposal| proposal["proposal_id"].as_str() == applied.proposal_id.as_deref())
             .expect("listed");
         assert_eq!(listed["state"].as_str(), Some("expired"));
         let stored: String = connection
@@ -3847,7 +5176,7 @@ mod tests {
             include_coordinator: false,
             handover_ref: None,
             reconcile_required: false,
-            proposal_id: Some(applied.proposal_id.clone()),
+            proposal_id: applied.proposal_id.clone(),
         };
         assert_eq!(
             make_preview(
@@ -3936,7 +5265,7 @@ mod tests {
             include_coordinator: false,
             handover_ref: None,
             reconcile_required: false,
-            proposal_id: Some(applied.proposal_id.clone()),
+            proposal_id: applied.proposal_id.clone(),
         };
         assert_eq!(
             make_preview(
@@ -3970,7 +5299,7 @@ mod tests {
                     &fixture,
                     ACTION_DECLINE,
                     &decline_preview.preview_id,
-                    Some(&applied.proposal_id),
+                    applied.proposal_id.as_deref(),
                 )
             },
             FixedClock::at(T0 + 41).now(),
@@ -4015,7 +5344,7 @@ mod tests {
             include_coordinator: false,
             handover_ref: None,
             reconcile_required: false,
-            proposal_id: Some(second_applied.proposal_id.clone()),
+            proposal_id: second_applied.proposal_id.clone(),
         };
         let cancel_preview = make_preview(
             &mut connection,
@@ -4032,7 +5361,7 @@ mod tests {
                 &fixture,
                 ACTION_CANCEL,
                 &cancel_preview.preview_id,
-                Some(&second_applied.proposal_id),
+                second_applied.proposal_id.as_deref(),
             ),
             FixedClock::at(T0 + 53).now(),
             None,
@@ -4090,7 +5419,7 @@ mod tests {
             include_coordinator: false,
             handover_ref: None,
             reconcile_required: false,
-            proposal_id: Some(applied.proposal_id.clone()),
+            proposal_id: applied.proposal_id.clone(),
         };
         let decline_preview = make_preview(
             &mut connection,
@@ -4107,7 +5436,7 @@ mod tests {
                 &fixture,
                 ACTION_DECLINE,
                 &decline_preview.preview_id,
-                Some(&applied.proposal_id),
+                applied.proposal_id.as_deref(),
             ),
             FixedClock::at(T0 + 36).now(),
             None,
@@ -4636,7 +5965,7 @@ mod tests {
         assert_eq!(proposals.len(), 1);
         assert_eq!(
             proposals[0]["proposal_id"].as_str(),
-            Some(applied.proposal_id.as_str())
+            applied.proposal_id.as_deref()
         );
         assert_eq!(proposals[0]["state"].as_str(), Some("pending"));
         assert_eq!(proposals[0]["item_count"].as_i64(), Some(1));

@@ -977,6 +977,40 @@ pub fn channel_join(profile: &str, invitation: &str) -> Result<Value, ServiceErr
     )
 }
 
+/// Preview the caller's own departure from a remote channel (F-037). The
+/// daemon merges the local held-draft and spool counts into the response.
+pub fn channel_leave_preview(
+    profile: &str,
+    channel: &str,
+    successor: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    if let Some(successor) = successor {
+        fields.insert("successor_agent_id".into(), json!(successor));
+    }
+    request_with("channel_leave_preview", Value::Object(fields), false)
+}
+
+/// Apply a departure preview. The resolved proposal, when the preview named
+/// one, is passed back so the server can re-bind the same transfer scope.
+pub fn channel_leave(
+    profile: &str,
+    channel: &str,
+    preview_id: &str,
+    proposal_id: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("preview_id".into(), json!(preview_id));
+    if let Some(proposal_id) = proposal_id {
+        fields.insert("proposal_id".into(), json!(proposal_id));
+    }
+    request_with("channel_leave", Value::Object(fields), false)
+}
+
 pub fn channel_list() -> Result<Value, ServiceError> {
     request_with("channel_list", json!({}), false)
 }
@@ -1530,6 +1564,8 @@ fn client_read_timeout(command: &str) -> Duration {
         "channel_create_remote"
         | "channel_join_preview"
         | "channel_join"
+        | "channel_leave_preview"
+        | "channel_leave"
         | "channel_list"
         | "profile_logout"
         | "roster_remote"
@@ -5461,6 +5497,12 @@ fn remote_command(
         "channel_join" => Some(channel_join_command(
             value, request_id, journal, profiles, workers,
         )),
+        "channel_leave_preview" => Some(channel_leave_preview_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "channel_leave" => Some(channel_leave_command(
+            value, request_id, journal, profiles, workers,
+        )),
         "channel_list" => Some(channel_list_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -5766,6 +5808,179 @@ fn channel_join_command(
             kind: DeferredKind::Join { row },
             replies: vec![PendingReply {
                 profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Resolve the operator's channel for a departure. A local channel is
+/// `unsupported` before any profile or worker work; a remote channel without a
+/// live membership is `membership_revoked`. The agent is the profile's own
+/// remote membership, never a body field.
+fn resolve_leave_channel(
+    connection: &rusqlite::Connection,
+    channel: &str,
+    profile: &str,
+) -> Result<(bindings::ChannelRef, String), ErrorBody> {
+    let resolved = match bindings::resolve_channel(connection, channel, Some(profile)) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            // A channel created locally has no profile, so a profile-scoped
+            // lookup does not find it. Recognise it by name and fail closed.
+            if error.code == "unknown_channel"
+                && let Ok(local) = bindings::resolve_channel(connection, channel, None)
+                && local.profile_id.is_none()
+            {
+                return Err(ErrorBody::unsupported_leave());
+            }
+            return Err(error);
+        }
+    };
+    if resolved.remote_channel_id.is_none() {
+        return Err(ErrorBody::unsupported_leave());
+    }
+    let agent_id = bindings::remote_session_target(connection, &resolved.channel_id)?
+        .map(|(_, _, agent_id)| agent_id)
+        .ok_or_else(ErrorBody::membership_revoked)?;
+    Ok((resolved, agent_id))
+}
+
+/// Preview the operator's own departure from a remote channel (F-037). The
+/// caller's agent is the profile's remote membership, never a body field.
+fn channel_leave_preview_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "successor_agent_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let successor = optional_uuid(value, "successor_agent_id")?;
+        let (resolved, agent_id) = resolve_leave_channel(journal.connection(), channel, profile)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_leave)?;
+        let mut body = json!({"action": "leave"});
+        if let Some(successor) = successor {
+            body["successor_agent_id"] = json!(successor);
+        }
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::TransitionPreview {
+                    channel_id: remote_channel_id,
+                    agent_id,
+                    body,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::TransitionPreview {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                action: "leave".to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Apply the operator's own departure preview (F-037). The daemon holds the
+/// channel's queued and uncertain rows with `membership_revoked` after the
+/// server commits, and preserves held drafts, upload progress and spool copies.
+fn channel_leave_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "preview_id",
+                "proposal_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let preview_id = field(value, "preview_id")?;
+        if Uuid::parse_str(preview_id).is_err() {
+            return Err(invalid_request());
+        }
+        let proposal_id = optional_uuid(value, "proposal_id")?;
+        let (resolved, agent_id) = resolve_leave_channel(journal.connection(), channel, profile)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_leave)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let mut body = json!({"action": "leave", "preview_id": preview_id});
+        if let Some(proposal_id) = proposal_id {
+            body["proposal_id"] = json!(proposal_id);
+        }
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::TransitionApply {
+                    channel_id: remote_channel_id,
+                    agent_id,
+                    body,
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::TransitionApply {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                action: "leave".to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
                 receiver,
                 report: None,
             }],
@@ -6784,7 +6999,7 @@ fn optional_flag(value: &Value, name: &str) -> Result<bool, ErrorBody> {
 fn agent_transition_action(action: &str) -> Result<(), ErrorBody> {
     if matches!(
         action,
-        "offer" | "request" | "accept" | "decline" | "cancel"
+        "offer" | "request" | "accept" | "decline" | "cancel" | "leave"
     ) {
         return Ok(());
     }
@@ -6818,6 +7033,7 @@ fn transition_preview_command(
                 "session",
                 "action",
                 "target_agent_id",
+                "successor_agent_id",
                 "work_ids",
                 "duty_ids",
                 "include_coordinator",
@@ -6829,6 +7045,7 @@ fn transition_preview_command(
         let action = field(value, "action")?;
         agent_transition_action(action)?;
         let target = optional_uuid(value, "target_agent_id")?;
+        let successor = optional_uuid(value, "successor_agent_id")?;
         let work_ids = uuid_array(value, "work_ids")?;
         let duty_ids = uuid_array(value, "duty_ids")?;
         let include_coordinator = optional_flag(value, "include_coordinator")?;
@@ -6841,6 +7058,7 @@ fn transition_preview_command(
         match action {
             "offer" | "request" => {
                 if target.is_none()
+                    || successor.is_some()
                     || proposal_id.is_some()
                     || reconcile_required
                     || (work_ids.is_empty() && duty_ids.is_empty() && !include_coordinator)
@@ -6851,12 +7069,21 @@ fn transition_preview_command(
             "accept" | "decline" | "cancel" => {
                 if proposal_id.is_none()
                     || target.is_some()
+                    || successor.is_some()
                     || include_coordinator
                     || !work_ids.is_empty()
                     || !duty_ids.is_empty()
                     || handover_ref.is_some()
                     || reconcile_required
                 {
+                    return Err(invalid_request());
+                }
+            }
+            "leave" => {
+                // The departing agent comes from the session. A successor is
+                // named with `successor_agent_id`; the role disposition is
+                // derived from a consenting proposal, never requested.
+                if target.is_some() || include_coordinator || reconcile_required {
                     return Err(invalid_request());
                 }
             }
@@ -6872,6 +7099,9 @@ fn transition_preview_command(
         let mut body = json!({"action": action});
         if let Some(target) = target {
             body["target_agent_id"] = json!(target);
+        }
+        if let Some(successor) = successor {
+            body["successor_agent_id"] = json!(successor);
         }
         if !work_ids.is_empty() {
             body["work_ids"] = json!(work_ids);
@@ -6944,6 +7174,9 @@ fn transition_apply_command(
                 "preview_id",
                 "action",
                 "proposal_id",
+                "successor_agent_id",
+                "work_ids",
+                "duty_ids",
                 "lease_id",
                 "fencing",
             ],
@@ -6955,24 +7188,45 @@ fn transition_apply_command(
         let action = field(value, "action")?;
         agent_transition_action(action)?;
         let proposal_id = optional_uuid(value, "proposal_id")?;
+        let successor = optional_uuid(value, "successor_agent_id")?;
+        let work_ids = uuid_array(value, "work_ids")?;
+        let duty_ids = uuid_array(value, "duty_ids")?;
         let lease_id = optional_uuid(value, "lease_id")?;
         let fencing = match value.get("fencing") {
             None | Some(Value::Null) => None,
             Some(value) => Some(value.as_i64().ok_or_else(invalid_request)?),
         };
+        if work_ids.len() + duty_ids.len() > 50 {
+            return Err(invalid_request());
+        }
         match action {
             "offer" | "request" => {
-                if proposal_id.is_some() || lease_id.is_some() || fencing.is_some() {
+                if proposal_id.is_some()
+                    || successor.is_some()
+                    || !work_ids.is_empty()
+                    || !duty_ids.is_empty()
+                    || lease_id.is_some()
+                    || fencing.is_some()
+                {
                     return Err(invalid_request());
                 }
             }
             "accept" | "decline" | "cancel" => {
-                if proposal_id.is_none() {
+                if proposal_id.is_none()
+                    || successor.is_some()
+                    || !work_ids.is_empty()
+                    || !duty_ids.is_empty()
+                {
                     return Err(invalid_request());
                 }
                 if lease_id.is_some() != fencing.is_some()
                     || fencing.is_some_and(|fencing| fencing < 1)
                 {
+                    return Err(invalid_request());
+                }
+            }
+            "leave" => {
+                if lease_id.is_some() || fencing.is_some() {
                     return Err(invalid_request());
                 }
             }
@@ -6989,6 +7243,15 @@ fn transition_apply_command(
         let mut body = json!({"action": action, "preview_id": preview_id});
         if let Some(proposal_id) = proposal_id {
             body["proposal_id"] = json!(proposal_id);
+        }
+        if let Some(successor) = successor {
+            body["successor_agent_id"] = json!(successor);
+        }
+        if !work_ids.is_empty() {
+            body["work_ids"] = json!(work_ids);
+        }
+        if !duty_ids.is_empty() {
+            body["duty_ids"] = json!(duty_ids);
         }
         if let (Some(lease_id), Some(fencing)) = (lease_id, fencing) {
             body["lease_id"] = json!(lease_id);
@@ -8763,12 +9026,23 @@ fn resolve_deferred(
             }
             match report.outcome {
                 WorkerOutcome::TransitionPreview(mut body) => {
+                    let is_leave = action == "leave";
                     if let Some(object) = body.as_object_mut() {
                         object.insert("channel_id".into(), json!(channel_id));
                         object.insert("channel".into(), json!(channel));
                         object.insert("profile".into(), json!(profile));
                         object.insert("profile_id".into(), json!(deferred_profile_id));
                         object.insert("action".into(), json!(action));
+                    }
+                    if is_leave {
+                        match snapshot::leave_local(journal.connection(), &channel_id) {
+                            Ok(local) => {
+                                if let Some(object) = body.as_object_mut() {
+                                    object.insert("local".into(), local);
+                                }
+                            }
+                            Err(error) => return failure(request_id, error),
+                        }
                     }
                     success(request_id, body)
                 }
@@ -8801,6 +9075,7 @@ fn resolve_deferred(
             }
             match report.outcome {
                 WorkerOutcome::TransitionApplied(mut body) => {
+                    let is_leave = action == "leave";
                     if let Some(object) = body.as_object_mut() {
                         object.insert("channel_id".into(), json!(channel_id));
                         object.insert("channel".into(), json!(channel));
@@ -8808,6 +9083,27 @@ fn resolve_deferred(
                         object.insert("profile_id".into(), json!(deferred_profile_id));
                         object.insert("action".into(), json!(action));
                         object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    if is_leave {
+                        // The server revoked this membership. Queued and
+                        // uncertain rows become held drafts in one journal
+                        // transaction; held drafts, their staged manifest,
+                        // upload progress and spool copies survive.
+                        if let Err(error) = messages::hold_channel_drafts(
+                            journal.connection_mut(),
+                            &channel_id,
+                            "membership_revoked",
+                        ) {
+                            return failure(request_id, error);
+                        }
+                        match snapshot::leave_local(journal.connection(), &channel_id) {
+                            Ok(local) => {
+                                if let Some(object) = body.as_object_mut() {
+                                    object.insert("local".into(), local);
+                                }
+                            }
+                            Err(error) => return failure(request_id, error),
+                        }
                     }
                     success(request_id, body)
                 }

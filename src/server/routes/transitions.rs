@@ -83,6 +83,7 @@ fn parse_preview(value: &Value, channel_id: String) -> Result<PreviewInput, Auth
             "action",
             "session_id",
             "target_agent_id",
+            "successor_agent_id",
             "work_ids",
             "duty_ids",
             "include_coordinator",
@@ -91,11 +92,18 @@ fn parse_preview(value: &Value, channel_id: String) -> Result<PreviewInput, Auth
             "proposal_id",
         ],
     )?;
+    let action = text(object, "action")?;
+    let successor = optional_text(object, "successor_agent_id")?;
+    if successor.is_some() && (action != "leave" || object.contains_key("target_agent_id")) {
+        return Err(AuthError::InvalidPayload);
+    }
     Ok(PreviewInput {
         channel_id,
-        action: text(object, "action")?,
+        action,
         session_id: optional_text(object, "session_id")?,
-        target_agent_id: optional_text(object, "target_agent_id")?,
+        // A departure names its successor in `successor_agent_id`; the
+        // transfer actions keep the F-035 `target_agent_id` spelling.
+        target_agent_id: successor.or(optional_text(object, "target_agent_id")?),
         work_ids: uuid_list(object, "work_ids")?,
         duty_ids: uuid_list(object, "duty_ids")?,
         include_coordinator: optional_bool(object, "include_coordinator")?,
@@ -114,6 +122,9 @@ fn parse_apply(value: &Value, channel_id: String) -> Result<ApplyInput, AuthErro
             "action",
             "session_id",
             "proposal_id",
+            "successor_agent_id",
+            "work_ids",
+            "duty_ids",
             "lease_id",
             "fencing",
         ],
@@ -130,6 +141,9 @@ fn parse_apply(value: &Value, channel_id: String) -> Result<ApplyInput, AuthErro
             None | Some(Value::Null) => None,
             Some(value) => Some(value.as_i64().ok_or(AuthError::InvalidPayload)?),
         },
+        successor_agent_id: optional_text(object, "successor_agent_id")?,
+        work_ids: uuid_list(object, "work_ids")?,
+        duty_ids: uuid_list(object, "duty_ids")?,
     })
 }
 

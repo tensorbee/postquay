@@ -26,6 +26,8 @@ pub const PROPOSAL_CLOSED: &str = "proposal_closed";
 /// F-036 appends this at commit; F-035 derives `reconcile_required` from the
 /// latest such event for a work item (S6-R8).
 pub const WORK_TRANSFERRED: &str = "work_transferred";
+/// F-037: one committed voluntary departure, with IDs, integers and booleans.
+pub const MEMBER_LEFT: &str = "member_left";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributionSnapshot {

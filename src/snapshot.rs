@@ -8,6 +8,7 @@
 //! is never modified.
 
 use crate::domain::ErrorBody;
+use crate::messages;
 use crate::profiles::{self, ProfileRuntime};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
@@ -210,6 +211,49 @@ fn queue_summary(connection: &Connection, channel_id: &str) -> Result<Value, Err
         "uncertain": uncertain,
         "held": held,
         "oldest_age": oldest_age,
+    }))
+}
+
+/// Content-free local counts carried by a departure preview (F-037): queued,
+/// uncertain and held rows, the spool bytes still kept for them, and the
+/// server-observed barrier reasons. Never a body, subject or payload.
+pub fn leave_local(connection: &Connection, channel_id: &str) -> Result<Value, ErrorBody> {
+    let (queued, uncertain, held, spool_bytes): (i64, i64, i64, i64) = connection
+        .query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM outbox
+                 WHERE channel_id = ?1 AND state = 'queued'),
+               (SELECT COUNT(*) FROM outbox
+                 WHERE channel_id = ?1 AND state = 'uncertain'),
+               (SELECT COUNT(*) FROM held_drafts
+                 WHERE channel_id = ?1),
+               (SELECT COALESCE(SUM(size_bytes), 0) FROM spool_files
+                 WHERE channel_id = ?1 AND state IN ('pending','staged'))",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|_| journal_error())?;
+    let scope: Option<(Option<String>, i64)> = connection
+        .query_row(
+            "SELECT profile_id, generation FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let mut barriers: Vec<&'static str> = Vec::new();
+    if let Some((Some(profile_id), generation)) = scope
+        && let Some(reason) =
+            messages::barrier_for(connection, &profile_id, channel_id, generation)?
+    {
+        barriers.push(reason);
+    }
+    Ok(json!({
+        "queued": queued,
+        "uncertain": uncertain,
+        "held": held,
+        "spool_bytes": spool_bytes,
+        "barriers": barriers,
     }))
 }
 
