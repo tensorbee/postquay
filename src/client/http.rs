@@ -57,6 +57,24 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
+/// A streaming request agent: no overall request deadline, so a large transfer
+/// may take longer than 30 s, with a per-read/write idle timeout and the same
+/// connect timeout and redirect policy as `agent()`. The server sizes its chunk
+/// route at 120 s and its completion route at 600 s; the client must not cut a
+/// transfer at 30 s before the server's own route timeout can answer.
+fn streaming_agent() -> ureq::Agent {
+    streaming_agent_with_idle(HTTP_TIMEOUT)
+}
+
+fn streaming_agent_with_idle(idle: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(HTTP_TIMEOUT)
+        .timeout_read(idle)
+        .timeout_write(idle)
+        .redirects(0)
+        .build()
+}
+
 fn read_body(response: ureq::Response) -> Result<Value, ClientError> {
     read_body_with_limit(response, MAX_RESPONSE_BYTES)
 }
@@ -591,7 +609,10 @@ fn bearer_patch_bytes(
     access_token: &str,
     bytes: &[u8],
 ) -> Result<HttpResponse, ClientError> {
-    match agent()
+    // The chunk may take longer than 30 s on a slow pilot link; the server's
+    // chunk route allows 120 s. Use the idle-timeout agent so an overall
+    // deadline cannot cut a 1 MiB chunk before the server answers.
+    match streaming_agent()
         .patch(url)
         .set("authorization", &format!("Bearer {access_token}"))
         .set("content-type", "application/octet-stream")
@@ -620,7 +641,17 @@ fn bearer_download(
     range: Option<&str>,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
 ) -> Result<DownloadMeta, ClientError> {
-    let mut request = agent()
+    bearer_download_with(&streaming_agent(), url, access_token, range, sink)
+}
+
+fn bearer_download_with(
+    agent: &ureq::Agent,
+    url: &str,
+    access_token: &str,
+    range: Option<&str>,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+) -> Result<DownloadMeta, ClientError> {
+    let mut request = agent
         .get(url)
         .set("authorization", &format!("Bearer {access_token}"));
     if let Some(range) = range {
@@ -634,13 +665,15 @@ fn bearer_download(
     };
     let content_range = response.header("content-range").map(str::to_owned);
     // Stream in bounded chunks. A response that exceeds the per-file bound is
-    // refused without ever buffering it whole.
+    // refused without ever buffering it whole. A read I/O error or an idle
+    // timeout is a broken link, not a malformed response: report it retryable
+    // so the worker resumes with a Range request from the durable offset.
     let mut reader = response.into_reader();
     let mut buffer = vec![0u8; DOWNLOAD_CHUNK_BYTES];
     let mut total = 0u64;
     loop {
         let read = std::io::Read::read(&mut reader, &mut buffer)
-            .map_err(|_| ClientError::InvalidResponse)?;
+            .map_err(|_| ClientError::ServiceUnavailable)?;
         if read == 0 {
             break;
         }
@@ -661,7 +694,16 @@ fn bearer_download(
 pub const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 fn bearer_post(url: &str, access_token: &str, body: &Value) -> Result<HttpResponse, ClientError> {
-    match agent()
+    bearer_post_with(&agent(), url, access_token, body)
+}
+
+fn bearer_post_with(
+    agent: &ureq::Agent,
+    url: &str,
+    access_token: &str,
+    body: &Value,
+) -> Result<HttpResponse, ClientError> {
+    match agent
         .post(url)
         .set("authorization", &format!("Bearer {access_token}"))
         .send_json(body.clone())
@@ -944,7 +986,11 @@ impl RemoteApi for UreqRemoteApi {
         access_token: &str,
         upload_id: &str,
     ) -> Result<HttpResponse, ClientError> {
-        bearer_post(
+        // Verification and rename may hash a 256 MiB file on a slow disk; the
+        // server allows 600 s, so the client must not impose a 30 s overall
+        // deadline. The idle timeout still bounds a silent server.
+        bearer_post_with(
+            &streaming_agent(),
             &format!("{origin}/v1/uploads/{upload_id}/complete"),
             access_token,
             &json!({}),
@@ -1118,5 +1164,184 @@ mod tests {
             json!({"error": {"code": "invalid_token", "retryable": false, "description": "x"}});
         assert_eq!(server_error_code(&body), Some("invalid_token"));
         assert_eq!(server_error_code(&json!({})), None);
+    }
+
+    fn read_request_headers(stream: &mut std::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let count = stream.read(&mut chunk).expect("read the request");
+            if count == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..count]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    fn request_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            if key.trim().eq_ignore_ascii_case(name) {
+                Some(value.trim())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Serve a body that is cut mid-stream on the first request and completed
+    /// from the requested offset on the second, recording both requests.
+    fn serve_cut_download(
+        payload: Vec<u8>,
+        cut: usize,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub listener");
+        let address = listener.local_addr().expect("stub address");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let handle = std::thread::spawn(move || {
+            for call in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept one request");
+                let request = read_request_headers(&mut stream);
+                recorded.lock().expect("request log").push(request.clone());
+                let total = payload.len();
+                let (start, header) = if call == 0 {
+                    (
+                        0,
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                             Content-Length: {total}\r\nConnection: close\r\n\r\n"
+                        ),
+                    )
+                } else {
+                    let range = request_header(&request, "range").expect("a Range request");
+                    let start = range
+                        .strip_prefix("bytes=")
+                        .and_then(|value| value.strip_suffix('-'))
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .expect("a byte offset");
+                    (
+                        start,
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\n\
+                             Content-Type: application/octet-stream\r\n\
+                             Content-Length: {}\r\nContent-Range: bytes {start}-{}/{total}\r\n\
+                             Connection: close\r\n\r\n",
+                            total - start,
+                            total - 1,
+                        ),
+                    )
+                };
+                stream
+                    .write_all(header.as_bytes())
+                    .expect("write response headers");
+                if call == 0 {
+                    stream
+                        .write_all(&payload[..cut])
+                        .expect("write a partial body");
+                } else {
+                    stream
+                        .write_all(&payload[start..])
+                        .expect("write the remainder");
+                }
+                stream.flush().expect("flush the response");
+                drop(stream);
+            }
+        });
+        (format!("http://{address}"), requests, handle)
+    }
+
+    /// Send response headers and then stall before the body so the client's
+    /// idle read timeout fires.
+    fn serve_stalled_body(total: usize) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub listener");
+        let address = listener.local_addr().expect("stub address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept one request");
+            let _ = read_request_headers(&mut stream);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Length: {total}\r\nConnection: close\r\n\r\n"
+            );
+            stream
+                .write_all(header.as_bytes())
+                .expect("write response headers");
+            stream.flush().expect("flush the response");
+            std::thread::sleep(Duration::from_millis(600));
+            drop(stream);
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[test]
+    fn a_download_cut_mid_body_is_retryable_and_resumes_with_range() {
+        use sha2::{Digest, Sha256};
+
+        let size = (DOWNLOAD_CHUNK_BYTES * 2) + 13;
+        let payload: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let cut = DOWNLOAD_CHUNK_BYTES;
+        let (origin, requests, handle) = serve_cut_download(payload.clone(), cut);
+        let agent = streaming_agent();
+        let url = format!("{origin}/v1/channels/c/messages/m/attachments/1");
+        let mut received = Vec::new();
+
+        let first = bearer_download_with(&agent, &url, "pqa_SYNTHETIC", None, &mut |chunk| {
+            received.extend_from_slice(chunk);
+            Ok(())
+        });
+        assert_eq!(
+            first.expect_err("a cut body is a broken link"),
+            ClientError::ServiceUnavailable
+        );
+        assert_eq!(received.len(), cut, "the bytes already received are kept");
+
+        let range = format!("bytes={cut}-");
+        let second =
+            bearer_download_with(&agent, &url, "pqa_SYNTHETIC", Some(&range), &mut |chunk| {
+                received.extend_from_slice(chunk);
+                Ok(())
+            })
+            .expect("the resumed request completes");
+        assert_eq!(second.status, 206);
+        assert_eq!(received, payload);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&received)),
+            format!("{:x}", Sha256::digest(&payload))
+        );
+
+        let recorded = requests.lock().expect("request log");
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(request_header(&recorded[0], "range"), None);
+        assert_eq!(
+            request_header(&recorded[1], "range"),
+            Some(format!("bytes={cut}-").as_str())
+        );
+        handle.join().expect("stub thread");
+    }
+
+    #[test]
+    fn a_download_idle_timeout_is_retryable() {
+        let (origin, handle) = serve_stalled_body(1024);
+        let agent = streaming_agent_with_idle(Duration::from_millis(200));
+        let url = format!("{origin}/v1/channels/c/messages/m/attachments/1");
+        let mut received = Vec::new();
+        let result = bearer_download_with(&agent, &url, "pqa_SYNTHETIC", None, &mut |chunk| {
+            received.extend_from_slice(chunk);
+            Ok(())
+        });
+        assert_eq!(
+            result.expect_err("a stalled body is a broken link"),
+            ClientError::ServiceUnavailable
+        );
+        assert!(received.is_empty());
+        handle.join().expect("stub thread");
     }
 }

@@ -280,7 +280,7 @@ Implement expiry, holds, confirmation tickets, durable cleanup inventory and ind
 
 Replay tombstones before restoring access and quarantine obsolete client operations.
 
-**Acceptance**  Restore a pre-purge backup. No deleted channel content becomes accessible and reused names receive new IDs.
+**Acceptance**  Restore a pre-purge backup. No deleted channel content becomes accessible and reused names receive new IDs. A device whose cursor is ahead of a restored server detects the regression, quarantines its unacknowledged operations and rebuilds without skipping new messages.
 
 ### F-043, Lifecycle CLI and terminal
 

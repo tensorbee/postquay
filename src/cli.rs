@@ -1943,6 +1943,10 @@ Usage:
   postquay agent attachment MESSAGE_ID FILE_ID --json
                                 Return the verified local reference of one
                                 attachment, or hydrate it into the private cache.
+                                A hydration that outlives the 80 s budget returns
+                                retryable remote_unavailable and continues in the
+                                daemon; call again for hydrating progress or the
+                                verified path.
   postquay agent <command> --json
                                 Route a versioned request envelope to the local service.
   postquay --help, -h           Show this help.

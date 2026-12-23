@@ -2448,6 +2448,11 @@ fn upload_chunk(
             .ok_or(WorkerFailure::InvalidResponse),
         413 => Err(WorkerFailure::Remote("request_too_large".to_owned())),
         409 => Err(WorkerFailure::Remote(remote_code(&response).to_owned())),
+        // A route timeout or a proxy's own timeout/gateway error is retryable:
+        // the server's durable offset is authoritative, so the service resumes
+        // through the status route instead of failing the send and releasing
+        // the spool copy.
+        408 | 502 | 503 | 504 => Err(WorkerFailure::Unavailable),
         _ => Err(remote_failure(&response)),
     }
 }
@@ -2520,6 +2525,10 @@ fn complete_upload(
         )),
         400 => Err(WorkerFailure::Remote(remote_code(&response).to_owned())),
         409 | 410 | 404 => Err(remote_failure(&response)),
+        // Completion may be answered by the server's 600 s route or by a proxy
+        // timeout. Treat it as a broken link so the service resumes from the
+        // durable server state rather than failing the send.
+        408 | 502 | 503 | 504 => Err(WorkerFailure::Unavailable),
         _ => Err(remote_failure(&response)),
     }
 }
@@ -4342,6 +4351,167 @@ mod tests {
             },
             SessionCache::default(),
         )
+    }
+
+    /// A synthetic upload server that answers the next N chunk or completion
+    /// requests with a status and then accepts the retry.
+    struct StatusUploadRemote {
+        chunk_status: Mutex<VecDeque<u16>>,
+        complete_status: Mutex<VecDeque<u16>>,
+        chunks: AtomicUsize,
+        completes: AtomicUsize,
+    }
+
+    impl StatusUploadRemote {
+        fn new(chunk: &[u16], complete: &[u16]) -> Self {
+            Self {
+                chunk_status: Mutex::new(chunk.iter().copied().collect()),
+                complete_status: Mutex::new(complete.iter().copied().collect()),
+                chunks: AtomicUsize::new(0),
+                completes: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl RemoteApi for StatusUploadRemote {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("the token is cached")
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn create_session(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            Ok(session_response())
+        }
+        fn upload_chunk(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            offset: u64,
+            bytes: &[u8],
+        ) -> Result<HttpResponse, ClientError> {
+            if let Some(status) = self.chunk_status.lock().unwrap().pop_front() {
+                return Ok(HttpResponse {
+                    retry_after: None,
+                    status,
+                    body: Value::Null,
+                });
+            }
+            self.chunks.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: serde_json::json!({"offset": offset + bytes.len() as u64}),
+            })
+        }
+        fn complete_upload(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            if let Some(status) = self.complete_status.lock().unwrap().pop_front() {
+                return Ok(HttpResponse {
+                    retry_after: None,
+                    status,
+                    body: Value::Null,
+                });
+            }
+            self.completes.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: serde_json::json!({
+                    "blob_id": "00000000-0000-4000-8000-0000000000b9",
+                    "size_bytes": 4,
+                    "sha256": "a".repeat(64),
+                }),
+            })
+        }
+    }
+
+    #[test]
+    fn a_chunk_or_completion_timeout_is_a_retryable_transport_failure() {
+        for status in [408u16, 502, 503, 504] {
+            let remote = StatusUploadRemote::new(&[status], &[status]);
+            let store = crate::client::credential::MemoryStore::new();
+            store
+                .store("postquay/profile", "pqr_SYNTHETIC")
+                .expect("store");
+            let (mut cache, mut sessions) = cached_state();
+            let identity = identity();
+            let chunk = upload_chunk(
+                &mut cache,
+                &mut sessions,
+                &identity,
+                &store,
+                &remote,
+                "00000000-0000-4000-8000-0000000000c1",
+                "00000000-0000-4000-8000-0000000000a1",
+                "00000000-0000-4000-8000-0000000000e9",
+                0,
+                b"abcd",
+            );
+            assert_eq!(chunk, Err(WorkerFailure::Unavailable), "{status}");
+            assert_eq!(
+                upload_chunk(
+                    &mut cache,
+                    &mut sessions,
+                    &identity,
+                    &store,
+                    &remote,
+                    "00000000-0000-4000-8000-0000000000c1",
+                    "00000000-0000-4000-8000-0000000000a1",
+                    "00000000-0000-4000-8000-0000000000e9",
+                    0,
+                    b"abcd",
+                )
+                .expect("the chunk retry succeeds"),
+                4
+            );
+            assert_eq!(remote.chunks.load(Ordering::SeqCst), 1);
+
+            let completed = complete_upload(
+                &mut cache,
+                &mut sessions,
+                &identity,
+                &store,
+                &remote,
+                "00000000-0000-4000-8000-0000000000c1",
+                "00000000-0000-4000-8000-0000000000a1",
+                "00000000-0000-4000-8000-0000000000e9",
+            );
+            assert_eq!(completed, Err(WorkerFailure::Unavailable), "{status}");
+            let (blob_id, size_bytes, sha256) = complete_upload(
+                &mut cache,
+                &mut sessions,
+                &identity,
+                &store,
+                &remote,
+                "00000000-0000-4000-8000-0000000000c1",
+                "00000000-0000-4000-8000-0000000000a1",
+                "00000000-0000-4000-8000-0000000000e9",
+            )
+            .expect("the completion retry succeeds");
+            assert_eq!(blob_id, "00000000-0000-4000-8000-0000000000b9");
+            assert_eq!(size_bytes, 4);
+            assert_eq!(sha256, "a".repeat(64));
+            assert_eq!(remote.completes.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]

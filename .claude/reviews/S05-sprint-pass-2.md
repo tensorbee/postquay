@@ -1,0 +1,24 @@
+# S05 sprint review, pass 2 (integrator)
+
+Reviewed `sprint/s05` at `505f470` against `s04`, the S05 plans and rulings, and DeepSeek's pass 1. I checked pass 1's scope, migration, IPC, exit-code and exit-demonstration evidence and agree with it; `python3 scripts/verify.py` passed at this commit with 880 passed, 0 failed, and both cross Clippy targets are clean.
+
+## Pass 1 findings: confirmed in the code
+
+1. **High, confirmed.** `src/client/http.rs:14,49-57` gives every request, including `bearer_download` (`:617-658`), a 30 s overall ureq deadline that also covers body reads, and a body read error maps to `InvalidResponse` (`:642-643`), which `download_attachment` treats as a terminal `download_failed` instead of a resumable break. A 150 MiB hydration on any link slower than ~40 Mbit/s cannot complete. Required fix: `bearer_download` uses its own agent with no overall deadline and a per-read (idle) timeout of 30 s (connect timeout unchanged, redirects still 0); a body read I/O error or idle timeout maps to `ServiceUnavailable` so the existing `Range` resume and attempt budget apply from the durable `download_offset`; exceeding `MAX_ATTACHMENT_BYTES` stays `InvalidResponse`. Test: a fake or proxy cut mid-body returns `ServiceUnavailable` and the next attempt sends `Range: bytes=<offset>-` and completes with the right SHA-256.
+2. **Medium, confirmed.** `src/server/http.rs:32,370-373` applies the 10 s `TimeoutLayer` to `PATCH /v1/uploads/{id}` and `POST .../complete`. Required fix: those two routes get their own timeouts sized for the worst case (chunk route 120 s, enough for 1 MiB at ~70 kbit/s; completion 600 s for hashing a 256 MiB file), every other route keeps 10 s; the client maps 408 (and 502/503/504 from the proxy) on the chunk and completion calls to retryable `ServiceUnavailable` so the upload resumes from the durable server offset rather than failing the send and releasing the spool copy. The client's per-chunk request also must not have an overall deadline shorter than the server's chunk timeout: use the same idle-timeout agent as finding 1. Test: a 408 on a chunk resumes from the offset; a route-table test asserts the two timeouts.
+3. **Low, accepted.** Add `upload_progress.spool_id` to the `unreferenced_staged` reference query in `src/spool.rs` with a unit test.
+4. **Low, accepted.** Make the relationship explicit: keep the daemon's 600 s hydration deadline (a progressing download must not be cut at 80 s) and document in `README.md`/`--help` that `agent attachment` returns retryable `remote_unavailable` with the hydration continuing in the daemon, and a later call reports `hydrating` progress or the verified path. Add one assertion that a second call after the first timeout reports progress, not a new download.
+
+## New finding (integrator)
+
+5. **Medium, docs now and carried to F-042: a restore with a data gap leaves existing devices ahead of the restored server.** Restore keeps the snapshot's per-channel sequence heads. A device that synced after the backup has `sync_cursors.last_seq` above the restored head. New messages on the restored server reuse sequence numbers the device has already passed, so `events after=last_seq` skips them, and `ingest_snapshot` (`src/sync.rs:845-857`) explicitly keeps the cursor when the snapshot head is below it. The device silently misses new messages until the head passes its cursor, and still shows the lost messages. S5-R7 forbids a migration, and F-042 (S07, "quarantine obsolete client operations") is the planned home. Required now: (a) `deploy/README.md` restore step and `docs/digitalocean.md` restore step 4 say plainly that after a restore with a data gap every existing device must be treated as ahead of the server until F-042, and give the operator procedure (fence the old instance, record the restored per-channel heads from the restore report, and have each device re-enrol with a fresh journal profile before use); (b) the `backup restore` report includes the restored per-channel head count summary (max head per channel as `{channel_id, head_seq}` IDs only, no names) so the operator can compare; (c) add an explicit acceptance line under F-042 in `docs/hld/16-development-backlog.md`: "A device whose cursor is ahead of a restored server detects the regression, quarantines its unacknowledged operations and rebuilds without skipping new messages." Do not change client sync logic in S05.
+
+## Residual gaps (external or carried, not defects)
+
+- S5-O1: live DigitalOcean pilot and live off-host restore are operator-run (`deploy/pilot-check.sh`).
+- Real `age`, `caddy` and `shellcheck` are not installed here; static checks stand in.
+- F-065: native macOS and Windows acceptance.
+- S07: deletion records (`deletions_available: false`), archive/restore, F-042 restore regression (finding 5).
+- S08: retention. The messages `(channel_id, thread_id)` index carried from S04.
+
+Verdict: changes requested

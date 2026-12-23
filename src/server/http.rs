@@ -4,7 +4,8 @@
 //! `PreAuth` (auth config, exchange, refresh, logout) and `Tenant` (everything
 //! else). Every `Tenant` route is wrapped with the session extractor, so it
 //! cannot run without a validated access token. Request bodies are capped at
-//! 64 KiB, every route has a 10 second timeout, and request logs carry only the
+//! 64 KiB, every route has a 10 second timeout except the 1 MiB chunk route
+//! (120 s) and the completion route (600 s), and request logs carry only the
 //! method, matched route template, status and latency.
 
 use crate::server::AppState;
@@ -30,6 +31,10 @@ use tower_http::timeout::TimeoutLayer;
 
 pub const MAX_REQUEST_BODY: usize = 128 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// A 1 MiB chunk on a link slower than about 70 kbit/s needs more than 10 s.
+pub const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Verification and rename may hash a 256 MiB file on a slow disk.
+pub const COMPLETION_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 pub const MAX_HOSTNAME_LABEL: usize = 128;
 pub const MAX_PLATFORM_LENGTH: usize = 64;
 pub const MAX_NONCE_LENGTH: usize = 256;
@@ -334,10 +339,22 @@ pub const ROUTES: &[RouteSpec] = &[
     },
 ];
 
+/// The timeout of one route. The chunk and completion routes are sized for
+/// their worst case; every other route keeps the 10 s JSON budget.
+pub fn route_timeout(route: &RouteSpec) -> Duration {
+    match route.handler {
+        Handler::UploadChunk => CHUNK_REQUEST_TIMEOUT,
+        Handler::CompleteUpload => COMPLETION_REQUEST_TIMEOUT,
+        _ => REQUEST_TIMEOUT,
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     // The chunk route has its own 1 MiB body limit (S5-R1); every other route
     // keeps the 128 KiB JSON request cap. The split keeps the exemption local
-    // to one route instead of weakening a global cap.
+    // to one route instead of weakening a global cap. The timeout layer is
+    // applied per route so the chunk and completion routes can exceed 10 s
+    // without exempting every other route.
     let mut limited = Router::new();
     let mut chunk = Router::new();
     for route in ROUTES {
@@ -350,27 +367,34 @@ pub fn router(state: AppState) -> Router {
         } else {
             method
         };
-        if route.path == "/v1/uploads/{upload_id}" && route.method == Method::PATCH {
+        let timeout =
+            TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, route_timeout(route));
+        let is_chunk = route.path == "/v1/uploads/{upload_id}" && route.method == Method::PATCH;
+        // The timeout is the outermost layer so it covers body reads and the
+        // handler, including the completion route's blocking hash.
+        if is_chunk {
             chunk = chunk.route(
                 route.path,
-                method.layer(RequestBodyLimitLayer::new(
-                    crate::server::uploads::MAX_CHUNK_BYTES + 4096,
-                )),
+                method
+                    .layer::<RequestBodyLimitLayer, std::convert::Infallible>(
+                        RequestBodyLimitLayer::new(crate::server::uploads::MAX_CHUNK_BYTES + 4096),
+                    )
+                    .layer::<TimeoutLayer, std::convert::Infallible>(timeout),
             );
         } else {
             limited = limited.route(
                 route.path,
-                method.layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY)),
+                method
+                    .layer::<RequestBodyLimitLayer, std::convert::Infallible>(
+                        RequestBodyLimitLayer::new(MAX_REQUEST_BODY),
+                    )
+                    .layer::<TimeoutLayer, std::convert::Infallible>(timeout),
             );
         }
     }
     limited
         .merge(chunk)
         .with_state(state)
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            REQUEST_TIMEOUT,
-        ))
         .layer(middleware::from_fn(log_requests))
 }
 
@@ -1033,6 +1057,28 @@ mod tests {
                 other => panic!("unclassified route {other}"),
             }
         }
+    }
+
+    #[test]
+    fn upload_transfer_routes_have_sized_timeouts_and_every_other_route_keeps_ten_seconds() {
+        assert_eq!(CHUNK_REQUEST_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(COMPLETION_REQUEST_TIMEOUT, Duration::from_secs(600));
+        let mut sized = 0;
+        for route in ROUTES {
+            let timeout = route_timeout(route);
+            match route.handler {
+                Handler::UploadChunk => {
+                    assert_eq!(timeout, CHUNK_REQUEST_TIMEOUT, "{}", route.path);
+                    sized += 1;
+                }
+                Handler::CompleteUpload => {
+                    assert_eq!(timeout, COMPLETION_REQUEST_TIMEOUT, "{}", route.path);
+                    sized += 1;
+                }
+                _ => assert_eq!(timeout, REQUEST_TIMEOUT, "{}", route.path),
+            }
+        }
+        assert_eq!(sized, 2, "only the chunk and completion routes are sized");
     }
 
     #[tokio::test]

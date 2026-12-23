@@ -76,6 +76,14 @@ pub struct BlobEntry {
     pub sha256: String,
 }
 
+/// One restored channel's sequence head. IDs only: the operator compares these
+/// with the devices' cursors after a restore with a data gap (finding 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelHead {
+    pub channel_id: String,
+    pub head_seq: i64,
+}
+
 /// One exported revocation. The records are idempotent on restore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -601,6 +609,9 @@ pub struct RestoreReport {
     pub revocations: usize,
     pub deletions: usize,
     pub deletions_available: bool,
+    /// The restored per-channel sequence heads, IDs only. A device whose cursor
+    /// is above a head is ahead of the restored server until F-042.
+    pub channel_heads: Vec<ChannelHead>,
     pub recovery_ms: u64,
 }
 
@@ -614,6 +625,7 @@ impl RestoreReport {
             "revocations": self.revocations,
             "deletions": self.deletions,
             "deletions_available": self.deletions_available,
+            "channel_heads": self.channel_heads,
             "recovery_ms": self.recovery_ms,
         })
     }
@@ -1093,6 +1105,10 @@ fn restore_into(
         .commit()
         .map_err(|_| BackupError::restore_failed())?;
 
+    // Record the restored heads before the tree is served. The operator needs
+    // them to compare every existing device's cursor after a data gap (F-042).
+    let channel_heads = read_channel_heads(&connection)?;
+
     let integrity: String = connection
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(|_| BackupError::restore_failed())?;
@@ -1122,8 +1138,29 @@ fn restore_into(
         revocations: applied,
         deletions,
         deletions_available: manifest.deletions_available,
+        channel_heads,
         recovery_ms: 0,
     })
+}
+
+/// The restored per-channel sequence heads, IDs only and in channel-ID order.
+fn read_channel_heads(connection: &Connection) -> Result<Vec<ChannelHead>, BackupError> {
+    if !table_exists(connection, "channels") {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection
+        .prepare("SELECT channel_id, head_seq FROM channels ORDER BY channel_id")
+        .map_err(|_| BackupError::restore_failed())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(ChannelHead {
+                channel_id: row.get(0)?,
+                head_seq: row.get(1)?,
+            })
+        })
+        .map_err(|_| BackupError::restore_failed())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| BackupError::restore_failed())
 }
 
 /// Verify the snapshot's counts and blob list against the manifest, so a
@@ -2495,6 +2532,32 @@ mod tests {
     #[test]
     fn restore_applies_revocations_ends_sessions_and_expires_uploads() {
         let fixture = fixture();
+        // Give the channel a committed head so the restore report's head summary
+        // is non-trivial. The event and the head advance are separate rows, as
+        // the production append path does.
+        {
+            let created = rfc3339_utc(SystemTime::UNIX_EPOCH + Duration::from_secs(NOW as u64));
+            let connection =
+                Connection::open(fixture.data_dir.join(server_fs::DATABASE_FILE)).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, seq, event_id, kind, payload, created_at)
+                     VALUES (?1, 1, ?2, 'message_published', '{}', ?3)",
+                    params![
+                        fixture.channel_id,
+                        uuid::Uuid::new_v4().to_string(),
+                        created
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE channels SET head_seq = 1 WHERE channel_id = ?1",
+                    params![fixture.channel_id],
+                )
+                .unwrap();
+        }
         let (_, set, _) = create_set(&fixture);
         let restored_dir = fixture.root.path().join("restored-data");
         let config = restored_config(fixture.root.path(), &restored_dir);
@@ -2505,6 +2568,22 @@ mod tests {
         assert_eq!(report.revocations, 2);
         assert_eq!(report.deletions, 0);
         assert!(!report.deletions_available);
+        assert_eq!(
+            report.channel_heads,
+            vec![ChannelHead {
+                channel_id: fixture.channel_id.clone(),
+                head_seq: 1,
+            }]
+        );
+        let json = report.to_json();
+        let heads = json["channel_heads"].as_array().expect("channel_heads");
+        assert_eq!(heads.len(), 1);
+        assert_eq!(
+            heads[0]["channel_id"].as_str(),
+            Some(fixture.channel_id.as_str())
+        );
+        assert_eq!(heads[0]["head_seq"].as_i64(), Some(1));
+        assert!(heads[0].get("name").is_none(), "IDs only, no channel names");
 
         let database = restored_dir.join(server_fs::DATABASE_FILE);
         let connection = Connection::open(&database).unwrap();

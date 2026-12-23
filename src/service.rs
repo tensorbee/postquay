@@ -10448,6 +10448,7 @@ mod tests {
         reserves: AtomicUsize,
         chunks: AtomicUsize,
         completes: AtomicUsize,
+        complete_requests: AtomicUsize,
         publishes: AtomicUsize,
         durable: AtomicU64,
         size: AtomicU64,
@@ -10459,6 +10460,12 @@ mod tests {
         /// Return 410 `upload_expired` for this many publish requests, modelling
         /// a completed upload whose blob was reclaimed by the sweep.
         expire_publishes: AtomicUsize,
+        /// Answer this many chunk requests with 408, modelling a route timeout
+        /// or a proxy timeout on a slow link.
+        chunk_timeouts: AtomicUsize,
+        /// Answer this many completion requests with 408, modelling the
+        /// server's completion route timing out or a proxy timeout.
+        complete_timeouts: AtomicUsize,
         publish_body: Mutex<Option<Value>>,
     }
 
@@ -10531,6 +10538,14 @@ mod tests {
             if self.fail_once.swap(false, Ordering::SeqCst) {
                 return Err(ClientError::ServiceUnavailable);
             }
+            if self.chunk_timeouts.load(Ordering::SeqCst) > 0 {
+                self.chunk_timeouts.fetch_sub(1, Ordering::SeqCst);
+                return Ok(HttpResponse {
+                    retry_after: None,
+                    status: 408,
+                    body: Value::Null,
+                });
+            }
             if self.expire_chunks.load(Ordering::SeqCst) > 0 {
                 self.expire_chunks.fetch_sub(1, Ordering::SeqCst);
                 return Ok(HttpResponse {
@@ -10566,6 +10581,15 @@ mod tests {
             })
         }
         fn complete_upload(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            self.complete_requests.fetch_add(1, Ordering::SeqCst);
+            if self.complete_timeouts.load(Ordering::SeqCst) > 0 {
+                self.complete_timeouts.fetch_sub(1, Ordering::SeqCst);
+                return Ok(HttpResponse {
+                    retry_after: None,
+                    status: 408,
+                    body: Value::Null,
+                });
+            }
             self.completes.fetch_add(1, Ordering::SeqCst);
             let size = self.size.load(Ordering::SeqCst);
             let sha = self.sha.lock().unwrap().clone().unwrap_or_default();
@@ -11125,6 +11149,45 @@ mod tests {
             !fixture.spool_exists(),
             "the accepted publish deletes the spool copy"
         );
+    }
+
+    #[test]
+    fn a_chunk_and_completion_timeout_resume_from_the_durable_offset_and_publish() {
+        let bytes: Vec<u8> = (0..(1024 * 1024 + 37))
+            .map(|index| (index * 13) as u8)
+            .collect();
+        let mut fixture = UploadFixture::new(&bytes, 0, 0);
+        fixture.remote.chunk_timeouts.store(1, Ordering::SeqCst);
+        fixture.remote.complete_timeouts.store(1, Ordering::SeqCst);
+        fixture.settle();
+
+        assert_eq!(
+            fixture.remote.reserves.load(Ordering::SeqCst),
+            1,
+            "a timeout resumes from the durable offset without a re-reservation"
+        );
+        assert_eq!(
+            fixture.remote.durable.load(Ordering::SeqCst),
+            bytes.len() as u64,
+            "the server's durable offset is authoritative"
+        );
+        assert_eq!(
+            fixture.remote.complete_requests.load(Ordering::SeqCst),
+            2,
+            "the completion is retried after a timeout"
+        );
+        assert_eq!(
+            fixture.remote.completes.load(Ordering::SeqCst),
+            1,
+            "only the successful completion commits the blob"
+        );
+        assert_eq!(fixture.remote.publishes.load(Ordering::SeqCst), 1);
+        let (state, _) = fixture.outbox_state();
+        assert_eq!(state, "accepted");
+        assert_eq!(harness_count(&fixture.journal, "upload_progress"), 0);
+        assert_eq!(harness_count(&fixture.journal, "spool_files"), 0);
+        fixture.wait_for_spool_removal();
+        assert!(!fixture.spool_exists());
     }
 
     #[test]
@@ -15429,6 +15492,89 @@ mod tests {
             "a changed cache file is quarantined: {quarantine}"
         );
         assert_eq!(std::fs::read(&quarantine).unwrap(), b"bad!");
+    }
+
+    #[test]
+    fn a_second_attachment_call_while_hydrating_reports_progress_not_a_new_download() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels WHERE name = 'remote'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("remote channel id");
+        let agent_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships
+                 WHERE channel_id = ?1 AND origin = 'remote_self'",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .expect("remote agent");
+        let message_id = Uuid::new_v4().to_string();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'question', 1, 'subject', 'q',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![&channel_id, &message_id, &agent_id],
+            )
+            .expect("message");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, blob_id, verification_state, download_offset, created_at)
+                 VALUES (?1, ?2, 1, 'remote', 'Evidence.bin', 100, ?3, ?4, 'hydrating', 42,
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![
+                    &channel_id,
+                    &message_id,
+                    "a".repeat(64),
+                    Uuid::new_v4().to_string()
+                ],
+            )
+            .expect("hydrating attachment");
+
+        // The first call would have timed out at the CLI's 80 s budget while the
+        // daemon kept hydrating. A later call reports the durable progress and
+        // never starts a second download (the synthetic remote has no download
+        // route, so a new job would answer retryable remote_unavailable).
+        for _ in 0..2 {
+            let envelope = harness.attachment(&capability, &message_id, 1);
+            assert!(envelope.error.is_none(), "{envelope:?}");
+            let data = envelope.data.as_ref().expect("data");
+            assert_eq!(data["state"].as_str(), Some("hydrating"));
+            assert_eq!(data["offset"].as_u64(), Some(42));
+            assert!(
+                data.get("path").is_none(),
+                "a hydrating row never carries a path"
+            );
+        }
+        assert_eq!(harness.attachment_state(1), "hydrating");
+        let offset: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT download_offset FROM message_attachments WHERE attachment_index = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("download offset");
+        assert_eq!(offset, 42);
     }
 
     #[test]

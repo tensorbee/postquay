@@ -279,6 +279,9 @@ pub fn unreferenced_staged(connection: &Connection) -> Result<Vec<String>, Error
                    WHERE EXISTS (
                        SELECT 1 FROM json_each(h.payload, '$.staged_files') e
                        WHERE json_extract(e.value, '$.spool_id') = s.spool_id))
+               AND NOT EXISTS (
+                   SELECT 1 FROM upload_progress up
+                   WHERE up.spool_id = s.spool_id)
              ORDER BY s.spool_id",
         )
         .map_err(|_| journal_error())?;
@@ -841,6 +844,65 @@ mod tests {
         for id in queued_ids.iter().chain(held_ids.iter()) {
             assert!(spool.file_path(id).exists(), "{id} must survive");
         }
+    }
+
+    #[test]
+    fn an_upload_progress_reference_keeps_its_staged_row() {
+        let (directory, mut connection, channel, agent) = fixture();
+        let spool = Spool::open(directory.path()).expect("spool");
+        let ids = reserve(
+            &mut connection,
+            &channel,
+            None,
+            &[candidate("resumable.bin", 1)],
+        )
+        .unwrap();
+        let manifest = entries(&ids, &[candidate("resumable.bin", 1)]);
+        {
+            let transaction = connection.transaction().unwrap();
+            stage_rows(&transaction, &manifest, &channel, None).unwrap();
+            transaction.commit().unwrap();
+        }
+        let operation_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO upload_progress
+                 (channel_id, sender_agent_id, operation_id, manifest_index, upload_id,
+                  spool_id, name, size_bytes, sha256, offset, state, expires_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, NULL, ?4, 'resumable.bin', 1, ?5, 0, 'uploading',
+                         NULL, ?6)",
+                params![
+                    channel,
+                    agent,
+                    operation_id,
+                    ids[0],
+                    "a".repeat(64),
+                    TIMESTAMP
+                ],
+            )
+            .unwrap();
+        std::fs::write(spool.file_path(&ids[0]), b"x").unwrap();
+        let pool = FilePool::start(2, 4, Arc::new(RealFs)).expect("pool");
+        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        assert_eq!(
+            report.unreferenced_staged, 0,
+            "a durable upload_progress reference keeps the spool copy"
+        );
+        assert!(spool.file_path(&ids[0]).exists());
+
+        connection
+            .execute(
+                "DELETE FROM upload_progress WHERE operation_id = ?1",
+                params![operation_id],
+            )
+            .unwrap();
+        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        assert_eq!(report.unreferenced_staged, 1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while spool.file_path(&ids[0]).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!spool.file_path(&ids[0]).exists());
     }
 
     #[test]

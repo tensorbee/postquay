@@ -546,6 +546,21 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
     assert_eq!(report["deletions"].as_u64(), Some(0));
     assert_eq!(report["deletions_available"].as_bool(), Some(false));
     assert!(report["recovery_ms"].as_u64().is_some());
+    let heads = report["channel_heads"]
+        .as_array()
+        .expect("the restore report carries the restored per-channel heads");
+    assert_eq!(
+        heads.len() as i64,
+        report["counts"]["channels"].as_i64().expect("channels")
+    );
+    assert!(
+        heads.iter().any(|head| {
+            head["channel_id"].as_str() == Some(pilot.channel_id.as_str())
+                && head["head_seq"].as_u64().is_some()
+                && head.get("name").is_none()
+        }),
+        "the restored head for the pilot channel is present as IDs only: {heads:?}"
+    );
     assert_eq!(
         PathBuf::from(report["restored_to"].as_str().expect("restored_to")),
         restored_data
