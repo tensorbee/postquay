@@ -34,3 +34,4 @@ Generated from done stories and completion records.
 | F-026 | Offline journal and uncertain sends | S04 | M | not measured | 2026-12-22 |
 | F-027 | End-to-end threaded conversations | S04 | M | not measured | 2026-12-22 |
 | F-028 | Bounded file spool and manifests | S05 | M | not measured | 2026-12-23 |
+| F-029 | Resumable attachment transport | S05 | M | not measured | 2026-12-23 |

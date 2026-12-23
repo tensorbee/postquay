@@ -14,7 +14,7 @@ use crate::client::http::{AuthHttp, RemoteApi, UreqAuthHttp, UreqRemoteApi};
 use crate::client::ws::{MAX_FETCHES_PER_TICK, StreamClient, TungsteniteStreamClient};
 use crate::client::{self, ClientError};
 use crate::domain::{self, Envelope, ErrorBody};
-use crate::file_io::{CopyResult, FileFailure, FileOps, FilePool, RealFs, SourceInfo};
+use crate::file_io::{ChunkResult, CopyResult, FileFailure, FileOps, FilePool, RealFs, SourceInfo};
 use crate::ipc::{self, Connection, JOURNAL_FILE, PROTOCOL_VERSION, REQUEST_LIMIT, RESPONSE_LIMIT};
 use crate::journal::Journal;
 use crate::lifecycle::{Lifecycle, LifecycleError, Preferences};
@@ -26,9 +26,10 @@ use crate::spool::{self, Spool};
 use crate::supervisor::{self, SupervisorError};
 use crate::sync::{self, SyncRuntime};
 use crate::workers::{
-    PublishRequest, QueueOutcome, QueueReconcileEntry, ReconcileOutcome, ReplayOutcome,
-    SESSION_HEARTBEAT, WORKER_POLL, WORKER_RESULT_TIMEOUT, WorkerEvent, WorkerFailure,
-    WorkerIdentity, WorkerOutcome, WorkerRegistry, WorkerReport, WorkerRequest, WorkerStatus,
+    AttachmentRef, PublishRequest, QueueOutcome, QueueReconcileEntry, ReconcileOutcome,
+    ReplayOutcome, SESSION_HEARTBEAT, WORKER_POLL, WORKER_RESULT_TIMEOUT, WorkerEvent,
+    WorkerFailure, WorkerIdentity, WorkerOutcome, WorkerRegistry, WorkerReport, WorkerRequest,
+    WorkerStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -441,6 +442,11 @@ const MAX_PENDING_REMOTE: usize = 64;
 /// connection while its file jobs run on the bounded pool.
 const MAX_PENDING_ATTACHMENTS: usize = 16;
 
+/// The client chunk size: the server's 1 MiB PATCH limit (S5-R1).
+const CLIENT_CHUNK_BYTES: u64 = 1024 * 1024;
+/// A short pause before retrying a resume after a broken link.
+const WORKER_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
 /// One accepted local connection waiting for a profile worker. The connection
 /// is answered when the worker report arrives, so the accept loop never blocks
 /// on a remote call.
@@ -469,6 +475,7 @@ fn daemon_loop(
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
     let mut pending_attachments: Vec<PendingAttach> = Vec::new();
+    let mut pending_uploads: Vec<PendingUpload> = Vec::new();
     loop {
         // Hints and stream state changes are process-local; the service thread
         // remains the only journal writer and schedules the fetch here.
@@ -487,6 +494,9 @@ fn daemon_loop(
                 {
                     let _ = connection.send(limit_response(outcome).to_string().as_bytes());
                     let _ = connection.flush();
+                }
+                if let Some(upload) = entry.upload {
+                    pending_uploads.push(*upload);
                 }
             } else if !pending_attachments[attach_index].timed_out
                 && Instant::now() >= pending_attachments[attach_index].deadline
@@ -507,6 +517,23 @@ fn daemon_loop(
                 attach_index += 1;
             }
         }
+        // Remote uploads: one chunk job at a time per entry, resumed after a
+        // broken link or restart while the profile is signed in (S5-R2).
+        let mut upload_index = 0;
+        while upload_index < pending_uploads.len() {
+            let done = pending_uploads[upload_index].poll(
+                journal, profiles, workers, sessions, lifecycle, files, spool_dir,
+            );
+            if done {
+                pending_uploads.remove(upload_index);
+            } else {
+                upload_index += 1;
+            }
+        }
+        let upload_slots = MAX_PENDING_ATTACHMENTS.saturating_sub(pending_uploads.len());
+        resume_uploads(journal, profiles, &mut pending_uploads, upload_slots);
+        release_expired_uploads(journal, files, spool_dir);
+
         // The accepting thread is the only place that can fail to accept. If
         // it died, stop instead of serving forever without new clients.
         if let Some(error) = accept.take_failure() {
@@ -1616,6 +1643,10 @@ struct PendingAttach {
     spool_ids: Vec<String>,
     phase: AttachPhase,
     outcome: Option<Envelope>,
+    /// `Some` for a remote channel: the commit stages the outbox manifest and
+    /// the command answers `uploading` while the daemon transfers the bytes.
+    profile_id: Option<String>,
+    upload: Option<Box<PendingUpload>>,
 }
 
 impl PendingAttach {
@@ -1816,6 +1847,118 @@ impl PendingAttach {
                     self.fail(journal, files, spool_dir, service_paused());
                     return true;
                 }
+                if let Some(profile_id) = self.profile_id.clone() {
+                    // Two-phase remote send (S5-R2): the outbox row and the
+                    // manifest commit, the command answers `uploading` and the
+                    // daemon transfers the bytes while the profile is signed in.
+                    let staged_remote = match self.command {
+                        AttachCommand::Send => messages::send_remote_with_attachments(
+                            journal.connection_mut(),
+                            &self.context,
+                            &self.fields,
+                            &staged,
+                        ),
+                        AttachCommand::Reply => messages::reply_remote_with_attachments(
+                            journal.connection_mut(),
+                            &self.context,
+                            &self.fields,
+                            &staged,
+                        ),
+                    };
+                    match staged_remote {
+                        Ok(staged_remote) => {
+                            // The row may already exist: a repeated operation
+                            // reuses the stored manifest and progress, so the
+                            // fresh spool copies this replay just made are
+                            // unreferenced and can be released now.
+                            let stored: Vec<&str> = staged_remote
+                                .attachments
+                                .iter()
+                                .map(|entry| entry.spool_id.as_str())
+                                .collect();
+                            let copied: Vec<&str> =
+                                staged.iter().map(|entry| entry.spool_id.as_str()).collect();
+                            if stored != copied {
+                                let ids = self.spool_ids.clone();
+                                spool::release(journal.connection(), files, spool_dir, &ids);
+                                self.spool_ids.clear();
+                            }
+                            // A repeated operation that already settled returns
+                            // its receipt; it must not report `uploading` or
+                            // publish an empty manifest. The fresh copies made by
+                            // this replay were never referenced, so release them.
+                            let settled: Option<String> = journal
+                                .connection()
+                                .query_row(
+                                    "SELECT state FROM outbox
+                                     WHERE channel_id = ?1 AND sender_agent_id = ?2
+                                       AND operation_id = ?3",
+                                    rusqlite::params![
+                                        &self.context.channel_id,
+                                        &self.context.agent_id,
+                                        &staged_remote.operation_id
+                                    ],
+                                    |row| row.get(0),
+                                )
+                                .ok();
+                            if matches!(settled.as_deref(), Some("accepted") | Some("failed"))
+                                && let Ok(receipt) = messages::receipt_for_owner(
+                                    journal.connection(),
+                                    &self.context.channel_id,
+                                    &self.context.agent_id,
+                                    &staged_remote.operation_id,
+                                )
+                            {
+                                let ids = self.spool_ids.clone();
+                                spool::release(journal.connection(), files, spool_dir, &ids);
+                                self.outcome = Some(Envelope::success(
+                                    self.request_id.clone(),
+                                    context_with_session(&self.context, &self.grant),
+                                    receipt,
+                                ));
+                                self.phase = AttachPhase::Done;
+                                return true;
+                            }
+                            let progress = match messages::upload_progress_rows(
+                                journal.connection(),
+                                &self.context.channel_id,
+                                &self.context.agent_id,
+                                &staged_remote.operation_id,
+                            ) {
+                                Ok(progress) => progress,
+                                Err(error) => {
+                                    self.fail(journal, files, spool_dir, error);
+                                    return true;
+                                }
+                            };
+                            let data = uploading_json(&staged_remote, &progress);
+                            self.outcome = Some(Envelope::success(
+                                self.request_id.clone(),
+                                context_with_session(&self.context, &self.grant),
+                                data,
+                            ));
+                            self.upload = Some(Box::new(PendingUpload::from_operation(
+                                messages::PendingUploadOperation {
+                                    channel_id: staged_remote.channel_id.clone(),
+                                    sender_agent_id: self.context.agent_id.clone(),
+                                    operation_id: staged_remote.operation_id.clone(),
+                                    message_id: staged_remote.message_id.clone(),
+                                    generation: staged_remote.generation,
+                                    profile_id,
+                                    remote_channel_id: staged_remote.remote_channel_id.clone(),
+                                },
+                                self.grant.session_id.clone(),
+                                progress,
+                            )));
+                            self.phase = AttachPhase::Done;
+                            return true;
+                        }
+                        Err(error) => {
+                            self.fail(journal, files, spool_dir, error);
+                            return true;
+                        }
+                    }
+                }
                 let result = match self.command {
                     AttachCommand::Send => messages::send_with_attachments(
                         journal.connection_mut(),
@@ -1866,6 +2009,858 @@ impl PendingAttach {
         }
         self.outcome = Some(failure(self.request_id.clone(), error));
         self.phase = AttachPhase::Done;
+    }
+}
+
+/// One remote attachment send being driven by the daemon after the command
+/// returned `uploading` (S5-R2). One chunk job at a time per manifest entry; the
+/// chunk bytes and hash come from the file pool (S5-R3), and every journal write
+/// is a short transaction on the service thread.
+#[derive(Debug)]
+struct UploadEntry {
+    manifest_index: i64,
+    spool_id: String,
+    name: String,
+    size_bytes: u64,
+    sha256: String,
+    upload_id: Option<String>,
+    offset: u64,
+    state: String,
+    expires_at: Option<String>,
+    /// How many times this entry's server reservation was reset after an
+    /// expiry. One reset is allowed; a second fails the send.
+    expired_resets: u8,
+}
+
+impl UploadEntry {
+    fn complete(&self) -> bool {
+        self.state == "complete"
+    }
+
+    fn finished(&self) -> bool {
+        self.state == "complete" || self.offset >= self.size_bytes
+    }
+}
+
+#[derive(Debug)]
+enum UploadPhase {
+    Reserve,
+    ReadChunk,
+    Chunk,
+    Status,
+    Complete,
+    Publish,
+    Done,
+}
+
+#[derive(Debug)]
+struct PendingUpload {
+    profile_id: String,
+    channel_id: String,
+    remote_channel_id: String,
+    agent_id: String,
+    operation_id: String,
+    message_id: String,
+    generation: i64,
+    session_id: String,
+    entries: Vec<UploadEntry>,
+    current: usize,
+    phase: UploadPhase,
+    receiver: Option<Receiver<WorkerReport>>,
+    chunk_receiver: Option<Receiver<Result<ChunkResult, FileFailure>>>,
+    next_attempt: Instant,
+    attempts: u8,
+}
+
+impl PendingUpload {
+    fn from_operation(
+        operation: messages::PendingUploadOperation,
+        session_id: String,
+        entries: Vec<messages::UploadProgress>,
+    ) -> Self {
+        Self {
+            profile_id: operation.profile_id,
+            channel_id: operation.channel_id,
+            remote_channel_id: operation.remote_channel_id,
+            agent_id: operation.sender_agent_id,
+            operation_id: operation.operation_id,
+            message_id: operation.message_id,
+            generation: operation.generation,
+            session_id,
+            entries: entries
+                .into_iter()
+                .map(|progress| UploadEntry {
+                    manifest_index: progress.manifest_index,
+                    spool_id: progress.spool_id,
+                    name: progress.name,
+                    size_bytes: progress.size_bytes,
+                    sha256: progress.sha256,
+                    upload_id: progress.upload_id,
+                    offset: progress.offset,
+                    state: progress.state,
+                    expires_at: progress.expires_at,
+                    expired_resets: 0,
+                })
+                .collect(),
+            current: 0,
+            phase: UploadPhase::Reserve,
+            receiver: None,
+            chunk_receiver: None,
+            next_attempt: Instant::now(),
+            attempts: 0,
+        }
+    }
+
+    /// Poll one step. Returns true once the operation is settled (published,
+    /// failed or held) and the caller may drop it.
+    #[allow(clippy::too_many_arguments)] // The daemon state is passed explicitly.
+    fn poll(
+        &mut self,
+        journal: &mut Journal,
+        profiles: &ProfileRuntime,
+        workers: &mut WorkerRegistry,
+        sessions: &mut Sessions,
+        lifecycle: &Lifecycle,
+        files: &FilePool,
+        spool_dir: &Spool,
+    ) -> bool {
+        if matches!(self.phase, UploadPhase::Done) {
+            return true;
+        }
+        if self.receiver.is_some() {
+            let Some(receiver) = self.receiver.as_mut() else {
+                return false;
+            };
+            match receiver.try_recv() {
+                Ok(report) => {
+                    self.receiver = None;
+                    return self.handle_report(
+                        journal, profiles, workers, sessions, lifecycle, files, spool_dir, report,
+                    );
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    // A worker stop, restart or sign-in refresh closes the reply
+                    // channel. Nothing was refused, so this is a broken link:
+                    // resume from the server offset and keep the spool copy.
+                    self.receiver = None;
+                    return self.resume_after_break(journal, files, spool_dir);
+                }
+            }
+        }
+        if let Some(receiver) = self.chunk_receiver.as_mut() {
+            match receiver.try_recv() {
+                Ok(Ok(chunk)) => {
+                    self.chunk_receiver = None;
+                    let Some(entry) = self.entries.get(self.current) else {
+                        self.phase = UploadPhase::Publish;
+                        return false;
+                    };
+                    let Some(upload_id) = entry.upload_id.clone() else {
+                        self.phase = UploadPhase::Reserve;
+                        return false;
+                    };
+                    let offset = entry.offset;
+                    if chunk.bytes.is_empty() {
+                        self.phase = UploadPhase::Status;
+                        return false;
+                    }
+                    let request = WorkerRequest::UploadChunk {
+                        channel_id: self.remote_channel_id.clone(),
+                        agent_id: self.agent_id.clone(),
+                        upload_id,
+                        offset,
+                        bytes: chunk.bytes,
+                    };
+                    if let Some(receiver) = workers.submit(&self.profile_id, request) {
+                        self.receiver = Some(receiver);
+                        self.phase = UploadPhase::Chunk;
+                        return false;
+                    }
+                    self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
+                    return false;
+                }
+                Ok(Err(_)) => {
+                    self.chunk_receiver = None;
+                    self.fail(journal, files, spool_dir, "attachment_changed");
+                    return true;
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    self.chunk_receiver = None;
+                    self.fail(journal, files, spool_dir, "local_write_failed");
+                    return true;
+                }
+            }
+        }
+        if Instant::now() < self.next_attempt {
+            return false;
+        }
+        if lifecycle.preferences().paused {
+            return false;
+        }
+        // The daemon keeps one worker per signed-in profile. Ensure it before
+        // submitting the next job; `ensure` is idempotent.
+        if let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &self.profile_id) {
+            workers.ensure(WorkerIdentity::from_row(&row), None);
+        }
+        // The F-026 barriers are rechecked before every chunk and before the
+        // publish; a barred operation moves to held_drafts with its spool copy
+        // and its upload progress intact (S5-R2/S5-R4).
+        match messages::barrier_for(
+            journal.connection(),
+            &self.profile_id,
+            &self.channel_id,
+            self.generation,
+        ) {
+            Ok(Some(reason)) => {
+                self.hold(journal, reason);
+                return true;
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if !self.session_id.is_empty() && sessions.check(&self.session_id).is_err() {
+            self.hold(journal, "profile_logged_out");
+            return true;
+        }
+        if self.current >= self.entries.len() {
+            self.phase = UploadPhase::Publish;
+        }
+        if matches!(self.phase, UploadPhase::Publish) {
+            let attachments: Vec<AttachmentRef> = self
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    Some(AttachmentRef {
+                        upload_id: entry.upload_id.clone()?,
+                        manifest_index: entry.manifest_index,
+                        name: entry.name.clone(),
+                        size_bytes: entry.size_bytes,
+                        sha256: entry.sha256.clone(),
+                    })
+                })
+                .collect();
+            if attachments.len() != self.entries.len() {
+                // A missing upload id cannot publish a manifest reference.
+                self.phase = UploadPhase::Reserve;
+                return false;
+            }
+            let entry = messages::queue_entry(journal.connection(), &self.operation_id)
+                .ok()
+                .flatten();
+            let fields = entry.as_ref().and_then(messages::replay_fields);
+            let (kind, recipient, reply_to, subject, body) = match fields {
+                Some(fields) => (
+                    fields.kind,
+                    fields.recipient,
+                    fields.reply_to,
+                    fields.subject,
+                    fields.body,
+                ),
+                None => {
+                    self.fail(journal, files, spool_dir, "invalid_payload");
+                    return true;
+                }
+            };
+            let request = PublishRequest {
+                channel_id: self.remote_channel_id.clone(),
+                agent_id: self.agent_id.clone(),
+                message_id: self.message_id.clone(),
+                operation_id: self.operation_id.clone(),
+                generation: self.generation,
+                kind,
+                recipient,
+                reply_to,
+                subject,
+                body,
+                attachments,
+            };
+            return match workers.submit(&self.profile_id, WorkerRequest::PublishMessage { request })
+            {
+                Some(receiver) => {
+                    self.receiver = Some(receiver);
+                    false
+                }
+                None => {
+                    self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
+                    false
+                }
+            };
+        }
+        let Some(entry) = self.entries.get(self.current) else {
+            return false;
+        };
+        match self.phase {
+            UploadPhase::Reserve => {
+                if entry.complete() {
+                    self.advance_entry();
+                    return false;
+                }
+                if let Some(upload_id) = entry.upload_id.clone() {
+                    let request = WorkerRequest::UploadStatus {
+                        channel_id: self.remote_channel_id.clone(),
+                        agent_id: self.agent_id.clone(),
+                        upload_id,
+                    };
+                    if let Some(receiver) = workers.submit(&self.profile_id, request) {
+                        self.receiver = Some(receiver);
+                        self.phase = UploadPhase::Status;
+                        return false;
+                    }
+                    self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
+                    return false;
+                }
+                let request = WorkerRequest::ReserveUpload {
+                    channel_id: self.remote_channel_id.clone(),
+                    agent_id: self.agent_id.clone(),
+                    operation_id: self.operation_id.clone(),
+                    message_id: self.message_id.clone(),
+                    generation: self.generation,
+                    manifest_index: entry.manifest_index,
+                    name: entry.name.clone(),
+                    size_bytes: entry.size_bytes,
+                    sha256: entry.sha256.clone(),
+                };
+                if let Some(receiver) = workers.submit(&self.profile_id, request) {
+                    self.receiver = Some(receiver);
+                    self.phase = UploadPhase::Reserve;
+                    return false;
+                }
+                self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
+                false
+            }
+            UploadPhase::ReadChunk => {
+                if entry.finished() {
+                    self.phase = UploadPhase::Complete;
+                    return false;
+                }
+                let length = (entry.size_bytes - entry.offset).min(CLIENT_CHUNK_BYTES);
+                match files.chunk(&spool_dir.file_path(&entry.spool_id), entry.offset, length) {
+                    Ok(receiver) => {
+                        self.chunk_receiver = Some(receiver);
+                        false
+                    }
+                    Err(_) => {
+                        self.fail(journal, files, spool_dir, "service_busy");
+                        true
+                    }
+                }
+            }
+            UploadPhase::Status => {
+                let Some(upload_id) = entry.upload_id.clone() else {
+                    self.phase = UploadPhase::Reserve;
+                    return false;
+                };
+                let request = WorkerRequest::UploadStatus {
+                    channel_id: self.remote_channel_id.clone(),
+                    agent_id: self.agent_id.clone(),
+                    upload_id,
+                };
+                if let Some(receiver) = workers.submit(&self.profile_id, request) {
+                    self.receiver = Some(receiver);
+                    self.phase = UploadPhase::Status;
+                    return false;
+                }
+                self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
+                false
+            }
+            UploadPhase::Complete => {
+                let Some(upload_id) = entry.upload_id.clone() else {
+                    self.phase = UploadPhase::Reserve;
+                    return false;
+                };
+                if entry.complete() {
+                    self.advance_entry();
+                    return false;
+                }
+                let request = WorkerRequest::CompleteUpload {
+                    channel_id: self.remote_channel_id.clone(),
+                    agent_id: self.agent_id.clone(),
+                    upload_id,
+                };
+                if let Some(receiver) = workers.submit(&self.profile_id, request) {
+                    self.receiver = Some(receiver);
+                    self.phase = UploadPhase::Complete;
+                    return false;
+                }
+                self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
+                false
+            }
+            UploadPhase::Publish | UploadPhase::Chunk | UploadPhase::Done => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // The daemon state is passed explicitly.
+    fn handle_report(
+        &mut self,
+        journal: &mut Journal,
+        profiles: &ProfileRuntime,
+        workers: &mut WorkerRegistry,
+        sessions: &mut Sessions,
+        lifecycle: &Lifecycle,
+        files: &FilePool,
+        spool_dir: &Spool,
+        report: WorkerReport,
+    ) -> bool {
+        match report.outcome {
+            WorkerOutcome::UploadReserved {
+                upload_id,
+                offset,
+                expires_at,
+            } => {
+                let Some(entry) = self.entries.get_mut(self.current) else {
+                    self.fail(journal, files, spool_dir, "invalid_payload");
+                    return true;
+                };
+                entry.upload_id = Some(upload_id.clone());
+                entry.offset = offset;
+                entry.state = "uploading".to_owned();
+                entry.expires_at = expires_at.clone();
+                if messages::reserve_progress(
+                    journal.connection(),
+                    &self.channel_id,
+                    &self.agent_id,
+                    &self.operation_id,
+                    entry.manifest_index,
+                    &upload_id,
+                    offset,
+                    expires_at.as_deref(),
+                )
+                .is_err()
+                {
+                    self.fail(journal, files, spool_dir, "journal_error");
+                    return true;
+                }
+                self.attempts = 0;
+                self.phase = if entry.finished() {
+                    UploadPhase::Complete
+                } else {
+                    UploadPhase::ReadChunk
+                };
+                false
+            }
+            WorkerOutcome::ChunkAccepted { offset, .. } => {
+                let Some(entry) = self.entries.get_mut(self.current) else {
+                    self.fail(journal, files, spool_dir, "invalid_payload");
+                    return true;
+                };
+                entry.offset = offset;
+                if messages::advance_progress(
+                    journal.connection(),
+                    &self.channel_id,
+                    &self.agent_id,
+                    &self.operation_id,
+                    entry.manifest_index,
+                    offset,
+                )
+                .is_err()
+                {
+                    self.fail(journal, files, spool_dir, "journal_error");
+                    return true;
+                }
+                self.attempts = 0;
+                self.phase = if entry.finished() {
+                    UploadPhase::Complete
+                } else {
+                    UploadPhase::ReadChunk
+                };
+                false
+            }
+            WorkerOutcome::UploadStatus {
+                upload_id,
+                offset,
+                state,
+                size_bytes,
+                sha256,
+                expires_at,
+            } => {
+                let Some(entry) = self.entries.get_mut(self.current) else {
+                    self.fail(journal, files, spool_dir, "invalid_payload");
+                    return true;
+                };
+                if entry.size_bytes != size_bytes || entry.sha256 != sha256 {
+                    self.fail(journal, files, spool_dir, "attachment_changed");
+                    return true;
+                }
+                entry.upload_id = Some(upload_id.clone());
+                entry.offset = offset;
+                entry.state = state.clone();
+                entry.expires_at = expires_at.clone();
+                if state == "expired" {
+                    // A reservation can expire by elapsed time without any sweep
+                    // marking it; re-reserve this entry once at offset zero.
+                    return self.reset_expired(journal, files, spool_dir, "upload_expired");
+                }
+                if state == "cancelled" || state == "failed" {
+                    self.fail(journal, files, spool_dir, "upload_expired");
+                    return true;
+                }
+                if messages::reserve_progress(
+                    journal.connection(),
+                    &self.channel_id,
+                    &self.agent_id,
+                    &self.operation_id,
+                    entry.manifest_index,
+                    &upload_id,
+                    offset,
+                    expires_at.as_deref(),
+                )
+                .is_err()
+                {
+                    self.fail(journal, files, spool_dir, "journal_error");
+                    return true;
+                }
+                self.attempts = 0;
+                self.phase = if state == "complete" || entry.finished() {
+                    UploadPhase::Complete
+                } else {
+                    UploadPhase::ReadChunk
+                };
+                false
+            }
+            WorkerOutcome::UploadCompleted {
+                upload_id,
+                blob_id: _,
+                size_bytes,
+                sha256,
+            } => {
+                let Some(entry) = self.entries.get_mut(self.current) else {
+                    self.fail(journal, files, spool_dir, "invalid_payload");
+                    return true;
+                };
+                if entry.size_bytes != size_bytes || entry.sha256 != sha256 {
+                    self.fail(journal, files, spool_dir, "upload_digest_mismatch");
+                    return true;
+                }
+                entry.upload_id = Some(upload_id);
+                entry.offset = size_bytes;
+                entry.state = "complete".to_owned();
+                let _ = messages::settle_progress(
+                    journal.connection(),
+                    &self.channel_id,
+                    &self.agent_id,
+                    &self.operation_id,
+                    "complete",
+                );
+                self.advance_entry();
+                false
+            }
+            WorkerOutcome::MessagePublished {
+                message_id: _,
+                seq,
+                replayed: _,
+            } => {
+                if messages::mark_accepted(
+                    journal.connection(),
+                    &self.channel_id,
+                    &self.agent_id,
+                    &self.operation_id,
+                    seq,
+                )
+                .is_ok()
+                {
+                    let _ = messages::clear_progress(
+                        journal.connection(),
+                        &self.channel_id,
+                        &self.agent_id,
+                        &self.operation_id,
+                    );
+                    let ids: Vec<String> = self
+                        .entries
+                        .iter()
+                        .map(|entry| entry.spool_id.clone())
+                        .collect();
+                    // The publish is accepted: the only local copy is no longer
+                    // needed (S5-R4).
+                    spool::release(journal.connection(), files, spool_dir, &ids);
+                }
+                self.phase = UploadPhase::Done;
+                true
+            }
+            WorkerOutcome::Failed(failure) => self.handle_failure(
+                journal, profiles, workers, sessions, lifecycle, files, spool_dir, failure,
+            ),
+            _ => {
+                self.fail(journal, files, spool_dir, "remote_unavailable");
+                true
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // The daemon state is passed explicitly.
+    fn handle_failure(
+        &mut self,
+        journal: &mut Journal,
+        profiles: &ProfileRuntime,
+        workers: &mut WorkerRegistry,
+        sessions: &mut Sessions,
+        lifecycle: &Lifecycle,
+        files: &FilePool,
+        spool_dir: &Spool,
+        failure: WorkerFailure,
+    ) -> bool {
+        match failure {
+            WorkerFailure::GrantRevoked => {
+                self.hold(journal, "grant_revoked");
+                true
+            }
+            WorkerFailure::Remote(code)
+                if matches!(
+                    code.as_str(),
+                    "stale_generation" | "membership_revoked" | "grant_revoked"
+                ) =>
+            {
+                self.hold(
+                    journal,
+                    if code == "stale_generation" {
+                        "stale_generation"
+                    } else {
+                        "membership_revoked"
+                    },
+                );
+                true
+            }
+            WorkerFailure::Remote(code) if code == "upload_offset_mismatch" => {
+                self.phase = UploadPhase::Status;
+                self.next_attempt = Instant::now();
+                false
+            }
+            WorkerFailure::Remote(code) if code == "upload_expired" => {
+                self.reset_expired(journal, files, spool_dir, &code)
+            }
+            WorkerFailure::Remote(code)
+                if matches!(
+                    code.as_str(),
+                    "not_found"
+                        | "upload_not_complete"
+                        | "upload_size_mismatch"
+                        | "upload_digest_mismatch"
+                        | "request_too_large"
+                        | "insufficient_storage"
+                        | "attachment_quota_exceeded"
+                        | "invalid_attachment_name"
+                ) =>
+            {
+                self.fail(journal, files, spool_dir, &code);
+                true
+            }
+            WorkerFailure::Unavailable => self.resume_after_break(journal, files, spool_dir),
+            WorkerFailure::Uncertain => {
+                // The publish may have committed; the receipt reconciliation
+                // settles it and keeps the spool copy (S5-R4).
+                let _ = messages::mark_state(
+                    journal.connection(),
+                    &self.channel_id,
+                    &self.agent_id,
+                    &self.operation_id,
+                    "uncertain",
+                    None,
+                );
+                self.phase = UploadPhase::Done;
+                true
+            }
+            WorkerFailure::ReauthRequired
+            | WorkerFailure::Locked
+            | WorkerFailure::MissingSecret => {
+                self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
+                let _ = profiles;
+                let _ = workers;
+                let _ = sessions;
+                let _ = lifecycle;
+                false
+            }
+            WorkerFailure::Remote(code) => {
+                self.fail(journal, files, spool_dir, &code);
+                true
+            }
+            _ => {
+                self.fail(journal, files, spool_dir, "remote_unavailable");
+                true
+            }
+        }
+    }
+
+    fn resume_after_break(
+        &mut self,
+        journal: &mut Journal,
+        files: &FilePool,
+        spool_dir: &Spool,
+    ) -> bool {
+        self.attempts = self.attempts.saturating_add(1);
+        if self.attempts > 12 {
+            self.fail(journal, files, spool_dir, "remote_unavailable");
+            return true;
+        }
+        self.phase = UploadPhase::Status;
+        self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
+        false
+    }
+
+    /// Reset one entry after the server reported its reservation expired. The
+    /// same operation and manifest index re-reserve at offset zero and discard
+    /// the stale stage. One reset is allowed; a second expiry, or an outbox row
+    /// that has itself expired, fails the send and releases its spool copy
+    /// (S5-R4). Without this a send that paused for more than 24 hours could
+    /// never upload again.
+    fn reset_expired(
+        &mut self,
+        journal: &mut Journal,
+        files: &FilePool,
+        spool_dir: &Spool,
+        code: &str,
+    ) -> bool {
+        let queue_expired =
+            messages::queue_expired(journal.connection(), &self.operation_id).unwrap_or(true);
+        let already_reset = self
+            .entries
+            .get(self.current)
+            .is_none_or(|entry| entry.expired_resets >= 1);
+        if queue_expired || already_reset {
+            self.fail(journal, files, spool_dir, code);
+            return true;
+        }
+        let manifest_index = self.entries[self.current].manifest_index;
+        {
+            let entry = &mut self.entries[self.current];
+            entry.upload_id = None;
+            entry.offset = 0;
+            entry.state = "reserved".to_owned();
+            entry.expires_at = None;
+            entry.expired_resets = 1;
+        }
+        if messages::reset_progress(
+            journal.connection(),
+            &self.channel_id,
+            &self.agent_id,
+            &self.operation_id,
+            manifest_index,
+        )
+        .is_err()
+        {
+            self.fail(journal, files, spool_dir, "journal_error");
+            return true;
+        }
+        self.attempts = 0;
+        self.phase = UploadPhase::Reserve;
+        self.next_attempt = Instant::now();
+        false
+    }
+
+    fn advance_entry(&mut self) {
+        self.current += 1;
+        if self.current >= self.entries.len() {
+            self.phase = UploadPhase::Publish;
+        } else {
+            self.phase = UploadPhase::Reserve;
+        }
+        self.attempts = 0;
+    }
+
+    fn hold(&mut self, journal: &mut Journal, reason: &str) {
+        if let Ok(Some(entry)) = messages::queue_entry(journal.connection(), &self.operation_id)
+            && messages::hold_draft(journal.connection_mut(), &entry, reason).is_ok()
+        {
+            // The held draft keeps the spool copy and upload_progress so a
+            // resubmit resumes from the durable offset (S5-R4).
+        }
+        self.phase = UploadPhase::Done;
+    }
+
+    fn fail(&mut self, journal: &mut Journal, files: &FilePool, spool_dir: &Spool, code: &str) {
+        let _ = messages::mark_state(
+            journal.connection(),
+            &self.channel_id,
+            &self.agent_id,
+            &self.operation_id,
+            "failed",
+            Some(code),
+        );
+        let ids: Vec<String> = self
+            .entries
+            .iter()
+            .map(|entry| entry.spool_id.clone())
+            .collect();
+        // A failed or expired send deletes its spool copies and its durable
+        // progress (S5-R4); only an accepted publish or a held draft keeps it.
+        spool::release(journal.connection(), files, spool_dir, &ids);
+        let _ = messages::clear_progress(
+            journal.connection(),
+            &self.channel_id,
+            &self.agent_id,
+            &self.operation_id,
+        );
+        self.phase = UploadPhase::Done;
+    }
+}
+
+/// Delete the spool copies and progress of an expired queued attachment send.
+/// `expire_queued` marks the row failed; this removes the only local copy and
+/// its durable offsets (S5-R4).
+fn release_expired_uploads(journal: &Journal, files: &FilePool, spool_dir: &Spool) {
+    let Ok(operations) = messages::expired_upload_operations(journal.connection()) else {
+        return;
+    };
+    for (channel_id, agent_id, operation_id) in operations {
+        let Ok(progress) = messages::upload_progress_rows(
+            journal.connection(),
+            &channel_id,
+            &agent_id,
+            &operation_id,
+        ) else {
+            continue;
+        };
+        let ids: Vec<String> = progress.into_iter().map(|entry| entry.spool_id).collect();
+        spool::release(journal.connection(), files, spool_dir, &ids);
+        let _ =
+            messages::clear_progress(journal.connection(), &channel_id, &agent_id, &operation_id);
+    }
+}
+
+/// Schedule uploads for every queued operation with unfinished progress. It
+/// resumes after a restart or a broken link; a profile that is not signed in is
+/// skipped until the next tick (S5-R2).
+fn resume_uploads(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    pending_uploads: &mut Vec<PendingUpload>,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    let Ok(operations) = messages::pending_upload_operations(journal.connection()) else {
+        return;
+    };
+    for operation in operations {
+        if pending_uploads.len() >= limit {
+            break;
+        }
+        if pending_uploads
+            .iter()
+            .any(|upload| upload.operation_id == operation.operation_id)
+        {
+            continue;
+        }
+        if !profile_sendable(journal.connection(), profiles, &operation.profile_id) {
+            continue;
+        }
+        let Ok(progress) = messages::upload_progress_rows(
+            journal.connection(),
+            &operation.channel_id,
+            &operation.sender_agent_id,
+            &operation.operation_id,
+        ) else {
+            continue;
+        };
+        if progress.is_empty() {
+            continue;
+        }
+        pending_uploads.push(PendingUpload::from_operation(
+            operation,
+            String::new(),
+            progress,
+        ));
     }
 }
 
@@ -2015,6 +3010,7 @@ fn dispatch_async(
                     return Err(profile_invalid());
                 }
                 let _ = messages::expire_queued(journal.connection());
+                release_expired_uploads(journal, files, spool_dir);
                 spool::reclaim(journal.connection(), files, spool_dir);
                 messages::queue_values(journal.connection(), channel.as_deref(), profile.as_deref())
             })();
@@ -2693,8 +3689,20 @@ fn dispatch_async(
                 let mut fields = payload(value);
                 let (paths, names) = parse_attachment_fields(&mut fields)?;
                 let profile_id = remote_profile(journal.connection(), profiles, &context)?;
-                if profile_id.is_some() && !paths.is_empty() {
-                    return Err(attachments::unsupported_remote());
+                if let Some(profile_id) = profile_id.as_deref()
+                    && !paths.is_empty()
+                {
+                    // Attaching files is consent for the transfer to run past the
+                    // command. Without consent a profile already known offline is
+                    // refused before any copy (S5-R2).
+                    let allow_queue = fields
+                        .get("allow_queue")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !allow_queue && !profile_sendable(journal.connection(), profiles, profile_id)
+                    {
+                        return Err(ErrorBody::remote_unavailable());
+                    }
                 }
                 Ok((context, grant, fields, profile_id, paths, names))
             })();
@@ -2703,7 +3711,7 @@ fn dispatch_async(
                     pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
                     (success(domain::request_id(), Value::Null), false)
                 }
-                Ok((context, grant, fields, None, paths, names)) if !paths.is_empty() => {
+                Ok((context, grant, fields, profile_id, paths, names)) if !paths.is_empty() => {
                     pending_result = Some(start_attachment(
                         request_id,
                         context,
@@ -2713,6 +3721,7 @@ fn dispatch_async(
                         paths,
                         names,
                         files,
+                        profile_id,
                     ));
                     (success(domain::request_id(), Value::Null), false)
                 }
@@ -2821,8 +3830,20 @@ fn dispatch_async(
                 let mut fields = payload(value);
                 let (paths, names) = parse_attachment_fields(&mut fields)?;
                 let profile_id = remote_profile(journal.connection(), profiles, &context)?;
-                if profile_id.is_some() && !paths.is_empty() {
-                    return Err(attachments::unsupported_remote());
+                if let Some(profile_id) = profile_id.as_deref()
+                    && !paths.is_empty()
+                {
+                    // Attaching files is consent for the transfer to run past the
+                    // command. Without consent a profile already known offline is
+                    // refused before any copy (S5-R2).
+                    let allow_queue = fields
+                        .get("allow_queue")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !allow_queue && !profile_sendable(journal.connection(), profiles, profile_id)
+                    {
+                        return Err(ErrorBody::remote_unavailable());
+                    }
                 }
                 Ok((context, grant, fields, profile_id, paths, names))
             })();
@@ -2831,7 +3852,7 @@ fn dispatch_async(
                     pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
                     (success(domain::request_id(), Value::Null), false)
                 }
-                Ok((context, grant, fields, None, paths, names)) if !paths.is_empty() => {
+                Ok((context, grant, fields, profile_id, paths, names)) if !paths.is_empty() => {
                     pending_result = Some(start_attachment(
                         request_id,
                         context,
@@ -2841,6 +3862,7 @@ fn dispatch_async(
                         paths,
                         names,
                         files,
+                        profile_id,
                     ));
                     (success(domain::request_id(), Value::Null), false)
                 }
@@ -4792,18 +5814,31 @@ fn resolve_deferred(
                         Ok(None) => {}
                     }
                     let new_operation_id = Uuid::new_v4().to_string();
-                    if let Err(error) = messages::resubmit_commit(
+                    let operation_id = match messages::resubmit_commit(
                         journal.connection_mut(),
                         &source,
                         &new_operation_id,
                     ) {
-                        return failure(request_id, error);
+                        Ok(operation_id) => operation_id,
+                        Err(error) => return failure(request_id, error),
+                    };
+                    // A resubmitted attachment keeps its original operation ID
+                    // and progress; the upload scheduler owns it. A plain row
+                    // uses the normal reconciliation path.
+                    let has_progress = messages::upload_progress_rows(
+                        journal.connection(),
+                        &source.channel_id,
+                        &source.sender_agent_id,
+                        &operation_id,
+                    )
+                    .is_ok_and(|progress| !progress.is_empty());
+                    if !has_progress {
+                        sync_runtime.reconcile_due.insert(source.profile_id.clone());
                     }
-                    sync_runtime.reconcile_due.insert(source.profile_id.clone());
                     success(
                         request_id,
                         json!({
-                            "operation_id": new_operation_id,
+                            "operation_id": operation_id,
                             "message_id": source.message_id,
                             "state": "queued",
                             "replayed": false,
@@ -5325,6 +6360,7 @@ fn submit_publish(
         reply_to: staged.reply_to.clone(),
         subject: staged.subject.clone(),
         body: staged.body.clone(),
+        attachments: Vec::new(),
     };
     let receiver = workers
         .submit(profile_id, WorkerRequest::PublishMessage { request })
@@ -5926,7 +6962,29 @@ fn follow_up_sync(
 /// and gets a replay request only when its stored payload can be reproduced
 /// exactly; a row with a missing, damaged or digest-mismatched payload is
 /// receipt-only and can never publish default content.
-fn queue_request(entry: messages::QueueEntry) -> QueueReconcileEntry {
+fn queue_request(
+    connection: &rusqlite::Connection,
+    entry: messages::QueueEntry,
+) -> QueueReconcileEntry {
+    let attachments = messages::upload_progress_rows(
+        connection,
+        &entry.channel_id,
+        &entry.sender_agent_id,
+        &entry.operation_id,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|progress| progress.state == "complete")
+    .filter_map(|progress| {
+        Some(AttachmentRef {
+            upload_id: progress.upload_id?,
+            manifest_index: progress.manifest_index,
+            name: progress.name,
+            size_bytes: progress.size_bytes,
+            sha256: progress.sha256,
+        })
+    })
+    .collect();
     let replay = messages::replay_fields(&entry).map(|fields| PublishRequest {
         channel_id: entry.remote_channel_id.clone(),
         agent_id: entry.sender_agent_id.clone(),
@@ -5938,6 +6996,7 @@ fn queue_request(entry: messages::QueueEntry) -> QueueReconcileEntry {
         reply_to: fields.reply_to,
         subject: fields.subject,
         body: fields.body,
+        attachments,
     });
     QueueReconcileEntry {
         channel_id: entry.remote_channel_id,
@@ -5958,6 +7017,20 @@ fn prepare_queue_entries(
 ) -> Vec<QueueReconcileEntry> {
     let mut prepared = Vec::new();
     for entry in entries {
+        // A queued attachment row is owned by the upload state machine until
+        // every manifest entry is complete. Replaying it earlier would publish
+        // an empty manifest and lose the bytes, so reconciliation waits for
+        // `resume_uploads` to finish the transfer.
+        let progress = messages::upload_progress_rows(
+            journal.connection(),
+            &entry.channel_id,
+            &entry.sender_agent_id,
+            &entry.operation_id,
+        )
+        .unwrap_or_default();
+        if progress.iter().any(|item| item.state != "complete") {
+            continue;
+        }
         match messages::barrier_for(
             journal.connection(),
             &entry.profile_id,
@@ -5975,11 +7048,11 @@ fn prepare_queue_entries(
                     continue;
                 }
                 // A barred row without consent is reconciled by receipt only.
-                let mut prepared_entry = queue_request(entry);
+                let mut prepared_entry = queue_request(journal.connection(), entry);
                 prepared_entry.replay = None;
                 prepared.push(prepared_entry);
             }
-            Ok(None) => prepared.push(queue_request(entry)),
+            Ok(None) => prepared.push(queue_request(journal.connection(), entry)),
             Err(_) => continue,
         }
     }
@@ -6347,7 +7420,7 @@ fn parse_attachment_fields(
 
 /// Submit the source inspections to the file pool and return a deferred
 /// command. The caller keeps answering other IPC requests while they run.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // The command fields are explicit.
 fn start_attachment(
     request_id: String,
     context: bindings::Context,
@@ -6357,6 +7430,7 @@ fn start_attachment(
     paths: Vec<String>,
     names: Vec<String>,
     files: &FilePool,
+    profile_id: Option<String>,
 ) -> DispatchResult {
     let attribution = message_attribution(&grant);
     let root = PathBuf::from(&grant.root);
@@ -6386,7 +7460,25 @@ fn start_attachment(
         spool_ids: Vec::new(),
         phase: AttachPhase::Inspect { receivers, results },
         outcome: None,
+        profile_id,
+        upload: None,
     }))
+}
+
+/// The `uploading` result of a two-phase remote send (S5-R2). It reports the
+/// committed operation and the aggregate progress; it never claims `accepted`.
+fn uploading_json(
+    staged: &messages::RemoteMessage,
+    progress: &[messages::UploadProgress],
+) -> Value {
+    let offset = progress.iter().map(|entry| entry.offset).sum::<u64>();
+    let size = progress.iter().map(|entry| entry.size_bytes).sum::<u64>();
+    json!({
+        "operation_id": staged.operation_id,
+        "message_id": staged.message_id,
+        "state": "uploading",
+        "upload": {"offset": offset, "size": size},
+    })
 }
 
 fn success(request_id: String, data: Value) -> Envelope {
@@ -6472,7 +7564,8 @@ mod tests {
     use crate::client::http::HttpResponse;
     use crate::profiles::NewProfile;
     use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct RecordingAuthHttp {
@@ -8359,28 +9452,1137 @@ mod tests {
         );
     }
 
+    /// A synthetic server for the upload state machine: one reservation, 1 MiB
+    /// chunks, a status lookup, a completion and a publish. The first chunk
+    /// fails once to model a broken link.
+    #[derive(Default)]
+    struct UploadRemote {
+        reserves: AtomicUsize,
+        chunks: AtomicUsize,
+        completes: AtomicUsize,
+        publishes: AtomicUsize,
+        durable: AtomicU64,
+        size: AtomicU64,
+        sha: Mutex<Option<String>>,
+        fail_once: AtomicBool,
+        /// Return 410 `upload_expired` for this many chunk requests before the
+        /// synthetic server accepts bytes again.
+        expire_chunks: AtomicUsize,
+        publish_body: Mutex<Option<Value>>,
+    }
+
+    impl RemoteApi for UploadRemote {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: synthetic_credentials(),
+            })
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn create_session(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            Ok(synthetic_session())
+        }
+        fn reserve_upload(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            body: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            self.reserves.fetch_add(1, Ordering::SeqCst);
+            let size = body["size_bytes"].as_u64().unwrap_or(0);
+            self.size.store(size, Ordering::SeqCst);
+            // An idempotent replay of an expired reservation restarts at zero.
+            self.durable.store(0, Ordering::SeqCst);
+            *self.sha.lock().unwrap() = body["sha256"].as_str().map(str::to_owned);
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 201,
+                body: json!({
+                    "upload_id": "00000000-0000-4000-8000-0000000000e9",
+                    "offset": 0,
+                    "size_bytes": size,
+                    "sha256": body["sha256"],
+                    "state": "reserved",
+                    "expires_at": "2030-01-01T00:00:00Z",
+                }),
+            })
+        }
+        fn upload_chunk(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            offset: u64,
+            bytes: &[u8],
+        ) -> Result<HttpResponse, ClientError> {
+            if self.fail_once.swap(false, Ordering::SeqCst) {
+                return Err(ClientError::ServiceUnavailable);
+            }
+            if self.expire_chunks.load(Ordering::SeqCst) > 0 {
+                self.expire_chunks.fetch_sub(1, Ordering::SeqCst);
+                return Ok(HttpResponse {
+                    retry_after: None,
+                    status: 410,
+                    body: json!({"error": {"code": "upload_expired"}}),
+                });
+            }
+            self.chunks.fetch_add(1, Ordering::SeqCst);
+            let end = offset + bytes.len() as u64;
+            self.durable.store(end, Ordering::SeqCst);
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: json!({"upload_id": "00000000-0000-4000-8000-0000000000e9", "offset": end}),
+            })
+        }
+        fn upload_status(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            let size = self.size.load(Ordering::SeqCst);
+            let sha = self.sha.lock().unwrap().clone().unwrap_or_default();
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: json!({
+                    "upload_id": "00000000-0000-4000-8000-0000000000e9",
+                    "channel_id": "00000000-0000-4000-8000-0000000000c1",
+                    "offset": self.durable.load(Ordering::SeqCst),
+                    "size_bytes": size,
+                    "sha256": sha,
+                    "state": "uploading",
+                    "expires_at": "2030-01-01T00:00:00Z",
+                }),
+            })
+        }
+        fn complete_upload(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            self.completes.fetch_add(1, Ordering::SeqCst);
+            let size = self.size.load(Ordering::SeqCst);
+            let sha = self.sha.lock().unwrap().clone().unwrap_or_default();
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: json!({
+                    "upload_id": "00000000-0000-4000-8000-0000000000e9",
+                    "blob_id": "00000000-0000-4000-8000-0000000000b9",
+                    "size_bytes": size,
+                    "sha256": sha,
+                }),
+            })
+        }
+        fn publish_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            body: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            self.publishes.fetch_add(1, Ordering::SeqCst);
+            *self.publish_body.lock().unwrap() = Some(body.clone());
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 201,
+                body: json!({
+                    "message_id": body["message_id"],
+                    "seq": 1,
+                    "replayed": false,
+                }),
+            })
+        }
+        fn cancel_upload(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 204,
+                body: Value::Null,
+            })
+        }
+    }
+
     #[test]
-    fn a_remote_send_with_attachments_is_refused_before_any_spool_write() {
+    fn a_remote_upload_resumes_after_a_broken_chunk_and_deletes_the_spool_on_accept() {
+        let (mut journal, profile_id, channel_id, agent_id) = queue_environment();
+        let state = tempfile::tempdir().expect("state");
+        let spool_dir = Spool::open(state.path()).expect("spool");
+        let files = FilePool::start(2, 8, Arc::new(RealFs)).expect("file pool");
+        let bytes: Vec<u8> = (0..(3 * 1024 * 1024 + 1234))
+            .map(|index| (index * 31) as u8)
+            .collect();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let spool_id = Uuid::new_v4().to_string();
+        std::fs::write(spool_dir.file_path(&spool_id), &bytes).expect("spool bytes");
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO spool_files
+                 (spool_id, channel_id, profile_id, name, size_bytes, sha256,
+                  state, created_at, staged_at)
+                 VALUES (?1, ?2, ?3, 'evidence.bin', ?4, ?5, 'staged',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![
+                    &spool_id,
+                    &channel_id,
+                    &profile_id,
+                    bytes.len() as i64,
+                    &sha
+                ],
+            )
+            .expect("spool row");
+        let manifest = attachments::ManifestEntry::new(
+            spool_id.clone(),
+            1,
+            "evidence.bin".to_owned(),
+            bytes.len() as u64,
+            sha.clone(),
+        );
+        let operation_id = Uuid::new_v4().to_string();
+        let message_id = Uuid::new_v4().to_string();
+        let payload = json!({
+            "kind": "question",
+            "recipient": "beta",
+            "reply_to": null,
+            "subject": "evidence",
+            "body": "see attached",
+        })
+        .to_string();
+        let base = crate::server::messages::digest_fields(
+            &message_id,
+            "question",
+            "beta",
+            "",
+            "evidence",
+            "see attached",
+        );
+        let digest = attachments::outbox_digest(&base, std::slice::from_ref(&manifest));
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, allow_queue, queued_at, expires_at,
+                  payload, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, 'queued', 1,
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+24 hours'),
+                         ?7,
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![
+                    &channel_id,
+                    &agent_id,
+                    &operation_id,
+                    &message_id,
+                    &digest,
+                    attachments::staged_files(std::slice::from_ref(&manifest)),
+                    &payload,
+                ],
+            )
+            .expect("outbox");
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO upload_progress
+                 (channel_id, sender_agent_id, operation_id, manifest_index, upload_id,
+                  spool_id, name, size_bytes, sha256, offset, state, expires_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, NULL, ?4, 'evidence.bin', ?5, ?6, 0, 'reserved',
+                         NULL, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![
+                    &channel_id,
+                    &agent_id,
+                    &operation_id,
+                    &spool_id,
+                    bytes.len() as i64,
+                    &sha,
+                ],
+            )
+            .expect("upload progress");
+
+        let mut profiles = ProfileRuntime::empty();
+        profiles.insert(RuntimeProfile {
+            profile_id: profile_id.clone(),
+            name: "engineering".into(),
+            origin: "https://comms.example.test".into(),
+            organisation_id: Some("org-synthetic".into()),
+            organisation_name: Some("Synthetic".into()),
+            subject: Some("subject-synthetic".into()),
+            account_id: Some("account-synthetic".into()),
+            device_id: Some("00000000-0000-4000-8000-0000000000d1".into()),
+            credential_ref: Some(format!("postquay/{profile_id}")),
+            status: profiles::CONNECTED.into(),
+            last_sync: None,
+            last_error: None,
+        });
+        journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET credential_ref = ?2 WHERE profile_id = ?1",
+                rusqlite::params![&profile_id, format!("postquay/{profile_id}")],
+            )
+            .expect("credential ref");
+        let store = Arc::new(MemoryStore::new());
+        store
+            .store(&format!("postquay/{profile_id}"), "pqr_SYNTHETIC")
+            .expect("store secret");
+        let remote = Arc::new(UploadRemote::default());
+        remote.size.store(bytes.len() as u64, Ordering::SeqCst);
+        *remote.sha.lock().unwrap() = Some(sha.clone());
+        remote.fail_once.store(true, Ordering::SeqCst);
+        let (events, _receiver) = mpsc::channel();
+        let mut workers = WorkerRegistry::new(
+            store.clone(),
+            Arc::new(RecordingAuthHttp::default()),
+            remote.clone(),
+            Arc::new(NoStream),
+            events,
+        );
+        let mut sessions = Sessions::default();
+        let lifecycle = Lifecycle::load(state.path()).expect("lifecycle");
+        let progress = messages::upload_progress_rows(
+            journal.connection(),
+            &channel_id,
+            &agent_id,
+            &operation_id,
+        )
+        .expect("progress");
+        let mut upload = PendingUpload::from_operation(
+            messages::PendingUploadOperation {
+                channel_id: channel_id.clone(),
+                sender_agent_id: agent_id.clone(),
+                operation_id: operation_id.clone(),
+                message_id: message_id.clone(),
+                generation: 1,
+                profile_id: profile_id.clone(),
+                remote_channel_id: Uuid::new_v4().to_string(),
+            },
+            String::new(),
+            progress,
+        );
+        let queued = messages::queue_entry(journal.connection(), &operation_id)
+            .expect("queue lookup")
+            .expect("queued row");
+        assert!(
+            messages::replay_fields(&queued).is_some(),
+            "the staged payload must be replayable: digest={} staged={}",
+            queued.digest,
+            queued.staged_files
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !upload.poll(
+            &mut journal,
+            &profiles,
+            &mut workers,
+            &mut sessions,
+            &lifecycle,
+            &files,
+            &spool_dir,
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "the upload did not settle: phase={:?} receiver={} entries={:?} reserves={} chunks={} completes={} publishes={}",
+                upload.phase,
+                upload.receiver.is_some(),
+                upload.entries,
+                remote.reserves.load(Ordering::SeqCst),
+                remote.chunks.load(Ordering::SeqCst),
+                remote.completes.load(Ordering::SeqCst),
+                remote.publishes.load(Ordering::SeqCst),
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        workers.stop_all();
+
+        assert_eq!(remote.reserves.load(Ordering::SeqCst), 1);
+        assert!(remote.chunks.load(Ordering::SeqCst) >= 3);
+        assert_eq!(remote.completes.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.durable.load(Ordering::SeqCst), bytes.len() as u64);
+        let body = remote
+            .publish_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("publish body");
+        let attachments = body["attachments"].as_array().expect("attachments");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(
+            attachments[0]["upload_id"].as_str(),
+            Some("00000000-0000-4000-8000-0000000000e9")
+        );
+        assert_eq!(attachments[0]["sha256"].as_str(), Some(sha.as_str()));
+
+        let (state, remote_seq): (String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT state, remote_seq FROM outbox WHERE operation_id = ?1",
+                [&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("outbox");
+        assert_eq!(state, "accepted");
+        assert_eq!(remote_seq, 1);
+        assert_eq!(harness_count(&journal, "spool_files"), 0);
+        assert_eq!(harness_count(&journal, "upload_progress"), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while spool_dir.file_path(&spool_id).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !spool_dir.file_path(&spool_id).exists(),
+            "the spool copy is deleted only after the publish is accepted"
+        );
+    }
+
+    /// A synthetic daemon around one attachment upload: one queued outbox row,
+    /// one durable progress row and a spool copy. `expire_chunks` makes the
+    /// synthetic server refuse that many chunk requests with 410
+    /// `upload_expired` before it accepts bytes again.
+    struct UploadFixture {
+        journal: Journal,
+        profiles: ProfileRuntime,
+        workers: WorkerRegistry,
+        sessions: Sessions,
+        lifecycle: Lifecycle,
+        files: FilePool,
+        spool_dir: Spool,
+        remote: Arc<UploadRemote>,
+        upload: PendingUpload,
+        operation_id: String,
+        spool_id: String,
+        _state: tempfile::TempDir,
+    }
+
+    impl UploadFixture {
+        fn new(bytes: &[u8], expire_chunks: usize) -> Self {
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            let state = tempfile::tempdir().expect("state");
+            let spool_dir = Spool::open(state.path()).expect("spool");
+            let files = FilePool::start(2, 8, Arc::new(RealFs)).expect("file pool");
+            let sha = format!("{:x}", Sha256::digest(bytes));
+            let spool_id = Uuid::new_v4().to_string();
+            std::fs::write(spool_dir.file_path(&spool_id), bytes).expect("spool bytes");
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO spool_files
+                     (spool_id, channel_id, profile_id, name, size_bytes, sha256,
+                      state, created_at, staged_at)
+                     VALUES (?1, ?2, ?3, 'evidence.bin', ?4, ?5, 'staged',
+                             strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                             strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                    rusqlite::params![
+                        &spool_id,
+                        &channel_id,
+                        &profile_id,
+                        bytes.len() as i64,
+                        &sha,
+                    ],
+                )
+                .expect("spool row");
+            let manifest = attachments::ManifestEntry::new(
+                spool_id.clone(),
+                1,
+                "evidence.bin".to_owned(),
+                bytes.len() as u64,
+                sha.clone(),
+            );
+            let operation_id = Uuid::new_v4().to_string();
+            let message_id = Uuid::new_v4().to_string();
+            let payload = json!({
+                "kind": "question",
+                "recipient": "beta",
+                "reply_to": null,
+                "subject": "evidence",
+                "body": "see attached",
+            })
+            .to_string();
+            let base = crate::server::messages::digest_fields(
+                &message_id,
+                "question",
+                "beta",
+                "",
+                "evidence",
+                "see attached",
+            );
+            let digest = attachments::outbox_digest(&base, std::slice::from_ref(&manifest));
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, allow_queue, queued_at, expires_at,
+                      payload, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, 'queued', 1,
+                             strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                             strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+24 hours'),
+                             ?7,
+                             strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                             strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                    rusqlite::params![
+                        &channel_id,
+                        &agent_id,
+                        &operation_id,
+                        &message_id,
+                        &digest,
+                        attachments::staged_files(std::slice::from_ref(&manifest)),
+                        &payload,
+                    ],
+                )
+                .expect("outbox");
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO upload_progress
+                     (channel_id, sender_agent_id, operation_id, manifest_index, upload_id,
+                      spool_id, name, size_bytes, sha256, offset, state, expires_at, updated_at)
+                     VALUES (?1, ?2, ?3, 1, NULL, ?4, 'evidence.bin', ?5, ?6, 0, 'reserved',
+                             NULL, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                    rusqlite::params![
+                        &channel_id,
+                        &agent_id,
+                        &operation_id,
+                        &spool_id,
+                        bytes.len() as i64,
+                        &sha,
+                    ],
+                )
+                .expect("upload progress");
+
+            let mut profiles = ProfileRuntime::empty();
+            profiles.insert(RuntimeProfile {
+                profile_id: profile_id.clone(),
+                name: "engineering".into(),
+                origin: "https://comms.example.test".into(),
+                organisation_id: Some("org-synthetic".into()),
+                organisation_name: Some("Synthetic".into()),
+                subject: Some("subject-synthetic".into()),
+                account_id: Some("account-synthetic".into()),
+                device_id: Some("00000000-0000-4000-8000-0000000000d1".into()),
+                credential_ref: Some(format!("postquay/{profile_id}")),
+                status: profiles::CONNECTED.into(),
+                last_sync: None,
+                last_error: None,
+            });
+            journal
+                .connection()
+                .execute(
+                    "UPDATE profiles SET credential_ref = ?2 WHERE profile_id = ?1",
+                    rusqlite::params![&profile_id, format!("postquay/{profile_id}")],
+                )
+                .expect("credential ref");
+            let store = Arc::new(MemoryStore::new());
+            store
+                .store(&format!("postquay/{profile_id}"), "pqr_SYNTHETIC")
+                .expect("store secret");
+            let remote = Arc::new(UploadRemote::default());
+            remote.size.store(bytes.len() as u64, Ordering::SeqCst);
+            *remote.sha.lock().unwrap() = Some(sha.clone());
+            remote.expire_chunks.store(expire_chunks, Ordering::SeqCst);
+            let (events, _receiver) = mpsc::channel();
+            let workers = WorkerRegistry::new(
+                store,
+                Arc::new(RecordingAuthHttp::default()),
+                remote.clone(),
+                Arc::new(NoStream),
+                events,
+            );
+            let lifecycle = Lifecycle::load(state.path()).expect("lifecycle");
+            let progress = messages::upload_progress_rows(
+                journal.connection(),
+                &channel_id,
+                &agent_id,
+                &operation_id,
+            )
+            .expect("progress");
+            let upload = PendingUpload::from_operation(
+                messages::PendingUploadOperation {
+                    channel_id,
+                    sender_agent_id: agent_id,
+                    operation_id: operation_id.clone(),
+                    message_id,
+                    generation: 1,
+                    profile_id,
+                    remote_channel_id: Uuid::new_v4().to_string(),
+                },
+                String::new(),
+                progress,
+            );
+            Self {
+                journal,
+                profiles,
+                workers,
+                sessions: Sessions::default(),
+                lifecycle,
+                files,
+                spool_dir,
+                remote,
+                upload,
+                operation_id,
+                spool_id,
+                _state: state,
+            }
+        }
+
+        fn poll(&mut self) -> bool {
+            self.upload.poll(
+                &mut self.journal,
+                &self.profiles,
+                &mut self.workers,
+                &mut self.sessions,
+                &self.lifecycle,
+                &self.files,
+                &self.spool_dir,
+            )
+        }
+
+        fn settle(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !self.poll() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the upload did not settle: phase={:?} receiver={} entries={:?}",
+                    self.upload.phase,
+                    self.upload.receiver.is_some(),
+                    self.upload.entries,
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            self.workers.stop_all();
+        }
+
+        fn outbox_state(&self) -> (String, Option<String>) {
+            self.journal
+                .connection()
+                .query_row(
+                    "SELECT state, result FROM outbox WHERE operation_id = ?1",
+                    rusqlite::params![&self.operation_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("outbox")
+        }
+
+        fn spool_exists(&self) -> bool {
+            self.spool_dir.file_path(&self.spool_id).exists()
+        }
+
+        /// Spool removal is submitted to the file pool, so a deleted row and
+        /// file may settle a moment after the journal transaction.
+        fn wait_for_spool_removal(&self) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while self.spool_exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn an_expired_upload_reservation_is_reset_once_and_the_send_completes() {
+        let bytes: Vec<u8> = (0..(2 * 1024 * 1024 + 17))
+            .map(|index| (index * 7) as u8)
+            .collect();
+        let mut fixture = UploadFixture::new(&bytes, 1);
+        fixture.settle();
+
+        assert_eq!(
+            fixture.remote.reserves.load(Ordering::SeqCst),
+            2,
+            "an expired reservation is replayed once at offset zero"
+        );
+        assert_eq!(fixture.remote.completes.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.remote.publishes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fixture.remote.durable.load(Ordering::SeqCst),
+            bytes.len() as u64
+        );
+        let (state, _) = fixture.outbox_state();
+        assert_eq!(state, "accepted");
+        assert_eq!(harness_count(&fixture.journal, "upload_progress"), 0);
+        assert_eq!(harness_count(&fixture.journal, "spool_files"), 0);
+        fixture.wait_for_spool_removal();
+        assert!(
+            !fixture.spool_exists(),
+            "the accepted publish deletes the spool copy"
+        );
+    }
+
+    #[test]
+    fn a_second_expiry_fails_the_send_and_releases_the_spool_copy() {
+        let bytes: Vec<u8> = (0..(1024 * 1024 + 5))
+            .map(|index| (index * 3) as u8)
+            .collect();
+        let mut fixture = UploadFixture::new(&bytes, 2);
+        fixture.settle();
+
+        let (state, result) = fixture.outbox_state();
+        assert_eq!(state, "failed");
+        assert_eq!(result.as_deref(), Some("upload_expired"));
+        assert_eq!(
+            fixture.remote.reserves.load(Ordering::SeqCst),
+            2,
+            "only one reset is attempted"
+        );
+        assert_eq!(fixture.remote.publishes.load(Ordering::SeqCst), 0);
+        assert_eq!(harness_count(&fixture.journal, "upload_progress"), 0);
+        assert_eq!(harness_count(&fixture.journal, "spool_files"), 0);
+        fixture.wait_for_spool_removal();
+        assert!(
+            !fixture.spool_exists(),
+            "a failed send deletes the spool copy (S5-R4)"
+        );
+    }
+
+    #[test]
+    fn an_expired_outbox_row_fails_the_upload_instead_of_resetting_it() {
+        let bytes: Vec<u8> = (0..64).map(|index| index as u8).collect();
+        let mut fixture = UploadFixture::new(&bytes, 1);
+        fixture
+            .journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET expires_at = '2000-01-01T00:00:00Z'
+                 WHERE operation_id = ?1",
+                rusqlite::params![&fixture.operation_id],
+            )
+            .expect("expire the queue row");
+        fixture.settle();
+
+        let (state, result) = fixture.outbox_state();
+        assert_eq!(state, "failed");
+        assert_eq!(result.as_deref(), Some("upload_expired"));
+        assert_eq!(
+            fixture.remote.reserves.load(Ordering::SeqCst),
+            1,
+            "an expired outbox row is never re-reserved"
+        );
+        assert_eq!(harness_count(&fixture.journal, "upload_progress"), 0);
+        assert_eq!(harness_count(&fixture.journal, "spool_files"), 0);
+        fixture.wait_for_spool_removal();
+        assert!(!fixture.spool_exists());
+    }
+
+    #[test]
+    fn a_dropped_worker_channel_resumes_the_upload_instead_of_failing_it() {
+        let bytes: Vec<u8> = (0..(1024 * 1024 + 9))
+            .map(|index| (index * 5) as u8)
+            .collect();
+        let mut fixture = UploadFixture::new(&bytes, 0);
+        // A worker stop, restart or sign-in refresh drops the reply channel. That
+        // is not a server refusal: the consented send must resume, not fail.
+        let (sender, receiver) = mpsc::channel::<WorkerReport>();
+        drop(sender);
+        fixture.upload.receiver = Some(receiver);
+        fixture.upload.phase = UploadPhase::Chunk;
+        assert!(!fixture.poll(), "a lost worker does not settle the send");
+        assert!(
+            matches!(fixture.upload.phase, UploadPhase::Status),
+            "the upload resumes from the server offset"
+        );
+        assert_eq!(fixture.upload.attempts, 1);
+        let (state, _) = fixture.outbox_state();
+        assert_eq!(state, "queued");
+        assert_eq!(harness_count(&fixture.journal, "upload_progress"), 1);
+        assert_eq!(harness_count(&fixture.journal, "spool_files"), 1);
+        assert!(
+            fixture.spool_exists(),
+            "a resumed upload keeps its spool copy (S5-R4)"
+        );
+    }
+
+    #[test]
+    fn an_expired_queued_upload_releases_its_spool_copy_and_progress() {
         let workspace = tempfile::tempdir().expect("workspace");
         let mut harness = Harness::new();
         let capability = harness.remote_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"expired upload");
+        let operation_id = Uuid::new_v4().to_string();
+        let response = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(response.error.is_none(), "{response:?}");
+        let (spool_id, ..) = harness.spool_rows()[0].clone();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET expires_at = '2000-01-01T00:00:00Z'
+                 WHERE operation_id = ?1",
+                rusqlite::params![&operation_id],
+            )
+            .expect("expire the queue row");
+        assert_eq!(
+            messages::expire_queued(harness.journal.connection()).expect("expire"),
+            1
+        );
+        release_expired_uploads(&harness.journal, &harness.files, &harness.spool_dir);
+        assert_eq!(harness.count("upload_progress"), 0);
+        assert_eq!(harness.count("spool_files"), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while harness.spool_dir.file_path(&spool_id).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !harness.spool_dir.file_path(&spool_id).exists(),
+            "an expired send deletes the spool copy (S5-R4)"
+        );
+        let (state, result): (String, Option<String>) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT state, result FROM outbox WHERE operation_id = ?1",
+                rusqlite::params![&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("outbox");
+        assert_eq!(state, "failed");
+        assert_eq!(result.as_deref(), Some("queue_expired"));
+    }
+
+    #[test]
+    fn reconciliation_waits_until_every_attachment_entry_is_complete() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"wait for upload");
+        let operation_id = Uuid::new_v4().to_string();
+        let response = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(response.error.is_none(), "{response:?}");
+        let entry = messages::queue_entry(harness.journal.connection(), &operation_id)
+            .expect("queue lookup")
+            .expect("queued row");
+        let prepared = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
+        assert!(
+            prepared.is_empty(),
+            "a queued upload must not be replayed before its entries complete"
+        );
+
+        let upload_id = Uuid::new_v4().to_string();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE upload_progress SET state = 'complete', offset = size_bytes,
+                 upload_id = ?2 WHERE operation_id = ?1",
+                rusqlite::params![&operation_id, &upload_id],
+            )
+            .expect("complete progress");
+        let prepared = prepare_queue_entries(&mut harness.journal, vec![entry]);
+        assert_eq!(prepared.len(), 1);
+        let replay = prepared[0].replay.as_ref().expect("replay");
+        assert_eq!(replay.attachments.len(), 1);
+        assert_eq!(replay.attachments[0].upload_id, upload_id);
+    }
+
+    #[test]
+    fn a_failed_upload_deletes_its_spool_copy_and_progress() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"failure cleanup");
+        let operation_id = Uuid::new_v4().to_string();
+        let response = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(response.error.is_none(), "{response:?}");
+        let (spool_id, ..) = harness.spool_rows()[0].clone();
+        let operation = messages::pending_upload_operations(harness.journal.connection())
+            .expect("pending operations")
+            .into_iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .expect("pending operation");
+        let progress = messages::upload_progress_rows(
+            harness.journal.connection(),
+            &operation.channel_id,
+            &operation.sender_agent_id,
+            &operation.operation_id,
+        )
+        .expect("progress");
+        let mut upload = PendingUpload::from_operation(operation, String::new(), progress);
+        upload.fail(
+            &mut harness.journal,
+            &harness.files,
+            &harness.spool_dir,
+            "upload_digest_mismatch",
+        );
+        let (state, result): (String, Option<String>) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT state, result FROM outbox WHERE operation_id = ?1",
+                rusqlite::params![&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("outbox");
+        assert_eq!(state, "failed");
+        assert_eq!(result.as_deref(), Some("upload_digest_mismatch"));
+        assert_eq!(harness.count("upload_progress"), 0);
+        assert_eq!(harness.count("spool_files"), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while harness.spool_dir.file_path(&spool_id).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!harness.spool_dir.file_path(&spool_id).exists());
+    }
+
+    #[test]
+    fn a_restart_after_every_chunk_still_schedules_the_publish() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"ready to publish");
+        let operation_id = Uuid::new_v4().to_string();
+        let response = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(response.error.is_none(), "{response:?}");
+        // The daemon crashed after the final completion and before the publish,
+        // so every progress row is complete but the outbox is still queued.
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE upload_progress SET state = 'complete', offset = size_bytes
+                 WHERE operation_id = ?1",
+                rusqlite::params![&operation_id],
+            )
+            .expect("completed progress");
+        let mut pending = Vec::new();
+        resume_uploads(&harness.journal, &harness.runtime, &mut pending, 8);
+        assert_eq!(pending.len(), 1, "the queued publish must be rescheduled");
+        assert_eq!(pending[0].operation_id, operation_id);
+        assert!(pending[0].entries.iter().all(UploadEntry::complete));
+    }
+
+    #[test]
+    fn a_barrier_before_the_first_chunk_holds_the_upload_with_its_progress() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"held upload");
+        let operation_id = Uuid::new_v4().to_string();
+        let response = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(response.error.is_none(), "{response:?}");
+        let (spool_id, ..) = harness.spool_rows()[0].clone();
+        assert!(harness.spool_dir.file_path(&spool_id).exists());
+
+        // The server observed a revoked membership before the first chunk. The
+        // daemon holds the row without a network call and keeps both the spool
+        // copy and the upload progress for a later resubmit (S5-R4).
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels WHERE name = 'remote'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("channel");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE channels SET observed_state = 'membership_revoked',
+                 last_error = 'membership_revoked' WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+            )
+            .expect("revoked channel");
+        let operation = messages::pending_upload_operations(harness.journal.connection())
+            .expect("pending operations")
+            .into_iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .expect("pending operation");
+        let progress = messages::upload_progress_rows(
+            harness.journal.connection(),
+            &operation.channel_id,
+            &operation.sender_agent_id,
+            &operation.operation_id,
+        )
+        .expect("progress");
+        let mut upload = PendingUpload::from_operation(operation, String::new(), progress);
+        assert!(upload.poll(
+            &mut harness.journal,
+            &harness.runtime,
+            &mut harness.workers,
+            &mut harness.sessions,
+            &harness.lifecycle,
+            &harness.files,
+            &harness.spool_dir,
+        ));
+
+        let reason: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                rusqlite::params![&operation_id],
+                |row| row.get(0),
+            )
+            .expect("held draft");
+        assert_eq!(reason, "membership_revoked");
+        assert_eq!(harness.count("outbox"), 0, "the held row leaves the queue");
+        assert_eq!(harness.count("spool_files"), 1);
+        assert_eq!(harness.count("upload_progress"), 1);
+        assert!(harness.spool_dir.file_path(&spool_id).exists());
+    }
+
+    fn harness_count(journal: &Journal, table: &str) -> i64 {
+        journal
+            .connection()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .expect("count")
+    }
+
+    #[test]
+    fn a_remote_send_with_attachments_commits_uploading_before_any_transfer() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"evidence");
+        let operation_id = Uuid::new_v4().to_string();
+        let response = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(response.error.is_none(), "{response:?}");
+        let data = response.data.as_ref().expect("data");
+        assert_eq!(data["state"].as_str(), Some("uploading"));
+        assert_eq!(data["operation_id"].as_str(), Some(operation_id.as_str()));
+        assert_eq!(data["upload"]["offset"].as_u64(), Some(0));
+        assert_eq!(data["upload"]["size"].as_u64(), Some(8));
+        assert_eq!(harness.count("messages"), 0);
+        assert_eq!(harness.count("outbox"), 1);
+        assert_eq!(harness.count("spool_files"), 1);
+        assert_eq!(harness.count("upload_progress"), 1);
+        let (offset, state): (i64, String) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT offset, state FROM upload_progress WHERE operation_id = ?1",
+                [&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("upload progress");
+        assert_eq!(offset, 0);
+        assert_eq!(state, "reserved");
+    }
+
+    #[test]
+    fn a_repeated_remote_attachment_send_returns_the_settled_receipt() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"settled");
+        let operation_id = Uuid::new_v4().to_string();
+        let first = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(first.error.is_none(), "{first:?}");
+        let (spool_id, ..) = harness.spool_rows()[0].clone();
+        // Simulate the accepted publish: the outbox settles and the original
+        // spool copy and progress are gone.
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET state = 'accepted', remote_seq = 7,
+                 payload = NULL WHERE operation_id = ?1",
+                rusqlite::params![&operation_id],
+            )
+            .expect("accepted");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "DELETE FROM upload_progress WHERE operation_id = ?1",
+                rusqlite::params![&operation_id],
+            )
+            .expect("progress cleared");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "DELETE FROM spool_files WHERE spool_id = ?1",
+                rusqlite::params![&spool_id],
+            )
+            .expect("spool cleared");
+
+        let second = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(second.error.is_none(), "{second:?}");
+        let data = second.data.as_ref().expect("data");
+        assert_eq!(data["state"].as_str(), Some("accepted"));
+        assert_eq!(data["remote_seq"].as_u64(), Some(7));
+        assert!(
+            data["upload"].is_null(),
+            "a settled replay reports no upload progress"
+        );
+        assert_eq!(harness.count("upload_progress"), 0);
+        assert_eq!(
+            harness.count("spool_files"),
+            0,
+            "the replay's fresh copies are released"
+        );
+    }
+
+    #[test]
+    fn a_repeated_queued_attachment_send_keeps_one_spool_copy() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"repeated evidence");
+        let operation_id = Uuid::new_v4().to_string();
+        let first = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(first.error.is_none(), "{first:?}");
+        let (spool_id, ..) = harness.spool_rows()[0].clone();
+
+        let second = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(second.error.is_none(), "{second:?}");
+        let data = second.data.as_ref().expect("data");
+        assert_eq!(data["state"].as_str(), Some("uploading"));
+        assert_eq!(
+            harness.count("spool_files"),
+            1,
+            "the replay's fresh copies are released, the stored manifest keeps one"
+        );
+        assert_eq!(harness.count("upload_progress"), 1);
+        assert_eq!(harness.count("outbox"), 1);
+        assert!(
+            harness.spool_dir.file_path(&spool_id).exists(),
+            "the original spool copy is kept for the transfer (S5-R4)"
+        );
+    }
+
+    #[test]
+    fn a_remote_send_with_attachments_without_consent_is_refused_before_any_copy() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        // Record the profile as known offline, so a plain send is refused before
+        // the source is inspected.
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET observed_state = 'offline', last_error = 'remote_unavailable'",
+                [],
+            )
+            .expect("offline");
+        write_file(workspace.path(), "Report.txt", b"evidence");
         let response = harness.send(&capability, &Uuid::new_v4().to_string(), &["Report.txt"]);
         assert_eq!(
             response.error.as_ref().map(|error| error.code),
-            Some("unsupported_remote")
-        );
-        assert_eq!(
-            response.error.as_ref().map(|error| error.retryable),
-            Some(false)
+            Some("remote_unavailable")
         );
         assert_eq!(harness.count("spool_files"), 0);
-        assert_eq!(harness.count("messages"), 0);
         assert_eq!(harness.count("outbox"), 0);
-        assert!(
-            std::fs::read_dir(harness.spool_dir.root())
-                .expect("spool")
-                .all(|entry| entry.expect("entry").file_name().to_string_lossy() == "tmp")
-        );
+        assert_eq!(harness.count("upload_progress"), 0);
     }
 
     #[test]
@@ -8891,6 +11093,7 @@ mod tests {
             message_id: message_id.clone(),
             generation: 1,
             digest: String::new(),
+            staged_files: "[]".into(),
             payload: Some("{\"to\":\"beta\",\"kind\":\"question\",\"body\":\"held\"}".into()),
             allow_queue: true,
             state: "queued".into(),

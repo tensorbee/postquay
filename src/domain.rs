@@ -478,6 +478,30 @@ impl ErrorBody {
                 false,
                 "The channel membership is not active; reassignment requires an active membership.",
             ),
+            "upload_expired" => (
+                true,
+                "The upload reservation expired; reserve and send the file again.",
+            ),
+            "upload_offset_mismatch" => (
+                false,
+                "The upload offset does not match the durable server offset.",
+            ),
+            "upload_size_mismatch" | "upload_digest_mismatch" => (
+                false,
+                "The uploaded bytes do not match the reserved size or digest.",
+            ),
+            "upload_not_complete" => (
+                false,
+                "The upload must complete before it can be published.",
+            ),
+            "upload_not_cancellable" => (false, "A committed upload cannot be cancelled."),
+            "invalid_attachment_name" => (false, "An attachment path or portable name is invalid."),
+            "attachment_quota_exceeded" => (false, "The attachment quota would be exceeded."),
+            "insufficient_storage" => (
+                true,
+                "The server does not have enough free space for this upload.",
+            ),
+            "request_too_large" => (false, "The request body exceeds the route limit."),
             "invalid_payload" | "invalid_request" => {
                 (false, "The remote service rejected the request payload.")
             }
@@ -520,6 +544,16 @@ impl ErrorBody {
             "name_retired" => "name_retired",
             "no_eligible_device" => "no_eligible_device",
             "membership_revoked" => "membership_revoked",
+            "upload_expired" => "upload_expired",
+            "upload_offset_mismatch" => "upload_offset_mismatch",
+            "upload_size_mismatch" => "upload_size_mismatch",
+            "upload_digest_mismatch" => "upload_digest_mismatch",
+            "upload_not_complete" => "upload_not_complete",
+            "upload_not_cancellable" => "upload_not_cancellable",
+            "invalid_attachment_name" => "invalid_attachment_name",
+            "attachment_quota_exceeded" => "attachment_quota_exceeded",
+            "insufficient_storage" => "insufficient_storage",
+            "request_too_large" => "request_too_large",
             "invalid_payload" => "invalid_payload",
             "invalid_request" => "invalid_request",
             "unavailable" => "unavailable",
@@ -543,7 +577,9 @@ impl ErrorBody {
             | "remote_unavailable"
             | "profile_offline"
             | "queue_expired"
-            | "cursor_expired" => 4,
+            | "cursor_expired"
+            | "upload_expired"
+            | "insufficient_storage" => 4,
             "missing_context"
             | "ambiguous_binding"
             | "unknown_binding"
@@ -572,7 +608,7 @@ impl ErrorBody {
             | "profile_logged_out"
             | "forbidden"
             | "not_requester" => 5,
-            "stale_generation" | "operation_conflict" => 6,
+            "stale_generation" | "operation_conflict" | "upload_offset_mismatch" => 6,
             "uncertain_outcome" => 7,
             "channel_not_open"
             | "invalid_recipient"
@@ -580,7 +616,14 @@ impl ErrorBody {
             | "invalid_kind"
             | "thread_resolved"
             | "thread_not_answered"
-            | "message_too_large" => 2,
+            | "message_too_large"
+            | "upload_size_mismatch"
+            | "upload_digest_mismatch"
+            | "upload_not_complete"
+            | "upload_not_cancellable"
+            | "invalid_attachment_name"
+            | "attachment_quota_exceeded"
+            | "request_too_large" => 2,
             "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
             _ => 2,
         }

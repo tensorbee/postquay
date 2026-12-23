@@ -87,7 +87,7 @@ fn start_server(config: PathBuf) -> Server {
     );
     assert_eq!(
         readiness["schema_version"].as_u64(),
-        Some(6),
+        Some(7),
         "readiness line: {readiness}"
     );
     let address: SocketAddr = readiness["listen"]
@@ -477,7 +477,7 @@ fn serve_recovers_after_abrupt_termination() {
 
     let restarted = start_server(config.clone());
     wait_until_ready(restarted.address);
-    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(6));
+    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(7));
     let (status, body) = get(restarted.address, "/readyz").expect("readyz after restart");
     assert_eq!(status, 200);
     assert!(body.contains("\"ready\""));

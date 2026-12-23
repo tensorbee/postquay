@@ -28,6 +28,7 @@ pub mod shutdown;
 pub mod stream;
 pub mod sync;
 pub mod tenancy;
+pub mod uploads;
 
 use crate::domain::{self, Envelope, ErrorBody};
 use crate::server::auth::config::AuthConfig;
@@ -106,6 +107,9 @@ struct StateInner {
     /// Bounded, content-free change hints shared by the writer and every
     /// WebSocket subscriber. It is process state and is never persisted.
     stream: Arc<stream::StreamHub>,
+    /// One mutex per upload serialises the stage file work for that upload
+    /// (S5-R1); two chunks at one offset can never interleave.
+    upload_locks: Arc<uploads::UploadLocks>,
 }
 
 impl AppState {
@@ -119,6 +123,7 @@ impl AppState {
                 clock,
                 auth: RwLock::new(None),
                 stream: Arc::new(stream::StreamHub::new()),
+                upload_locks: Arc::new(uploads::UploadLocks::new()),
             }),
         }
     }
@@ -177,6 +182,11 @@ impl AppState {
 
     pub fn listen(&self) -> SocketAddr {
         self.inner.listen
+    }
+
+    /// The per-upload stage locks shared by every chunk request.
+    pub fn upload_locks(&self) -> Arc<uploads::UploadLocks> {
+        Arc::clone(&self.inner.upload_locks)
     }
 
     pub fn schema_version(&self) -> i64 {

@@ -150,6 +150,53 @@ pub enum WorkerRequest {
         channel_id: String,
         operation_id: String,
     },
+    /// Reserve one manifest entry on the server (F-029).
+    ReserveUpload {
+        channel_id: String,
+        agent_id: String,
+        operation_id: String,
+        message_id: String,
+        generation: i64,
+        manifest_index: i64,
+        name: String,
+        size_bytes: u64,
+        sha256: String,
+    },
+    /// Append one 1 MiB chunk to a reserved upload.
+    UploadChunk {
+        channel_id: String,
+        agent_id: String,
+        upload_id: String,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    /// Repair a lost chunk response by reading the durable server offset.
+    UploadStatus {
+        channel_id: String,
+        agent_id: String,
+        upload_id: String,
+    },
+    /// Verify and commit one staged upload.
+    CompleteUpload {
+        channel_id: String,
+        agent_id: String,
+        upload_id: String,
+    },
+    #[allow(dead_code)] // F-030 cancels an abandoned hydration upload.
+    CancelUpload {
+        channel_id: String,
+        agent_id: String,
+        upload_id: String,
+    },
+    /// Stream one committed attachment. The bytes are written to the cache by
+    /// the service on the file pool, never by the worker (S5-R3).
+    #[allow(dead_code)] // F-030 schedules the hydration download.
+    DownloadAttachment {
+        channel_id: String,
+        message_id: String,
+        attachment_index: i64,
+        range: Option<String>,
+    },
     FetchEvents {
         channel_id: String,
         after_seq: i64,
@@ -196,6 +243,16 @@ pub enum WorkerEvent {
 /// local commands responsive while the blocking socket is polled.
 pub const WORKER_SOCKET_POLL: Duration = Duration::from_millis(250);
 
+/// One committed server upload referenced by a publish (F-029).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentRef {
+    pub upload_id: String,
+    pub manifest_index: i64,
+    pub name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
 /// The exact validated body of one remote send, staged by the service thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishRequest {
@@ -209,6 +266,7 @@ pub struct PublishRequest {
     pub reply_to: Option<String>,
     pub subject: String,
     pub body: String,
+    pub attachments: Vec<AttachmentRef>,
 }
 
 /// One queued or uncertain row handed to the worker for receipt reconciliation
@@ -362,6 +420,38 @@ pub enum WorkerOutcome {
         seq: i64,
     },
     OperationMissing,
+    UploadReserved {
+        upload_id: String,
+        offset: u64,
+        expires_at: Option<String>,
+    },
+    ChunkAccepted {
+        upload_id: String,
+        offset: u64,
+    },
+    UploadStatus {
+        upload_id: String,
+        offset: u64,
+        state: String,
+        size_bytes: u64,
+        sha256: String,
+        expires_at: Option<String>,
+    },
+    UploadCompleted {
+        upload_id: String,
+        blob_id: String,
+        size_bytes: u64,
+        sha256: String,
+    },
+    UploadCancelled,
+    AttachmentDownloaded {
+        channel_id: String,
+        message_id: String,
+        attachment_index: i64,
+        status: u16,
+        bytes: Vec<u8>,
+        content_range: Option<String>,
+    },
     EventsPage {
         channel_id: String,
         page: RemotePage,
@@ -1208,6 +1298,172 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::ReserveUpload {
+            channel_id,
+            agent_id,
+            operation_id,
+            message_id,
+            generation,
+            manifest_index,
+            name,
+            size_bytes,
+            sha256,
+        } => match reserve_upload(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &operation_id,
+            &message_id,
+            generation,
+            manifest_index,
+            &name,
+            size_bytes,
+            &sha256,
+        ) {
+            Ok((upload_id, offset, expires_at)) => WorkerReport {
+                outcome: WorkerOutcome::UploadReserved {
+                    upload_id,
+                    offset,
+                    expires_at,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::UploadChunk {
+            channel_id,
+            agent_id,
+            upload_id,
+            offset,
+            bytes,
+        } => match upload_chunk(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &upload_id,
+            offset,
+            &bytes,
+        ) {
+            Ok(offset) => WorkerReport {
+                outcome: WorkerOutcome::ChunkAccepted { upload_id, offset },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::UploadStatus {
+            channel_id,
+            agent_id,
+            upload_id,
+        } => match upload_status(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &upload_id,
+        ) {
+            Ok((offset, state, size_bytes, sha256, expires_at)) => WorkerReport {
+                outcome: WorkerOutcome::UploadStatus {
+                    upload_id,
+                    offset,
+                    state,
+                    size_bytes,
+                    sha256,
+                    expires_at,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CompleteUpload {
+            channel_id,
+            agent_id,
+            upload_id,
+        } => match complete_upload(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &upload_id,
+        ) {
+            Ok((blob_id, size_bytes, sha256)) => WorkerReport {
+                outcome: WorkerOutcome::UploadCompleted {
+                    upload_id,
+                    blob_id,
+                    size_bytes,
+                    sha256,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CancelUpload {
+            channel_id,
+            agent_id,
+            upload_id,
+        } => match cancel_upload(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &upload_id,
+        ) {
+            Ok(()) => WorkerReport {
+                outcome: WorkerOutcome::UploadCancelled,
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::DownloadAttachment {
+            channel_id,
+            message_id,
+            attachment_index,
+            range,
+        } => match download_attachment(
+            cache,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &message_id,
+            attachment_index,
+            range.as_deref(),
+        ) {
+            Ok((status, bytes, content_range)) => WorkerReport {
+                outcome: WorkerOutcome::AttachmentDownloaded {
+                    channel_id,
+                    message_id,
+                    attachment_index,
+                    status,
+                    bytes,
+                    content_range,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         WorkerRequest::FetchEvents {
             channel_id,
             after_seq,
@@ -1804,6 +2060,19 @@ fn end_session(
 }
 
 fn publish_body(request: &PublishRequest, session_id: &str) -> Value {
+    let attachments: Vec<Value> = request
+        .attachments
+        .iter()
+        .map(|attachment| {
+            serde_json::json!({
+                "upload_id": attachment.upload_id,
+                "manifest_index": attachment.manifest_index,
+                "name": attachment.name,
+                "size_bytes": attachment.size_bytes,
+                "sha256": attachment.sha256,
+            })
+        })
+        .collect();
     serde_json::json!({
         "message_id": request.message_id,
         "operation_id": request.operation_id,
@@ -1814,6 +2083,7 @@ fn publish_body(request: &PublishRequest, session_id: &str) -> Value {
         "reply_to": request.reply_to,
         "subject": request.subject,
         "body": request.body,
+        "attachments": attachments,
     })
 }
 
@@ -2029,6 +2299,216 @@ fn reconcile_publish(
         }
     }
     Err(WorkerFailure::Uncertain)
+}
+
+#[allow(clippy::too_many_arguments)] // One manifest entry is explicit; grouping hides the wire fields.
+fn reserve_upload(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+    message_id: &str,
+    generation: i64,
+    manifest_index: i64,
+    name: &str,
+    size_bytes: u64,
+    sha256: &str,
+) -> Result<(String, u64, Option<String>), WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let body = serde_json::json!({
+        "operation_id": operation_id,
+        "message_id": message_id,
+        "generation": generation,
+        "session_id": session_id,
+        "manifest_index": manifest_index,
+        "name": name,
+        "size_bytes": size_bytes,
+        "sha256": sha256,
+    });
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.reserve_upload(&identity.origin, token, channel_id, &body)
+    })?;
+    match response.status {
+        200 | 201 => {
+            let upload_id = body_string(&response.body, "upload_id")?;
+            let offset = response
+                .body
+                .get("offset")
+                .and_then(Value::as_u64)
+                .ok_or(WorkerFailure::InvalidResponse)?;
+            Ok((
+                upload_id,
+                offset,
+                optional_string(&response.body, "expires_at"),
+            ))
+        }
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly.
+fn upload_chunk(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    upload_id: &str,
+    offset: u64,
+    bytes: &[u8],
+) -> Result<u64, WorkerFailure> {
+    // Every chunk rechecks the caller's session state before the request
+    // (S5-R8); the server rechecks the token, grant and membership itself.
+    ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.upload_chunk(&identity.origin, token, upload_id, offset, bytes)
+    })?;
+    match response.status {
+        200 => response
+            .body
+            .get("offset")
+            .and_then(Value::as_u64)
+            .ok_or(WorkerFailure::InvalidResponse),
+        413 => Err(WorkerFailure::Remote("request_too_large".to_owned())),
+        409 => Err(WorkerFailure::Remote(remote_code(&response).to_owned())),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly.
+fn upload_status(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    upload_id: &str,
+) -> Result<(u64, String, u64, String, Option<String>), WorkerFailure> {
+    ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.upload_status(&identity.origin, token, upload_id)
+    })?;
+    match response.status {
+        200 => Ok((
+            response
+                .body
+                .get("offset")
+                .and_then(Value::as_u64)
+                .ok_or(WorkerFailure::InvalidResponse)?,
+            body_string(&response.body, "state")?,
+            response
+                .body
+                .get("size_bytes")
+                .and_then(Value::as_u64)
+                .ok_or(WorkerFailure::InvalidResponse)?,
+            body_string(&response.body, "sha256")?,
+            optional_string(&response.body, "expires_at"),
+        )),
+        404 => Err(WorkerFailure::Remote("not_found".to_owned())),
+        410 => Err(WorkerFailure::Remote("upload_expired".to_owned())),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly.
+fn complete_upload(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    upload_id: &str,
+) -> Result<(String, u64, String), WorkerFailure> {
+    ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.complete_upload(&identity.origin, token, upload_id)
+    })?;
+    match response.status {
+        200 => Ok((
+            body_string(&response.body, "blob_id")?,
+            response
+                .body
+                .get("size_bytes")
+                .and_then(Value::as_u64)
+                .ok_or(WorkerFailure::InvalidResponse)?,
+            body_string(&response.body, "sha256")?,
+        )),
+        400 => Err(WorkerFailure::Remote(remote_code(&response).to_owned())),
+        409 | 410 | 404 => Err(remote_failure(&response)),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly.
+fn cancel_upload(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    upload_id: &str,
+) -> Result<(), WorkerFailure> {
+    ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.cancel_upload(&identity.origin, token, upload_id)
+    })?;
+    match response.status {
+        204 | 200 => Ok(()),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly.
+fn download_attachment(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    message_id: &str,
+    attachment_index: i64,
+    range: Option<&str>,
+) -> Result<(u16, Vec<u8>, Option<String>), WorkerFailure> {
+    let token = acquire_token(cache, identity, store, remote)?;
+    let response = remote
+        .download_attachment(
+            &identity.origin,
+            &token,
+            channel_id,
+            message_id,
+            attachment_index,
+            range,
+        )
+        .map_err(|_| WorkerFailure::Unavailable)?;
+    match response.status {
+        200 | 206 => Ok((response.status, response.bytes, response.content_range)),
+        401 => Err(WorkerFailure::ReauthRequired),
+        404 => Err(WorkerFailure::Remote("not_found".to_owned())),
+        416 => Err(WorkerFailure::Remote("range_not_satisfiable".to_owned())),
+        _ => Err(WorkerFailure::InvalidResponse),
+    }
 }
 
 fn fetch_operation(
@@ -3043,6 +3523,7 @@ mod tests {
             reply_to: None,
             subject: "synthetic".to_owned(),
             body: "hello".to_owned(),
+            attachments: Vec::new(),
         }
     }
 

@@ -26,6 +26,19 @@ pub struct HttpResponse {
     pub retry_after: Option<u64>,
 }
 
+/// One streamed attachment response. The bytes are bounded by the per-file
+/// server limit; the JSON response cap does not apply to this route.
+#[derive(Debug, Clone)]
+pub struct DownloadResponse {
+    pub status: u16,
+    pub bytes: Vec<u8>,
+    pub content_range: Option<String>,
+}
+
+/// The largest attachment a client will buffer. The server caps a file at
+/// 256 MiB; the extra MiB covers a final chunk.
+pub const MAX_ATTACHMENT_BYTES: usize = 257 * 1024 * 1024;
+
 fn read_retry_after(response: &ureq::Response) -> Option<u64> {
     response
         .header("retry-after")
@@ -456,6 +469,60 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    fn reserve_upload(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn upload_chunk(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _upload_id: &str,
+        _offset: u64,
+        _bytes: &[u8],
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn upload_status(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _upload_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn complete_upload(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _upload_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn cancel_upload(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _upload_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn download_attachment(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _message_id: &str,
+        _attachment_index: i64,
+        _range: Option<&str>,
+    ) -> Result<DownloadResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
 }
 
 fn bearer_get(url: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
@@ -510,6 +577,69 @@ fn bearer_patch(url: &str, access_token: &str, body: &Value) -> Result<HttpRespo
         }),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
+}
+
+fn bearer_patch_bytes(
+    url: &str,
+    access_token: &str,
+    bytes: &[u8],
+) -> Result<HttpResponse, ClientError> {
+    match agent()
+        .patch(url)
+        .set("authorization", &format!("Bearer {access_token}"))
+        .set("content-type", "application/octet-stream")
+        .send_bytes(bytes)
+    {
+        Ok(response) => {
+            let status = response.status();
+            Ok(HttpResponse {
+                status,
+                retry_after: read_retry_after(&response),
+                body: read_body(response)?,
+            })
+        }
+        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
+            status,
+            retry_after: read_retry_after(&response),
+            body: read_body(response)?,
+        }),
+        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
+    }
+}
+
+fn bearer_download(
+    url: &str,
+    access_token: &str,
+    range: Option<&str>,
+) -> Result<DownloadResponse, ClientError> {
+    let mut request = agent()
+        .get(url)
+        .set("authorization", &format!("Bearer {access_token}"));
+    if let Some(range) = range {
+        request = request.set("range", range);
+    }
+    let result = request.call();
+    let (status, response) = match result {
+        Ok(response) => (response.status(), response),
+        Err(ureq::Error::Status(status, response)) => (status, response),
+        Err(ureq::Error::Transport(_)) => return Err(ClientError::ServiceUnavailable),
+    };
+    let content_range = response.header("content-range").map(str::to_owned);
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    response
+        .into_reader()
+        .take((MAX_ATTACHMENT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ClientError::InvalidResponse)?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(ClientError::InvalidResponse);
+    }
+    Ok(DownloadResponse {
+        status,
+        bytes,
+        content_range,
+    })
 }
 
 fn bearer_post(url: &str, access_token: &str, body: &Value) -> Result<HttpResponse, ClientError> {
@@ -749,6 +879,84 @@ impl RemoteApi for UreqRemoteApi {
         bearer_get(
             &format!("{origin}/v1/operations/{operation_id}"),
             access_token,
+        )
+    }
+
+    fn reserve_upload(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/uploads"),
+            access_token,
+            body,
+        )
+    }
+
+    fn upload_chunk(
+        &self,
+        origin: &str,
+        access_token: &str,
+        upload_id: &str,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_patch_bytes(
+            &format!("{origin}/v1/uploads/{upload_id}?offset={offset}"),
+            access_token,
+            bytes,
+        )
+    }
+
+    fn upload_status(
+        &self,
+        origin: &str,
+        access_token: &str,
+        upload_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(&format!("{origin}/v1/uploads/{upload_id}"), access_token)
+    }
+
+    fn complete_upload(
+        &self,
+        origin: &str,
+        access_token: &str,
+        upload_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/uploads/{upload_id}/complete"),
+            access_token,
+            &json!({}),
+        )
+    }
+
+    fn cancel_upload(
+        &self,
+        origin: &str,
+        access_token: &str,
+        upload_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_delete(&format!("{origin}/v1/uploads/{upload_id}"), access_token)
+    }
+
+    fn download_attachment(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        message_id: &str,
+        attachment_index: i64,
+        range: Option<&str>,
+    ) -> Result<DownloadResponse, ClientError> {
+        bearer_download(
+            &format!(
+                "{origin}/v1/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index}"
+            ),
+            access_token,
+            range,
         )
     }
 }

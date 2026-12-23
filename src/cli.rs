@@ -1746,7 +1746,8 @@ Usage:
                                 remote call is made.
   postquay queue resubmit OPERATION_ID --json
                                 Reconcile a held draft or queued row, then
-                                queue it again with a fresh operation ID.
+                                queue it again; an attachment keeps its
+                                operation ID and resumes.
   postquay device set-label --profile NAME --label LABEL --json
                                 Edit the enrolled device alias (owner or admin).
   postquay agent rename --profile NAME --channel NAME --agent-id UUID
@@ -1806,12 +1807,26 @@ disconnected profile commits an expiring `queued` row instead of failing.
 `send --attach` and `reply --attach` accept workspace-relative paths on a local
 channel; the daemon snapshots them into a private spool on a dedicated file
 thread, records a portable-name/size/SHA-256 manifest and commits the message,
-event, outbox, spool and attachment rows in one transaction. Remote attachment
-sends are refused `unsupported_remote` until F-029.
+event, outbox, spool and attachment rows in one transaction. On a remote
+channel the same command is a two-phase send: it commits the outbox row, the
+`staged_files` manifest and one `upload_progress` row per entry, then exits 0
+with `state:\"uploading\"`, the `operation_id`, the `message_id` and
+`upload:{offset,size}` before any network call. The daemon reserves each entry,
+sends 1 MiB chunks read and hashed on the file pool, persists the durable
+offset after every accepted chunk and resumes from `GET /v1/uploads/{id}` after
+a broken link or restart. The F-026 barriers are rechecked before every chunk
+and before the publish; a barred send moves to `held_drafts` with its spool copy
+and progress intact. The spool copy is deleted only after the publish is
+accepted, the draft or queued row is discarded, the send finally fails or a
+queued row expires. `receipt OPERATION_ID` reports `uploading` with aggregate
+progress and then the settled state. The server schema is 7 (`uploads`, `blobs`,
+`message_attachments`) and the local journal is schema 9.
 `queue list` shows queued, uncertain, held and recently expired drafts without
 bodies, subjects or payloads; `queue discard` removes a held draft or queued row locally;
 `queue resubmit` reconciles first, rechecks server-observed barriers and queues
-the stored payload under a fresh operation ID. A revoked grant, revoked
+the stored payload; a plain row gets a fresh operation ID, while an attachment
+row keeps its operation ID and durable progress so the transfer resumes from
+the server's offset. A revoked grant, revoked
 membership, logged-out profile or stale generation holds a replay as a draft
 with `grant_revoked`, `membership_revoked`, `profile_logged_out` or
 `stale_generation`; it is never retried automatically.
@@ -1857,7 +1872,8 @@ organisation, account, device and connection state; remote channels are created
 and joined through a selected profile. A 401, failed refresh or locked credential
 store pauses only that profile's channels, while local channels and other
 profiles keep running; re-login resumes them. Remote send, reply and receipt are
-implemented; remote inbox and thread fail `unsupported_remote`. A transport
+implemented, and remote inbox and thread read the journal rows ingested by
+catch-up. A transport
 failure after a remote publish checks the server receipt, then re-posts the
 identical request at most twice, and an exhausted retry exits 7
 `uncertain_outcome`.
@@ -1870,12 +1886,14 @@ authenticated GET /v1/session, and organisation-scoped channel, invitation and
 membership routes. Sign-in uses the configured OIDC issuer with browser PKCE or
 the device code flow; tokens are opaque and only hashes are stored server-side.
 Refresh secrets live in the OS credential store, never in a plaintext file.
-TLS termination and files remain future stories.
+TLS termination remains a future story; resumable attachment upload, status,
+completion, cancellation and streamed download are implemented.
 The profile hint client uses blocking `tungstenite` over rustls and the server
 enables Axum's `ws` feature; the daemon keeps one standard-library thread per
-profile and adds no async runtime. F-025 adds no migration: the server schema
-stays 6 and the local journal stays at schema 6, and message bodies stay
-unencrypted (S4-R7). Native server
+profile and adds no async runtime. F-025 adds no migration. F-029 raises the
+server to schema 7 and the local journal to schema 9 for resumable attachment
+transport, and message bodies and attachment bytes stay unencrypted (S4-R7).
+Native server
 acceptance is Linux-only for now; macOS and Windows are cross-checked with
 Clippy and their native acceptance, including WebSocket sockets, is deferred to
 F-065.

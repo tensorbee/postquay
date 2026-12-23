@@ -50,6 +50,9 @@ pub struct PublishInput {
     /// Accepted for a uniform request shape and validated against the kind, but
     /// never trusted: the server derives the stored value from `kind`.
     pub requires_response: Option<bool>,
+    /// Committed uploads referenced by this message, in manifest order (F-029).
+    /// An empty list keeps the S04 digest and publish path.
+    pub attachments: Vec<crate::server::uploads::AttachmentInput>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +129,16 @@ pub fn validate_input(input: &PublishInput) -> Result<(), AuthError> {
     if input.body.len() > MAX_BODY || input.body.chars().count() > MAX_BODY {
         return Err(AuthError::MessageTooLarge);
     }
+    for attachment in &input.attachments {
+        crate::server::uploads::validate_attachment(attachment)?;
+    }
+    crate::server::uploads::refuse_duplicate_attachment_names(
+        &input
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .collect::<Vec<_>>(),
+    )?;
     Ok(())
 }
 
@@ -427,6 +440,20 @@ pub fn publish_with_hints(
         )
         .map_err(|_| AuthError::Internal)?;
 
+    // Committed uploads are referenced in the same transaction as the message.
+    // A foreign, incomplete or mismatched reference rolls the whole publish
+    // back, so a reader never sees a message with a partial manifest.
+    crate::server::uploads::insert_published_attachments(
+        &transaction,
+        &channel.channel_id,
+        &agent_id,
+        input.generation,
+        &input.operation_id,
+        &input.message_id,
+        &input.attachments,
+        &now_text,
+    )?;
+
     let attribution = sessions::attribution_for(&transaction, context, &channel.channel_id)?;
     let payload = serde_json::json!({
         "message_id": input.message_id,
@@ -525,14 +552,31 @@ pub fn receipt(
 /// the digest never depends on a name resolution that can change later. The
 /// client computes the same definition for its outbox dedupe.
 pub fn request_digest(input: &PublishInput) -> String {
-    digest_fields(
+    let base = digest_fields(
         &input.message_id,
         &input.kind,
         input.recipient.as_deref().unwrap_or(""),
         input.reply_to.as_deref().unwrap_or(""),
         &input.subject,
         &input.body,
-    )
+    );
+    if input.attachments.is_empty() {
+        return base;
+    }
+    let entries = input
+        .attachments
+        .iter()
+        .map(|attachment| {
+            crate::attachments::ManifestEntry::new(
+                String::new(),
+                attachment.manifest_index as u32,
+                attachment.name.clone(),
+                attachment.size_bytes,
+                attachment.sha256.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    crate::attachments::outbox_digest(&base, &entries)
 }
 
 /// The shared digest definition for one remote publish request.
@@ -644,6 +688,7 @@ mod tests {
             account_id: account_id.to_owned(),
             device_id: device_id.to_owned(),
             credential_id: Uuid::new_v4().to_string(),
+            token_hash: None,
             expires_at: "2026-01-01T00:15:00Z".to_owned(),
             org: OrgContext {
                 org_id: org_id.to_owned(),
@@ -754,6 +799,7 @@ mod tests {
             subject: "deploy".to_owned(),
             body: "Can you deploy?".to_owned(),
             requires_response: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -1131,6 +1177,7 @@ mod tests {
             subject: String::new(),
             body: "Deployed.".to_owned(),
             requires_response: None,
+            attachments: Vec::new(),
         };
         let result = publish(
             &mut connection,
@@ -1659,6 +1706,7 @@ mod tests {
             subject: String::new(),
             body: "Deployed.".to_owned(),
             requires_response: None,
+            attachments: Vec::new(),
         };
         let first = publish(
             &mut connection,
@@ -1761,6 +1809,7 @@ mod tests {
             subject: subject.to_owned(),
             body: body.to_owned(),
             requires_response: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -2169,6 +2218,7 @@ mod tests {
                 subject: "other".to_owned(),
                 body: "Elsewhere.".to_owned(),
                 requires_response: None,
+                attachments: Vec::new(),
             },
             FixedClock::at(T0 + 30).now(),
         )
@@ -2286,6 +2336,7 @@ mod tests {
             subject,
             body,
             requires_response: None,
+            attachments: Vec::new(),
         };
         assert!(
             validate_input(&fixture_input(

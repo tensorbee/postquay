@@ -10,7 +10,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -28,6 +28,7 @@ enum Drop {
     Request = 2,
     Snapshot = 3,
     HoldPublish = 4,
+    CutUpload = 5,
 }
 
 /// A loopback proxy in front of a real server.
@@ -35,6 +36,8 @@ pub struct DroppingProxy {
     address: SocketAddr,
     mode: Arc<AtomicU8>,
     requests: Arc<Mutex<Vec<String>>>,
+    upload_bytes: Arc<AtomicU64>,
+    upload_limit: Arc<AtomicU64>,
 }
 
 impl DroppingProxy {
@@ -45,8 +48,12 @@ impl DroppingProxy {
         let address = listener.local_addr().expect("proxy address");
         let mode = Arc::new(AtomicU8::new(Drop::None as u8));
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let upload_bytes = Arc::new(AtomicU64::new(0));
+        let upload_limit = Arc::new(AtomicU64::new(u64::MAX));
         let state = Arc::clone(&mode);
         let log = Arc::clone(&requests);
+        let forwarded = Arc::clone(&upload_bytes);
+        let limit = Arc::clone(&upload_limit);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut client) = stream else {
@@ -54,8 +61,10 @@ impl DroppingProxy {
                 };
                 let state = Arc::clone(&state);
                 let log = Arc::clone(&log);
+                let forwarded = Arc::clone(&forwarded);
+                let limit = Arc::clone(&limit);
                 thread::spawn(move || {
-                    let _ = relay(&mut client, upstream, &state, &log);
+                    let _ = relay(&mut client, upstream, &state, &log, &forwarded, &limit);
                 });
             }
         });
@@ -63,6 +72,8 @@ impl DroppingProxy {
             address,
             mode,
             requests,
+            upload_bytes,
+            upload_limit,
         }
     }
 
@@ -102,6 +113,18 @@ impl DroppingProxy {
             .clone()
     }
 
+    /// Cut every upload PATCH once this many request-body bytes have been
+    /// forwarded, modelling a broken link mid-transfer.
+    pub fn cut_upload_after(&self, bytes: u64) {
+        self.upload_bytes.store(0, Ordering::SeqCst);
+        self.upload_limit.store(bytes, Ordering::SeqCst);
+        self.mode.store(Drop::CutUpload as u8, Ordering::SeqCst);
+    }
+
+    pub fn upload_bytes_forwarded(&self) -> u64 {
+        self.upload_bytes.load(Ordering::SeqCst)
+    }
+
     pub fn clear_requests(&self) {
         self.requests
             .lock()
@@ -115,6 +138,8 @@ fn relay(
     upstream: SocketAddr,
     mode: &AtomicU8,
     log: &Mutex<Vec<String>>,
+    upload_bytes: &AtomicU64,
+    upload_limit: &AtomicU64,
 ) -> std::io::Result<()> {
     client.set_read_timeout(Some(IO_TIMEOUT))?;
     client.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -129,6 +154,7 @@ fn relay(
     }
     let is_publish = is_message_publish(&request);
     let is_snapshot = is_snapshot_get(&request);
+    let is_upload = is_upload_patch(&request);
     let drop = mode.load(Ordering::SeqCst);
     if is_publish && drop == Drop::Request as u8 {
         mode.store(Drop::None as u8, Ordering::SeqCst);
@@ -141,6 +167,28 @@ fn relay(
         thread::sleep(HOLD);
         let _ = client.shutdown(Shutdown::Both);
         return Ok(());
+    }
+    if is_upload && drop == Drop::CutUpload as u8 {
+        let forwarded = upload_bytes.load(Ordering::SeqCst);
+        let limit = upload_limit.load(Ordering::SeqCst);
+        let length = content_length(&request) as u64;
+        if forwarded.saturating_add(length) > limit {
+            // Forward the headers and only the remaining budget, then drop the
+            // connection. The server sees a truncated body and commits nothing.
+            let header_end = find(&request, b"\r\n\r\n").map(|end| end + 4).unwrap_or(0);
+            let budget = limit.saturating_sub(forwarded) as usize;
+            let mut server = TcpStream::connect(upstream)?;
+            server.write_all(&with_connection_close(&request[..header_end]))?;
+            server.write_all(
+                &request[header_end..header_end + budget.min(request.len() - header_end)],
+            )?;
+            server.flush()?;
+            mode.store(Drop::None as u8, Ordering::SeqCst);
+            let _ = server.shutdown(Shutdown::Both);
+            let _ = client.shutdown(Shutdown::Both);
+            return Ok(());
+        }
+        upload_bytes.fetch_add(length, Ordering::SeqCst);
     }
 
     let mut server = TcpStream::connect(upstream)?;
@@ -239,6 +287,20 @@ fn is_message_publish(request: &[u8]) -> bool {
         return false;
     };
     method == "POST" && target.starts_with("/v1/channels/") && target.ends_with("/messages")
+}
+
+fn is_upload_patch(request: &[u8]) -> bool {
+    let Some(line) = request_line(request) else {
+        return false;
+    };
+    let mut parts = line.split_whitespace();
+    let Some(method) = parts.next() else {
+        return false;
+    };
+    let Some(target) = parts.next() else {
+        return false;
+    };
+    method == "PATCH" && target.starts_with("/v1/uploads/")
 }
 
 fn is_snapshot_get(request: &[u8]) -> bool {

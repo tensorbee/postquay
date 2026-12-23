@@ -455,6 +455,7 @@ pub fn lookup_context(
         account_id: row.account_id,
         device_id: row.device_id,
         credential_id: row.credential_id,
+        token_hash: Some(*token_hash),
         expires_at: row.expires_at,
         org: OrgContext {
             org_id: row.org_id,

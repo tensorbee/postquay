@@ -7,3 +7,4 @@ pub mod invitations;
 pub mod messages;
 pub mod org;
 pub mod sessions;
+pub mod uploads;

@@ -79,6 +79,12 @@ pub enum Handler {
     AssignAgent,
     PublishMessage,
     MessageReceipt,
+    CreateUpload,
+    UploadChunk,
+    UploadStatus,
+    CompleteUpload,
+    CancelUpload,
+    DownloadAttachment,
 }
 
 #[derive(Debug, Clone)]
@@ -290,10 +296,50 @@ pub const ROUTES: &[RouteSpec] = &[
         auth: AuthClass::Tenant,
         handler: Handler::MessageReceipt,
     },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/uploads",
+        auth: AuthClass::Tenant,
+        handler: Handler::CreateUpload,
+    },
+    RouteSpec {
+        method: Method::PATCH,
+        path: "/v1/uploads/{upload_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::UploadChunk,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/uploads/{upload_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::UploadStatus,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/uploads/{upload_id}/complete",
+        auth: AuthClass::Tenant,
+        handler: Handler::CompleteUpload,
+    },
+    RouteSpec {
+        method: Method::DELETE,
+        path: "/v1/uploads/{upload_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::CancelUpload,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index}",
+        auth: AuthClass::Tenant,
+        handler: Handler::DownloadAttachment,
+    },
 ];
 
 pub fn router(state: AppState) -> Router {
-    let mut router = Router::new();
+    // The chunk route has its own 1 MiB body limit (S5-R1); every other route
+    // keeps the 128 KiB JSON request cap. The split keeps the exemption local
+    // to one route instead of weakening a global cap.
+    let mut limited = Router::new();
+    let mut chunk = Router::new();
     for route in ROUTES {
         let method = method_router(route);
         let method = if route.auth == AuthClass::Tenant {
@@ -304,11 +350,23 @@ pub fn router(state: AppState) -> Router {
         } else {
             method
         };
-        router = router.route(route.path, method);
+        if route.path == "/v1/uploads/{upload_id}" && route.method == Method::PATCH {
+            chunk = chunk.route(
+                route.path,
+                method.layer(RequestBodyLimitLayer::new(
+                    crate::server::uploads::MAX_CHUNK_BYTES + 4096,
+                )),
+            );
+        } else {
+            limited = limited.route(
+                route.path,
+                method.layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY)),
+            );
+        }
     }
-    router
+    limited
+        .merge(chunk)
         .with_state(state)
-        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             REQUEST_TIMEOUT,
@@ -354,6 +412,12 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::AssignAgent) => post(routes::sessions::assign_agent),
         (Method::POST, Handler::PublishMessage) => post(routes::messages::publish),
         (Method::GET, Handler::MessageReceipt) => get(routes::messages::receipt),
+        (Method::POST, Handler::CreateUpload) => post(routes::uploads::create_upload),
+        (Method::PATCH, Handler::UploadChunk) => patch(routes::uploads::upload_chunk),
+        (Method::GET, Handler::UploadStatus) => get(routes::uploads::upload_status),
+        (Method::POST, Handler::CompleteUpload) => post(routes::uploads::complete_upload),
+        (Method::DELETE, Handler::CancelUpload) => delete(routes::uploads::cancel_upload),
+        (Method::GET, Handler::DownloadAttachment) => get(routes::uploads::download_attachment),
         _ => MethodRouter::new(),
     }
 }
@@ -928,7 +992,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 33);
+        assert_eq!(ROUTES.len(), 39);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -958,7 +1022,12 @@ mod tests {
                 | "/v1/channels/{channel_id}/agents/{agent_id}/rename"
                 | "/v1/channels/{channel_id}/agents/{agent_id}/assign"
                 | "/v1/channels/{channel_id}/messages"
-                | "/v1/operations/{operation_id}" => {
+                | "/v1/operations/{operation_id}"
+                | "/v1/channels/{channel_id}/uploads"
+                | "/v1/uploads/{upload_id}"
+                | "/v1/uploads/{upload_id}/complete"
+                | "/v1/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index}" =>
+                {
                     assert_eq!(route.auth, AuthClass::Tenant, "{}", route.path)
                 }
                 other => panic!("unclassified route {other}"),
@@ -1102,6 +1171,7 @@ mod tests {
                 account_id: "00000000-0000-4000-8000-000000000001".to_owned(),
                 device_id: "00000000-0000-4000-8000-000000000002".to_owned(),
                 credential_id: "00000000-0000-4000-8000-000000000003".to_owned(),
+                token_hash: None,
                 expires_at: "2026-01-01T00:15:00Z".to_owned(),
                 org: OrgContext {
                     org_id: "00000000-0000-4000-8000-000000000004".to_owned(),

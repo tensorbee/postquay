@@ -98,6 +98,10 @@ pub struct AuthContext {
     /// The auth credential (refresh grant) that issued the access token. It is
     /// distinct from F-064's agent session identifier.
     pub credential_id: String,
+    /// The SHA-256 of the bearer token that produced this context, when the
+    /// context came from a real request. An open download rechecks its
+    /// revocation row during the stream (S5-R8). Test contexts use `None`.
+    pub token_hash: Option<[u8; 32]>,
     pub expires_at: String,
     pub org: OrgContext,
 }

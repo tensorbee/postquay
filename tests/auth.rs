@@ -79,7 +79,7 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr) {
     let readiness: Value = serde_json::from_str(line.trim())
         .unwrap_or_else(|error| panic!("invalid readiness line {line:?}: {error}"));
     assert_eq!(readiness["ready"].as_bool(), Some(true));
-    assert_eq!(readiness["schema_version"].as_u64(), Some(6));
+    assert_eq!(readiness["schema_version"].as_u64(), Some(7));
     let address: SocketAddr = readiness["listen"]
         .as_str()
         .expect("listen string")

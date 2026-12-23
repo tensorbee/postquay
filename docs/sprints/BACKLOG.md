@@ -36,7 +36,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-026 | Offline journal and uncertain sends | S04 | M | done | - | F-023, F-024 |
 | F-027 | End-to-end threaded conversations | S04 | M | done | - | F-025, F-026 |
 | F-028 | Bounded file spool and manifests | S05 | M | done | - | F-023 |
-| F-029 | Resumable attachment transport | S05 | M | pending | - | F-028 |
+| F-029 | Resumable attachment transport | S05 | M | done | - | F-028 |
 | F-030 | Evidence inspection and recovery | S05 | S | pending | - | F-027, F-029 |
 | F-031 | DigitalOcean deployment package | S05 | M | pending | - | F-018, F-020 |
 | F-032 | Off-host backup and restore drill | S05 | M | pending | - | F-029, F-031 |

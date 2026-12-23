@@ -42,6 +42,14 @@ pub struct CopyResult {
     pub sha256: String,
 }
 
+/// One uploaded chunk read from the spool copy and hashed on the file thread
+/// (S5-R3). The worker sends the bytes; the service persists the offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkResult {
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+}
+
 /// The file operations the spool needs. The production implementation is
 /// `RealFs`; tests inject a fault implementation that fails or delays a copy
 /// without any environment-gated hook in the binary (ruling R1).
@@ -61,6 +69,26 @@ pub trait FileOps: Send + Sync {
     ) -> Result<CopyResult, FileFailure>;
     fn remove(&self, path: &Path);
     fn list(&self, dir: &Path) -> Result<Vec<PathBuf>, FileFailure>;
+    /// Read exactly `length` bytes at `offset` from a spool copy and hash them.
+    /// A short read is `Io`: the spool copy must still match the manifest.
+    fn read_chunk(
+        &self,
+        _path: &Path,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<ChunkResult, FileFailure> {
+        Err(FileFailure::Io)
+    }
+    /// Write downloaded bytes to a private temp file, fsync, rename and fsync
+    /// the parent. The download cache writer runs here, never on the worker.
+    fn write_cache(
+        &self,
+        _bytes: &[u8],
+        _temp: &Path,
+        _final_path: &Path,
+    ) -> Result<(), FileFailure> {
+        Err(FileFailure::Io)
+    }
 }
 
 pub struct RealFs;
@@ -177,6 +205,34 @@ impl FileOps for RealFs {
         })
     }
 
+    fn read_chunk(
+        &self,
+        path: &Path,
+        offset: u64,
+        length: u64,
+    ) -> Result<ChunkResult, FileFailure> {
+        let mut file = File::open(path).map_err(|_| FileFailure::Io)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| FileFailure::Io)?;
+        let mut bytes = vec![0u8; length as usize];
+        file.read_exact(&mut bytes).map_err(|_| FileFailure::Io)?;
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        Ok(ChunkResult { bytes, sha256 })
+    }
+
+    fn write_cache(&self, bytes: &[u8], temp: &Path, final_path: &Path) -> Result<(), FileFailure> {
+        let mut output = create_private(temp).map_err(|_| FileFailure::Io)?;
+        output.write_all(bytes).map_err(|_| FileFailure::Io)?;
+        output.flush().map_err(|_| FileFailure::Io)?;
+        output.sync_all().map_err(|_| FileFailure::Io)?;
+        drop(output);
+        std::fs::rename(temp, final_path).map_err(|_| FileFailure::Io)?;
+        if let Some(parent) = final_path.parent() {
+            fsync_dir(parent).map_err(|_| FileFailure::Io)?;
+        }
+        Ok(())
+    }
+
     fn remove(&self, path: &Path) {
         let _ = std::fs::remove_file(path);
     }
@@ -233,6 +289,19 @@ enum Job {
     Remove {
         path: PathBuf,
     },
+    Chunk {
+        path: PathBuf,
+        offset: u64,
+        length: u64,
+        reply: Sender<Result<ChunkResult, FileFailure>>,
+    },
+    #[allow(dead_code)] // Used by F-030's hydration; F-029 provides the writer.
+    WriteCache {
+        bytes: Vec<u8>,
+        temp: PathBuf,
+        final_path: PathBuf,
+        reply: Sender<Result<(), FileFailure>>,
+    },
 }
 
 /// A bounded pool of dedicated file threads. It holds no journal connection.
@@ -286,6 +355,22 @@ impl FilePool {
                                         &expected,
                                     ));
                                 }
+                                Ok(Job::Chunk {
+                                    path,
+                                    offset,
+                                    length,
+                                    reply,
+                                }) => {
+                                    let _ = reply.send(ops.read_chunk(&path, offset, length));
+                                }
+                                Ok(Job::WriteCache {
+                                    bytes,
+                                    temp,
+                                    final_path,
+                                    reply,
+                                }) => {
+                                    let _ = reply.send(ops.write_cache(&bytes, &temp, &final_path));
+                                }
                                 Ok(Job::Remove { path }) => ops.remove(&path),
                                 Err(_) => break,
                             }
@@ -335,6 +420,47 @@ impl FilePool {
                 temp: temp.to_path_buf(),
                 final_path: final_path.to_path_buf(),
                 expected: expected.clone(),
+                reply,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) | TrySendError::Disconnected(_) => SubmitError::Busy,
+            })?;
+        Ok(receiver)
+    }
+
+    pub fn chunk(
+        &self,
+        path: &Path,
+        offset: u64,
+        length: u64,
+    ) -> Result<Receiver<Result<ChunkResult, FileFailure>>, SubmitError> {
+        let (reply, receiver) = channel();
+        self.sender()
+            .try_send(Job::Chunk {
+                path: path.to_path_buf(),
+                offset,
+                length,
+                reply,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) | TrySendError::Disconnected(_) => SubmitError::Busy,
+            })?;
+        Ok(receiver)
+    }
+
+    #[allow(dead_code)] // F-030 submits the download cache writer.
+    pub fn write_cache(
+        &self,
+        bytes: Vec<u8>,
+        temp: &Path,
+        final_path: &Path,
+    ) -> Result<Receiver<Result<(), FileFailure>>, SubmitError> {
+        let (reply, receiver) = channel();
+        self.sender()
+            .try_send(Job::WriteCache {
+                bytes,
+                temp: temp.to_path_buf(),
+                final_path: final_path.to_path_buf(),
                 reply,
             })
             .map_err(|error| match error {

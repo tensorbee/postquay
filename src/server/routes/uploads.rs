@@ -1,0 +1,770 @@
+//! HTTP handlers for resumable attachment transport (F-029).
+//!
+//! Every handler takes the `AuthContext` from the tenant extractor and
+//! re-checks authorisation in the writer transaction. The chunk route streams
+//! its body to the stage file under a per-upload lock and enforces its own
+//! 1 MiB cap (S5-R1); JSON routes keep the 128 KiB request and 64 KiB response
+//! caps. The download route streams the blob and rechecks the token, device
+//! grant and membership at least every 16 MiB or 30 s (S5-R8).
+
+use crate::server::AppState;
+use crate::server::Clock;
+use crate::server::context::AuthContext;
+use crate::server::error::AuthError;
+use crate::server::http::writer_error_response;
+use crate::server::uploads::{self, ReservationInput};
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Extension, Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures_util::stream;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+/// Reserve one manifest entry: `POST /v1/channels/{channel_id}/uploads`.
+pub async fn create_upload(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    payload: Result<axum::Json<Value>, JsonRejection>,
+) -> Response {
+    let value = match payload {
+        Ok(axum::Json(value)) => value,
+        Err(_) => return AuthError::InvalidPayload.into_response(),
+    };
+    let input = match parse_reservation(&value) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let data_dir = runtime
+        .database
+        .parent()
+        .map(FsPath::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let headroom = uploads::headroom(&data_dir);
+    if let Some(headroom) = headroom
+        && uploads::headroom_alerts(headroom)
+    {
+        tracing::warn!("attachment storage is above the pilot alert threshold");
+    }
+    let recheck_context = context.clone();
+    let receiver =
+        match runtime
+            .writer
+            .try_reserve_upload(context, channel_id.clone(), input, headroom)
+        {
+            Ok(receiver) => receiver,
+            Err(error) => return writer_error_response(error),
+        };
+    match receiver.await {
+        Ok(Ok(result)) => {
+            if result.reset_stage {
+                // The reservation restarted at zero, so stale bytes left by the
+                // previous attempt must not be trusted. The lock serialises this
+                // with a concurrent chunk; re-reading under it ensures a chunk
+                // that committed after the reset is not discarded.
+                let _guard = state.upload_locks().lock(&result.upload_id).await;
+                let unchanged = matches!(
+                    read_status(
+                        &runtime.database,
+                        recheck_context,
+                        result.upload_id.clone()
+                    )
+                    .await,
+                    Ok(status) if status.offset == result.offset
+                );
+                if unchanged {
+                    remove_stage(&data_dir, &channel_id, &result.upload_id).await;
+                }
+            }
+            (
+                StatusCode::CREATED,
+                axum::Json(json!({
+                    "upload_id": result.upload_id,
+                    "offset": result.offset,
+                    "size_bytes": result.size_bytes,
+                    "sha256": result.sha256,
+                    "state": result.state,
+                    "expires_at": result.expires_at,
+                    "blob_id": result.blob_id,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+/// Append one chunk: `PATCH /v1/uploads/{upload_id}?offset=N`.
+pub async fn upload_chunk(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(upload_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let Some(offset) = query
+        .get("offset")
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return AuthError::InvalidPayload.into_response();
+    };
+    // Refuse a declared body over the route's own 1 MiB cap before any stage
+    // write. The per-route tower limit is a backstop for an undeclared body.
+    if let Some(length) = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        && length > uploads::MAX_CHUNK_BYTES as u64
+    {
+        return AuthError::RequestTooLarge.into_response();
+    }
+
+    let data_dir = data_dir(&runtime.database);
+    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
+        Ok(status) => status,
+        Err(error) => return error.into_response(),
+    };
+    if status.state == "complete" {
+        return AuthError::UploadNotComplete.into_response();
+    }
+    if status.state == "expired" {
+        return AuthError::UploadExpired.into_response();
+    }
+    if status.state == "cancelled" || status.state == "failed" {
+        return AuthError::NotFound.into_response();
+    }
+    if offset != status.offset {
+        return AuthError::UploadOffsetMismatch {
+            offset: status.offset,
+        }
+        .into_response();
+    }
+    if let Err(error) = uploads::prepare_channel_dirs(&data_dir, &status.channel_id) {
+        tracing::error!(error = %error, "attachment directory could not be prepared");
+        return AuthError::Internal.into_response();
+    }
+
+    let _guard = state.upload_locks().lock(&upload_id).await;
+
+    // Re-read under the lock: a concurrent chunk may have advanced the offset
+    // between the first read and the lock acquisition.
+    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
+        Ok(status) => status,
+        Err(error) => return error.into_response(),
+    };
+    if offset != status.offset {
+        return AuthError::UploadOffsetMismatch {
+            offset: status.offset,
+        }
+        .into_response();
+    }
+
+    let stage = uploads::stage_path(&data_dir, &status.channel_id, &upload_id);
+    let mut file = match tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&stage)
+        .await
+    {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::error!(error = %error, "upload stage could not be opened");
+            return AuthError::Internal.into_response();
+        }
+    };
+    // Discard bytes left by a crash: the database offset is authoritative.
+    if let Err(error) = file.set_len(status.offset).await {
+        tracing::error!(error = %error, "upload stage could not be truncated");
+        return AuthError::Internal.into_response();
+    }
+    if let Err(error) = file.seek(std::io::SeekFrom::Start(status.offset)).await {
+        tracing::error!(error = %error, "upload stage could not be positioned");
+        return AuthError::Internal.into_response();
+    }
+
+    let mut body = request.into_body();
+    let mut written = 0u64;
+    let mut too_large = false;
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            let _ = file.set_len(status.offset).await;
+            return AuthError::InvalidPayload.into_response();
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        written = written.saturating_add(data.len() as u64);
+        if written > uploads::MAX_CHUNK_BYTES as u64 {
+            too_large = true;
+            break;
+        }
+        if let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut file, &data).await {
+            tracing::error!(error = %error, "upload stage could not be written");
+            let _ = file.set_len(status.offset).await;
+            return AuthError::Internal.into_response();
+        }
+    }
+    if too_large {
+        let _ = file.set_len(status.offset).await;
+        return AuthError::RequestTooLarge.into_response();
+    }
+    if written == 0 {
+        return AuthError::InvalidPayload.into_response();
+    }
+    if let Err(error) = file.sync_all().await {
+        tracing::error!(error = %error, "upload stage could not be synced");
+        let _ = file.set_len(status.offset).await;
+        return AuthError::Internal.into_response();
+    }
+    drop(file);
+
+    let receiver =
+        match runtime
+            .writer
+            .try_commit_upload_chunk(context, upload_id.clone(), offset, written)
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                truncate_stage(&data_dir, &status.channel_id, &upload_id, status.offset).await;
+                return writer_error_response(error);
+            }
+        };
+    match receiver.await {
+        Ok(Ok(end)) => axum::Json(json!({"upload_id": upload_id, "offset": end})).into_response(),
+        Ok(Err(error)) => {
+            truncate_stage(&data_dir, &status.channel_id, &upload_id, status.offset).await;
+            error.into_response()
+        }
+        Err(_) => {
+            truncate_stage(&data_dir, &status.channel_id, &upload_id, status.offset).await;
+            AuthError::Internal.into_response()
+        }
+    }
+}
+
+/// Repair a lost chunk response: `GET /v1/uploads/{upload_id}`.
+pub async fn upload_status(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(upload_id): Path<String>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    match read_status(&runtime.database, context, upload_id).await {
+        Ok(status) => axum::Json(json!({
+            "upload_id": status.upload_id,
+            "channel_id": status.channel_id,
+            "offset": status.offset,
+            "size_bytes": status.size_bytes,
+            "sha256": status.sha256,
+            "state": status.state,
+            "expires_at": status.expires_at,
+        }))
+        .into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Verify, rename and commit one staged upload:
+/// `POST /v1/uploads/{upload_id}/complete`.
+pub async fn complete_upload(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(upload_id): Path<String>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let data_dir = data_dir(&runtime.database);
+    let _guard = state.upload_locks().lock(&upload_id).await;
+
+    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
+        Ok(status) => status,
+        Err(error) => return error.into_response(),
+    };
+    if status.state == "expired" {
+        return AuthError::UploadExpired.into_response();
+    }
+    if status.state == "cancelled" || status.state == "failed" {
+        return AuthError::NotFound.into_response();
+    }
+    if status.state == "complete" {
+        // Idempotent: the writer returns the committed blob without a rename.
+        let receiver = match runtime.writer.try_complete_upload(
+            context,
+            upload_id,
+            uuid::Uuid::new_v4().to_string(),
+        ) {
+            Ok(receiver) => receiver,
+            Err(error) => return writer_error_response(error),
+        };
+        return match receiver.await {
+            Ok(Ok(result)) => complete_json(&result).into_response(),
+            Ok(Err(error)) => error.into_response(),
+            Err(_) => AuthError::Internal.into_response(),
+        };
+    }
+
+    let stage = uploads::stage_path(&data_dir, &status.channel_id, &upload_id);
+    let blob_id = uuid::Uuid::new_v4().to_string();
+    let blob = uploads::blob_path(&data_dir, &status.channel_id, &blob_id);
+    // A zero-byte upload completes without ever sending a chunk, so the channel
+    // directories may not exist yet; create them before the empty stage write
+    // and the rename.
+    if let Err(error) = uploads::prepare_channel_dirs(&data_dir, &status.channel_id) {
+        tracing::error!(error = %error, "attachment directory could not be prepared");
+        return AuthError::Internal.into_response();
+    }
+    let expected_size = status.size_bytes;
+    let expected_sha = status.sha256.clone();
+    if expected_size == 0
+        && tokio::fs::metadata(&stage).await.is_err()
+        && let Err(error) = tokio::fs::write(&stage, b"").await
+    {
+        tracing::error!(error = %error, "empty upload stage could not be created");
+        return AuthError::Internal.into_response();
+    }
+    let stage_for_task = stage.clone();
+    let blob_for_task = blob.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        verify_and_rename(
+            &stage_for_task,
+            &blob_for_task,
+            expected_size,
+            &expected_sha,
+        )
+    })
+    .await;
+    match verified {
+        Ok(Ok(())) => {}
+        Ok(Err(VerifyFailure::Size)) => {
+            remove_stage(&data_dir, &status.channel_id, &upload_id).await;
+            if let Err(error) = mark_failed(&runtime, context.clone(), upload_id.clone()).await {
+                return error.into_response();
+            }
+            return AuthError::UploadSizeMismatch.into_response();
+        }
+        Ok(Err(VerifyFailure::Digest)) => {
+            remove_stage(&data_dir, &status.channel_id, &upload_id).await;
+            if let Err(error) = mark_failed(&runtime, context.clone(), upload_id.clone()).await {
+                return error.into_response();
+            }
+            return AuthError::UploadDigestMismatch.into_response();
+        }
+        Ok(Err(VerifyFailure::Io)) | Err(_) => return AuthError::Internal.into_response(),
+    }
+
+    let receiver =
+        match runtime
+            .writer
+            .try_complete_upload(context, upload_id.clone(), blob_id.clone())
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&blob).await;
+                return writer_error_response(error);
+            }
+        };
+    match receiver.await {
+        Ok(Ok(result)) => complete_json(&result).into_response(),
+        Ok(Err(error)) => {
+            // The reference did not commit: the renamed file is unreferenced and
+            // F-030's grace-period sweep reclaims it.
+            error.into_response()
+        }
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+/// Cancel one upload: `DELETE /v1/uploads/{upload_id}`.
+pub async fn cancel_upload(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(upload_id): Path<String>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let data_dir = data_dir(&runtime.database);
+    let _guard = state.upload_locks().lock(&upload_id).await;
+    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
+        Ok(status) => status,
+        Err(error) => return error.into_response(),
+    };
+    let receiver = match runtime.writer.try_cancel_upload(context, upload_id.clone()) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(cancelled)) => {
+            if cancelled.remove_stage {
+                remove_stage(&data_dir, &status.channel_id, &upload_id).await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+/// Stream one committed attachment:
+/// `GET /v1/channels/{channel_id}/messages/{message_id}/attachments/{index}`.
+pub async fn download_attachment(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((channel_id, message_id, attachment_index)): Path<(String, String, i64)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let database = runtime.database.clone();
+    let record = {
+        let context = context.clone();
+        let channel_id = channel_id.clone();
+        let message_id = message_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let connection =
+                crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+            uploads::download_record(
+                &connection,
+                &context,
+                &channel_id,
+                &message_id,
+                attachment_index,
+            )
+        })
+        .await
+    };
+    let record = match record {
+        Ok(Ok(record)) => record,
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => return AuthError::Internal.into_response(),
+    };
+
+    let data_dir = data_dir(&runtime.database);
+    let path = uploads::blob_path(&data_dir, &record.channel_id, &record.blob_id);
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(_) => {
+            tracing::error!("a committed attachment blob is missing");
+            return AuthError::Internal.into_response();
+        }
+    };
+    let size = match file.metadata().await {
+        Ok(metadata) => metadata.len(),
+        Err(_) => return AuthError::Internal.into_response(),
+    };
+    if size != record.size_bytes {
+        tracing::error!("a committed attachment blob does not match its row");
+        return AuthError::Internal.into_response();
+    }
+
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    let (status, start, end) = match range {
+        None => (StatusCode::OK, 0u64, size.saturating_sub(1)),
+        Some(value) => match uploads::parse_range(value, size) {
+            Some(Some((start, end))) => (StatusCode::PARTIAL_CONTENT, start, end),
+            _ => {
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, format!("bytes */{size}"))],
+                )
+                    .into_response();
+            }
+        },
+    };
+    let length = if size == 0 { 0 } else { end - start + 1 };
+
+    let mut file = file;
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return AuthError::Internal.into_response();
+    }
+    let stream = download_stream(
+        file,
+        length,
+        context,
+        runtime.database.clone(),
+        record.channel_id,
+        record.agent_id,
+        state.clock(),
+    );
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        header::HeaderValue::from_str(&length.to_string()).expect("content length"),
+    );
+    headers.insert(
+        header::ACCEPT_RANGES,
+        header::HeaderValue::from_static("bytes"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    if status == StatusCode::PARTIAL_CONTENT {
+        headers.insert(
+            header::CONTENT_RANGE,
+            header::HeaderValue::from_str(&format!("bytes {start}-{end}/{size}"))
+                .expect("content range"),
+        );
+    }
+    response
+}
+
+/// The recheck cadence of an open download: 16 MiB or 30 s, whichever first.
+struct DownloadState {
+    file: tokio::fs::File,
+    remaining: u64,
+    read: u64,
+    next_check: u64,
+    last_check: Instant,
+    context: AuthContext,
+    database: PathBuf,
+    channel_id: String,
+    agent_id: String,
+    clock: Arc<dyn Clock>,
+}
+
+fn download_stream(
+    file: tokio::fs::File,
+    length: u64,
+    context: AuthContext,
+    database: PathBuf,
+    channel_id: String,
+    agent_id: String,
+    clock: Arc<dyn Clock>,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+    let state = DownloadState {
+        file,
+        remaining: length,
+        read: 0,
+        next_check: uploads::RECHECK_BYTES,
+        last_check: Instant::now(),
+        context,
+        database,
+        channel_id,
+        agent_id,
+        clock,
+    };
+    stream::unfold(state, |mut state| async move {
+        if state.remaining == 0 {
+            return None;
+        }
+        if state.read >= state.next_check || state.last_check.elapsed() >= uploads::RECHECK_INTERVAL
+        {
+            let database = state.database.clone();
+            let context = state.context.clone();
+            let channel_id = state.channel_id.clone();
+            let agent_id = state.agent_id.clone();
+            let now = state.clock.now();
+            let checked = tokio::task::spawn_blocking(move || {
+                let connection = crate::server::db::open_reader(&database)
+                    .map_err(|_| std::io::Error::other("download recheck reader"))?;
+                uploads::recheck_stream(&connection, &context, &channel_id, &agent_id, now)
+                    .map_err(|_| std::io::Error::other("authorisation recheck failed"))
+            })
+            .await;
+            match checked {
+                Ok(Ok(())) => {
+                    state.next_check = state.read + uploads::RECHECK_BYTES;
+                    state.last_check = Instant::now();
+                }
+                _ => {
+                    state.remaining = 0;
+                    return Some((
+                        Err(std::io::Error::other("download authorisation revoked")),
+                        state,
+                    ));
+                }
+            }
+        }
+        let want = state.remaining.min(uploads::DOWNLOAD_CHUNK_BYTES as u64) as usize;
+        let mut buffer = vec![0u8; want];
+        match state.file.read(&mut buffer).await {
+            Ok(0) => None,
+            Ok(read) => {
+                state.remaining = state.remaining.saturating_sub(read as u64);
+                state.read = state.read.saturating_add(read as u64);
+                buffer.truncate(read);
+                Some((Ok(Bytes::from(buffer)), state))
+            }
+            Err(error) => {
+                state.remaining = 0;
+                Some((Err(error), state))
+            }
+        }
+    })
+}
+
+enum VerifyFailure {
+    Size,
+    Digest,
+    Io,
+}
+
+/// Verify the staged length and digest, fsync, rename into `files/` on the same
+/// filesystem and fsync the parent directory. Runs on a blocking task, never in
+/// a transaction.
+fn verify_and_rename(
+    stage: &FsPath,
+    blob: &FsPath,
+    expected_size: u64,
+    expected_sha: &str,
+) -> Result<(), VerifyFailure> {
+    let mut file = std::fs::File::open(stage).map_err(|_| VerifyFailure::Io)?;
+    let length = file.metadata().map_err(|_| VerifyFailure::Io)?.len();
+    if length != expected_size {
+        return Err(VerifyFailure::Size);
+    }
+    let (hashed, sha256) = uploads::hash_reader(&mut file).map_err(|_| VerifyFailure::Io)?;
+    if hashed != expected_size || sha256 != expected_sha {
+        return Err(VerifyFailure::Digest);
+    }
+    file.sync_all().map_err(|_| VerifyFailure::Io)?;
+    drop(file);
+    std::fs::rename(stage, blob).map_err(|_| VerifyFailure::Io)?;
+    if let Some(parent) = blob.parent()
+        && fsync_dir(parent).is_err()
+    {
+        let _ = std::fs::remove_file(blob);
+        return Err(VerifyFailure::Io);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fsync_dir(path: &FsPath) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn fsync_dir(_path: &FsPath) -> std::io::Result<()> {
+    Ok(())
+}
+
+async fn read_status(
+    database: &FsPath,
+    context: AuthContext,
+    upload_id: String,
+) -> Result<uploads::UploadStatus, AuthError> {
+    let database = database.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        uploads::status(&connection, &context, &upload_id)
+    })
+    .await
+    .map_err(|_| AuthError::Internal)?
+}
+
+async fn mark_failed(
+    runtime: &crate::server::AuthRuntime,
+    context: AuthContext,
+    upload_id: String,
+) -> Result<(), AuthError> {
+    let receiver = runtime
+        .writer
+        .try_fail_upload(context, upload_id)
+        .map_err(|_| AuthError::Internal)?;
+    receiver.await.map_err(|_| AuthError::Internal)?
+}
+
+async fn truncate_stage(data_dir: &FsPath, channel_id: &str, upload_id: &str, offset: u64) {
+    let stage = uploads::stage_path(data_dir, channel_id, upload_id);
+    if let Ok(file) = tokio::fs::OpenOptions::new().write(true).open(&stage).await {
+        let _ = file.set_len(offset).await;
+    }
+}
+
+async fn remove_stage(data_dir: &FsPath, channel_id: &str, upload_id: &str) {
+    let stage = uploads::stage_path(data_dir, channel_id, upload_id);
+    let _ = tokio::fs::remove_file(&stage).await;
+}
+
+fn complete_json(result: &uploads::CompleteResult) -> axum::Json<Value> {
+    axum::Json(json!({
+        "upload_id": result.upload_id,
+        "blob_id": result.blob_id,
+        "size_bytes": result.size_bytes,
+        "sha256": result.sha256,
+    }))
+}
+
+fn data_dir(database: &FsPath) -> PathBuf {
+    database
+        .parent()
+        .map(FsPath::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn parse_reservation(value: &Value) -> Result<ReservationInput, AuthError> {
+    let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
+    let allowed = [
+        "operation_id",
+        "message_id",
+        "generation",
+        "session_id",
+        "manifest_index",
+        "name",
+        "size_bytes",
+        "sha256",
+    ];
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(AuthError::InvalidPayload);
+    }
+    let field = |name: &str| -> Result<String, AuthError> {
+        object
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or(AuthError::InvalidPayload)
+    };
+    let input = ReservationInput {
+        operation_id: field("operation_id")?,
+        message_id: field("message_id")?,
+        generation: object
+            .get("generation")
+            .and_then(Value::as_i64)
+            .ok_or(AuthError::InvalidPayload)?,
+        session_id: field("session_id")?,
+        manifest_index: object
+            .get("manifest_index")
+            .and_then(Value::as_i64)
+            .ok_or(AuthError::InvalidPayload)?,
+        name: field("name")?,
+        size_bytes: object
+            .get("size_bytes")
+            .and_then(Value::as_u64)
+            .ok_or(AuthError::InvalidPayload)?,
+        sha256: field("sha256")?,
+    };
+    uploads::validate_reservation(&input)?;
+    Ok(input)
+}

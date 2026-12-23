@@ -10,7 +10,8 @@
 //! per-(channel, device) catch-up cursor and `memberships.origin` (F-024);
 //! schema 7 adds explicit queue consent, expiry, uncertain tracking, the replay
 //! payload and the `held_drafts` table (F-026); schema 8 adds the private
-//! `spool_files` table and the `message_attachments` table (F-028).
+//! `spool_files` table and the `message_attachments` table (F-028); schema 9
+//! adds `upload_progress` and `message_attachments.download_offset` (F-029).
 //! Unknown future versions, nonempty unversioned databases and incomplete
 //! journals are refused before any migration runs. Each migration is one
 //! transaction, so a failure leaves the previous version intact.
@@ -19,7 +20,7 @@ use rusqlite::Connection;
 use std::fmt;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -30,6 +31,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (6, include_str!("schema_006.sql")),
     (7, include_str!("schema_007.sql")),
     (8, include_str!("schema_008.sql")),
+    (9, include_str!("schema_009.sql")),
 ];
 
 #[derive(Debug)]
@@ -200,6 +202,21 @@ const V8_ATTACHMENT_COLUMNS: &[&str] = &[
 ];
 const V8_INDEXES: &[&str] = &["spool_by_scope"];
 
+const V9_TABLES: &[&str] = &["upload_progress"];
+const V9_UPLOAD_COLUMNS: &[&str] = &[
+    "upload_id",
+    "spool_id",
+    "name",
+    "size_bytes",
+    "sha256",
+    "offset",
+    "state",
+    "expires_at",
+    "updated_at",
+];
+const V9_ATTACHMENT_COLUMNS: &[&str] = &["download_offset"];
+const V9_INDEXES: &[&str] = &["upload_progress_by_operation"];
+
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
         return Err(JournalError::InvalidSchema { found: version });
@@ -229,6 +246,9 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     }
     if version >= 8 {
         required.extend_from_slice(V8_TABLES);
+    }
+    if version >= 9 {
+        required.extend_from_slice(V9_TABLES);
     }
     let mut missing = missing_schema_objects(connection, &required)?;
     if version >= 3 {
@@ -282,6 +302,23 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             V8_ATTACHMENT_COLUMNS,
         )?);
         for index in V8_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
+        }
+    }
+    if version >= 9 {
+        missing.extend(missing_columns(
+            connection,
+            "upload_progress",
+            V9_UPLOAD_COLUMNS,
+        )?);
+        missing.extend(missing_columns(
+            connection,
+            "message_attachments",
+            V9_ATTACHMENT_COLUMNS,
+        )?);
+        for index in V9_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(*index);
             }
@@ -552,12 +589,12 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(table_count(journal.connection()), 12);
+            assert_eq!(table_count(journal.connection()), 13);
         }
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen migrated database");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-            assert_eq!(table_count(journal.connection()), 12);
+            assert_eq!(table_count(journal.connection()), 13);
         }
         cleanup(&path);
     }
@@ -968,15 +1005,15 @@ mod tests {
             assert_eq!(read_schema_version(&connection).unwrap(), 1);
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 8);
-        assert_eq!(table_count(journal.connection()), 12);
+        assert_eq!(journal.schema_version().unwrap(), 9);
+        assert_eq!(table_count(journal.connection()), 13);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
         assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 8);
+            assert_eq!(journal.schema_version().unwrap(), 9);
             assert_eq!(count(journal.connection(), "profiles"), 0);
         }
         cleanup(&path);
@@ -1016,7 +1053,7 @@ mod tests {
 
         let journal = Journal::open(&path).expect("upgrade");
         let connection = journal.connection();
-        assert_eq!(journal.schema_version().unwrap(), 8);
+        assert_eq!(journal.schema_version().unwrap(), 9);
         let (profile_id, remote_channel_id, remote_operation_id): (
             Option<String>,
             Option<String>,
@@ -1055,7 +1092,7 @@ mod tests {
 
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 8);
+            assert_eq!(journal.schema_version().unwrap(), 9);
             assert_eq!(count(journal.connection(), "channels"), 1);
         }
         cleanup(&path);
@@ -1116,19 +1153,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_nine_journal() {
+    fn refuses_a_version_ten_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 9).unwrap();
+            connection.pragma_update(None, "user_version", 10).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 9 must be refused"),
+            Ok(_) => panic!("schema 10 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 9);
+                assert_eq!(found, 10);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),
@@ -1183,7 +1220,7 @@ mod tests {
             assert_eq!(read_schema_version(&connection).unwrap(), 3);
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 8);
+        assert_eq!(journal.schema_version().unwrap(), 9);
         for column in V4_MESSAGE_COLUMNS {
             let value: String = journal
                 .connection()
@@ -1196,7 +1233,7 @@ mod tests {
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 8);
+            assert_eq!(journal.schema_version().unwrap(), 9);
         }
         cleanup(&path);
     }
@@ -1255,7 +1292,7 @@ mod tests {
             assert_eq!(read_schema_version(&connection).unwrap(), 4);
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 8);
+        assert_eq!(journal.schema_version().unwrap(), 9);
         let remote_seq: Option<i64> = journal
             .connection()
             .query_row("SELECT remote_seq FROM outbox", [], |row| row.get(0))
@@ -1265,7 +1302,7 @@ mod tests {
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 8);
+            assert_eq!(journal.schema_version().unwrap(), 9);
         }
         cleanup(&path);
     }
@@ -1450,7 +1487,7 @@ mod tests {
         }
         let journal = Journal::open(&path).expect("upgrade");
         let connection = journal.connection();
-        assert_eq!(journal.schema_version().unwrap(), 8);
+        assert_eq!(journal.schema_version().unwrap(), 9);
         let local_origin: String = connection
             .query_row(
                 "SELECT origin FROM memberships WHERE channel_id = ?1",
@@ -1488,7 +1525,7 @@ mod tests {
 
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 8);
+            assert_eq!(journal.schema_version().unwrap(), 9);
             assert_eq!(count(journal.connection(), "sync_cursors"), 0);
         }
         cleanup(&path);
@@ -1598,7 +1635,7 @@ mod tests {
             insert_outbox(&connection, &channel, &agent, &uuid(), &uuid()).unwrap();
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 8);
+        assert_eq!(journal.schema_version().unwrap(), 9);
         let (allow_queue, queued_at, uncertain_since, payload): (
             i64,
             Option<String>,
@@ -1621,7 +1658,7 @@ mod tests {
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 8);
+            assert_eq!(journal.schema_version().unwrap(), 9);
             assert_eq!(count(journal.connection(), "outbox"), 1);
         }
         cleanup(&path);
@@ -1763,7 +1800,7 @@ mod tests {
             connection.pragma_update(None, "user_version", 7).unwrap();
         }
         let journal = Journal::open(&path).expect("upgrade");
-        assert_eq!(journal.schema_version().unwrap(), 8);
+        assert_eq!(journal.schema_version().unwrap(), 9);
         let connection = journal.connection();
         for table in V8_TABLES {
             assert!(
@@ -1794,7 +1831,7 @@ mod tests {
         drop(journal);
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen");
-            assert_eq!(journal.schema_version().unwrap(), 8);
+            assert_eq!(journal.schema_version().unwrap(), 9);
         }
         cleanup(&path);
     }
@@ -1943,12 +1980,180 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_a_real_version_eight_journal_to_nine_with_upload_progress() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..8] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            connection.pragma_update(None, "user_version", 8).unwrap();
+        }
+        let journal = Journal::open(&path).expect("upgrade");
+        assert_eq!(journal.schema_version().unwrap(), 9);
+        let connection = journal.connection();
+        assert!(object_exists(connection, "table", "upload_progress").unwrap());
+        assert!(
+            object_exists(connection, "index", "upload_progress_by_operation").unwrap(),
+            "upload_progress_by_operation"
+        );
+        for column in V9_UPLOAD_COLUMNS {
+            assert!(
+                missing_columns(connection, "upload_progress", &[column])
+                    .unwrap()
+                    .is_empty(),
+                "{column}"
+            );
+        }
+        for column in V9_ATTACHMENT_COLUMNS {
+            assert!(
+                missing_columns(connection, "message_attachments", &[column])
+                    .unwrap()
+                    .is_empty(),
+                "{column}"
+            );
+        }
+        drop(journal);
+        for _ in 0..2 {
+            let journal = Journal::open(&path).expect("reopen");
+            assert_eq!(journal.schema_version().unwrap(), 9);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_nine_journal() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..8] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            connection.pragma_update(None, "user_version", 9).unwrap();
+        }
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("incomplete schema 9 must be refused"),
+            Err(error) => error,
+        };
+        match error {
+            JournalError::IncompleteSchema { missing } => {
+                assert!(missing.contains(&"upload_progress"));
+                assert!(missing.contains(&"download_offset"));
+                assert!(missing.contains(&"upload_progress_by_operation"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            assert_eq!(read_schema_version(&connection).unwrap(), 9);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_version_nine_migration_leaves_version_eight_intact() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..8] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            let error = apply_migration(
+                &mut connection,
+                9,
+                "CREATE TABLE upload_progress (upload_id TEXT); CREATE TABLE broken (",
+            )
+            .expect_err("failed migration");
+            assert!(
+                error.to_string().contains("syntax error")
+                    || error.to_string().contains("incomplete")
+            );
+            assert_eq!(read_schema_version(&connection).unwrap(), 8);
+            assert!(!object_exists(&connection, "table", "upload_progress").unwrap());
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn schema_nine_upload_progress_bounds_and_spool_cascade_hold() {
+        let journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection();
+        let channel = uuid();
+        let agent = uuid();
+        insert_channel(connection, &channel, "cleanroom").unwrap();
+        insert_agent(connection, &agent, "infra").unwrap();
+        insert_membership(connection, &channel, &agent, "infra").unwrap();
+        let spool_id = uuid();
+        connection
+            .execute(
+                "INSERT INTO spool_files
+                 (spool_id, channel_id, profile_id, name, size_bytes, sha256,
+                  state, created_at, staged_at)
+                 VALUES (?1, ?2, NULL, 'Report.txt', 4, ?3, 'staged', ?4, ?4)",
+                params![spool_id, channel, "a".repeat(64), TIMESTAMP],
+            )
+            .unwrap();
+        let insert_progress = |upload_id: Option<&str>, offset: i64, state: &str| {
+            connection.execute(
+                "INSERT INTO upload_progress
+                 (channel_id, sender_agent_id, operation_id, manifest_index, upload_id,
+                  spool_id, name, size_bytes, sha256, offset, state, expires_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 'Report.txt', 4, ?6, ?7, ?8, NULL, ?9)",
+                params![
+                    channel,
+                    agent,
+                    uuid(),
+                    upload_id,
+                    spool_id,
+                    "a".repeat(64),
+                    offset,
+                    state,
+                    TIMESTAMP
+                ],
+            )
+        };
+        insert_progress(Some(&uuid()), 0, "reserved").expect("reserved");
+        insert_progress(Some(&uuid()), 4, "complete").expect("complete");
+        assert!(
+            insert_progress(Some(&uuid()), 5, "uploading").is_err(),
+            "the offset never exceeds the size"
+        );
+        assert!(
+            insert_progress(Some(&uuid()), 0, "done").is_err(),
+            "the CHECK rejects other states"
+        );
+        assert!(
+            insert_progress(Some("not-a-uuid"), 0, "reserved").is_err(),
+            "the upload id is a UUID"
+        );
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO message_attachments
+                     (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                      sha256, spool_id, verification_state, created_at, download_offset)
+                     VALUES (?1, ?2, 1, 'local', 'Report.txt', 1, ?3, ?4, 'verified', ?5, -1)",
+                    params![channel, uuid(), "a".repeat(64), spool_id, TIMESTAMP],
+                )
+                .is_err(),
+            "download_offset is never negative"
+        );
+        connection
+            .execute(
+                "DELETE FROM spool_files WHERE spool_id = ?1",
+                params![spool_id],
+            )
+            .expect("spool delete cascades");
+        assert_eq!(count(connection, "upload_progress"), 0);
+    }
+
+    #[test]
     fn opening_a_journal_creates_no_profile_sidecar_file() {
         let directory = std::env::temp_dir().join(format!("postquay-journal-dir-{}", uuid()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("journal.sqlite");
         let journal = Journal::open(&path).expect("open");
-        assert_eq!(journal.schema_version().unwrap(), 8);
+        assert_eq!(journal.schema_version().unwrap(), 9);
         drop(journal);
 
         let names: Vec<String> = std::fs::read_dir(&directory)

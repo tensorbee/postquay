@@ -241,14 +241,6 @@ pub fn local_write_failed() -> ErrorBody {
     )
 }
 
-pub fn unsupported_remote() -> ErrorBody {
-    ErrorBody::new(
-        "unsupported_remote",
-        false,
-        "Remote attachment sends are not available until F-029.",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
