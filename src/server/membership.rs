@@ -257,6 +257,9 @@ pub struct MessageRecord {
     pub actor_username: Option<String>,
     pub actor_hostname: Option<String>,
     pub actor_agent_name: Option<String>,
+    /// The committed attachment manifest (F-029), in index order. Empty for a
+    /// message without attachments.
+    pub attachments: Vec<crate::server::uploads::AttachmentRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1828,6 +1831,7 @@ mod tests {
             account_id: account_id.to_owned(),
             device_id: device_id.to_owned(),
             credential_id: Uuid::new_v4().to_string(),
+            token_hash: None,
             expires_at: "2026-01-01T00:15:00Z".to_owned(),
             org: OrgContext {
                 org_id: org_id.to_owned(),

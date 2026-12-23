@@ -4,7 +4,8 @@
 //! `PreAuth` (auth config, exchange, refresh, logout) and `Tenant` (everything
 //! else). Every `Tenant` route is wrapped with the session extractor, so it
 //! cannot run without a validated access token. Request bodies are capped at
-//! 64 KiB, every route has a 10 second timeout, and request logs carry only the
+//! 64 KiB, every route has a 10 second timeout except the 1 MiB chunk route
+//! (120 s) and the completion route (600 s), and request logs carry only the
 //! method, matched route template, status and latency.
 
 use crate::server::AppState;
@@ -30,6 +31,10 @@ use tower_http::timeout::TimeoutLayer;
 
 pub const MAX_REQUEST_BODY: usize = 128 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// A 1 MiB chunk on a link slower than about 70 kbit/s needs more than 10 s.
+pub const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Verification and rename may hash a 256 MiB file on a slow disk.
+pub const COMPLETION_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 pub const MAX_HOSTNAME_LABEL: usize = 128;
 pub const MAX_PLATFORM_LENGTH: usize = 64;
 pub const MAX_NONCE_LENGTH: usize = 256;
@@ -79,6 +84,12 @@ pub enum Handler {
     AssignAgent,
     PublishMessage,
     MessageReceipt,
+    CreateUpload,
+    UploadChunk,
+    UploadStatus,
+    CompleteUpload,
+    CancelUpload,
+    DownloadAttachment,
 }
 
 #[derive(Debug, Clone)]
@@ -290,10 +301,62 @@ pub const ROUTES: &[RouteSpec] = &[
         auth: AuthClass::Tenant,
         handler: Handler::MessageReceipt,
     },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/channels/{channel_id}/uploads",
+        auth: AuthClass::Tenant,
+        handler: Handler::CreateUpload,
+    },
+    RouteSpec {
+        method: Method::PATCH,
+        path: "/v1/uploads/{upload_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::UploadChunk,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/uploads/{upload_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::UploadStatus,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/uploads/{upload_id}/complete",
+        auth: AuthClass::Tenant,
+        handler: Handler::CompleteUpload,
+    },
+    RouteSpec {
+        method: Method::DELETE,
+        path: "/v1/uploads/{upload_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::CancelUpload,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index}",
+        auth: AuthClass::Tenant,
+        handler: Handler::DownloadAttachment,
+    },
 ];
 
+/// The timeout of one route. The chunk and completion routes are sized for
+/// their worst case; every other route keeps the 10 s JSON budget.
+pub fn route_timeout(route: &RouteSpec) -> Duration {
+    match route.handler {
+        Handler::UploadChunk => CHUNK_REQUEST_TIMEOUT,
+        Handler::CompleteUpload => COMPLETION_REQUEST_TIMEOUT,
+        _ => REQUEST_TIMEOUT,
+    }
+}
+
 pub fn router(state: AppState) -> Router {
-    let mut router = Router::new();
+    // The chunk route has its own 1 MiB body limit (S5-R1); every other route
+    // keeps the 128 KiB JSON request cap. The split keeps the exemption local
+    // to one route instead of weakening a global cap. The timeout layer is
+    // applied per route so the chunk and completion routes can exceed 10 s
+    // without exempting every other route.
+    let mut limited = Router::new();
+    let mut chunk = Router::new();
     for route in ROUTES {
         let method = method_router(route);
         let method = if route.auth == AuthClass::Tenant {
@@ -304,15 +367,34 @@ pub fn router(state: AppState) -> Router {
         } else {
             method
         };
-        router = router.route(route.path, method);
+        let timeout =
+            TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, route_timeout(route));
+        let is_chunk = route.path == "/v1/uploads/{upload_id}" && route.method == Method::PATCH;
+        // The timeout is the outermost layer so it covers body reads and the
+        // handler, including the completion route's blocking hash.
+        if is_chunk {
+            chunk = chunk.route(
+                route.path,
+                method
+                    .layer::<RequestBodyLimitLayer, std::convert::Infallible>(
+                        RequestBodyLimitLayer::new(crate::server::uploads::MAX_CHUNK_BYTES + 4096),
+                    )
+                    .layer::<TimeoutLayer, std::convert::Infallible>(timeout),
+            );
+        } else {
+            limited = limited.route(
+                route.path,
+                method
+                    .layer::<RequestBodyLimitLayer, std::convert::Infallible>(
+                        RequestBodyLimitLayer::new(MAX_REQUEST_BODY),
+                    )
+                    .layer::<TimeoutLayer, std::convert::Infallible>(timeout),
+            );
+        }
     }
-    router
+    limited
+        .merge(chunk)
         .with_state(state)
-        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            REQUEST_TIMEOUT,
-        ))
         .layer(middleware::from_fn(log_requests))
 }
 
@@ -354,6 +436,12 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::AssignAgent) => post(routes::sessions::assign_agent),
         (Method::POST, Handler::PublishMessage) => post(routes::messages::publish),
         (Method::GET, Handler::MessageReceipt) => get(routes::messages::receipt),
+        (Method::POST, Handler::CreateUpload) => post(routes::uploads::create_upload),
+        (Method::PATCH, Handler::UploadChunk) => patch(routes::uploads::upload_chunk),
+        (Method::GET, Handler::UploadStatus) => get(routes::uploads::upload_status),
+        (Method::POST, Handler::CompleteUpload) => post(routes::uploads::complete_upload),
+        (Method::DELETE, Handler::CancelUpload) => delete(routes::uploads::cancel_upload),
+        (Method::GET, Handler::DownloadAttachment) => get(routes::uploads::download_attachment),
         _ => MethodRouter::new(),
     }
 }
@@ -928,7 +1016,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 33);
+        assert_eq!(ROUTES.len(), 39);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -958,12 +1046,39 @@ mod tests {
                 | "/v1/channels/{channel_id}/agents/{agent_id}/rename"
                 | "/v1/channels/{channel_id}/agents/{agent_id}/assign"
                 | "/v1/channels/{channel_id}/messages"
-                | "/v1/operations/{operation_id}" => {
+                | "/v1/operations/{operation_id}"
+                | "/v1/channels/{channel_id}/uploads"
+                | "/v1/uploads/{upload_id}"
+                | "/v1/uploads/{upload_id}/complete"
+                | "/v1/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index}" =>
+                {
                     assert_eq!(route.auth, AuthClass::Tenant, "{}", route.path)
                 }
                 other => panic!("unclassified route {other}"),
             }
         }
+    }
+
+    #[test]
+    fn upload_transfer_routes_have_sized_timeouts_and_every_other_route_keeps_ten_seconds() {
+        assert_eq!(CHUNK_REQUEST_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(COMPLETION_REQUEST_TIMEOUT, Duration::from_secs(600));
+        let mut sized = 0;
+        for route in ROUTES {
+            let timeout = route_timeout(route);
+            match route.handler {
+                Handler::UploadChunk => {
+                    assert_eq!(timeout, CHUNK_REQUEST_TIMEOUT, "{}", route.path);
+                    sized += 1;
+                }
+                Handler::CompleteUpload => {
+                    assert_eq!(timeout, COMPLETION_REQUEST_TIMEOUT, "{}", route.path);
+                    sized += 1;
+                }
+                _ => assert_eq!(timeout, REQUEST_TIMEOUT, "{}", route.path),
+            }
+        }
+        assert_eq!(sized, 2, "only the chunk and completion routes are sized");
     }
 
     #[tokio::test]
@@ -1102,6 +1217,7 @@ mod tests {
                 account_id: "00000000-0000-4000-8000-000000000001".to_owned(),
                 device_id: "00000000-0000-4000-8000-000000000002".to_owned(),
                 credential_id: "00000000-0000-4000-8000-000000000003".to_owned(),
+                token_hash: None,
                 expires_at: "2026-01-01T00:15:00Z".to_owned(),
                 org: OrgContext {
                     org_id: "00000000-0000-4000-8000-000000000004".to_owned(),

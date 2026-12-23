@@ -50,6 +50,12 @@ pub struct PublishInput {
     /// Accepted for a uniform request shape and validated against the kind, but
     /// never trusted: the server derives the stored value from `kind`.
     pub requires_response: Option<bool>,
+    /// Committed uploads referenced by this message, in manifest order (F-029).
+    /// An empty list keeps the S04 digest and publish path.
+    pub attachments: Vec<crate::server::uploads::AttachmentInput>,
+    /// Explicit evidence references on a resolution (F-030, S5-R5). Empty for
+    /// every other kind and for a resolution without evidence.
+    pub evidence: Vec<crate::attachments::EvidenceRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +131,24 @@ pub fn validate_input(input: &PublishInput) -> Result<(), AuthError> {
     }
     if input.body.len() > MAX_BODY || input.body.chars().count() > MAX_BODY {
         return Err(AuthError::MessageTooLarge);
+    }
+    for attachment in &input.attachments {
+        crate::server::uploads::validate_attachment(attachment)?;
+    }
+    crate::server::uploads::refuse_duplicate_attachment_names(
+        &input
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    if !input.evidence.is_empty() {
+        if input.kind != threads::RESOLUTION {
+            return Err(AuthError::InvalidPayload);
+        }
+        if input.evidence.len() > crate::attachments::MAX_ATTACHMENTS {
+            return Err(AuthError::InvalidEvidence);
+        }
     }
     Ok(())
 }
@@ -405,6 +429,16 @@ pub fn publish_with_hints(
     };
 
     let requires_response = i64::from(input.kind == threads::QUESTION);
+    // F-030/S5-R5: each evidence reference must be a committed attachment row of
+    // a message in this channel and this thread. The check runs inside the
+    // resolution transaction so a concurrent purge cannot remove the reference
+    // between the check and the commit.
+    validate_evidence(
+        &transaction,
+        &channel.channel_id,
+        &thread_id,
+        &input.evidence,
+    )?;
     transaction
         .execute(
             "INSERT INTO messages (
@@ -426,6 +460,20 @@ pub fn publish_with_hints(
             ],
         )
         .map_err(|_| AuthError::Internal)?;
+
+    // Committed uploads are referenced in the same transaction as the message.
+    // A foreign, incomplete or mismatched reference rolls the whole publish
+    // back, so a reader never sees a message with a partial manifest.
+    crate::server::uploads::insert_published_attachments(
+        &transaction,
+        &channel.channel_id,
+        &agent_id,
+        input.generation,
+        &input.operation_id,
+        &input.message_id,
+        &input.attachments,
+        &now_text,
+    )?;
 
     let attribution = sessions::attribution_for(&transaction, context, &channel.channel_id)?;
     let payload = serde_json::json!({
@@ -485,6 +533,36 @@ pub fn publish_with_hints(
     })
 }
 
+/// Validate each evidence reference inside the resolution transaction: the
+/// message must be committed in this channel and thread, and the 1-based file
+/// index must name a committed attachment row. Anything else is
+/// 400 `invalid_evidence` (F-030, S5-R5).
+fn validate_evidence(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+    thread_id: &str,
+    evidence: &[crate::attachments::EvidenceRef],
+) -> Result<(), AuthError> {
+    for item in evidence {
+        let committed: bool = transaction
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM message_attachments a
+                     JOIN messages m ON m.channel_id = a.channel_id
+                                    AND m.message_id = a.message_id
+                     WHERE a.channel_id = ?1 AND a.message_id = ?2
+                       AND a.attachment_index = ?3 AND m.thread_id = ?4)",
+                params![channel_id, item.message_id, item.file_id, thread_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        if !committed {
+            return Err(AuthError::InvalidEvidence);
+        }
+    }
+    Ok(())
+}
+
 /// Read one receipt for its authorised submitter. The caller's account and
 /// pinned organisation must own the submitting agent; anything else is the
 /// uniform 404.
@@ -525,14 +603,32 @@ pub fn receipt(
 /// the digest never depends on a name resolution that can change later. The
 /// client computes the same definition for its outbox dedupe.
 pub fn request_digest(input: &PublishInput) -> String {
-    digest_fields(
+    let base = digest_fields(
         &input.message_id,
         &input.kind,
         input.recipient.as_deref().unwrap_or(""),
         input.reply_to.as_deref().unwrap_or(""),
         &input.subject,
         &input.body,
-    )
+    );
+    let base = crate::attachments::evidence_digest(&base, &input.evidence);
+    if input.attachments.is_empty() {
+        return base;
+    }
+    let entries = input
+        .attachments
+        .iter()
+        .map(|attachment| {
+            crate::attachments::ManifestEntry::new(
+                String::new(),
+                attachment.manifest_index as u32,
+                attachment.name.clone(),
+                attachment.size_bytes,
+                attachment.sha256.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    crate::attachments::outbox_digest(&base, &entries)
 }
 
 /// The shared digest definition for one remote publish request.
@@ -644,6 +740,7 @@ mod tests {
             account_id: account_id.to_owned(),
             device_id: device_id.to_owned(),
             credential_id: Uuid::new_v4().to_string(),
+            token_hash: None,
             expires_at: "2026-01-01T00:15:00Z".to_owned(),
             org: OrgContext {
                 org_id: org_id.to_owned(),
@@ -754,6 +851,8 @@ mod tests {
             subject: "deploy".to_owned(),
             body: "Can you deploy?".to_owned(),
             requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
         }
     }
 
@@ -1131,6 +1230,8 @@ mod tests {
             subject: String::new(),
             body: "Deployed.".to_owned(),
             requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
         };
         let result = publish(
             &mut connection,
@@ -1659,6 +1760,8 @@ mod tests {
             subject: String::new(),
             body: "Deployed.".to_owned(),
             requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
         };
         let first = publish(
             &mut connection,
@@ -1761,6 +1864,8 @@ mod tests {
             subject: subject.to_owned(),
             body: body.to_owned(),
             requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
         }
     }
 
@@ -2169,6 +2274,8 @@ mod tests {
                 subject: "other".to_owned(),
                 body: "Elsewhere.".to_owned(),
                 requires_response: None,
+                attachments: Vec::new(),
+                evidence: Vec::new(),
             },
             FixedClock::at(T0 + 30).now(),
         )
@@ -2286,6 +2393,8 @@ mod tests {
             subject,
             body,
             requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
         };
         assert!(
             validate_input(&fixture_input(

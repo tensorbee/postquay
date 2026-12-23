@@ -66,21 +66,39 @@ enum ChannelCommand {
     },
 }
 
+enum BackupCommand {
+    Create {
+        config: String,
+        output: String,
+        encrypt_to: Option<String>,
+    },
+    Restore {
+        config: String,
+        set: String,
+        decrypt_with: Option<String>,
+    },
+}
+
 enum Route {
     Demo,
     Tui,
     Help,
     AgentContext,
-    AgentSend,
-    AgentReply,
+    AgentSend(Vec<String>),
+    AgentReply(Vec<String>),
     AgentResolve,
     AgentInbox,
     AgentThread(String),
     AgentReceipt(String),
+    AgentAttachment(String, i64),
     AgentOther,
     Service(ServiceCommand),
-    Serve(String),
+    Serve {
+        config: String,
+        check: bool,
+    },
     Channel(ChannelCommand),
+    Backup(BackupCommand),
     Bind {
         path: String,
         channel: String,
@@ -156,16 +174,26 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Route::AgentContext => agent_context(session.as_deref()),
-        Route::AgentSend => agent_message(session.as_deref(), "send"),
-        Route::AgentReply => agent_message(session.as_deref(), "reply"),
-        Route::AgentResolve => agent_message(session.as_deref(), "resolve"),
+        Route::AgentSend(attachments) => agent_message(session.as_deref(), "send", &attachments),
+        Route::AgentReply(attachments) => agent_message(session.as_deref(), "reply", &attachments),
+        Route::AgentResolve => agent_message(session.as_deref(), "resolve", &[]),
         Route::AgentInbox => agent_inbox(session.as_deref()),
         Route::AgentThread(thread_id) => agent_thread(session.as_deref(), &thread_id),
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
+        Route::AgentAttachment(message_id, file_id) => {
+            agent_attachment(session.as_deref(), &message_id, file_id)
+        }
         Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
-        Route::Serve(config) => crate::server::serve(&config),
+        Route::Serve { config, check } => {
+            if check {
+                crate::server::check_config(&config)
+            } else {
+                crate::server::serve(&config)
+            }
+        }
         Route::Channel(command) => channel_command(command),
+        Route::Backup(command) => backup_command(command),
         Route::Bind {
             path,
             channel,
@@ -245,6 +273,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "login"
                         | "profile"
                         | "queue"
+                        | "backup"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -255,6 +284,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "service" => route_service(rest),
         [first, rest @ ..] if first == "serve" => route_serve(rest),
         [first, rest @ ..] if first == "channel" => route_channel(rest),
+        [first, rest @ ..] if first == "backup" => route_backup(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
         [first, rest @ ..] if first == "roster" => route_roster(rest),
         [first, rest @ ..] if first == "sync" => route_sync(rest),
@@ -342,10 +372,34 @@ fn route_service(args: &[String]) -> Route {
 }
 
 fn route_serve(args: &[String]) -> Route {
-    match args {
-        [flag, path] if flag == "--config" => Route::Serve(path.clone()),
-        [] => Route::Failure(ErrorBody::missing_config()),
-        _ => Route::Failure(ErrorBody::unsupported()),
+    let mut config: Option<String> = None;
+    let mut check = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--config" => {
+                if config.is_some() {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                match args.get(index + 1) {
+                    Some(path) => config = Some(path.clone()),
+                    None => return Route::Failure(ErrorBody::unsupported()),
+                }
+                index += 2;
+            }
+            "--check-config" => {
+                if check {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                check = true;
+                index += 1;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    match config {
+        Some(config) => Route::Serve { config, check },
+        None => Route::Failure(ErrorBody::missing_config()),
     }
 }
 
@@ -526,6 +580,52 @@ fn route_channel(args: &[String]) -> Route {
         },
         _ => Route::Failure(ErrorBody::unsupported()),
     }
+}
+
+fn route_backup(args: &[String]) -> Route {
+    let Some(command) = args.first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    match command.as_str() {
+        "create" => {
+            match parse_command_args(&args[1..], &["config", "output", "encrypt-to"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let (Some(config), Some(output)) =
+                        (values.remove("config"), values.remove("output"))
+                    else {
+                        return Route::Failure(backup_arguments_error());
+                    };
+                    Route::Backup(BackupCommand::Create {
+                        config,
+                        output,
+                        encrypt_to: values.remove("encrypt-to"),
+                    })
+                }
+                _ => Route::Failure(backup_arguments_error()),
+            }
+        }
+        "restore" => {
+            match parse_command_args(&args[1..], &["config", "set", "decrypt-with"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let (Some(config), Some(set)) = (values.remove("config"), values.remove("set"))
+                    else {
+                        return Route::Failure(backup_arguments_error());
+                    };
+                    Route::Backup(BackupCommand::Restore {
+                        config,
+                        set,
+                        decrypt_with: values.remove("decrypt-with"),
+                    })
+                }
+                _ => Route::Failure(backup_arguments_error()),
+            }
+        }
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn backup_arguments_error() -> ErrorBody {
+    crate::backup::BackupError::invalid_arguments().to_error_body()
 }
 
 fn route_sync(args: &[String]) -> Route {
@@ -772,12 +872,72 @@ fn route_agent(args: &[String]) -> Route {
         "inbox" if exact(args, &["inbox", "--json"]) => Route::AgentInbox,
         "thread" if args.len() == 3 && args[2] == "--json" => Route::AgentThread(args[1].clone()),
         "receipt" if args.len() == 3 && args[2] == "--json" => Route::AgentReceipt(args[1].clone()),
-        "send" if exact(args, &["send", "--stdin", "--json"]) => Route::AgentSend,
-        "reply" if exact(args, &["reply", "--stdin", "--json"]) => Route::AgentReply,
+        "attachment" if args.len() == 4 && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            match args[2].parse::<i64>() {
+                Ok(file_id)
+                    if (1..=crate::attachments::MAX_ATTACHMENTS as i64).contains(&file_id) =>
+                {
+                    Route::AgentAttachment(args[1].clone(), file_id)
+                }
+                _ => Route::Failure(ErrorBody::invalid_payload()),
+            }
+        }
+        "send" | "reply" => match parse_message_args(args) {
+            Ok(attachments) if operation == "send" => Route::AgentSend(attachments),
+            Ok(attachments) => Route::AgentReply(attachments),
+            Err(error) => Route::Failure(error),
+        },
         "resolve" if exact(args, &["resolve", "--stdin", "--json"]) => Route::AgentResolve,
-        "send" | "reply" | "resolve" => Route::Failure(ErrorBody::stdin_required()),
+        "resolve" => Route::Failure(ErrorBody::stdin_required()),
         _ => Route::AgentOther,
     }
+}
+
+/// Parse `send`/`reply` arguments: `--stdin`, `--json` and repeatable
+/// `--attach PATH`. Paths are validated lexically here so an absolute path or a
+/// `..` escape is refused before dispatch; the daemon resolves the canonical
+/// path and refuses a symlink escape.
+fn parse_message_args(args: &[String]) -> Result<Vec<String>, ErrorBody> {
+    let mut stdin = false;
+    let mut json = false;
+    let mut attachments = Vec::new();
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--stdin" => stdin = true,
+            "--json" => json = true,
+            "--attach" => {
+                let Some(path) = args.get(index + 1) else {
+                    return Err(ErrorBody::invalid_attachment_name());
+                };
+                if matches!(path.as_str(), "--stdin" | "--json" | "--attach") {
+                    return Err(ErrorBody::invalid_attachment_name());
+                }
+                validate_attachment_path(path)?;
+                attachments.push(path.clone());
+                index += 1;
+            }
+            _ => return Err(ErrorBody::unsupported()),
+        }
+        index += 1;
+    }
+    if !stdin || !json {
+        return Err(ErrorBody::stdin_required());
+    }
+    if attachments.len() > crate::attachments::MAX_ATTACHMENTS {
+        return Err(ErrorBody::invalid_payload());
+    }
+    crate::attachments::validate_names(&attachments)
+        .map_err(|_| ErrorBody::invalid_attachment_name())?;
+    Ok(attachments)
+}
+
+fn validate_attachment_path(path: &str) -> Result<(), ErrorBody> {
+    crate::attachments::validate_relative_path(path)
+        .map_err(|_| ErrorBody::invalid_attachment_name())
 }
 
 fn exact(args: &[String], expected: &[&str]) -> bool {
@@ -841,6 +1001,36 @@ fn channel_command(command: ChannelCommand) -> ExitCode {
             service_result(service::channel_stop(&name, profile.as_deref()))
         }
     }
+}
+
+fn backup_command(command: BackupCommand) -> ExitCode {
+    match command {
+        BackupCommand::Create {
+            config,
+            output,
+            encrypt_to,
+        } => match crate::backup::run_create(&config, &output, encrypt_to.as_deref()) {
+            Ok(report) => backup_success(report.to_json()),
+            Err(error) => failure(error.to_error_body()),
+        },
+        BackupCommand::Restore {
+            config,
+            set,
+            decrypt_with,
+        } => match crate::backup::run_restore(&config, &set, decrypt_with.as_deref()) {
+            Ok(report) => backup_success(report.to_json()),
+            Err(error) => failure(error.to_error_body()),
+        },
+    }
+}
+
+/// Operator commands print the versioned envelope; `ok`, the set path and the
+/// content-free counts and timings are the only fields (no bodies, names,
+/// lease paths or key material).
+fn backup_success(data: Value) -> ExitCode {
+    let envelope = Envelope::success(domain::request_id(), json!({"service": "operator"}), data);
+    println!("{envelope}");
+    ExitCode::SUCCESS
 }
 
 /// Read one bounded invitation. On a terminal it is masked; with `--stdin` one
@@ -992,15 +1182,42 @@ fn agent_context(session: Option<&str>) -> ExitCode {
     service_result(service::context(session))
 }
 
-fn agent_message(session: Option<&str>, command: &str) -> ExitCode {
+fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -> ExitCode {
     let payload = match stdin_payload() {
         Ok(payload) => payload,
         Err(error) => return failure(error),
     };
+    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    let mut merged = match fields.remove("attachments") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut paths = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(path) = item.as_str() else {
+                    return failure(ErrorBody::invalid_payload());
+                };
+                if validate_attachment_path(path).is_err() {
+                    return failure(ErrorBody::invalid_attachment_name());
+                }
+                paths.push(path.to_owned());
+            }
+            paths
+        }
+        Some(_) => return failure(ErrorBody::invalid_payload()),
+    };
+    merged.extend_from_slice(attachments);
+    if merged.len() > crate::attachments::MAX_ATTACHMENTS {
+        return failure(ErrorBody::invalid_payload());
+    }
+    if crate::attachments::validate_names(&merged).is_err() {
+        return failure(ErrorBody::invalid_attachment_name());
+    }
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
     };
-    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    if !merged.is_empty() {
+        fields.insert("attachments".into(), serde_json::json!(merged));
+    }
     fields.insert("session".into(), serde_json::json!(session));
     let fields = serde_json::Value::Object(fields);
     let result = match command {
@@ -1030,6 +1247,13 @@ fn agent_receipt(session: Option<&str>, operation_id: &str) -> ExitCode {
         return failure(ErrorBody::session_required());
     };
     service_result(service::receipt(session, operation_id))
+}
+
+fn agent_attachment(session: Option<&str>, message_id: &str, file_id: i64) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::attachment(session, message_id, file_id))
 }
 
 fn session_launch(
@@ -1635,6 +1859,17 @@ Usage:
                                 Remove the owned Linux systemd user unit.
   postquay serve --config PATH  Run the private self-hosted server.
                                 Requires an absolute data_dir in the TOML config.
+  postquay serve --config PATH --check-config
+                                Validate the server configuration and data
+                                directory without binding, locking or migrating.
+  postquay backup create --config PATH --output DIR [--encrypt-to RECIPIENT]
+                                Take a consistent online backup set (SQLite plus
+                                referenced blobs and revocation records) while
+                                holding a maintenance lease. Plaintext by
+                                default; encryption is optional.
+  postquay backup restore --config PATH --set DIR [--decrypt-with IDENTITY]
+                                Verify a backup set and restore it into an empty
+                                data directory; never binds or serves.
   postquay login --profile NAME --origin URL [--organisation ID]
                 [--device-code] [--yes]
                                 Sign in through the configured identity provider.
@@ -1672,7 +1907,8 @@ Usage:
                                 remote call is made.
   postquay queue resubmit OPERATION_ID --json
                                 Reconcile a held draft or queued row, then
-                                queue it again with a fresh operation ID.
+                                queue it again; an attachment keeps its
+                                operation ID and resumes.
   postquay device set-label --profile NAME --label LABEL --json
                                 Edit the enrolled device alias (owner or admin).
   postquay agent rename --profile NAME --channel NAME --agent-id UUID
@@ -1687,11 +1923,12 @@ Usage:
   postquay session revoke SESSION_ID
                                 Revoke an approved local session.
   postquay agent context --json Read the session binding.
-  postquay agent send --stdin --json
+  postquay agent send --stdin --json [--attach PATH]...
                                 Publish a question or standalone status from
-                                JSON on stdin; local channels commit locally,
-                                profile channels defer.
-  postquay agent reply --stdin --json
+                                JSON on stdin; local channels commit locally and
+                                may attach workspace files, profile channels
+                                defer.
+  postquay agent reply --stdin --json [--attach PATH]...
                                 Publish an acknowledgement, clarification,
                                 answer or status reply from JSON on stdin.
   postquay agent resolve --stdin --json
@@ -1703,6 +1940,13 @@ Usage:
                                 Read a thread this agent participates in.
   postquay agent receipt OPERATION_ID --json
                                 Read a sender-scoped operation receipt.
+  postquay agent attachment MESSAGE_ID FILE_ID --json
+                                Return the verified local reference of one
+                                attachment, or hydrate it into the private cache.
+                                A hydration that outlives the 80 s budget returns
+                                retryable remote_unavailable and continues in the
+                                daemon; call again for hydrating progress or the
+                                verified path.
   postquay agent <command> --json
                                 Route a versioned request envelope to the local service.
   postquay --help, -h           Show this help.
@@ -1728,10 +1972,53 @@ publishes through the profile worker and records the server sequence, or stays
 `uncertain` after an exhausted receipt lookup and two identical re-posts.
 `allow_queue` is explicit per send and defaults to false; with it, a
 disconnected profile commits an expiring `queued` row instead of failing.
+`postquay backup create` runs as a separate process against the live server: it
+holds `maintenance/lease-<id>.json` (0600, at most 6 h, renewed while running),
+takes the SQLite online backup through a read-only connection, copies every
+referenced blob with its size and SHA-256, exports the revocation, audit and
+deletion records and writes `manifest.json` last. A set is plaintext by default;
+`--encrypt-to` runs an operator-installed `age` from PATH. `postquay backup
+restore` verifies the manifest, every digest and the SQLite integrity, applies
+the revocations, ends sessions and expires interrupted uploads in one
+transaction, then renames the verified tree into an empty data directory. It
+refuses an incomplete set, a corrupt file, a newer schema or build, a non-empty
+target and a missing revocation log. No migration is added: server schema stays
+7 and local schema stays 9.
+`send --attach` and `reply --attach` accept workspace-relative paths on a local
+channel; the daemon snapshots them into a private spool on a dedicated file
+thread, records a portable-name/size/SHA-256 manifest and commits the message,
+event, outbox, spool and attachment rows in one transaction. On a remote
+channel the same command is a two-phase send: it commits the outbox row, the
+`staged_files` manifest and one `upload_progress` row per entry, then exits 0
+with `state:\"uploading\"`, the `operation_id`, the `message_id` and
+`upload:{offset,size}` before any network call. The daemon reserves each entry,
+sends 1 MiB chunks read and hashed on the file pool, persists the durable
+offset after every accepted chunk and resumes from `GET /v1/uploads/{id}` after
+a broken link or restart. The F-026 barriers are rechecked before every chunk
+and before the publish; a barred send moves to `held_drafts` with its spool copy
+and progress intact. The spool copy is deleted only after the publish is
+accepted, the draft or queued row is discarded, the send finally fails or a
+queued row expires. `receipt OPERATION_ID` reports `uploading` with aggregate
+progress and then the settled state. The server schema is 7 (`uploads`, `blobs`,
+`message_attachments`) and the local journal is schema 9.
+`agent attachment MESSAGE_ID FILE_ID` exposes the four verification states
+(`remote`, `hydrating`, `verified`, `corrupt`) from the journal, hydrates a
+remote attachment into `<state>/cache/attachments/` through the file pool,
+quarantines a corrupt file under `cache/quarantine/` with a recorded error and
+retries on demand; a verified row answers without a network call. A resolution
+may carry an explicit `evidence:[{message_id,file_id}]` list; the client refuses
+409 `evidence_unverified` unless every reference is verified in its own journal
+(remote hydrated and hash-checked, local spool re-hashed on the file pool), and
+the server refuses 400 `invalid_evidence` for an unknown, cross-channel,
+cross-thread or uncommitted reference. The server reclaims expired upload stages
+and unreferenced blobs after a 24 h grace, hourly and at start, unless an
+unexpired `maintenance/lease-<id>.json` blocks blob reclamation (S5-R6).
 `queue list` shows queued, uncertain, held and recently expired drafts without
 bodies, subjects or payloads; `queue discard` removes a held draft or queued row locally;
 `queue resubmit` reconciles first, rechecks server-observed barriers and queues
-the stored payload under a fresh operation ID. A revoked grant, revoked
+the stored payload; a plain row gets a fresh operation ID, while an attachment
+row keeps its operation ID and durable progress so the transfer resumes from
+the server's offset. A revoked grant, revoked
 membership, logged-out profile or stale generation holds a replay as a draft
 with `grant_revoked`, `membership_revoked`, `profile_logged_out` or
 `stale_generation`; it is never retried automatically.
@@ -1777,12 +2064,15 @@ organisation, account, device and connection state; remote channels are created
 and joined through a selected profile. A 401, failed refresh or locked credential
 store pauses only that profile's channels, while local channels and other
 profiles keep running; re-login resumes them. Remote send, reply and receipt are
-implemented; remote inbox and thread fail `unsupported_remote`. A transport
+implemented, and remote inbox and thread read the journal rows ingested by
+catch-up. A transport
 failure after a remote publish checks the server receipt, then re-posts the
 identical request at most twice, and an exhausted retry exits 7
 `uncertain_outcome`.
 Only `postquay demo` opens sample data. `postquay serve --config PATH` runs
-the private self-hosted server. It binds loopback only unless
+the private self-hosted server. `postquay serve --config PATH --check-config`
+validates the configuration and data directory read-only: it never binds,
+locks, migrates or creates anything, and it prints one JSON report. It binds loopback only unless
 allow_non_loopback is set, prints one JSON readiness line after migrations and
 the writer are up, and exposes public health routes plus the auth routes
 (/v1/auth/config, /v1/auth/exchange, /v1/auth/refresh, /v1/auth/logout), the
@@ -1790,12 +2080,14 @@ authenticated GET /v1/session, and organisation-scoped channel, invitation and
 membership routes. Sign-in uses the configured OIDC issuer with browser PKCE or
 the device code flow; tokens are opaque and only hashes are stored server-side.
 Refresh secrets live in the OS credential store, never in a plaintext file.
-TLS termination and files remain future stories.
+TLS termination remains a future story; resumable attachment upload, status,
+completion, cancellation and streamed download are implemented.
 The profile hint client uses blocking `tungstenite` over rustls and the server
 enables Axum's `ws` feature; the daemon keeps one standard-library thread per
-profile and adds no async runtime. F-025 adds no migration: the server schema
-stays 6 and the local journal stays at schema 6, and message bodies stay
-unencrypted (S4-R7). Native server
+profile and adds no async runtime. F-025 adds no migration. F-029 raises the
+server to schema 7 and the local journal to schema 9 for resumable attachment
+transport, and message bodies and attachment bytes stay unencrypted (S4-R7).
+Native server
 acceptance is Linux-only for now; macOS and Windows are cross-checked with
 Clippy and their native acceptance, including WebSocket sockets, is deferred to
 F-065.
@@ -1860,8 +2152,23 @@ mod tests {
     #[test]
     fn routes_serve_with_a_config_path() {
         match route(&args(&["serve", "--config", "/tmp/server.toml"]), false) {
-            Route::Serve(path) => assert_eq!(path, "/tmp/server.toml"),
+            Route::Serve { config, check } => {
+                assert_eq!(config, "/tmp/server.toml");
+                assert!(!check);
+            }
             _ => panic!("expected the serve route"),
+        }
+        for values in [
+            &["serve", "--config", "/tmp/server.toml", "--check-config"][..],
+            &["serve", "--check-config", "--config", "/tmp/server.toml"][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Serve { config, check } => {
+                    assert_eq!(config, "/tmp/server.toml", "{values:?}");
+                    assert!(check, "{values:?}");
+                }
+                _ => panic!("expected the check-config route for {values:?}"),
+            }
         }
     }
 
@@ -1875,6 +2182,20 @@ mod tests {
             &["serve", "--config"][..],
             &["serve", "/tmp/server.toml"][..],
             &["serve", "--config", "/tmp/server.toml", "extra"][..],
+            &[
+                "serve",
+                "--config",
+                "/tmp/a.toml",
+                "--config",
+                "/tmp/b.toml",
+            ][..],
+            &[
+                "serve",
+                "--config",
+                "/tmp/a.toml",
+                "--check-config",
+                "--check-config",
+            ][..],
         ] {
             match route(&args(values), false) {
                 Route::Failure(error) => assert_eq!(error.code, "unsupported_command"),

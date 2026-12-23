@@ -682,6 +682,7 @@ mod tests {
             account_id,
             device_id,
             credential_id: grant_id,
+            token_hash: None,
             expires_at: "2030-01-01T00:00:00Z".to_owned(),
             org: OrgContext {
                 org_id,

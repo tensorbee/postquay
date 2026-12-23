@@ -571,6 +571,11 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
                 "body_truncated": body_truncated,
                 "requires_response": meta.requires_response,
                 "created_at": meta.created_at,
+                "attachments": crate::messages::message_attachments(
+                    connection,
+                    channel_id,
+                    &meta.message_id,
+                )?,
                 "attribution": {
                     "agent": meta.actor_agent_name,
                     "account_id": meta.actor_account_id,

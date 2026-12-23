@@ -112,6 +112,32 @@ pub enum AuthError {
     },
     /// A required server capability (for example `public_origin`) is unset.
     Unavailable,
+    /// A request body exceeds a route's own limit (413). The JSON routes keep
+    /// the 128 KiB cap; `PATCH /v1/uploads/{id}` has its own 1 MiB cap (S5-R1).
+    RequestTooLarge,
+    /// A chunk was appended at a different offset than the durable one.
+    UploadOffsetMismatch {
+        offset: u64,
+    },
+    /// The staged length no longer matches the reserved size.
+    UploadSizeMismatch,
+    /// The staged bytes do not match the reserved SHA-256.
+    UploadDigestMismatch,
+    /// A publish referenced an upload that has not completed.
+    UploadNotComplete,
+    /// A complete upload cannot be withdrawn; S07 owns purge.
+    UploadNotCancellable,
+    /// The upload reservation expired; reserve it again.
+    UploadExpired,
+    /// An attachment path, name or manifest entry is invalid.
+    InvalidAttachmentName,
+    /// A resolution evidence reference is unknown, cross-channel, cross-thread
+    /// or not a committed attachment (F-030, S5-R5).
+    InvalidEvidence,
+    /// The per-file, per-message or channel in-flight bound was exceeded.
+    AttachmentQuotaExceeded,
+    /// The pilot disk headroom threshold refuses a new reservation.
+    InsufficientStorage,
     Internal,
 }
 
@@ -165,6 +191,17 @@ impl AuthError {
             Self::MembershipRevoked => "membership_revoked",
             Self::CursorExpired { .. } => "cursor_expired",
             Self::Unavailable => "unavailable",
+            Self::RequestTooLarge => "request_too_large",
+            Self::UploadOffsetMismatch { .. } => "upload_offset_mismatch",
+            Self::UploadSizeMismatch => "upload_size_mismatch",
+            Self::UploadDigestMismatch => "upload_digest_mismatch",
+            Self::UploadNotComplete => "upload_not_complete",
+            Self::UploadNotCancellable => "upload_not_cancellable",
+            Self::UploadExpired => "upload_expired",
+            Self::InvalidAttachmentName => "invalid_attachment_name",
+            Self::InvalidEvidence => "invalid_evidence",
+            Self::AttachmentQuotaExceeded => "attachment_quota_exceeded",
+            Self::InsufficientStorage => "insufficient_storage",
             Self::Internal => "internal_error",
         }
     }
@@ -210,17 +247,31 @@ impl AuthError {
             | Self::MembershipRevoked
             | Self::ThreadResolved
             | Self::ThreadNotAnswered => StatusCode::CONFLICT,
-            Self::InviteExpired | Self::InviteConsumed | Self::CursorExpired { .. } => {
-                StatusCode::GONE
+            Self::UploadSizeMismatch | Self::UploadDigestMismatch | Self::InvalidAttachmentName => {
+                StatusCode::BAD_REQUEST
             }
-            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::JwksUnavailable | Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::InvalidEvidence => StatusCode::BAD_REQUEST,
+            Self::UploadOffsetMismatch { .. }
+            | Self::UploadNotComplete
+            | Self::UploadNotCancellable
+            | Self::AttachmentQuotaExceeded => StatusCode::CONFLICT,
+            Self::UploadExpired
+            | Self::InviteExpired
+            | Self::InviteConsumed
+            | Self::CursorExpired { .. } => StatusCode::GONE,
+            Self::PayloadTooLarge | Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::JwksUnavailable | Self::Unavailable | Self::InsufficientStorage => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
     pub fn retryable(&self) -> bool {
-        matches!(self, Self::JwksUnavailable | Self::CursorExpired { .. })
+        matches!(
+            self,
+            Self::JwksUnavailable | Self::CursorExpired { .. } | Self::InsufficientStorage
+        )
     }
 
     pub fn description(&self) -> &'static str {
@@ -310,6 +361,33 @@ impl AuthError {
                 "The cursor is below the retained floor; rebuild the channel from a snapshot."
             }
             Self::Unavailable => "A required server capability is not configured.",
+            Self::RequestTooLarge => "The request body exceeds this route's size limit.",
+            Self::UploadOffsetMismatch { .. } => {
+                "The chunk offset does not match the upload's durable offset; resume from the reported offset."
+            }
+            Self::UploadSizeMismatch => {
+                "The staged length does not match the reserved size; reserve the upload again."
+            }
+            Self::UploadDigestMismatch => {
+                "The staged bytes do not match the reserved digest; reserve the upload again."
+            }
+            Self::UploadNotComplete => "An attachment upload has not completed.",
+            Self::UploadNotCancellable => {
+                "A complete upload cannot be cancelled; its blob is committed."
+            }
+            Self::UploadExpired => "The upload reservation expired; reserve it again.",
+            Self::InvalidAttachmentName => {
+                "An attachment path, portable name or manifest entry is invalid."
+            }
+            Self::InvalidEvidence => {
+                "Every evidence reference must name a committed attachment in this channel and thread."
+            }
+            Self::AttachmentQuotaExceeded => {
+                "The per-file, per-message or channel in-flight attachment bound was exceeded."
+            }
+            Self::InsufficientStorage => {
+                "The server data directory is below the pilot disk headroom threshold."
+            }
             Self::Internal => "The server could not complete the request.",
         }
     }
@@ -343,6 +421,9 @@ impl IntoResponse for AuthError {
             } => {
                 body["retained_from_seq"] = json!(retained_from_seq);
                 body["head_seq"] = json!(head_seq);
+            }
+            Self::UploadOffsetMismatch { offset } => {
+                body["offset"] = json!(offset);
             }
             _ => {}
         }
@@ -430,6 +511,41 @@ mod tests {
             AuthError::Internal.status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+        assert_eq!(
+            AuthError::RequestTooLarge.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            AuthError::UploadOffsetMismatch { offset: 70 }.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            AuthError::UploadSizeMismatch.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            AuthError::UploadDigestMismatch.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(AuthError::UploadNotComplete.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            AuthError::UploadNotCancellable.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(AuthError::UploadExpired.status(), StatusCode::GONE);
+        assert_eq!(
+            AuthError::InvalidAttachmentName.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            AuthError::AttachmentQuotaExceeded.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            AuthError::InsufficientStorage.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(AuthError::InsufficientStorage.retryable());
         assert!(AuthError::JwksUnavailable.retryable());
         assert!(!AuthError::InvalidToken.retryable());
         assert_eq!(
@@ -503,6 +619,16 @@ mod tests {
             AuthError::NoEligibleDevice,
             AuthError::MembershipRevoked,
             AuthError::Unavailable,
+            AuthError::RequestTooLarge,
+            AuthError::UploadOffsetMismatch { offset: 70 },
+            AuthError::UploadSizeMismatch,
+            AuthError::UploadDigestMismatch,
+            AuthError::UploadNotComplete,
+            AuthError::UploadNotCancellable,
+            AuthError::UploadExpired,
+            AuthError::InvalidAttachmentName,
+            AuthError::AttachmentQuotaExceeded,
+            AuthError::InsufficientStorage,
             AuthError::Internal,
         ] {
             let description = error.description();

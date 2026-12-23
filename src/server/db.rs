@@ -18,6 +18,9 @@ use crate::server::messages::{self, PublishInput, PublishResult};
 use crate::server::sessions::{self, CreateSessionInput, SessionRecord};
 use crate::server::stream::StreamHub;
 use crate::server::tenancy::{self, AddMemberInput, MemberRecord};
+use crate::server::uploads::{
+    self, Cancelled, CompleteResult, Headroom, ReservationInput, ReservationResult,
+};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::sync::Arc;
@@ -140,6 +143,44 @@ pub enum WriteRequest {
         context: AuthContext,
         input: PublishInput,
         reply: oneshot::Sender<Result<PublishResult, AuthError>>,
+    },
+    ReserveUpload {
+        context: AuthContext,
+        channel_id: String,
+        input: ReservationInput,
+        headroom: Option<Headroom>,
+        reply: oneshot::Sender<Result<ReservationResult, AuthError>>,
+    },
+    CommitUploadChunk {
+        context: AuthContext,
+        upload_id: String,
+        offset: u64,
+        length: u64,
+        reply: oneshot::Sender<Result<u64, AuthError>>,
+    },
+    CompleteUpload {
+        context: AuthContext,
+        upload_id: String,
+        blob_id: String,
+        reply: oneshot::Sender<Result<CompleteResult, AuthError>>,
+    },
+    CancelUpload {
+        context: AuthContext,
+        upload_id: String,
+        reply: oneshot::Sender<Result<Cancelled, AuthError>>,
+    },
+    FailUpload {
+        context: AuthContext,
+        upload_id: String,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    /// One maintenance sweep: expire due reservations, remove unreferenced
+    /// stage files and reclaim unreferenced blobs after grace (F-030, S5-R6).
+    /// `block_blobs` is the lease decision read outside the writer.
+    SweepUploads {
+        now: std::time::SystemTime,
+        block_blobs: bool,
+        reply: oneshot::Sender<Result<uploads::SweepPlan, AuthError>>,
     },
     Shutdown,
 }
@@ -507,6 +548,81 @@ impl Writer {
                                 clock.now(),
                                 hints.as_deref(),
                             );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::ReserveUpload {
+                            context,
+                            channel_id,
+                            input,
+                            headroom,
+                            reply,
+                        } => {
+                            let result = uploads::reserve(
+                                &mut connection,
+                                &context,
+                                &channel_id,
+                                &input,
+                                clock.now(),
+                                headroom,
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CommitUploadChunk {
+                            context,
+                            upload_id,
+                            offset,
+                            length,
+                            reply,
+                        } => {
+                            let result = uploads::commit_chunk(
+                                &mut connection,
+                                &context,
+                                &upload_id,
+                                offset,
+                                length,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CompleteUpload {
+                            context,
+                            upload_id,
+                            blob_id,
+                            reply,
+                        } => {
+                            let result = uploads::complete(
+                                &mut connection,
+                                &context,
+                                &upload_id,
+                                &blob_id,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::CancelUpload {
+                            context,
+                            upload_id,
+                            reply,
+                        } => {
+                            let result =
+                                uploads::cancel(&mut connection, &context, &upload_id, clock.now());
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::FailUpload {
+                            context,
+                            upload_id,
+                            reply,
+                        } => {
+                            let result =
+                                uploads::mark_failed(&mut connection, &context, &upload_id);
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::SweepUploads {
+                            now,
+                            block_blobs,
+                            reply,
+                        } => {
+                            let result = uploads::sweep_plan(&mut connection, now, block_blobs);
                             let _ = reply.send(result);
                         }
                         WriteRequest::Shutdown => break,
@@ -1017,6 +1133,139 @@ impl WriterClient {
             WriteRequest::PublishMessage {
                 context,
                 input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_reserve_upload(
+        &self,
+        context: AuthContext,
+        channel_id: String,
+        input: ReservationInput,
+        headroom: Option<Headroom>,
+    ) -> Result<oneshot::Receiver<Result<ReservationResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::ReserveUpload {
+                context,
+                channel_id,
+                input,
+                headroom,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_commit_upload_chunk(
+        &self,
+        context: AuthContext,
+        upload_id: String,
+        offset: u64,
+        length: u64,
+    ) -> Result<oneshot::Receiver<Result<u64, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CommitUploadChunk {
+                context,
+                upload_id,
+                offset,
+                length,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_complete_upload(
+        &self,
+        context: AuthContext,
+        upload_id: String,
+        blob_id: String,
+    ) -> Result<oneshot::Receiver<Result<CompleteResult, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CompleteUpload {
+                context,
+                upload_id,
+                blob_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_cancel_upload(
+        &self,
+        context: AuthContext,
+        upload_id: String,
+    ) -> Result<oneshot::Receiver<Result<Cancelled, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::CancelUpload {
+                context,
+                upload_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_fail_upload(
+        &self,
+        context: AuthContext,
+        upload_id: String,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::FailUpload {
+                context,
+                upload_id,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    /// Queue one maintenance sweep. The writer owns the transaction; the
+    /// caller awaits the content-free report. `block_blobs` is the lease
+    /// decision taken before the request.
+    pub fn try_sweep_uploads(
+        &self,
+        now: std::time::SystemTime,
+        block_blobs: bool,
+    ) -> Result<oneshot::Receiver<Result<uploads::SweepPlan, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::SweepUploads {
+                now,
+                block_blobs,
                 reply,
             },
         )?;

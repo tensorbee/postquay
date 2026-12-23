@@ -265,6 +265,7 @@ mod tests {
             account_id: account_id.to_owned(),
             device_id: device_id.to_owned(),
             credential_id: Uuid::new_v4().to_string(),
+            token_hash: None,
             expires_at: "2026-01-01T00:15:00Z".to_owned(),
             org: OrgContext {
                 org_id: org_id.to_owned(),

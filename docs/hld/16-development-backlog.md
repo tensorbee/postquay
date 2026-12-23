@@ -214,9 +214,9 @@ Prepare reproducible Droplet configuration, Caddy, systemd, ingress policy, diag
 
 ### F-032, Off-host backup and restore drill
 
-Create consistent encrypted backup sets with manifests and independent revocation records.
+Create consistent backup sets, optionally encrypted, with manifests and independent revocation records.
 
-**Acceptance**  Restore an interrupted pilot on a fresh isolated host and verify digests, access history, application version and recovery time.
+**Acceptance**  Restore an interrupted pilot on a fresh isolated host and verify digests, access history, application version and recovery time. Backup sets are plaintext by default; encryption is optional and off by default (S5-O2). The automated drill restores into a fresh temporary data directory on the same machine, and the live restore onto a replacement Droplet is an operator runbook step recorded as an external gap (S5-O1).
 
 ## S06, Safe work and role handover
 
@@ -280,7 +280,7 @@ Implement expiry, holds, confirmation tickets, durable cleanup inventory and ind
 
 Replay tombstones before restoring access and quarantine obsolete client operations.
 
-**Acceptance**  Restore a pre-purge backup. No deleted channel content becomes accessible and reused names receive new IDs.
+**Acceptance**  Restore a pre-purge backup. No deleted channel content becomes accessible and reused names receive new IDs. A device whose cursor is ahead of a restored server detects the regression, quarantines its unacknowledged operations and rebuilds without skipping new messages.
 
 ### F-043, Lifecycle CLI and terminal
 

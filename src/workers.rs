@@ -45,6 +45,12 @@ pub const WORKER_POLL: Duration = Duration::from_millis(10);
 /// up is answered into a closed socket, which is harmless.
 pub const WORKER_RESULT_TIMEOUT: Duration = Duration::from_secs(75);
 
+/// How many times one hydration download resumes after a broken link before it
+/// reports a retryable failure. Each attempt resumes from the bytes already
+/// written to the cache temp file.
+const MAX_DOWNLOAD_ATTEMPTS: u32 = 3;
+const DOWNLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
 /// The non-secret metadata a worker needs. It is copied from the journal row by
 /// the service thread; a worker never reads the journal itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +156,60 @@ pub enum WorkerRequest {
         channel_id: String,
         operation_id: String,
     },
+    /// Reserve one manifest entry on the server (F-029).
+    ReserveUpload {
+        channel_id: String,
+        agent_id: String,
+        operation_id: String,
+        message_id: String,
+        generation: i64,
+        manifest_index: i64,
+        name: String,
+        size_bytes: u64,
+        sha256: String,
+    },
+    /// Append one 1 MiB chunk to a reserved upload.
+    UploadChunk {
+        channel_id: String,
+        agent_id: String,
+        upload_id: String,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    /// Repair a lost chunk response by reading the durable server offset.
+    UploadStatus {
+        channel_id: String,
+        agent_id: String,
+        upload_id: String,
+    },
+    /// Verify and commit one staged upload.
+    CompleteUpload {
+        channel_id: String,
+        agent_id: String,
+        upload_id: String,
+    },
+    #[allow(dead_code)] // F-030 cancels an abandoned hydration upload.
+    CancelUpload {
+        channel_id: String,
+        agent_id: String,
+        upload_id: String,
+    },
+    /// Stream one committed attachment into the private cache. The worker reads
+    /// the network in bounded chunks and submits each one to the file pool; it
+    /// never buffers the whole attachment (F-030).
+    #[allow(dead_code)] // F-030 schedules the hydration download.
+    DownloadAttachment {
+        channel_id: String,
+        remote_channel_id: String,
+        message_id: String,
+        attachment_index: i64,
+        temp: std::path::PathBuf,
+        final_path: std::path::PathBuf,
+        quarantine_path: std::path::PathBuf,
+        expected_size: u64,
+        expected_sha256: String,
+        offset: u64,
+    },
     FetchEvents {
         channel_id: String,
         after_seq: i64,
@@ -190,11 +250,29 @@ pub enum WorkerEvent {
         profile_id: String,
         error: String,
     },
+    /// One bounded hydration progress update. It carries only IDs and an offset;
+    /// no name, path or content ever leaves the worker.
+    DownloadProgress {
+        channel_id: String,
+        message_id: String,
+        attachment_index: i64,
+        offset: u64,
+    },
 }
 
 /// How long the worker waits for a job before servicing the socket. It keeps
 /// local commands responsive while the blocking socket is polled.
 pub const WORKER_SOCKET_POLL: Duration = Duration::from_millis(250);
+
+/// One committed server upload referenced by a publish (F-029).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentRef {
+    pub upload_id: String,
+    pub manifest_index: i64,
+    pub name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
 
 /// The exact validated body of one remote send, staged by the service thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +287,9 @@ pub struct PublishRequest {
     pub reply_to: Option<String>,
     pub subject: String,
     pub body: String,
+    pub attachments: Vec<AttachmentRef>,
+    /// Explicit evidence references of a resolution (F-030). Empty otherwise.
+    pub evidence: Vec<crate::attachments::EvidenceRef>,
 }
 
 /// One queued or uncertain row handed to the worker for receipt reconciliation
@@ -336,6 +417,24 @@ pub struct RemotePage {
     pub retry_after: Option<u64>,
 }
 
+/// The verified-or-quarantined result of one hydration download. The cache
+/// writer runs on the file pool, so the worker only reports the outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    Verified {
+        size_bytes: u64,
+        sha256: String,
+        path: std::path::PathBuf,
+    },
+    Corrupt {
+        error: String,
+        path: Option<std::path::PathBuf>,
+    },
+    /// A transport failure that survived the retries. The row is left corrupt
+    /// with a recorded error, never verified.
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerOutcome {
     Created(RemoteCreated),
@@ -362,6 +461,36 @@ pub enum WorkerOutcome {
         seq: i64,
     },
     OperationMissing,
+    UploadReserved {
+        upload_id: String,
+        offset: u64,
+        expires_at: Option<String>,
+    },
+    ChunkAccepted {
+        upload_id: String,
+        offset: u64,
+    },
+    UploadStatus {
+        upload_id: String,
+        offset: u64,
+        state: String,
+        size_bytes: u64,
+        sha256: String,
+        expires_at: Option<String>,
+    },
+    UploadCompleted {
+        upload_id: String,
+        blob_id: String,
+        size_bytes: u64,
+        sha256: String,
+    },
+    UploadCancelled,
+    AttachmentDownloaded {
+        channel_id: String,
+        message_id: String,
+        attachment_index: i64,
+        outcome: DownloadOutcome,
+    },
     EventsPage {
         channel_id: String,
         page: RemotePage,
@@ -500,6 +629,9 @@ pub struct WorkerRegistry {
     remote: Arc<dyn RemoteApi>,
     stream: Arc<dyn StreamClient>,
     events: Sender<WorkerEvent>,
+    /// The shared F-028 file pool. The download cache writer runs here, never on
+    /// the service thread and never on the profile worker (S5-R3).
+    files: Arc<crate::file_io::FilePool>,
     workers: HashMap<String, WorkerHandle>,
 }
 
@@ -509,6 +641,7 @@ impl WorkerRegistry {
         auth_http: Arc<dyn AuthHttp>,
         remote: Arc<dyn RemoteApi>,
         stream: Arc<dyn StreamClient>,
+        files: Arc<crate::file_io::FilePool>,
         events: Sender<WorkerEvent>,
     ) -> Self {
         Self {
@@ -517,6 +650,7 @@ impl WorkerRegistry {
             remote,
             stream,
             events,
+            files,
             workers: HashMap::new(),
         }
     }
@@ -534,6 +668,7 @@ impl WorkerRegistry {
         let auth_http = Arc::clone(&self.auth_http);
         let remote = Arc::clone(&self.remote);
         let stream = Arc::clone(&self.stream);
+        let files = Arc::clone(&self.files);
         let events = self.events.clone();
         let worker_identity = identity.clone();
         let name = identity.name.clone();
@@ -546,6 +681,7 @@ impl WorkerRegistry {
                     auth_http,
                     remote,
                     stream,
+                    files,
                     events,
                     initial_token.map(Zeroizing::new),
                     receiver,
@@ -626,6 +762,7 @@ fn run_worker(
     auth_http: Arc<dyn AuthHttp>,
     remote: Arc<dyn RemoteApi>,
     stream_client: Arc<dyn StreamClient>,
+    files: Arc<crate::file_io::FilePool>,
     events: Sender<WorkerEvent>,
     initial_token: Option<Zeroizing<String>>,
     receiver: Receiver<WorkerJob>,
@@ -682,6 +819,8 @@ fn run_worker(
                         store.as_ref(),
                         auth_http.as_ref(),
                         remote.as_ref(),
+                        files.as_ref(),
+                        &events,
                         request,
                     )
                 })) {
@@ -989,7 +1128,7 @@ fn stream_error(failure: WorkerFailure) -> ws::StreamError {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly for testability.
+#[allow(clippy::too_many_arguments)] // The worker state is explicit for testability.
 fn run_job(
     cache: &mut TokenCache,
     sessions: &mut SessionCache,
@@ -997,6 +1136,8 @@ fn run_job(
     store: &dyn CredentialStore,
     auth_http: &dyn AuthHttp,
     remote: &dyn RemoteApi,
+    files: &crate::file_io::FilePool,
+    events: &Sender<WorkerEvent>,
     request: WorkerRequest,
 ) -> WorkerReport {
     match request {
@@ -1203,6 +1344,184 @@ fn run_job(
             },
             Ok(None) => WorkerReport {
                 outcome: WorkerOutcome::OperationMissing,
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::ReserveUpload {
+            channel_id,
+            agent_id,
+            operation_id,
+            message_id,
+            generation,
+            manifest_index,
+            name,
+            size_bytes,
+            sha256,
+        } => match reserve_upload(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &operation_id,
+            &message_id,
+            generation,
+            manifest_index,
+            &name,
+            size_bytes,
+            &sha256,
+        ) {
+            Ok((upload_id, offset, expires_at)) => WorkerReport {
+                outcome: WorkerOutcome::UploadReserved {
+                    upload_id,
+                    offset,
+                    expires_at,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::UploadChunk {
+            channel_id,
+            agent_id,
+            upload_id,
+            offset,
+            bytes,
+        } => match upload_chunk(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &upload_id,
+            offset,
+            &bytes,
+        ) {
+            Ok(offset) => WorkerReport {
+                outcome: WorkerOutcome::ChunkAccepted { upload_id, offset },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::UploadStatus {
+            channel_id,
+            agent_id,
+            upload_id,
+        } => match upload_status(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &upload_id,
+        ) {
+            Ok((offset, state, size_bytes, sha256, expires_at)) => WorkerReport {
+                outcome: WorkerOutcome::UploadStatus {
+                    upload_id,
+                    offset,
+                    state,
+                    size_bytes,
+                    sha256,
+                    expires_at,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CompleteUpload {
+            channel_id,
+            agent_id,
+            upload_id,
+        } => match complete_upload(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &upload_id,
+        ) {
+            Ok((blob_id, size_bytes, sha256)) => WorkerReport {
+                outcome: WorkerOutcome::UploadCompleted {
+                    upload_id,
+                    blob_id,
+                    size_bytes,
+                    sha256,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CancelUpload {
+            channel_id,
+            agent_id,
+            upload_id,
+        } => match cancel_upload(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &upload_id,
+        ) {
+            Ok(()) => WorkerReport {
+                outcome: WorkerOutcome::UploadCancelled,
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::DownloadAttachment {
+            channel_id,
+            remote_channel_id,
+            message_id,
+            attachment_index,
+            temp,
+            final_path,
+            quarantine_path,
+            expected_size,
+            expected_sha256,
+            offset,
+        } => match download_attachment(
+            cache,
+            identity,
+            store,
+            remote,
+            files,
+            events,
+            &channel_id,
+            &remote_channel_id,
+            &message_id,
+            attachment_index,
+            &temp,
+            &final_path,
+            &quarantine_path,
+            expected_size,
+            &expected_sha256,
+            offset,
+        ) {
+            Ok(outcome) => WorkerReport {
+                outcome: WorkerOutcome::AttachmentDownloaded {
+                    channel_id,
+                    message_id,
+                    attachment_index,
+                    outcome,
+                },
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
@@ -1804,7 +2123,20 @@ fn end_session(
 }
 
 fn publish_body(request: &PublishRequest, session_id: &str) -> Value {
-    serde_json::json!({
+    let attachments: Vec<Value> = request
+        .attachments
+        .iter()
+        .map(|attachment| {
+            serde_json::json!({
+                "upload_id": attachment.upload_id,
+                "manifest_index": attachment.manifest_index,
+                "name": attachment.name,
+                "size_bytes": attachment.size_bytes,
+                "sha256": attachment.sha256,
+            })
+        })
+        .collect();
+    let mut body = serde_json::json!({
         "message_id": request.message_id,
         "operation_id": request.operation_id,
         "generation": request.generation,
@@ -1814,7 +2146,12 @@ fn publish_body(request: &PublishRequest, session_id: &str) -> Value {
         "reply_to": request.reply_to,
         "subject": request.subject,
         "body": request.body,
-    })
+        "attachments": attachments,
+    });
+    if !request.evidence.is_empty() {
+        body["evidence"] = crate::attachments::evidence_json(&request.evidence);
+    }
+    body
 }
 
 fn parse_published(response: &HttpResponse) -> Result<(String, i64, bool), WorkerFailure> {
@@ -2029,6 +2366,386 @@ fn reconcile_publish(
         }
     }
     Err(WorkerFailure::Uncertain)
+}
+
+#[allow(clippy::too_many_arguments)] // One manifest entry is explicit; grouping hides the wire fields.
+fn reserve_upload(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+    message_id: &str,
+    generation: i64,
+    manifest_index: i64,
+    name: &str,
+    size_bytes: u64,
+    sha256: &str,
+) -> Result<(String, u64, Option<String>), WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let body = serde_json::json!({
+        "operation_id": operation_id,
+        "message_id": message_id,
+        "generation": generation,
+        "session_id": session_id,
+        "manifest_index": manifest_index,
+        "name": name,
+        "size_bytes": size_bytes,
+        "sha256": sha256,
+    });
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.reserve_upload(&identity.origin, token, channel_id, &body)
+    })?;
+    match response.status {
+        200 | 201 => {
+            let upload_id = body_string(&response.body, "upload_id")?;
+            let offset = response
+                .body
+                .get("offset")
+                .and_then(Value::as_u64)
+                .ok_or(WorkerFailure::InvalidResponse)?;
+            Ok((
+                upload_id,
+                offset,
+                optional_string(&response.body, "expires_at"),
+            ))
+        }
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly.
+fn upload_chunk(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    upload_id: &str,
+    offset: u64,
+    bytes: &[u8],
+) -> Result<u64, WorkerFailure> {
+    // Every chunk rechecks the caller's session state before the request
+    // (S5-R8); the server rechecks the token, grant and membership itself.
+    ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.upload_chunk(&identity.origin, token, upload_id, offset, bytes)
+    })?;
+    match response.status {
+        200 => response
+            .body
+            .get("offset")
+            .and_then(Value::as_u64)
+            .ok_or(WorkerFailure::InvalidResponse),
+        413 => Err(WorkerFailure::Remote("request_too_large".to_owned())),
+        409 => Err(WorkerFailure::Remote(remote_code(&response).to_owned())),
+        // A route timeout or a proxy's own timeout/gateway error is retryable:
+        // the server's durable offset is authoritative, so the service resumes
+        // through the status route instead of failing the send and releasing
+        // the spool copy.
+        408 | 502 | 503 | 504 => Err(WorkerFailure::Unavailable),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly.
+fn upload_status(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    upload_id: &str,
+) -> Result<(u64, String, u64, String, Option<String>), WorkerFailure> {
+    ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.upload_status(&identity.origin, token, upload_id)
+    })?;
+    match response.status {
+        200 => Ok((
+            response
+                .body
+                .get("offset")
+                .and_then(Value::as_u64)
+                .ok_or(WorkerFailure::InvalidResponse)?,
+            body_string(&response.body, "state")?,
+            response
+                .body
+                .get("size_bytes")
+                .and_then(Value::as_u64)
+                .ok_or(WorkerFailure::InvalidResponse)?,
+            body_string(&response.body, "sha256")?,
+            optional_string(&response.body, "expires_at"),
+        )),
+        404 => Err(WorkerFailure::Remote("not_found".to_owned())),
+        410 => Err(WorkerFailure::Remote("upload_expired".to_owned())),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly.
+fn complete_upload(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    upload_id: &str,
+) -> Result<(String, u64, String), WorkerFailure> {
+    ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.complete_upload(&identity.origin, token, upload_id)
+    })?;
+    match response.status {
+        200 => Ok((
+            body_string(&response.body, "blob_id")?,
+            response
+                .body
+                .get("size_bytes")
+                .and_then(Value::as_u64)
+                .ok_or(WorkerFailure::InvalidResponse)?,
+            body_string(&response.body, "sha256")?,
+        )),
+        400 => Err(WorkerFailure::Remote(remote_code(&response).to_owned())),
+        409 | 410 | 404 => Err(remote_failure(&response)),
+        // Completion may be answered by the server's 600 s route or by a proxy
+        // timeout. Treat it as a broken link so the service resumes from the
+        // durable server state rather than failing the send.
+        408 | 502 | 503 | 504 => Err(WorkerFailure::Unavailable),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly.
+fn cancel_upload(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    upload_id: &str,
+) -> Result<(), WorkerFailure> {
+    ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.cancel_upload(&identity.origin, token, upload_id)
+    })?;
+    match response.status {
+        204 | 200 => Ok(()),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+/// Stream one attachment into the private cache. The worker reads the network
+/// in bounded chunks and hands each one to the file pool, which writes the temp
+/// file and verifies the size and SHA-256 before renaming it (S5-R3). A broken
+/// link resumes with a Range request from the bytes already written; a digest or
+/// size mismatch quarantines the temp file and reports `corrupt`.
+#[allow(clippy::too_many_arguments)] // The worker state and cache paths are explicit.
+fn download_attachment(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    files: &crate::file_io::FilePool,
+    events: &Sender<WorkerEvent>,
+    channel_id: &str,
+    remote_channel_id: &str,
+    message_id: &str,
+    attachment_index: i64,
+    temp: &std::path::Path,
+    final_path: &std::path::Path,
+    quarantine_path: &std::path::Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    offset: u64,
+) -> Result<DownloadOutcome, WorkerFailure> {
+    let token = acquire_token(cache, identity, store, remote)?;
+    let mut written = offset;
+    let mut attempts = 0;
+    loop {
+        let range = (written > 0).then(|| format!("bytes={written}-"));
+        let mut file_error = false;
+        let mut next = written;
+        let result = remote.download_attachment(
+            &identity.origin,
+            &token,
+            remote_channel_id,
+            message_id,
+            attachment_index,
+            range.as_deref(),
+            &mut |chunk| {
+                if chunk.len() > crate::file_io::CACHE_CHUNK_BYTES {
+                    file_error = true;
+                    return Err(ClientError::InvalidResponse);
+                }
+                let receiver = match files.append_cache_blocking(temp, next, chunk.to_vec()) {
+                    Ok(receiver) => receiver,
+                    Err(_) => {
+                        file_error = true;
+                        return Err(ClientError::ServiceUnavailable);
+                    }
+                };
+                match receiver.recv() {
+                    Ok(Ok(())) => {
+                        next = next.saturating_add(chunk.len() as u64);
+                        // Progress is best-effort and content-free. A dropped
+                        // event never fails the download.
+                        let _ = events.send(WorkerEvent::DownloadProgress {
+                            channel_id: channel_id.to_owned(),
+                            message_id: message_id.to_owned(),
+                            attachment_index,
+                            offset: next,
+                        });
+                        Ok(())
+                    }
+                    _ => {
+                        file_error = true;
+                        Err(ClientError::ServiceUnavailable)
+                    }
+                }
+            },
+        );
+        match result {
+            Ok(meta) => {
+                if file_error {
+                    // A file-pool failure leaves no usable temp file; remove it
+                    // so a retry starts clean and the cache/tmp root does not
+                    // accumulate abandoned partial downloads.
+                    files.remove(temp);
+                    return Ok(DownloadOutcome::Corrupt {
+                        error: "download_failed".to_owned(),
+                        path: None,
+                    });
+                }
+                match meta.status {
+                    200 | 206 => {
+                        if meta.status == 200 && written > 0 {
+                            // The server ignored the Range header. Discard the
+                            // partial temp file and start over from zero.
+                            let receiver = match files.append_cache_blocking(temp, 0, Vec::new()) {
+                                Ok(receiver) => receiver,
+                                Err(_) => {
+                                    files.remove(temp);
+                                    return Err(WorkerFailure::Unavailable);
+                                }
+                            };
+                            if receiver.recv().is_err() {
+                                files.remove(temp);
+                                return Err(WorkerFailure::Unavailable);
+                            }
+                            written = 0;
+                            attempts += 1;
+                            if attempts >= MAX_DOWNLOAD_ATTEMPTS {
+                                files.remove(temp);
+                                return Err(WorkerFailure::Unavailable);
+                            }
+                            continue;
+                        }
+                        written = next;
+                        break;
+                    }
+                    401 => {
+                        files.remove(temp);
+                        return Err(WorkerFailure::ReauthRequired);
+                    }
+                    404 => {
+                        files.remove(temp);
+                        return Err(WorkerFailure::Remote("not_found".to_owned()));
+                    }
+                    416 => {
+                        files.remove(temp);
+                        return Err(WorkerFailure::Remote("range_not_satisfiable".to_owned()));
+                    }
+                    _ => {
+                        files.remove(temp);
+                        return Err(WorkerFailure::InvalidResponse);
+                    }
+                }
+            }
+            Err(ClientError::ServiceUnavailable) if !file_error => {
+                // A broken link: keep the bytes already written and resume with
+                // a Range request from that offset.
+                written = next;
+                attempts += 1;
+                if attempts >= MAX_DOWNLOAD_ATTEMPTS {
+                    files.remove(temp);
+                    return Ok(DownloadOutcome::Failed);
+                }
+                std::thread::sleep(DOWNLOAD_RETRY_BACKOFF);
+            }
+            Err(_) => {
+                files.remove(temp);
+                return Ok(DownloadOutcome::Corrupt {
+                    error: "download_failed".to_owned(),
+                    path: None,
+                });
+            }
+        }
+    }
+
+    let receiver = match files.finalize_cache_blocking(
+        temp,
+        final_path,
+        quarantine_path,
+        expected_size,
+        expected_sha256,
+    ) {
+        Ok(receiver) => receiver,
+        Err(_) => {
+            files.remove(temp);
+            return Err(WorkerFailure::Unavailable);
+        }
+    };
+    let outcome = match receiver.recv() {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            files.remove(temp);
+            return Err(WorkerFailure::Unavailable);
+        }
+    };
+    Ok(match outcome {
+        Ok(crate::file_io::CacheOutcome::Verified) => DownloadOutcome::Verified {
+            size_bytes: written,
+            sha256: expected_sha256.to_owned(),
+            path: final_path.to_path_buf(),
+        },
+        Ok(crate::file_io::CacheOutcome::DigestMismatch) => DownloadOutcome::Corrupt {
+            error: crate::attachments::DIGEST_MISMATCH.to_owned(),
+            path: Some(quarantine_path.to_path_buf()),
+        },
+        Ok(crate::file_io::CacheOutcome::SizeMismatch) => DownloadOutcome::Corrupt {
+            error: crate::attachments::SIZE_MISMATCH.to_owned(),
+            path: Some(quarantine_path.to_path_buf()),
+        },
+        Err(_) => {
+            files.remove(temp);
+            DownloadOutcome::Corrupt {
+                error: "download_failed".to_owned(),
+                path: None,
+            }
+        }
+    })
 }
 
 fn fetch_operation(
@@ -2563,6 +3280,14 @@ mod tests {
     ) {
         let (job_tx, job_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
+        let files = Arc::new(
+            crate::file_io::FilePool::start(
+                crate::file_io::FILE_THREADS,
+                crate::file_io::FILE_QUEUE,
+                Arc::new(crate::file_io::RealFs),
+            )
+            .expect("file pool"),
+        );
         let handle = thread::spawn(move || {
             run_worker(
                 identity,
@@ -2570,6 +3295,7 @@ mod tests {
                 auth,
                 remote,
                 client,
+                files,
                 events_tx,
                 initial_token.map(Zeroizing::new),
                 job_rx,
@@ -2833,6 +3559,14 @@ mod tests {
             Arc::new(NoAuth),
             Arc::new(NeverRemote),
             Arc::new(crate::client::ws::TungsteniteStreamClient::new()),
+            Arc::new(
+                crate::file_io::FilePool::start(
+                    crate::file_io::FILE_THREADS,
+                    crate::file_io::FILE_QUEUE,
+                    Arc::new(crate::file_io::RealFs),
+                )
+                .expect("file pool"),
+            ),
             events,
         );
         assert!(workers.submit("profile", WorkerRequest::Logout).is_none());
@@ -3043,6 +3777,8 @@ mod tests {
             reply_to: None,
             subject: "synthetic".to_owned(),
             body: "hello".to_owned(),
+            attachments: Vec::new(),
+            evidence: Vec::new(),
         }
     }
 
@@ -3617,6 +4353,167 @@ mod tests {
         )
     }
 
+    /// A synthetic upload server that answers the next N chunk or completion
+    /// requests with a status and then accepts the retry.
+    struct StatusUploadRemote {
+        chunk_status: Mutex<VecDeque<u16>>,
+        complete_status: Mutex<VecDeque<u16>>,
+        chunks: AtomicUsize,
+        completes: AtomicUsize,
+    }
+
+    impl StatusUploadRemote {
+        fn new(chunk: &[u16], complete: &[u16]) -> Self {
+            Self {
+                chunk_status: Mutex::new(chunk.iter().copied().collect()),
+                complete_status: Mutex::new(complete.iter().copied().collect()),
+                chunks: AtomicUsize::new(0),
+                completes: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl RemoteApi for StatusUploadRemote {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("the token is cached")
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn create_session(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            Ok(session_response())
+        }
+        fn upload_chunk(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            offset: u64,
+            bytes: &[u8],
+        ) -> Result<HttpResponse, ClientError> {
+            if let Some(status) = self.chunk_status.lock().unwrap().pop_front() {
+                return Ok(HttpResponse {
+                    retry_after: None,
+                    status,
+                    body: Value::Null,
+                });
+            }
+            self.chunks.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: serde_json::json!({"offset": offset + bytes.len() as u64}),
+            })
+        }
+        fn complete_upload(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            if let Some(status) = self.complete_status.lock().unwrap().pop_front() {
+                return Ok(HttpResponse {
+                    retry_after: None,
+                    status,
+                    body: Value::Null,
+                });
+            }
+            self.completes.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: serde_json::json!({
+                    "blob_id": "00000000-0000-4000-8000-0000000000b9",
+                    "size_bytes": 4,
+                    "sha256": "a".repeat(64),
+                }),
+            })
+        }
+    }
+
+    #[test]
+    fn a_chunk_or_completion_timeout_is_a_retryable_transport_failure() {
+        for status in [408u16, 502, 503, 504] {
+            let remote = StatusUploadRemote::new(&[status], &[status]);
+            let store = crate::client::credential::MemoryStore::new();
+            store
+                .store("postquay/profile", "pqr_SYNTHETIC")
+                .expect("store");
+            let (mut cache, mut sessions) = cached_state();
+            let identity = identity();
+            let chunk = upload_chunk(
+                &mut cache,
+                &mut sessions,
+                &identity,
+                &store,
+                &remote,
+                "00000000-0000-4000-8000-0000000000c1",
+                "00000000-0000-4000-8000-0000000000a1",
+                "00000000-0000-4000-8000-0000000000e9",
+                0,
+                b"abcd",
+            );
+            assert_eq!(chunk, Err(WorkerFailure::Unavailable), "{status}");
+            assert_eq!(
+                upload_chunk(
+                    &mut cache,
+                    &mut sessions,
+                    &identity,
+                    &store,
+                    &remote,
+                    "00000000-0000-4000-8000-0000000000c1",
+                    "00000000-0000-4000-8000-0000000000a1",
+                    "00000000-0000-4000-8000-0000000000e9",
+                    0,
+                    b"abcd",
+                )
+                .expect("the chunk retry succeeds"),
+                4
+            );
+            assert_eq!(remote.chunks.load(Ordering::SeqCst), 1);
+
+            let completed = complete_upload(
+                &mut cache,
+                &mut sessions,
+                &identity,
+                &store,
+                &remote,
+                "00000000-0000-4000-8000-0000000000c1",
+                "00000000-0000-4000-8000-0000000000a1",
+                "00000000-0000-4000-8000-0000000000e9",
+            );
+            assert_eq!(completed, Err(WorkerFailure::Unavailable), "{status}");
+            let (blob_id, size_bytes, sha256) = complete_upload(
+                &mut cache,
+                &mut sessions,
+                &identity,
+                &store,
+                &remote,
+                "00000000-0000-4000-8000-0000000000c1",
+                "00000000-0000-4000-8000-0000000000a1",
+                "00000000-0000-4000-8000-0000000000e9",
+            )
+            .expect("the completion retry succeeds");
+            assert_eq!(blob_id, "00000000-0000-4000-8000-0000000000b9");
+            assert_eq!(size_bytes, 4);
+            assert_eq!(sha256, "a".repeat(64));
+            assert_eq!(remote.completes.load(Ordering::SeqCst), 1);
+        }
+    }
+
     #[test]
     fn a_dropped_response_is_answered_by_the_receipt_without_a_repost() {
         let (mut cache, mut sessions) = cached_state();
@@ -3972,5 +4869,462 @@ mod tests {
         assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
         assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
         assert_eq!(status, WorkerStatus::Connected);
+    }
+
+    use crate::client::http::DownloadMeta;
+    use crate::file_io::CACHE_CHUNK_BYTES;
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+
+    struct DownloadRemote {
+        calls: AtomicUsize,
+        payload: Vec<u8>,
+        partial_first: Option<usize>,
+        fail_all: bool,
+        ignore_range: bool,
+    }
+
+    impl DownloadRemote {
+        fn new(payload: Vec<u8>) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                payload,
+                partial_first: None,
+                fail_all: false,
+                ignore_range: false,
+            }
+        }
+    }
+
+    impl RemoteApi for DownloadRemote {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("a cached token needs no refresh")
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn download_attachment(
+            &self,
+            _origin: &str,
+            _access_token: &str,
+            _channel_id: &str,
+            _message_id: &str,
+            _attachment_index: i64,
+            range: Option<&str>,
+            sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+        ) -> Result<DownloadMeta, ClientError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_all {
+                return Err(ClientError::ServiceUnavailable);
+            }
+            let mut start = 0usize;
+            if let Some(range) = range
+                && let Some(rest) = range.strip_prefix("bytes=")
+            {
+                start = rest.trim_end_matches('-').parse().unwrap_or(0);
+            }
+            if self.ignore_range {
+                start = 0;
+            }
+            let end = if call == 0 {
+                self.partial_first
+                    .map(|partial| partial.min(self.payload.len()))
+                    .unwrap_or(self.payload.len())
+            } else {
+                self.payload.len()
+            };
+            for chunk in self.payload[start..end].chunks(crate::client::http::DOWNLOAD_CHUNK_BYTES)
+            {
+                sink(chunk)?;
+            }
+            if call == 0 && self.partial_first.is_some() {
+                return Err(ClientError::ServiceUnavailable);
+            }
+            Ok(DownloadMeta {
+                status: if start > 0 { 206 } else { 200 },
+                content_range: None,
+                bytes: (end.saturating_sub(start)) as u64,
+            })
+        }
+    }
+
+    fn digest(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        format!("{:x}", hasher.finalize())
+    }
+
+    fn download_paths() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let directory = tempfile::tempdir().expect("cache");
+        let temp = directory.path().join("tmp");
+        let final_path = directory.path().join("final");
+        let quarantine = directory.path().join("quarantine");
+        (directory, temp, final_path, quarantine)
+    }
+
+    fn run_download_in(
+        files: &crate::file_io::FilePool,
+        remote: &DownloadRemote,
+        temp: &std::path::Path,
+        final_path: &std::path::Path,
+        quarantine: &std::path::Path,
+        expected_size: u64,
+        expected_sha256: &str,
+    ) -> DownloadOutcome {
+        let (events, receiver) = mpsc::channel();
+        let identity = WorkerIdentity {
+            profile_id: "profile".to_owned(),
+            name: "synthetic".to_owned(),
+            origin: "https://example.test".to_owned(),
+            organisation_id: None,
+            account_id: None,
+            credential_ref: None,
+        };
+        let mut cache = TokenCache {
+            access_token: Some(Zeroizing::new("synthetic-token".to_owned())),
+        };
+        let outcome = download_attachment(
+            &mut cache,
+            &identity,
+            &crate::client::credential::MemoryStore::new(),
+            remote,
+            files,
+            &events,
+            "channel",
+            "remote-channel",
+            "message",
+            1,
+            temp,
+            final_path,
+            quarantine,
+            expected_size,
+            expected_sha256,
+            0,
+        )
+        .expect("download");
+        drop(receiver);
+        outcome
+    }
+
+    fn run_download(
+        remote: &DownloadRemote,
+        temp: &std::path::Path,
+        final_path: &std::path::Path,
+        quarantine: &std::path::Path,
+        expected_size: u64,
+        expected_sha256: &str,
+    ) -> DownloadOutcome {
+        let files = crate::file_io::FilePool::start(
+            crate::file_io::FILE_THREADS,
+            crate::file_io::FILE_QUEUE,
+            Arc::new(crate::file_io::RealFs),
+        )
+        .expect("file pool");
+        run_download_in(
+            &files,
+            remote,
+            temp,
+            final_path,
+            quarantine,
+            expected_size,
+            expected_sha256,
+        )
+    }
+
+    #[test]
+    fn a_download_streams_bounded_chunks_and_verifies_the_cache() {
+        // 3 chunks plus a remainder exercises the streaming path without
+        // buffering the whole attachment.
+        let size = (crate::client::http::DOWNLOAD_CHUNK_BYTES * 3) + 17;
+        let payload: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let expected = digest(&payload);
+        let remote = DownloadRemote::new(payload.clone());
+        let (_directory, temp, final_path, quarantine) = download_paths();
+        let outcome = run_download(
+            &remote,
+            &temp,
+            &final_path,
+            &quarantine,
+            size as u64,
+            &expected,
+        );
+        assert_eq!(
+            outcome,
+            DownloadOutcome::Verified {
+                size_bytes: size as u64,
+                sha256: expected.clone(),
+                path: final_path.clone(),
+            }
+        );
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        assert!(!temp.exists());
+        assert!(!quarantine.exists());
+        const {
+            assert!(crate::client::http::DOWNLOAD_CHUNK_BYTES <= CACHE_CHUNK_BYTES);
+        }
+        assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_download_resumes_from_the_durable_offset_after_a_broken_link() {
+        let size = (crate::client::http::DOWNLOAD_CHUNK_BYTES * 2) + 5;
+        let payload: Vec<u8> = (0..size).map(|index| (index % 239) as u8).collect();
+        let expected = digest(&payload);
+        let mut remote = DownloadRemote::new(payload.clone());
+        remote.partial_first = Some(crate::client::http::DOWNLOAD_CHUNK_BYTES);
+        let (_directory, temp, final_path, quarantine) = download_paths();
+        let outcome = run_download(
+            &remote,
+            &temp,
+            &final_path,
+            &quarantine,
+            size as u64,
+            &expected,
+        );
+        assert_eq!(
+            outcome,
+            DownloadOutcome::Verified {
+                size_bytes: size as u64,
+                sha256: expected,
+                path: final_path.clone(),
+            }
+        );
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        assert_eq!(remote.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_server_that_ignores_a_range_restarts_from_zero() {
+        let size = crate::client::http::DOWNLOAD_CHUNK_BYTES + 3;
+        let payload: Vec<u8> = (0..size).map(|index| (index % 241) as u8).collect();
+        let expected = digest(&payload);
+        let mut remote = DownloadRemote::new(payload.clone());
+        remote.partial_first = Some(crate::client::http::DOWNLOAD_CHUNK_BYTES);
+        remote.ignore_range = true;
+        let (_directory, temp, final_path, quarantine) = download_paths();
+        let outcome = run_download(
+            &remote,
+            &temp,
+            &final_path,
+            &quarantine,
+            size as u64,
+            &expected,
+        );
+        assert_eq!(
+            outcome,
+            DownloadOutcome::Verified {
+                size_bytes: size as u64,
+                sha256: expected,
+                path: final_path.clone(),
+            }
+        );
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+    }
+
+    #[test]
+    fn a_mismatched_download_is_quarantined_and_never_verified() {
+        let payload = b"corrupt bytes".to_vec();
+        let remote = DownloadRemote::new(payload.clone());
+        let (_directory, temp, final_path, quarantine) = download_paths();
+        let outcome = run_download(
+            &remote,
+            &temp,
+            &final_path,
+            &quarantine,
+            payload.len() as u64,
+            &"a".repeat(64),
+        );
+        assert_eq!(
+            outcome,
+            DownloadOutcome::Corrupt {
+                error: crate::attachments::DIGEST_MISMATCH.to_owned(),
+                path: Some(quarantine.clone()),
+            }
+        );
+        assert!(!final_path.exists(), "a corrupt file is never exposed");
+        assert!(quarantine.exists(), "the corrupt file is isolated");
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn a_transport_failure_after_retries_is_failed_not_verified() {
+        let mut remote = DownloadRemote::new(Vec::new());
+        remote.fail_all = true;
+        let (_directory, temp, final_path, quarantine) = download_paths();
+        let outcome = run_download(&remote, &temp, &final_path, &quarantine, 1, &"a".repeat(64));
+        assert_eq!(outcome, DownloadOutcome::Failed);
+        assert!(!final_path.exists());
+        assert!(!quarantine.exists());
+        assert_eq!(
+            remote.calls.load(Ordering::SeqCst),
+            MAX_DOWNLOAD_ATTEMPTS as usize
+        );
+    }
+
+    #[test]
+    fn a_download_succeeds_while_the_file_queue_is_saturated() {
+        struct GatedFs {
+            started: Arc<std::sync::atomic::AtomicBool>,
+            release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl crate::file_io::FileOps for GatedFs {
+            fn inspect(
+                &self,
+                _root: &std::path::Path,
+                _relative: &str,
+            ) -> Result<crate::file_io::SourceInfo, crate::file_io::FileFailure> {
+                self.started.store(true, Ordering::SeqCst);
+                let (lock, condvar) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = condvar.wait(released).unwrap();
+                }
+                Err(crate::file_io::FileFailure::Io)
+            }
+            fn copy(
+                &self,
+                _source: &std::path::Path,
+                _temp: &std::path::Path,
+                _final_path: &std::path::Path,
+                _expected: &crate::file_io::SourceInfo,
+            ) -> Result<crate::file_io::CopyResult, crate::file_io::FileFailure> {
+                Err(crate::file_io::FileFailure::Io)
+            }
+            fn remove(&self, path: &std::path::Path) {
+                crate::file_io::RealFs.remove(path)
+            }
+            fn list(
+                &self,
+                dir: &std::path::Path,
+            ) -> Result<Vec<PathBuf>, crate::file_io::FileFailure> {
+                crate::file_io::RealFs.list(dir)
+            }
+            fn append_cache(
+                &self,
+                path: &std::path::Path,
+                offset: u64,
+                bytes: &[u8],
+            ) -> Result<(), crate::file_io::FileFailure> {
+                crate::file_io::RealFs.append_cache(path, offset, bytes)
+            }
+            fn finalize_cache(
+                &self,
+                temp: &std::path::Path,
+                final_path: &std::path::Path,
+                quarantine_path: &std::path::Path,
+                expected_size: u64,
+                expected_sha256: &str,
+            ) -> Result<crate::file_io::CacheOutcome, crate::file_io::FileFailure> {
+                crate::file_io::RealFs.finalize_cache(
+                    temp,
+                    final_path,
+                    quarantine_path,
+                    expected_size,
+                    expected_sha256,
+                )
+            }
+            fn hash_file(
+                &self,
+                path: &std::path::Path,
+            ) -> Result<(u64, String), crate::file_io::FileFailure> {
+                crate::file_io::RealFs.hash_file(path)
+            }
+            fn quarantine(
+                &self,
+                path: &std::path::Path,
+                destination: &std::path::Path,
+            ) -> Result<(), crate::file_io::FileFailure> {
+                crate::file_io::RealFs.quarantine(path, destination)
+            }
+        }
+
+        let size = (crate::client::http::DOWNLOAD_CHUNK_BYTES * 2) + 9;
+        let payload: Vec<u8> = (0..size).map(|index| (index % 233) as u8).collect();
+        let expected = digest(&payload);
+        let (_directory, temp, final_path, quarantine) = download_paths();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let pool = crate::file_io::FilePool::start(
+            1,
+            1,
+            Arc::new(GatedFs {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+        )
+        .expect("file pool");
+        let running = pool
+            .inspect(std::path::Path::new("/synthetic"), "a")
+            .expect("running");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !started.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            started.load(Ordering::SeqCst),
+            "the worker never started the blocking job"
+        );
+        let queued = pool
+            .inspect(std::path::Path::new("/synthetic"), "b")
+            .expect("queued");
+        drop(running);
+        drop(queued);
+
+        // The one worker is busy and the one-slot queue is full, so the
+        // hydration's cache append must wait for a slot instead of failing.
+        let remote = DownloadRemote::new(payload.clone());
+        let thread_temp = temp.clone();
+        let thread_final = final_path.clone();
+        let thread_quarantine = quarantine.clone();
+        let thread_expected = expected.clone();
+        let handle = thread::spawn(move || {
+            run_download_in(
+                &pool,
+                &remote,
+                &thread_temp,
+                &thread_final,
+                &thread_quarantine,
+                size as u64,
+                &thread_expected,
+            )
+        });
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !handle.is_finished(),
+            "hydration must wait for the saturated queue, not abort"
+        );
+        let (lock, condvar) = &*release;
+        *lock.lock().unwrap() = true;
+        condvar.notify_all();
+        let outcome = handle.join().expect("download thread");
+        assert_eq!(
+            outcome,
+            DownloadOutcome::Verified {
+                size_bytes: size as u64,
+                sha256: expected,
+                path: final_path.clone(),
+            }
+        );
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        assert!(!temp.exists());
+        assert!(!quarantine.exists());
     }
 }

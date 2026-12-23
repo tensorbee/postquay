@@ -10,7 +10,7 @@
 use rusqlite::Connection;
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -20,6 +20,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("schema/004_membership.sql")),
     (5, include_str!("schema/005_attribution.sql")),
     (6, include_str!("schema/006_messages.sql")),
+    (7, include_str!("schema/007_uploads.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -84,6 +85,15 @@ const V5_INDEXES: &[&str] = &["agent_sessions_active", "agent_sessions_by_channe
 
 const V6_TABLES: &[&str] = &["messages", "message_receipts"];
 const V6_TRIGGERS: &[&str] = &["messages_immutable_update", "messages_immutable_delete"];
+
+const V7_TABLES: &[&str] = &["uploads", "blobs", "message_attachments"];
+const V7_INDEXES: &[&str] = &["uploads_by_channel", "uploads_expiry"];
+const V7_TRIGGERS: &[&str] = &[
+    "blobs_immutable_update",
+    "blobs_immutable_delete",
+    "message_attachments_immutable_update",
+    "message_attachments_immutable_delete",
+];
 
 #[derive(Debug)]
 #[allow(dead_code)] // Fields are diagnostics for tests and logs; public descriptions stay generic.
@@ -252,7 +262,8 @@ fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError
 /// requires the F-020 tenancy objects and the org-scoped credential columns;
 /// version 4 requires the F-021 channel, membership and invitation objects;
 /// version 5 requires F-064's agent session table and its indexes; version 6
-/// requires F-023's messages, receipts and immutability triggers.
+/// requires F-023's messages, receipts and immutability triggers; version 7
+/// requires F-029's uploads, blobs and committed attachment objects.
 fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
     if version == 0 {
         return Ok(());
@@ -339,6 +350,23 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             }
         }
         for trigger in V6_TRIGGERS {
+            if !object_exists(connection, "trigger", trigger)? {
+                missing.push(format!("trigger {trigger}"));
+            }
+        }
+    }
+    if version >= 7 {
+        for table in V7_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V7_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        for trigger in V7_TRIGGERS {
             if !object_exists(connection, "trigger", trigger)? {
                 missing.push(format!("trigger {trigger}"));
             }
@@ -733,6 +761,188 @@ mod tests {
                 )
                 .is_err(),
             "messages are immutable"
+        );
+    }
+
+    #[test]
+    fn migrates_a_version_six_database_and_keeps_messages() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..6] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 6);
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000040', 'https://id.example.test', 'subject-1', 'alex', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, name, display_name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010', 'infra', 'Infra', '2026-01-01T00:00:00Z');
+                 INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000030', '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000040', 'active', '2026-01-01T00:00:00Z');
+                 INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000050',
+                         '00000000-0000-4000-8000-000000000050', NULL,
+                         '00000000-0000-4000-8000-000000000030', NULL, 'status', 0,
+                         '', 'kept', '2026-01-01T00:00:00Z');",
+            )
+            .expect("pre-007 rows");
+
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(read_user_version(&connection).unwrap(), 7);
+        for table in V7_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        for index in V7_INDEXES {
+            assert!(
+                object_exists(&connection, "index", index).expect("lookup"),
+                "missing {index}"
+            );
+        }
+        for trigger in V7_TRIGGERS {
+            assert!(
+                object_exists(&connection, "trigger", trigger).expect("lookup"),
+                "missing {trigger}"
+            );
+        }
+        let body: String = connection
+            .query_row(
+                "SELECT body FROM messages WHERE message_id = '00000000-0000-4000-8000-000000000050'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("pre-007 message is kept");
+        assert_eq!(body, "kept");
+    }
+
+    #[test]
+    fn a_failed_version_seven_migration_leaves_version_six_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..6] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            7,
+            "CREATE TABLE partial_uploads (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 6);
+        assert!(!object_exists(&connection, "table", "partial_uploads").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "uploads").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "blobs").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "message_attachments").expect("lookup"));
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_seven_schema() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .execute_batch("DROP TRIGGER message_attachments_immutable_update")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        match error {
+            MigrationError::InvalidSchema { missing } => {
+                assert!(
+                    missing
+                        .iter()
+                        .any(|item| item.contains("message_attachments_immutable_update"))
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schema_seven_requires_a_blob_only_when_complete_and_refuses_rewrites() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        let channel = test_support::fixture_channel(&connection);
+        let agent = Uuid::new_v4().to_string();
+        let account = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'subject-1', 'alex', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![account],
+            )
+            .expect("account");
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', '2026-01-01T00:00:00Z')",
+                rusqlite::params![agent, channel, account],
+            )
+            .expect("agent");
+        let upload = Uuid::new_v4().to_string();
+        let sha = "a".repeat(64);
+        connection
+            .execute(
+                "INSERT INTO uploads
+                 (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                  message_id, manifest_index, name, size_bytes, sha256, state,
+                  durable_offset, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'notes.txt', 4, ?6, 'reserved', 0,
+                         '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')",
+                rusqlite::params![
+                    upload,
+                    channel,
+                    agent,
+                    Uuid::new_v4().to_string(),
+                    Uuid::new_v4().to_string(),
+                    sha
+                ],
+            )
+            .expect("reserved upload");
+        // A complete upload without a blob is refused by the table CHECK.
+        assert!(
+            connection
+                .execute(
+                    "UPDATE uploads SET state = 'complete' WHERE upload_id = ?1",
+                    rusqlite::params![upload]
+                )
+                .is_err(),
+            "state='complete' requires a blob"
+        );
+        let blob = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 4, ?3, '2026-01-01T00:00:00Z')",
+                rusqlite::params![blob, channel, sha],
+            )
+            .expect("blob");
+        assert!(
+            connection
+                .execute(
+                    "UPDATE blobs SET size_bytes = 5 WHERE blob_id = ?1",
+                    rusqlite::params![blob]
+                )
+                .is_err(),
+            "blobs are immutable"
+        );
+        assert!(
+            connection
+                .execute(
+                    "DELETE FROM blobs WHERE blob_id = ?1",
+                    rusqlite::params![blob]
+                )
+                .is_err(),
+            "blobs are immutable"
         );
     }
 

@@ -4,8 +4,10 @@
 //! service derives author and channel from the binding context. Payloads are
 //! plaintext and local only; there is no lease, attachment or encryption yet.
 
+use crate::attachments::{self, ManifestEntry};
 use crate::bindings::Context;
 use crate::domain::ErrorBody;
+use crate::spool;
 use crate::threads::{self, ThreadMessage};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -44,6 +46,7 @@ const RESOLVE_FIELDS: &[&str] = &[
     "body",
     "requires_response",
     "allow_queue",
+    "evidence",
 ];
 
 /// A consented queued send expires after 24 hours (resolved decision 3). Expiry
@@ -70,6 +73,29 @@ pub fn send(
     attribution: &MessageAttribution,
     fields: &Map<String, Value>,
 ) -> Result<Value, ErrorBody> {
+    let prepared = prepare_send(connection, context, fields)?;
+    publish(connection, context, attribution, &prepared, &[])
+}
+
+/// Publish a local message with already-copied spool files. The caller reserved
+/// and staged them; this one transaction moves the rows to `staged`, writes the
+/// message, event, outbox and local attachment rows, and commits.
+pub fn send_with_attachments(
+    connection: &mut Connection,
+    context: &Context,
+    attribution: &MessageAttribution,
+    fields: &Map<String, Value>,
+    staged: &[ManifestEntry],
+) -> Result<Value, ErrorBody> {
+    let prepared = prepare_send(connection, context, fields)?;
+    publish(connection, context, attribution, &prepared, staged)
+}
+
+fn prepare_send(
+    connection: &Connection,
+    context: &Context,
+    fields: &Map<String, Value>,
+) -> Result<Prepared, ErrorBody> {
     reject_unknown(fields, SEND_FIELDS)?;
     let operation_id = operation_id(fields)?;
     let kind = string(fields, "kind")?;
@@ -98,22 +124,19 @@ pub fn send(
                 })
                 .to_string(),
             );
-            publish(
-                connection,
-                context,
-                attribution,
-                NewMessage {
-                    operation_id: &operation_id,
-                    digest: &digest,
-                    kind,
-                    subject,
-                    body,
-                    requires_response,
-                    parent_id: None,
-                    thread_id: None,
-                    recipient_id: Some(&recipient_id),
-                },
-            )
+            Ok(Prepared {
+                operation_id,
+                kind: kind.to_owned(),
+                subject: subject.to_owned(),
+                body: body.to_owned(),
+                requires_response,
+                parent_id: None,
+                thread_id: None,
+                recipient_id: Some(recipient_id),
+                digest,
+                evidence: Vec::new(),
+                evidence_verified_at: None,
+            })
         }
         threads::STATUS => {
             if optional_string(fields, "to")?.is_some() {
@@ -138,22 +161,19 @@ pub fn send(
                 })
                 .to_string(),
             );
-            publish(
-                connection,
-                context,
-                attribution,
-                NewMessage {
-                    operation_id: &operation_id,
-                    digest: &digest,
-                    kind,
-                    subject,
-                    body,
-                    requires_response: false,
-                    parent_id: None,
-                    thread_id: None,
-                    recipient_id: None,
-                },
-            )
+            Ok(Prepared {
+                operation_id,
+                kind: kind.to_owned(),
+                subject: subject.to_owned(),
+                body: body.to_owned(),
+                requires_response: false,
+                parent_id: None,
+                thread_id: None,
+                recipient_id: None,
+                digest,
+                evidence: Vec::new(),
+                evidence_verified_at: None,
+            })
         }
         _ => Err(invalid_payload()),
     }
@@ -165,6 +185,27 @@ pub fn reply(
     attribution: &MessageAttribution,
     fields: &Map<String, Value>,
 ) -> Result<Value, ErrorBody> {
+    let prepared = prepare_reply(connection, context, attribution, fields)?;
+    publish(connection, context, attribution, &prepared, &[])
+}
+
+pub fn reply_with_attachments(
+    connection: &mut Connection,
+    context: &Context,
+    attribution: &MessageAttribution,
+    fields: &Map<String, Value>,
+    staged: &[ManifestEntry],
+) -> Result<Value, ErrorBody> {
+    let prepared = prepare_reply(connection, context, attribution, fields)?;
+    publish(connection, context, attribution, &prepared, staged)
+}
+
+fn prepare_reply(
+    connection: &Connection,
+    context: &Context,
+    attribution: &MessageAttribution,
+    fields: &Map<String, Value>,
+) -> Result<Prepared, ErrorBody> {
     reject_unknown(fields, REPLY_FIELDS)?;
     let operation_id = operation_id(fields)?;
     let parent_id = operation_id_from(fields, "parent_id")?;
@@ -222,32 +263,33 @@ pub fn reply(
             .to_string(),
         )
     };
-    publish(
-        connection,
-        context,
-        attribution,
-        NewMessage {
-            operation_id: &operation_id,
-            digest: &digest,
-            kind,
-            subject,
-            body,
-            requires_response: false,
-            parent_id: Some(&parent_id),
-            thread_id: Some(&thread_id),
-            recipient_id: recipient_id.as_deref(),
-        },
-    )
+    Ok(Prepared {
+        operation_id,
+        kind: kind.to_owned(),
+        subject: subject.to_owned(),
+        body: body.to_owned(),
+        requires_response: false,
+        parent_id: Some(parent_id),
+        thread_id: Some(thread_id),
+        recipient_id,
+        digest,
+        evidence: Vec::new(),
+        evidence_verified_at: None,
+    })
 }
 
 /// Resolve one local thread. This is the only local path that writes a
 /// `resolution`; the shared reply table binds it to the root question's sender
-/// agent and attribution-snapshot account.
+/// agent and attribution-snapshot account. `evidence` is the already re-hashed
+/// explicit reference list (S5-R5); the service checks it on the file thread
+/// before calling here.
 pub fn resolve(
     connection: &mut Connection,
     context: &Context,
     attribution: &MessageAttribution,
     fields: &Map<String, Value>,
+    evidence: &[attachments::EvidenceRef],
+    evidence_verified_at: Option<String>,
 ) -> Result<Value, ErrorBody> {
     reject_unknown(fields, RESOLVE_FIELDS)?;
     let operation_id = operation_id(fields)?;
@@ -265,7 +307,7 @@ pub fn resolve(
         threads::RESOLUTION,
         "",
     )?;
-    let digest = sha256(
+    let base = sha256(
         json!({
             "parent_id": parent_id,
             "kind": threads::RESOLUTION,
@@ -274,22 +316,21 @@ pub fn resolve(
         })
         .to_string(),
     );
-    publish(
-        connection,
-        context,
-        attribution,
-        NewMessage {
-            operation_id: &operation_id,
-            digest: &digest,
-            kind: threads::RESOLUTION,
-            subject: "",
-            body,
-            requires_response: false,
-            parent_id: Some(&parent_id),
-            thread_id: Some(&thread_id),
-            recipient_id: recipient_id.as_deref(),
-        },
-    )
+    let digest = attachments::evidence_digest(&base, evidence);
+    let prepared = Prepared {
+        operation_id,
+        kind: threads::RESOLUTION.to_owned(),
+        subject: String::new(),
+        body: body.to_owned(),
+        requires_response: false,
+        parent_id: Some(parent_id),
+        thread_id: Some(thread_id),
+        recipient_id,
+        digest,
+        evidence: evidence.to_vec(),
+        evidence_verified_at,
+    };
+    publish(connection, context, attribution, &prepared, &[])
 }
 
 /// One validated remote message staged in the outbox. The service hands this to
@@ -307,6 +348,12 @@ pub struct RemoteMessage {
     pub subject: String,
     pub body: String,
     pub allow_queue: bool,
+    /// The ordered attachment manifest committed with the outbox row (F-029).
+    /// Empty for an S04 send.
+    pub attachments: Vec<ManifestEntry>,
+    /// The explicit evidence references of a remote resolution (F-030). Empty
+    /// for every other kind and for a resolution without evidence.
+    pub evidence: Vec<attachments::EvidenceRef>,
     /// The validated JSON used to replay this send after a crash. It carries no
     /// secret and is never returned by a queue listing.
     pub payload: String,
@@ -320,6 +367,18 @@ pub fn send_remote(
     connection: &mut Connection,
     context: &Context,
     fields: &Map<String, Value>,
+) -> Result<RemoteMessage, ErrorBody> {
+    send_remote_with_attachments(connection, context, fields, &[])
+}
+
+/// Stage a remote send that references already-copied spool files (F-029). The
+/// outbox row, the staged spool rows and one `upload_progress` row per manifest
+/// entry commit together; the server reservation and transfer run afterwards.
+pub fn send_remote_with_attachments(
+    connection: &mut Connection,
+    context: &Context,
+    fields: &Map<String, Value>,
+    staged: &[ManifestEntry],
 ) -> Result<RemoteMessage, ErrorBody> {
     reject_unknown(fields, SEND_FIELDS)?;
     let operation_id = operation_id(fields)?;
@@ -354,6 +413,8 @@ pub fn send_remote(
                 subject.to_owned(),
                 body.to_owned(),
                 allow_queue,
+                staged,
+                &[],
             )
         }
         threads::STATUS => {
@@ -379,6 +440,8 @@ pub fn send_remote(
                 subject.to_owned(),
                 body.to_owned(),
                 allow_queue,
+                staged,
+                &[],
             )
         }
         _ => Err(invalid_payload()),
@@ -392,6 +455,16 @@ pub fn reply_remote(
     connection: &mut Connection,
     context: &Context,
     fields: &Map<String, Value>,
+) -> Result<RemoteMessage, ErrorBody> {
+    reply_remote_with_attachments(connection, context, fields, &[])
+}
+
+/// Stage a remote reply that references already-copied spool files (F-029).
+pub fn reply_remote_with_attachments(
+    connection: &mut Connection,
+    context: &Context,
+    fields: &Map<String, Value>,
+    staged: &[ManifestEntry],
 ) -> Result<RemoteMessage, ErrorBody> {
     reject_unknown(fields, REPLY_FIELDS)?;
     let operation_id = operation_id(fields)?;
@@ -435,15 +508,19 @@ pub fn reply_remote(
         subject.to_owned(),
         body.to_owned(),
         allow_queue,
+        staged,
+        &[],
     )
 }
 
 /// Validate and stage a remote resolution. The body is a bounded optional note;
-/// `evidence` is refused until F-030 owns verification.
+/// `evidence` is the explicit reference list already checked against this
+/// client's journal (S5-R5). An empty list keeps F-027's normal resolution.
 pub fn resolve_remote(
     connection: &mut Connection,
     context: &Context,
     fields: &Map<String, Value>,
+    evidence: &[attachments::EvidenceRef],
 ) -> Result<RemoteMessage, ErrorBody> {
     reject_unknown(fields, RESOLVE_FIELDS)?;
     let operation_id = operation_id(fields)?;
@@ -464,6 +541,8 @@ pub fn resolve_remote(
         String::new(),
         body.to_owned(),
         allow_queue,
+        &[],
+        evidence,
     )
 }
 
@@ -478,31 +557,46 @@ fn stage_remote(
     subject: String,
     body: String,
     allow_queue: bool,
+    staged: &[ManifestEntry],
+    evidence: &[attachments::EvidenceRef],
 ) -> Result<RemoteMessage, ErrorBody> {
     let remote_channel_id = context
         .remote_channel_id
         .clone()
         .ok_or_else(ErrorBody::unsupported_remote)?;
-    let payload = json!({
+    let mut payload = json!({
         "kind": kind,
         "recipient": recipient,
         "reply_to": reply_to,
         "subject": subject,
         "body": body,
-    })
-    .to_string();
+    });
+    if !evidence.is_empty() {
+        payload["evidence"] = attachments::evidence_json(evidence);
+    }
+    let payload = payload.to_string();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
-    let existing: Option<(String, String, bool, Option<String>)> = transaction
+    let existing: Option<(String, String, bool, Option<String>, String)> = transaction
         .query_row(
-            "SELECT message_id, digest, allow_queue, payload FROM outbox
+            "SELECT message_id, digest, allow_queue, payload, staged_files FROM outbox
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
             params![&context.channel_id, &context.agent_id, operation_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .map_err(|_| journal_error())?;
-    if let Some((message_id, stored_digest, stored_allow_queue, stored_payload)) = existing {
-        let digest = remote_digest(
+    if let Some((message_id, stored_digest, stored_allow_queue, stored_payload, stored_files)) =
+        existing
+    {
+        let base = remote_digest(
             &message_id,
             kind,
             recipient.as_deref(),
@@ -510,9 +604,12 @@ fn stage_remote(
             &subject,
             &body,
         );
+        let base = attachments::evidence_digest(&base, evidence);
+        let digest = attachments::outbox_digest(&base, staged);
         if stored_digest != digest {
             return Err(operation_conflict());
         }
+        let stored_manifest = manifest_from_json(&stored_files);
         transaction.commit().map_err(|_| journal_error())?;
         return Ok(RemoteMessage {
             channel_id: context.channel_id.clone(),
@@ -529,12 +626,14 @@ fn stage_remote(
             // send; a later retry cannot silently turn a plain send into a
             // queued one.
             allow_queue: stored_allow_queue,
+            attachments: stored_manifest,
+            evidence: evidence.to_vec(),
             payload: stored_payload.unwrap_or(payload),
         });
     }
 
     let message_id = Uuid::new_v4().to_string();
-    let digest = remote_digest(
+    let base = remote_digest(
         &message_id,
         kind,
         recipient.as_deref(),
@@ -542,20 +641,32 @@ fn stage_remote(
         &subject,
         &body,
     );
+    let base = attachments::evidence_digest(&base, evidence);
+    let digest = attachments::outbox_digest(&base, staged);
+    let staged_files = attachments::staged_files(staged);
+    if !staged.is_empty() {
+        spool::stage_rows(
+            &transaction,
+            staged,
+            &context.channel_id,
+            context.profile_id.as_deref(),
+        )
+        .map_err(|_| local_record_failed())?;
+    }
     transaction
         .execute(
             "INSERT INTO outbox
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, staged_files, state, allow_queue, queued_at, expires_at,
               payload, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'queued', ?7,
-                     CASE WHEN ?7 = 1
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', ?8,
+                     CASE WHEN ?8 = 1
                           THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                           ELSE NULL END,
-                     CASE WHEN ?7 = 1
-                          THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?8)
+                     CASE WHEN ?8 = 1
+                          THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?9)
                           ELSE NULL END,
-                     ?9,
+                     ?10,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
             params![
@@ -565,12 +676,34 @@ fn stage_remote(
                 &message_id,
                 context.generation,
                 digest,
+                staged_files,
                 allow_queue as i64,
                 format!("+{QUEUE_EXPIRY_HOURS} hours"),
                 &payload,
             ],
         )
         .map_err(|_| journal_error())?;
+    for entry in staged {
+        transaction
+            .execute(
+                "INSERT INTO upload_progress
+                 (channel_id, sender_agent_id, operation_id, manifest_index, upload_id,
+                  spool_id, name, size_bytes, sha256, offset, state, expires_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, 0, 'reserved', NULL,
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                params![
+                    &context.channel_id,
+                    &context.agent_id,
+                    operation_id,
+                    entry.index as i64,
+                    &entry.spool_id,
+                    &entry.name,
+                    entry.size_bytes as i64,
+                    &entry.sha256,
+                ],
+            )
+            .map_err(|_| local_record_failed())?;
+    }
     transaction.commit().map_err(|_| journal_error())?;
     Ok(RemoteMessage {
         channel_id: context.channel_id.clone(),
@@ -584,8 +717,278 @@ fn stage_remote(
         subject,
         body,
         allow_queue,
+        attachments: staged.to_vec(),
+        evidence: evidence.to_vec(),
         payload,
     })
+}
+
+/// Parse the ordered manifest stored on an outbox row. A malformed value is
+/// treated as an empty manifest; the server receipt still settles the row.
+fn manifest_from_json(value: &str) -> Vec<ManifestEntry> {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(value) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            Some(ManifestEntry::new(
+                item.get("spool_id")?.as_str()?.to_owned(),
+                item.get("index")?.as_u64()? as u32,
+                item.get("name")?.as_str()?.to_owned(),
+                item.get("size_bytes")?.as_u64()?,
+                item.get("sha256")?.as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// One queued operation with unfinished uploads. The daemon resumes these
+/// while the profile is signed in, after a restart or a broken link (S5-R2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingUploadOperation {
+    pub channel_id: String,
+    pub sender_agent_id: String,
+    pub operation_id: String,
+    pub message_id: String,
+    pub generation: i64,
+    pub profile_id: String,
+    pub remote_channel_id: String,
+}
+
+pub fn pending_upload_operations(
+    connection: &Connection,
+) -> Result<Vec<PendingUploadOperation>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT o.channel_id, o.sender_agent_id, o.operation_id, o.message_id,
+                    o.generation, c.profile_id, c.remote_channel_id
+             FROM outbox o
+             JOIN channels c ON c.channel_id = o.channel_id
+             WHERE (o.state = 'queued'
+                    OR (o.state = 'uncertain' AND EXISTS (
+                        SELECT 1 FROM upload_progress up
+                        WHERE up.channel_id = o.channel_id
+                          AND up.sender_agent_id = o.sender_agent_id
+                          AND up.operation_id = o.operation_id
+                          AND up.state IN ('reserved','uploading'))))
+               AND EXISTS (
+                   SELECT 1 FROM upload_progress up
+                   WHERE up.channel_id = o.channel_id
+                     AND up.sender_agent_id = o.sender_agent_id
+                     AND up.operation_id = o.operation_id)
+             ORDER BY o.created_at, o.operation_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(PendingUploadOperation {
+                channel_id: row.get(0)?,
+                sender_agent_id: row.get(1)?,
+                operation_id: row.get(2)?,
+                message_id: row.get(3)?,
+                generation: row.get(4)?,
+                profile_id: row.get(5)?,
+                remote_channel_id: row.get(6)?,
+            })
+        })
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
+/// One durable client-side upload offset (F-029).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadProgress {
+    pub manifest_index: i64,
+    pub spool_id: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub upload_id: Option<String>,
+    pub offset: u64,
+    pub state: String,
+    pub expires_at: Option<String>,
+}
+
+/// Load the ordered upload progress of one operation. The rows are created with
+/// the outbox commit and advanced one chunk at a time.
+pub fn upload_progress_rows(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+) -> Result<Vec<UploadProgress>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT manifest_index, spool_id, name, size_bytes, sha256, upload_id,
+                    offset, state, expires_at
+             FROM upload_progress
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+             ORDER BY manifest_index",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id, agent_id, operation_id], |row| {
+            Ok(UploadProgress {
+                manifest_index: row.get(0)?,
+                spool_id: row.get(1)?,
+                name: row.get(2)?,
+                size_bytes: row.get::<_, i64>(3)? as u64,
+                sha256: row.get(4)?,
+                upload_id: row.get(5)?,
+                offset: row.get::<_, i64>(6)? as u64,
+                state: row.get(7)?,
+                expires_at: row.get(8)?,
+            })
+        })
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
+/// Persist one reserved upload id and the server-reported offset. The state is
+/// `uploading` until completion.
+#[allow(clippy::too_many_arguments)] // One manifest entry is explicit.
+pub fn reserve_progress(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+    manifest_index: i64,
+    upload_id: &str,
+    offset: u64,
+    expires_at: Option<&str>,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE upload_progress
+             SET upload_id = ?5, offset = ?6, state = 'uploading', expires_at = ?7,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+               AND manifest_index = ?4",
+            params![
+                channel_id,
+                agent_id,
+                operation_id,
+                manifest_index,
+                upload_id,
+                offset as i64,
+                expires_at,
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Persist the durable offset after an accepted chunk.
+pub fn advance_progress(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+    manifest_index: i64,
+    offset: u64,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE upload_progress
+             SET offset = ?5, state = 'uploading',
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+               AND manifest_index = ?4",
+            params![
+                channel_id,
+                agent_id,
+                operation_id,
+                manifest_index,
+                offset as i64
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Reset one manifest entry after the server reported its reservation expired.
+/// The next reservation replays the same operation and index at offset zero, so
+/// the entry keeps its identity while the offset and stage restart.
+pub fn reset_progress(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+    manifest_index: i64,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE upload_progress
+             SET upload_id = NULL, offset = 0, state = 'reserved', expires_at = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+               AND manifest_index = ?4",
+            params![channel_id, agent_id, operation_id, manifest_index],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Whether the outbox row of one operation has already expired or failed. An
+/// expired row is never re-reserved: its spool copy and progress are released
+/// and the send fails (S5-R4).
+pub fn queue_expired(connection: &Connection, operation_id: &str) -> Result<bool, ErrorBody> {
+    let expired: Option<i64> = connection
+        .query_row(
+            "SELECT CASE
+                 WHEN state = 'failed' THEN 1
+                 WHEN expires_at IS NULL THEN 0
+                 WHEN expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now') THEN 1
+                 ELSE 0
+             END
+             FROM outbox WHERE operation_id = ?1",
+            params![operation_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    // A missing row cannot be re-reserved either.
+    Ok(expired != Some(0))
+}
+
+/// Record the settled state of every entry of one operation.
+pub fn settle_progress(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+    state: &str,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE upload_progress
+             SET state = ?4, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![channel_id, agent_id, operation_id, state],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Remove the progress rows after an accepted publish; the spool copies are
+/// deleted separately by the service.
+pub fn clear_progress(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "DELETE FROM upload_progress
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![channel_id, agent_id, operation_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
 }
 
 /// Record the server sequence after an accepted remote send. The stored replay
@@ -668,6 +1071,7 @@ pub struct QueueEntry {
     pub message_id: String,
     pub generation: i64,
     pub digest: String,
+    pub staged_files: String,
     pub payload: Option<String>,
     pub allow_queue: bool,
     pub state: String,
@@ -687,8 +1091,8 @@ pub fn reconciliation_entries(
         .prepare(
             "SELECT o.channel_id, c.remote_channel_id, c.profile_id,
                     o.sender_agent_id, o.operation_id, o.message_id, o.generation,
-                    o.digest, o.payload, o.allow_queue, o.state, o.queued_at,
-                    o.expires_at, o.uncertain_since, o.remote_seq
+                    o.digest, o.staged_files, o.payload, o.allow_queue, o.state,
+                    o.queued_at, o.expires_at, o.uncertain_since, o.remote_seq
              FROM outbox o
              JOIN channels c ON c.channel_id = o.channel_id
              WHERE c.profile_id = ?1 AND o.state IN ('queued','uncertain')
@@ -706,13 +1110,14 @@ pub fn reconciliation_entries(
                 message_id: row.get(5)?,
                 generation: row.get(6)?,
                 digest: row.get(7)?,
-                payload: row.get(8)?,
-                allow_queue: row.get::<_, i64>(9)? != 0,
-                state: row.get(10)?,
-                queued_at: row.get(11)?,
-                expires_at: row.get(12)?,
-                uncertain_since: row.get(13)?,
-                remote_seq: row.get(14)?,
+                staged_files: row.get(8)?,
+                payload: row.get(9)?,
+                allow_queue: row.get::<_, i64>(10)? != 0,
+                state: row.get(11)?,
+                queued_at: row.get(12)?,
+                expires_at: row.get(13)?,
+                uncertain_since: row.get(14)?,
+                remote_seq: row.get(15)?,
             })
         })
         .map_err(|_| journal_error())?;
@@ -749,8 +1154,8 @@ pub fn queue_entry(
         .query_row(
             "SELECT o.channel_id, c.remote_channel_id, c.profile_id,
                     o.sender_agent_id, o.operation_id, o.message_id, o.generation,
-                    o.digest, o.payload, o.allow_queue, o.state, o.queued_at,
-                    o.expires_at, o.uncertain_since, o.remote_seq
+                    o.digest, o.staged_files, o.payload, o.allow_queue, o.state,
+                    o.queued_at, o.expires_at, o.uncertain_since, o.remote_seq
              FROM outbox o
              JOIN channels c ON c.channel_id = o.channel_id
              WHERE o.operation_id = ?1",
@@ -765,13 +1170,14 @@ pub fn queue_entry(
                     message_id: row.get(5)?,
                     generation: row.get(6)?,
                     digest: row.get(7)?,
-                    payload: row.get(8)?,
-                    allow_queue: row.get::<_, i64>(9)? != 0,
-                    state: row.get(10)?,
-                    queued_at: row.get(11)?,
-                    expires_at: row.get(12)?,
-                    uncertain_since: row.get(13)?,
-                    remote_seq: row.get(14)?,
+                    staged_files: row.get(8)?,
+                    payload: row.get(9)?,
+                    allow_queue: row.get::<_, i64>(10)? != 0,
+                    state: row.get(11)?,
+                    queued_at: row.get(12)?,
+                    expires_at: row.get(13)?,
+                    uncertain_since: row.get(14)?,
+                    remote_seq: row.get(15)?,
                 })
             },
         )
@@ -788,6 +1194,7 @@ pub struct ReplayFields {
     pub reply_to: Option<String>,
     pub subject: String,
     pub body: String,
+    pub evidence: Vec<attachments::EvidenceRef>,
 }
 
 /// Recover the exact send fields of a queued row for a replay. Returns `None`
@@ -861,7 +1268,14 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
         }
     }
     let body = object.get("body")?.as_str()?.to_owned();
-    let digest = remote_digest(
+    let evidence = match object.get("evidence") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => attachments::parse_evidence(value).ok()?,
+    };
+    if !evidence.is_empty() && kind != threads::RESOLUTION {
+        return None;
+    }
+    let base = remote_digest(
         &entry.message_id,
         kind,
         recipient.as_deref(),
@@ -869,7 +1283,9 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
         &subject,
         &body,
     );
-    if digest != entry.digest {
+    let base = attachments::evidence_digest(&base, &evidence);
+    let manifest = manifest_from_json(&entry.staged_files);
+    if attachments::outbox_digest(&base, &manifest) != entry.digest {
         return None;
     }
     Some(ReplayFields {
@@ -878,6 +1294,7 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
         reply_to,
         subject,
         body,
+        evidence,
     })
 }
 
@@ -897,6 +1314,31 @@ pub fn expire_queued(connection: &Connection) -> Result<usize, ErrorBody> {
                AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
             [],
         )
+        .map_err(|_| journal_error())
+}
+
+/// Expired queued operations that still hold upload progress. The service
+/// releases their spool copies and progress after `expire_queued` (S5-R4).
+pub fn expired_upload_operations(
+    connection: &Connection,
+) -> Result<Vec<(String, String, String)>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT o.channel_id, o.sender_agent_id, o.operation_id
+             FROM outbox o
+             WHERE o.state = 'failed' AND o.result = 'queue_expired'
+               AND EXISTS (
+                   SELECT 1 FROM upload_progress up
+                   WHERE up.channel_id = o.channel_id
+                     AND up.sender_agent_id = o.sender_agent_id
+                     AND up.operation_id = o.operation_id)
+             ORDER BY o.channel_id, o.sender_agent_id, o.operation_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
         .map_err(|_| journal_error())
 }
 
@@ -974,6 +1416,23 @@ pub fn hold_draft(
 ) -> Result<(), ErrorBody> {
     let payload = entry.payload.clone().unwrap_or_default();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
+    let staged_files: Option<String> = transaction
+        .query_row(
+            "SELECT staged_files FROM outbox
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![
+                &entry.channel_id,
+                &entry.sender_agent_id,
+                &entry.operation_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let payload = match staged_files {
+        Some(staged_files) => spool::merge_manifest_into_payload(&payload, &staged_files),
+        None => payload,
+    };
     transaction
         .execute(
             "INSERT INTO held_drafts
@@ -1479,9 +1938,30 @@ pub fn resubmit_commit(
     connection: &mut Connection,
     source: &ResubmitSource,
     new_operation_id: &str,
-) -> Result<(), ErrorBody> {
+) -> Result<String, ErrorBody> {
     validate_full_id(new_operation_id)?;
     let transaction = connection.transaction().map_err(|_| journal_error())?;
+    // An attachment resubmit keeps its original operation ID because the server
+    // reservation is keyed by it; this is what lets the daemon resume from the
+    // durable offset instead of reserving the bytes again. A plain row keeps
+    // F-026's fresh operation ID.
+    let has_progress: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM upload_progress
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3)",
+            params![
+                &source.channel_id,
+                &source.sender_agent_id,
+                &source.operation_id
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    let operation_id = if has_progress {
+        source.operation_id.clone()
+    } else {
+        new_operation_id.to_owned()
+    };
     if source.held {
         transaction
             .execute(
@@ -1513,26 +1993,53 @@ pub fn resubmit_commit(
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, staged_files, state, allow_queue, queued_at, expires_at,
               payload, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'queued', 1,
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', 1,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?7),
-                     ?8,
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?8),
+                     ?9,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
             params![
                 &source.channel_id,
                 &source.sender_agent_id,
-                new_operation_id,
+                &operation_id,
                 &source.message_id,
                 source.generation,
                 &source.digest,
+                spool::manifest_from_payload(&source.payload),
                 format!("+{QUEUE_EXPIRY_HOURS} hours"),
                 &source.payload,
             ],
         )
         .map_err(|_| journal_error())?;
+    if !has_progress {
+        // A row staged before F-029 may have a manifest but no progress rows.
+        // Recreate them at offset zero so the daemon schedules the upload.
+        for entry in manifest_from_json(&spool::manifest_from_payload(&source.payload)) {
+            transaction
+                .execute(
+                    "INSERT INTO upload_progress
+                     (channel_id, sender_agent_id, operation_id, manifest_index,
+                      upload_id, spool_id, name, size_bytes, sha256, offset, state,
+                      expires_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, 0, 'reserved',
+                             NULL, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                    params![
+                        &source.channel_id,
+                        &source.sender_agent_id,
+                        &operation_id,
+                        entry.index as i64,
+                        entry.spool_id,
+                        entry.name,
+                        entry.size_bytes as i64,
+                        entry.sha256,
+                    ],
+                )
+                .map_err(|_| journal_error())?;
+        }
+    }
     transaction.commit().map_err(|_| journal_error())?;
-    Ok(())
+    Ok(operation_id)
 }
 
 /// Record a receipt found during resubmit for a held draft. The message did
@@ -1637,10 +2144,20 @@ pub fn inbox(connection: &Connection, context: &Context) -> Result<Value, ErrorB
     let mut summaries: HashMap<String, ThreadSummary> = HashMap::new();
     for row in rows {
         let mut value = row.map_err(|_| journal_error())?;
+        let message_id = value["message_id"]
+            .as_str()
+            .ok_or_else(journal_error)?
+            .to_owned();
         let thread_id = value["thread_id"]
             .as_str()
             .ok_or_else(journal_error)?
             .to_owned();
+        if let Some(target) = value.as_object_mut() {
+            target.insert(
+                "attachments".into(),
+                message_attachments(connection, &context.channel_id, &message_id)?,
+            );
+        }
         if !summaries.contains_key(&thread_id) {
             let summary = thread_summary(connection, &context.channel_id, &thread_id)?;
             summaries.insert(thread_id.clone(), summary);
@@ -1740,7 +2257,16 @@ pub fn thread(
 
     let mut messages = Vec::new();
     for row in rows {
-        messages.push(row.map_err(|_| journal_error())?);
+        let mut value = row.map_err(|_| journal_error())?;
+        if let Some(message_id) = value["message_id"].as_str().map(str::to_owned)
+            && let Some(target) = value.as_object_mut()
+        {
+            target.insert(
+                "attachments".into(),
+                message_attachments(connection, &context.channel_id, &message_id)?,
+            );
+        }
+        messages.push(value);
     }
     let summary = thread_summary(connection, &context.channel_id, &thread_id)?;
     if let Some(fields) = thread_fields(&summary).as_object() {
@@ -1772,44 +2298,66 @@ pub fn receipt(
     receipt_for_operation(connection, context, &operation_id)
 }
 
-struct NewMessage<'a> {
-    operation_id: &'a str,
-    digest: &'a str,
-    kind: &'a str,
-    subject: &'a str,
-    body: &'a str,
+struct Prepared {
+    operation_id: String,
+    kind: String,
+    subject: String,
+    body: String,
     requires_response: bool,
-    parent_id: Option<&'a str>,
-    thread_id: Option<&'a str>,
-    recipient_id: Option<&'a str>,
+    parent_id: Option<String>,
+    thread_id: Option<String>,
+    recipient_id: Option<String>,
+    /// The existing S04 digest before any manifest suffix.
+    digest: String,
+    /// The explicit verified evidence of a local resolution (S5-R5). Empty for
+    /// every other kind and for a resolution without evidence.
+    evidence: Vec<attachments::EvidenceRef>,
+    /// The time the evidence was re-hashed on the file thread before this
+    /// commit. Recorded in the event payload, never in a message column.
+    evidence_verified_at: Option<String>,
 }
 
 fn publish(
     connection: &mut Connection,
     context: &Context,
     attribution: &MessageAttribution,
-    message: NewMessage<'_>,
+    message: &Prepared,
+    staged: &[ManifestEntry],
 ) -> Result<Value, ErrorBody> {
+    let digest = attachments::outbox_digest(&message.digest, staged);
+    let manifest_digest = if staged.is_empty() {
+        None
+    } else {
+        Some(attachments::manifest_digest(staged))
+    };
+    let staged_files = attachments::staged_files(staged);
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     let existing: Option<(String, String, i64)> = transaction
         .query_row(
             "SELECT message_id, digest, generation FROM outbox
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
-            params![&context.channel_id, &context.agent_id, message.operation_id],
+            params![
+                &context.channel_id,
+                &context.agent_id,
+                &message.operation_id
+            ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|_| journal_error())?;
-    if let Some((_, digest, _)) = existing {
-        if digest != message.digest {
+    if let Some((_, stored_digest, _)) = existing {
+        if stored_digest != digest {
             return Err(operation_conflict());
         }
         transaction.commit().map_err(|_| journal_error())?;
-        return receipt_for_operation(connection, context, message.operation_id);
+        return receipt_for_operation(connection, context, &message.operation_id);
     }
 
     let message_id = Uuid::new_v4().to_string();
-    let thread_id = message.thread_id.unwrap_or(&message_id).to_owned();
+    let thread_id = message
+        .thread_id
+        .clone()
+        .unwrap_or_else(|| message_id.clone());
     let event_id = Uuid::new_v4().to_string();
     let sequence: i64 = transaction
         .query_row(
@@ -1818,24 +2366,41 @@ fn publish(
             |row| row.get(0),
         )
         .map_err(|_| journal_error())?;
-    let event_payload = json!({
+    let mut event_payload = json!({
         "message_id": message_id,
         "thread_id": thread_id,
         "parent_id": message.parent_id,
         "kind": message.kind,
         "recipient": message.recipient_id,
-    })
-    .to_string();
+    });
+    if !message.evidence.is_empty() {
+        // A local resolution records the explicit verified evidence and the time
+        // its spool files were re-hashed on the file thread. No migration adds a
+        // column for this (S5-R7); the durable event payload carries it.
+        event_payload["evidence"] = attachments::evidence_json(&message.evidence);
+        event_payload["evidence_verified_at"] = json!(message.evidence_verified_at);
+    }
+    let event_payload = event_payload.to_string();
+
+    if !staged.is_empty() {
+        spool::stage_rows(
+            &transaction,
+            staged,
+            &context.channel_id,
+            context.profile_id.as_deref(),
+        )
+        .map_err(|_| local_record_failed())?;
+    }
 
     transaction
         .execute(
             "INSERT INTO messages
              (channel_id, message_id, thread_id, parent_id, sender_agent_id,
               recipient_agent_id, kind, requires_response, subject, body,
-              actor_agent_name, actor_account_id, actor_username, actor_device_id,
-              actor_hostname, actor_session_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                     ?11, ?12, ?13, ?14, ?15, ?16,
+              manifest_digest, actor_agent_name, actor_account_id, actor_username,
+              actor_device_id, actor_hostname, actor_session_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                     ?12, ?13, ?14, ?15, ?16, ?17,
                      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
             params![
                 &context.channel_id,
@@ -1844,10 +2409,11 @@ fn publish(
                 message.parent_id,
                 &context.agent_id,
                 message.recipient_id,
-                message.kind,
+                &message.kind,
                 message.requires_response as i64,
-                message.subject,
-                message.body,
+                &message.subject,
+                &message.body,
+                manifest_digest,
                 &attribution.agent_name,
                 &attribution.account_id,
                 &attribution.username,
@@ -1879,23 +2445,47 @@ fn publish(
             "INSERT INTO outbox
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, staged_files, state, result, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'accepted', ?7,
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'accepted', ?8,
                      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
             params![
                 &context.channel_id,
                 &context.agent_id,
-                message.operation_id,
+                &message.operation_id,
                 &message_id,
                 context.generation,
-                message.digest,
+                digest,
+                staged_files,
                 &event_payload,
             ],
         )
         .map_err(|_| journal_error())?;
+
+    for entry in staged {
+        transaction
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, spool_id, blob_id, cache_path, verification_state, error,
+                  verified_at, created_at)
+                 VALUES (?1, ?2, ?3, 'local', ?4, ?5, ?6, ?7, NULL, NULL,
+                         'verified', NULL, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                params![
+                    &context.channel_id,
+                    &message_id,
+                    entry.index as i64,
+                    &entry.name,
+                    entry.size_bytes as i64,
+                    &entry.sha256,
+                    &entry.spool_id,
+                ],
+            )
+            .map_err(|_| local_record_failed())?;
+    }
     transaction.commit().map_err(|_| journal_error())?;
 
-    receipt_for_operation(connection, context, message.operation_id)
+    receipt_for_operation(connection, context, &message.operation_id)
 }
 
 fn receipt_for_operation(
@@ -1954,10 +2544,15 @@ pub fn receipt_for_owner(
         .optional()
         .map_err(|_| journal_error())?
         .ok_or_else(unknown_receipt)?;
+    let upload = upload_progress_summary(connection, channel_id, agent_id, operation_id)?;
+    let state = match (row.2.as_str(), &upload) {
+        ("queued", Some(_)) => "uploading".to_owned(),
+        (state, _) => state.to_owned(),
+    };
     Ok(json!({
         "operation_id": row.0,
         "message_id": row.1,
-        "state": row.2,
+        "state": state,
         "generation": row.3,
         "remote_seq": row.4,
         "thread_id": row.5,
@@ -1970,7 +2565,69 @@ pub fn receipt_for_owner(
         "uncertain_since": row.12,
         "allow_queue": row.13 != 0,
         "result": row.14,
+        "upload": upload.map(|summary| json!({
+            "offset": summary.offset,
+            "size": summary.size,
+            "entries": summary.entries,
+        })),
     }))
+}
+
+/// Aggregate upload progress for one operation. `None` keeps an S04 receipt
+/// unchanged. Each entry carries its manifest index and durable offset.
+fn upload_progress_summary(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+) -> Result<Option<UploadSummary>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT manifest_index, name, size_bytes, offset, state
+             FROM upload_progress
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+             ORDER BY manifest_index",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id, agent_id, operation_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    let mut offset = 0u64;
+    let mut size = 0u64;
+    let mut entries = Vec::new();
+    let mut any = false;
+    for row in rows {
+        let (index, name, entry_size, entry_offset, state) = row.map_err(|_| journal_error())?;
+        any = true;
+        offset = offset.saturating_add(entry_offset as u64);
+        size = size.saturating_add(entry_size as u64);
+        entries.push(json!({
+            "index": index,
+            "name": name,
+            "size_bytes": entry_size,
+            "offset": entry_offset,
+            "state": state,
+        }));
+    }
+    Ok(any.then_some(UploadSummary {
+        offset,
+        size,
+        entries,
+    }))
+}
+
+struct UploadSummary {
+    offset: u64,
+    size: u64,
+    entries: Vec<Value>,
 }
 
 /// Load every message in one local thread in committed event order. Local
@@ -2136,6 +2793,52 @@ fn thread_summary(
     })
 }
 
+/// Bounded local attachment metadata for one message. Names appear only in an
+/// authorised inbox/thread response, never in a log or event payload. The state
+/// comes from the journal row, never from the message body or a cached path.
+pub(crate) fn message_attachments(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+) -> Result<Value, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT attachment_index, name, size_bytes, sha256, verification_state,
+                    error, download_offset
+             FROM message_attachments
+             WHERE channel_id = ?1 AND message_id = ?2
+             ORDER BY attachment_index
+             LIMIT ?3",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(
+            params![channel_id, message_id, attachments::MAX_ATTACHMENTS as i64],
+            |row| {
+                let state: String = row.get(4)?;
+                let mut value = json!({
+                    "file_id": row.get::<_, i64>(0)?,
+                    "name": row.get::<_, String>(1)?,
+                    "size_bytes": row.get::<_, i64>(2)?,
+                    "sha256": row.get::<_, String>(3)?,
+                    "state": state,
+                });
+                if let Some(error) = row.get::<_, Option<String>>(5)? {
+                    value["error"] = json!(error);
+                }
+                if state == "hydrating" {
+                    value["offset"] = json!(row.get::<_, i64>(6)?);
+                }
+                Ok(value)
+            },
+        )
+        .map_err(|_| journal_error())?;
+    let values = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())?;
+    Ok(Value::Array(values))
+}
+
 fn display_name(
     connection: &Connection,
     channel_id: &str,
@@ -2263,6 +2966,14 @@ fn remote_digest(
 
 fn journal_error() -> ErrorBody {
     ErrorBody::new("journal_error", false, "The journal operation failed.")
+}
+
+fn local_record_failed() -> ErrorBody {
+    ErrorBody::new(
+        "local_record_failed",
+        false,
+        "The local attachment record could not be committed.",
+    )
 }
 
 fn invalid_payload() -> ErrorBody {
@@ -2665,6 +3376,8 @@ mod tests {
                     "operation_id": Uuid::new_v4().to_string(),
                     "parent_id": answer_id,
                 })),
+                &[],
+                None,
             )
             .unwrap_err()
             .code,
@@ -2706,6 +3419,8 @@ mod tests {
                 "parent_id": second_answer_id,
                 "body": "done",
             })),
+            &[],
+            None,
         )
         .unwrap();
         assert_eq!(resolution["kind"].as_str(), Some("resolution"));
@@ -2766,6 +3481,8 @@ mod tests {
                     "operation_id": Uuid::new_v4().to_string(),
                     "parent_id": root_id,
                 })),
+                &[],
+                None,
             )
             .unwrap_err()
             .code,
@@ -2892,6 +3609,7 @@ mod tests {
                 "parent_id": parent,
                 "body": "done",
             })),
+            &[],
         )
         .unwrap();
         assert_eq!(resolved.kind, "resolution");
@@ -3184,6 +3902,121 @@ mod tests {
         assert!(!text.contains("secret synthetic body"), "{text}");
         assert!(!text.contains("synthetic subject"), "{text}");
         assert!(!text.contains("payload"), "{text}");
+    }
+
+    #[test]
+    fn a_held_attachment_draft_keeps_its_spool_copy_and_upload_progress() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        let spool_id = Uuid::new_v4().to_string();
+        let sha = "a".repeat(64);
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO spool_files
+                 (spool_id, channel_id, profile_id, name, size_bytes, sha256,
+                  state, created_at, staged_at)
+                 VALUES (?1, ?2, ?3, 'evidence.bin', 4, ?4, 'pending',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), NULL)",
+                params![
+                    &spool_id,
+                    &context.channel_id,
+                    context.profile_id.as_deref(),
+                    &sha
+                ],
+            )
+            .unwrap();
+        let manifest =
+            ManifestEntry::new(spool_id.clone(), 1, "evidence.bin".into(), 4, sha.clone());
+        let staged = send_remote_with_attachments(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&operation_id, true, "held body"),
+            std::slice::from_ref(&manifest),
+        )
+        .unwrap();
+        assert_eq!(staged.attachments.len(), 1);
+        journal
+            .connection()
+            .execute(
+                "UPDATE upload_progress SET upload_id = ?4, offset = 2, state = 'uploading'
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+                params![
+                    &context.channel_id,
+                    &context.agent_id,
+                    &operation_id,
+                    Uuid::new_v4().to_string()
+                ],
+            )
+            .unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+
+        let (reason, payload): (String, String) = journal
+            .connection()
+            .query_row(
+                "SELECT reason, payload FROM held_drafts WHERE operation_id = ?1",
+                params![&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("held draft");
+        assert_eq!(reason, "stale_generation");
+        assert!(
+            payload.contains(&spool_id),
+            "the held draft keeps the manifest"
+        );
+        let spool: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM spool_files", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(spool, 1, "the held draft keeps its spool copy (S5-R4)");
+        let (offset, state): (i64, String) = journal
+            .connection()
+            .query_row(
+                "SELECT offset, state FROM upload_progress WHERE operation_id = ?1",
+                params![&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("upload progress survives the hold");
+        assert_eq!(offset, 2);
+        assert_eq!(state, "uploading");
+
+        // An attachment resubmit keeps its original operation ID because the
+        // server reservation is keyed by it; the durable progress is untouched
+        // so the daemon resumes from offset 2 instead of re-sending the bytes.
+        let source = resubmit_source(journal.connection(), &operation_id).unwrap();
+        let returned = resubmit_commit(
+            journal.connection_mut(),
+            &source,
+            &Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+        assert_eq!(returned, operation_id);
+        let (offset, upload, spool, state): (i64, Option<String>, String, String) = journal
+            .connection()
+            .query_row(
+                "SELECT offset, upload_id, spool_id, state FROM upload_progress
+                 WHERE operation_id = ?1",
+                params![&operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("resumed progress");
+        assert_eq!(offset, 2, "the durable offset survives a resubmit");
+        assert!(upload.is_some());
+        assert_eq!(spool, spool_id);
+        assert_eq!(state, "uploading");
+        let outbox: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE operation_id = ?1 AND state = 'queued'",
+                params![&operation_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outbox, 1);
     }
 
     #[test]

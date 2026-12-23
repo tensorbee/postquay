@@ -31,7 +31,6 @@ const REJECTED_FIELDS: &[&str] = &[
     "thread_id",
     "org_id",
     "role",
-    "evidence",
 ];
 
 pub async fn publish(
@@ -125,6 +124,8 @@ fn parse_publish(value: &Value, channel_id: String) -> Result<PublishInput, Auth
         "subject",
         "body",
         "requires_response",
+        "attachments",
+        "evidence",
     ];
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err(AuthError::InvalidPayload);
@@ -154,6 +155,16 @@ fn parse_publish(value: &Value, channel_id: String) -> Result<PublishInput, Auth
         .get("generation")
         .and_then(Value::as_i64)
         .ok_or(AuthError::InvalidPayload)?;
+    let attachments = match object.get("attachments") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => crate::server::uploads::parse_attachments(value)?,
+    };
+    let evidence = match object.get("evidence") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => {
+            crate::attachments::parse_evidence(value).map_err(|_| AuthError::InvalidPayload)?
+        }
+    };
     let input = PublishInput {
         channel_id,
         message_id: field("message_id")?,
@@ -166,6 +177,8 @@ fn parse_publish(value: &Value, channel_id: String) -> Result<PublishInput, Auth
         subject: optional("subject")?.unwrap_or_default(),
         body: field("body")?,
         requires_response: optional_bool("requires_response")?,
+        attachments,
+        evidence,
     };
     messages::validate_input(&input)?;
     Ok(input)

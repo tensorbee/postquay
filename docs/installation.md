@@ -17,6 +17,8 @@ Follow the [rustup installation experience](https://rustup.rs/). A user should b
 - Preview the version, target and destination. Install per user, allow a custom directory, and make PATH edits reversible and optional. Provide a noninteractive mode that fails on conflicts. Detect existing managed installs and direct users to their package manager. Repeated installs must preserve configuration, memberships, credentials and local data.
 - Finish with `postquay --version` and `postquay doctor`. Explain how to start the client. Require separate consent for login startup, server setup and skill installation. Uninstall removes only owned files unless the user explicitly elects to delete data.
 
+`postquay doctor` is the client-install diagnostic defined by this section; it checks the installed client, its daemon and local state. The server has a separate read-only diagnostic, `postquay serve --config PATH --check-config` (F-031), which validates the server configuration and data directory without binding, locking or migrating. The client installer must not run the server diagnostic, and the server diagnostic is not a client health check.
+
 ## F-062 · Update an installed client
 
 Use the [rustup self-update convention](https://rust-lang.github.io/rustup/basics.html). Provide equivalent actions in the TUI under Settings → Updates.

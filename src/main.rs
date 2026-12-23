@@ -1,12 +1,15 @@
 //! Offline prototype, foreground local service and CLI entry point. Only the
 //! explicit `demo` command opens sample data.
 
+mod attachments;
+mod backup;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod bindings;
 mod cli;
 mod client;
 mod coordinator;
 mod domain;
+mod file_io;
 mod ipc;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod journal;
@@ -21,6 +24,7 @@ mod server;
 mod service;
 mod session;
 mod snapshot;
+mod spool;
 mod supervisor;
 mod sync;
 mod threads;

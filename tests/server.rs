@@ -87,7 +87,7 @@ fn start_server(config: PathBuf) -> Server {
     );
     assert_eq!(
         readiness["schema_version"].as_u64(),
-        Some(6),
+        Some(7),
         "readiness line: {readiness}"
     );
     let address: SocketAddr = readiness["listen"]
@@ -477,7 +477,7 @@ fn serve_recovers_after_abrupt_termination() {
 
     let restarted = start_server(config.clone());
     wait_until_ready(restarted.address);
-    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(6));
+    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(7));
     let (status, body) = get(restarted.address, "/readyz").expect("readyz after restart");
     assert_eq!(status, 200);
     assert!(body.contains("\"ready\""));
@@ -641,4 +641,251 @@ fn serve_sigterm_exits_cleanly() {
     let (status, stderr) = server.stop_gracefully();
     let status = status.expect("server exited");
     assert_eq!(status.code(), Some(0), "SIGTERM clean exit: {stderr}");
+}
+
+fn run_check_config(config: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(["serve", "--config"])
+        .arg(config)
+        .arg("--check-config")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run serve --check-config")
+}
+
+fn check_report(output: &Output) -> Value {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("invalid check-config report {stdout:?}: {error}"))
+}
+
+fn check_item<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|item| item["name"].as_str() == Some(name))
+        .unwrap_or_else(|| panic!("missing check {name}: {report}"))
+}
+
+fn user_version(database: &Path) -> i64 {
+    let connection = rusqlite::Connection::open(database).expect("open database");
+    connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("user version")
+}
+
+#[test]
+fn check_config_is_read_only_and_never_binds() {
+    let directory = private_tempdir();
+    // Hold the configured address so any bind attempt would fail. A successful
+    // read-only check therefore proves the diagnostic never binds.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let address = listener.local_addr().expect("address");
+    let config = write_config(directory.path(), &address.to_string());
+
+    let output = run_check_config(&config);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "check-config failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = check_report(&output);
+    assert_eq!(report["ok"].as_bool(), Some(true), "{report}");
+    for name in [
+        "config",
+        "data_dir",
+        "database",
+        "lock",
+        "files_dir",
+        "stage_dir",
+        "maintenance_dir",
+        "disk_headroom",
+    ] {
+        assert_eq!(
+            check_item(&report, name)["ok"].as_bool(),
+            Some(true),
+            "{name}: {report}"
+        );
+    }
+    assert!(
+        !directory.path().join("server.lock").exists(),
+        "the diagnostic must not create the lock"
+    );
+    assert!(
+        !directory.path().join("server.sqlite3").exists(),
+        "the diagnostic must not create or migrate the database"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("\"ready\":true"),
+        "the diagnostic must not print a readiness line"
+    );
+    drop(listener);
+}
+
+#[test]
+fn check_config_refuses_invalid_configuration_with_exit_two() {
+    let directory = private_tempdir();
+    let missing = directory.path().join("absent.toml");
+    let output = run_check_config(&missing);
+    assert_eq!(output.status.code(), Some(2));
+    let report = check_report(&output);
+    assert_eq!(report["ok"].as_bool(), Some(false));
+    assert_eq!(
+        check_item(&report, "config")["code"].as_str(),
+        Some("config_unreadable")
+    );
+
+    let relative = directory.path().join("relative.toml");
+    std::fs::write(
+        &relative,
+        format!("[server]\ndata_dir = 'relative/path'\n{}", auth_section()),
+    )
+    .expect("write");
+    let output = run_check_config(&relative);
+    assert_eq!(output.status.code(), Some(2));
+    let report = check_report(&output);
+    assert_eq!(
+        check_item(&report, "config")["code"].as_str(),
+        Some("invalid_config")
+    );
+}
+
+#[test]
+fn check_config_refuses_a_missing_data_directory_without_creating_it() {
+    let directory = private_tempdir();
+    let absent = directory.path().join("absent-data");
+    let config = directory.path().join("server.toml");
+    std::fs::write(&config, config_text(&absent, "127.0.0.1:0")).expect("write");
+
+    let output = run_check_config(&config);
+    assert_eq!(output.status.code(), Some(1));
+    let report = check_report(&output);
+    assert_eq!(report["ok"].as_bool(), Some(false));
+    let data_dir = check_item(&report, "data_dir");
+    assert_eq!(data_dir["ok"].as_bool(), Some(false));
+    assert_eq!(data_dir["code"].as_str(), Some("data_dir_missing"));
+    assert!(
+        !absent.exists(),
+        "the diagnostic must not create the data directory"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn check_config_refuses_a_group_readable_data_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = private_tempdir();
+    let data = directory.path().join("wide-data");
+    std::fs::create_dir(&data).expect("data dir");
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+    let config = directory.path().join("server.toml");
+    std::fs::write(&config, config_text(&data, "127.0.0.1:0")).expect("write");
+
+    let output = run_check_config(&config);
+    assert_eq!(output.status.code(), Some(1));
+    let report = check_report(&output);
+    let data_dir = check_item(&report, "data_dir");
+    assert_eq!(data_dir["ok"].as_bool(), Some(false));
+    assert_eq!(data_dir["code"].as_str(), Some("insecure_data_dir"));
+    assert_eq!(
+        std::fs::metadata(&data)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o750,
+        "the diagnostic must not change an existing mode"
+    );
+    assert!(!data.join("server.lock").exists());
+    assert!(!data.join("server.sqlite3").exists());
+}
+
+#[test]
+fn check_config_refuses_a_newer_schema_without_modifying_it() {
+    let directory = private_tempdir();
+    let data = directory.path().join("data");
+    std::fs::create_dir(&data).expect("data dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+    let database = data.join("server.sqlite3");
+    let connection = rusqlite::Connection::open(&database).expect("open database");
+    connection
+        .execute_batch("PRAGMA user_version = 99; PRAGMA application_id = 1347507030;")
+        .expect("newer schema");
+    drop(connection);
+
+    let config = directory.path().join("server.toml");
+    std::fs::write(&config, config_text(&data, "127.0.0.1:0")).expect("write");
+    let output = run_check_config(&config);
+    assert_eq!(output.status.code(), Some(1));
+    let report = check_report(&output);
+    let database_check = check_item(&report, "database");
+    assert_eq!(database_check["ok"].as_bool(), Some(false));
+    assert_eq!(database_check["code"].as_str(), Some("unsupported_schema"));
+    assert_eq!(user_version(&database), 99, "the database is not modified");
+    assert_eq!(
+        journal_mode(&database),
+        "delete",
+        "no WAL sidecar is created"
+    );
+    assert!(!data.join("server.lock").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn check_config_refuses_a_symlinked_database() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = private_tempdir();
+    let data = directory.path().join("data");
+    std::fs::create_dir(&data).expect("data dir");
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let target = directory.path().join("elsewhere");
+    std::fs::write(&target, b"synthetic").expect("target");
+    std::os::unix::fs::symlink(&target, data.join("server.sqlite3")).expect("symlink");
+    let config = directory.path().join("server.toml");
+    std::fs::write(&config, config_text(&data, "127.0.0.1:0")).expect("write");
+
+    let output = run_check_config(&config);
+    assert_eq!(output.status.code(), Some(1));
+    let report = check_report(&output);
+    let database_check = check_item(&report, "database");
+    assert_eq!(database_check["ok"].as_bool(), Some(false));
+    assert_eq!(database_check["code"].as_str(), Some("insecure_data_dir"));
+}
+
+#[cfg(unix)]
+#[test]
+fn check_config_reports_a_lock_file_without_acquiring_or_changing_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = private_tempdir();
+    let data = directory.path().join("data");
+    std::fs::create_dir(&data).expect("data dir");
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let lock = data.join("server.lock");
+    std::fs::write(&lock, b"").expect("lock file");
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let config = directory.path().join("server.toml");
+    std::fs::write(&config, config_text(&data, "127.0.0.1:0")).expect("write");
+
+    let output = run_check_config(&config);
+    assert_eq!(output.status.code(), Some(0));
+    let report = check_report(&output);
+    let lock_check = check_item(&report, "lock");
+    assert_eq!(lock_check["ok"].as_bool(), Some(true));
+    let detail = lock_check["detail"].as_str().expect("detail");
+    assert!(detail.contains("0644"), "reported mode: {detail}");
+    assert_eq!(
+        std::fs::metadata(&lock)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644,
+        "the diagnostic must not change the lock mode"
+    );
 }

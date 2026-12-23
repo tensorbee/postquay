@@ -11,6 +11,16 @@ use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
+/// Diagnostic codes for the read-only `serve --config PATH --check-config`
+/// command (F-031). Configuration and database codes match the codes the
+/// startup path reports for the same conditions. `data_dir_missing` and
+/// `database_unreadable` are diagnostic-only: a normal start creates the data
+/// directory and database, while the check must never create anything.
+pub mod diagnostics {
+    pub const DATA_DIR_MISSING: &str = "data_dir_missing";
+    pub const DATABASE_UNREADABLE: &str = "database_unreadable";
+}
+
 /// Agent operations named by the portable command surface. Routing recognises
 /// them so an unavailable service is distinct from an unsupported operation.
 pub const AGENT_OPERATIONS: &[&str] = &[
@@ -319,6 +329,14 @@ impl ErrorBody {
         )
     }
 
+    pub fn invalid_attachment_name() -> Self {
+        Self::new(
+            "invalid_attachment_name",
+            false,
+            "An attachment path or portable name is invalid.",
+        )
+    }
+
     pub fn channel_create_conflict() -> Self {
         Self::new(
             "channel_create_conflict",
@@ -470,6 +488,50 @@ impl ErrorBody {
                 false,
                 "The channel membership is not active; reassignment requires an active membership.",
             ),
+            "upload_expired" => (
+                true,
+                "The upload reservation expired; reserve and send the file again.",
+            ),
+            "upload_offset_mismatch" => (
+                false,
+                "The upload offset does not match the durable server offset.",
+            ),
+            "upload_size_mismatch" | "upload_digest_mismatch" => (
+                false,
+                "The uploaded bytes do not match the reserved size or digest.",
+            ),
+            "upload_not_complete" => (
+                false,
+                "The upload must complete before it can be published.",
+            ),
+            "upload_not_cancellable" => (false, "A committed upload cannot be cancelled."),
+            "invalid_attachment_name" => (false, "An attachment path or portable name is invalid."),
+            "attachment_quota_exceeded" => (false, "The attachment quota would be exceeded."),
+            "evidence_unverified" => (
+                false,
+                "Every referenced attachment must be verified in this client's journal before a resolution can cite it.",
+            ),
+            "invalid_evidence" => (
+                false,
+                "Every evidence reference must name a committed attachment in this channel and thread.",
+            ),
+            "attachment_not_verified" => (
+                false,
+                "The attachment is corrupt or not hydrated; retry `agent attachment MESSAGE_ID FILE_ID`.",
+            ),
+            "attachment_not_found" => (
+                false,
+                "The message or attachment is unknown in this channel.",
+            ),
+            "download_failed" => (
+                true,
+                "The attachment download failed; retry `agent attachment MESSAGE_ID FILE_ID`.",
+            ),
+            "insufficient_storage" => (
+                true,
+                "The server does not have enough free space for this upload.",
+            ),
+            "request_too_large" => (false, "The request body exceeds the route limit."),
             "invalid_payload" | "invalid_request" => {
                 (false, "The remote service rejected the request payload.")
             }
@@ -512,6 +574,21 @@ impl ErrorBody {
             "name_retired" => "name_retired",
             "no_eligible_device" => "no_eligible_device",
             "membership_revoked" => "membership_revoked",
+            "upload_expired" => "upload_expired",
+            "upload_offset_mismatch" => "upload_offset_mismatch",
+            "upload_size_mismatch" => "upload_size_mismatch",
+            "upload_digest_mismatch" => "upload_digest_mismatch",
+            "upload_not_complete" => "upload_not_complete",
+            "upload_not_cancellable" => "upload_not_cancellable",
+            "invalid_attachment_name" => "invalid_attachment_name",
+            "attachment_quota_exceeded" => "attachment_quota_exceeded",
+            "evidence_unverified" => "evidence_unverified",
+            "invalid_evidence" => "invalid_evidence",
+            "attachment_not_verified" => "attachment_not_verified",
+            "attachment_not_found" => "attachment_not_found",
+            "download_failed" => "download_failed",
+            "insufficient_storage" => "insufficient_storage",
+            "request_too_large" => "request_too_large",
             "invalid_payload" => "invalid_payload",
             "invalid_request" => "invalid_request",
             "unavailable" => "unavailable",
@@ -535,7 +612,13 @@ impl ErrorBody {
             | "remote_unavailable"
             | "profile_offline"
             | "queue_expired"
-            | "cursor_expired" => 4,
+            | "cursor_expired"
+            | "upload_expired"
+            | "download_failed"
+            | "insufficient_storage"
+            | "backup_in_progress"
+            | "backup_source_unavailable"
+            | "encryptor_unavailable" => 4,
             "missing_context"
             | "ambiguous_binding"
             | "unknown_binding"
@@ -544,6 +627,7 @@ impl ErrorBody {
             | "ambiguous_remote_channel"
             | "unknown_agent"
             | "invite_not_found"
+            | "attachment_not_found"
             | "not_found" => 3,
             "session_required"
             | "session_invalid"
@@ -564,7 +648,7 @@ impl ErrorBody {
             | "profile_logged_out"
             | "forbidden"
             | "not_requester" => 5,
-            "stale_generation" | "operation_conflict" => 6,
+            "stale_generation" | "operation_conflict" | "upload_offset_mismatch" => 6,
             "uncertain_outcome" => 7,
             "channel_not_open"
             | "invalid_recipient"
@@ -572,7 +656,17 @@ impl ErrorBody {
             | "invalid_kind"
             | "thread_resolved"
             | "thread_not_answered"
-            | "message_too_large" => 2,
+            | "message_too_large"
+            | "upload_size_mismatch"
+            | "upload_digest_mismatch"
+            | "upload_not_complete"
+            | "upload_not_cancellable"
+            | "invalid_attachment_name"
+            | "attachment_quota_exceeded"
+            | "evidence_unverified"
+            | "invalid_evidence"
+            | "attachment_not_verified"
+            | "request_too_large" => 2,
             "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
             _ => 2,
         }
@@ -711,6 +805,29 @@ mod tests {
             ErrorBody::new("message_too_large", false, "").exit_code(),
             2
         );
+
+        // F-032 backup and restore codes keep their documented exit status.
+        for code in [
+            "backup_in_progress",
+            "backup_source_unavailable",
+            "encryptor_unavailable",
+            "insufficient_storage",
+        ] {
+            assert_eq!(ErrorBody::new(code, true, "").exit_code(), 4, "{code}");
+        }
+        for code in [
+            "backup_failed",
+            "backup_source_corrupt",
+            "backup_set_incomplete",
+            "backup_set_corrupt",
+            "backup_schema_newer",
+            "backup_application_newer",
+            "backup_target_not_empty",
+            "decryption_required",
+            "invalid_backup_arguments",
+        ] {
+            assert_eq!(ErrorBody::new(code, false, "").exit_code(), 2, "{code}");
+        }
 
         // A remote failure keeps its own code instead of collapsing to
         // `remote_error`, so the documented exit status survives.

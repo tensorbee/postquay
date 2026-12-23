@@ -1,0 +1,66 @@
+# Postquay Caddyfile template (F-031).
+#
+# Copy to /etc/caddy/Caddyfile and replace the two placeholders, or let
+# deploy/provision.sh render it on the target host. Never commit a real domain,
+# ACME email, certificate or secret. Caddy obtains and renews TLS automatically
+# once DNS points at the host and TCP 80/443 reach it.
+
+{
+	# Keep the admin API local to the host.
+	admin 127.0.0.1:2019
+
+	# ACME account email. Replace the placeholder before starting Caddy.
+	email {$POSTQUAY_ACME_EMAIL}
+}
+
+{$POSTQUAY_DOMAIN} {
+	# Automatic HTTPS for the operator-owned DNS name. If the Caddy build has
+	# no usable ACME client, configure an internal or supplied certificate
+	# source explicitly instead of disabling TLS.
+
+	# Stream large downloads and uploads: no proxy buffering and no proxy
+	# timeout on a 150 MiB transfer. WebSocket upgrades (GET /v1/events) use
+	# the reverse_proxy defaults, which pass Upgrade/Connection.
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+		transport http {
+			dial_timeout 5s
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+
+	# One PATCH /v1/uploads/{id} chunk is at most 1 MiB and the server enforces
+	# that limit itself, so this template sets no lower request-body cap. On
+	# Caddy 2.10+ the experimental request_body directive can add an outer cap;
+	# if enabled it must be at least 1 MiB:
+	# request_body {
+	# 	max_size 1MiB
+	# }
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Cache-Control "no-store"
+		-Server
+	}
+
+	# JSON access logs. Caddy never logs request bodies. The request URI
+	# (including any query string) and the request headers are deleted so a
+	# token, invitation code or file name can never appear in the access log.
+	# The server itself logs only the method, matched route template, status
+	# and latency.
+	log {
+		output file /var/log/caddy/postquay-access.log {
+			mode 0600
+			roll_size 100MiB
+			roll_keep 5
+		}
+		format filter {
+			wrap json
+			request>uri delete
+			request>headers>Authorization delete
+			request>headers>Cookie delete
+		}
+	}
+}

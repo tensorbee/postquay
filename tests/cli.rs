@@ -58,12 +58,19 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("postquay agent <command> --json"));
     assert!(help.contains("postquay agent send --stdin --json"));
     assert!(help.contains("postquay agent reply --stdin --json"));
+    assert!(help.contains("--attach PATH"));
     assert!(help.contains("postquay agent inbox --json"));
     assert!(help.contains("postquay agent thread ID --json"));
     assert!(help.contains("postquay agent receipt OPERATION_ID --json"));
+    assert!(help.contains("postquay agent attachment MESSAGE_ID FILE_ID --json"));
     assert!(help.contains("postquay session launch --binding BINDING_UUID"));
     assert!(help.contains("postquay session revoke SESSION_ID"));
     assert!(help.contains("postquay serve --config PATH"));
+    assert!(help.contains("--check-config"));
+    assert!(help.contains("postquay backup create --config PATH --output DIR"));
+    assert!(help.contains("postquay backup restore --config PATH --set DIR"));
+    assert!(help.contains("--encrypt-to RECIPIENT"));
+    assert!(help.contains("--decrypt-with IDENTITY"));
     assert!(help.contains("session_required"));
     assert!(help.contains("wait"));
     assert!(!help.contains("postquay [tui]"));
@@ -86,6 +93,56 @@ fn serve_requires_a_config_and_opens_no_sample_data() {
         envelope(&output)["error"]["code"].as_str(),
         Some("unsupported_command")
     );
+}
+
+#[test]
+fn backup_commands_fail_closed_without_a_configuration() {
+    let missing = postquay(&["backup"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert_eq!(
+        envelope(&missing)["error"]["code"].as_str(),
+        Some("missing_command")
+    );
+
+    let create = postquay(&["backup", "create", "--config", "/tmp/server.toml"]);
+    assert_eq!(create.status.code(), Some(2));
+    assert_eq!(
+        envelope(&create)["error"]["code"].as_str(),
+        Some("invalid_backup_arguments")
+    );
+
+    let restore = postquay(&["backup", "restore", "--set", "/tmp/backup-set"]);
+    assert_eq!(restore.status.code(), Some(2));
+    assert_eq!(
+        envelope(&restore)["error"]["code"].as_str(),
+        Some("invalid_backup_arguments")
+    );
+
+    let unknown = postquay(&["backup", "verify"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert_eq!(
+        envelope(&unknown)["error"]["code"].as_str(),
+        Some("unsupported_command")
+    );
+
+    // A missing configuration is reported without creating a set or sample data.
+    let output_dir = std::env::temp_dir().join(format!("pq-backup-{}", Uuid::new_v4()));
+    let missing_config = postquay(&[
+        "backup",
+        "create",
+        "--config",
+        "/nonexistent/postquay-server.toml",
+        "--output",
+        output_dir.to_str().expect("output path"),
+        "--json",
+    ]);
+    assert_eq!(missing_config.status.code(), Some(2));
+    assert_eq!(
+        envelope(&missing_config)["error"]["code"].as_str(),
+        Some("config_unreadable")
+    );
+    assert!(!output_dir.exists(), "no backup set is created");
+    assert!(missing_config.stderr.is_empty());
 }
 
 #[test]
@@ -251,6 +308,98 @@ fn demo_requires_an_interactive_terminal_and_opens_no_sample_data() {
 }
 
 #[test]
+fn attachment_arguments_are_parsed_and_unsafe_paths_are_refused() {
+    let payload = format!(
+        r#"{{"operation_id":"{}","kind":"question","body":"hello","to":"owner"}}"#,
+        Uuid::new_v4()
+    );
+
+    // A repeatable flag is accepted; without a session it stops at the
+    // documented session boundary rather than a usage error.
+    let output = postquay_stdin(
+        &[
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+            "--attach",
+            "Report.txt",
+            "--attach",
+            "docs/notes.txt",
+        ],
+        payload.as_bytes(),
+    );
+    assert_session_required(&output, "send");
+
+    // A missing flag value, an absolute path, a traversal and an ambiguous
+    // portable name are usage errors before dispatch.
+    for args in [
+        vec!["agent", "send", "--stdin", "--json", "--attach"],
+        vec![
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+            "--attach",
+            "/etc/passwd",
+        ],
+        vec![
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+            "--attach",
+            "../escape",
+        ],
+        vec![
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+            "--attach",
+            "Report.txt",
+            "--attach",
+            "report.TXT",
+        ],
+        vec!["agent", "reply", "--stdin", "--json", "--attach", "CON"],
+    ] {
+        let output = postquay_stdin(&args, payload.as_bytes());
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let value = envelope(&output);
+        assert_eq!(
+            value["error"]["code"].as_str(),
+            Some("invalid_attachment_name"),
+            "{args:?}"
+        );
+        assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+        assert_uuid(&value);
+    }
+
+    // The JSON list merges with the flags; duplicate names across both are
+    // refused before dispatch.
+    let payload = format!(
+        r#"{{"operation_id":"{}","kind":"question","body":"hello","to":"owner","attachments":["notes.txt"]}}"#,
+        Uuid::new_v4()
+    );
+    let output = postquay_stdin(
+        &[
+            "agent",
+            "send",
+            "--stdin",
+            "--json",
+            "--attach",
+            "notes.txt",
+        ],
+        payload.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("invalid_attachment_name")
+    );
+}
+
+#[test]
 fn reserved_stdin_fields_are_rejected_before_dispatch() {
     for field in [
         "version",
@@ -283,5 +432,115 @@ fn reserved_stdin_fields_are_rejected_before_dispatch() {
             "{field}"
         );
         assert_uuid(&value);
+    }
+}
+
+#[test]
+fn attachment_command_arguments_are_validated_before_dispatch() {
+    let message_id = Uuid::new_v4().to_string();
+    let output = postquay(&["agent", "attachment", &message_id, "1", "--json"]);
+    assert_session_required(&output, "attachment");
+
+    for args in [
+        vec!["agent", "attachment", "not-a-uuid", "1", "--json"],
+        vec!["agent", "attachment", &message_id, "0", "--json"],
+        vec!["agent", "attachment", &message_id, "17", "--json"],
+        vec!["agent", "attachment", &message_id, "x", "--json"],
+    ] {
+        let output = postquay(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let value = envelope(&output);
+        assert_eq!(value["error"]["code"].as_str(), Some("invalid_payload"));
+        assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+        assert_uuid(&value);
+    }
+}
+
+fn check_report(output: &Output) -> Value {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("invalid check-config report {stdout:?}: {error}"))
+}
+
+#[test]
+fn serve_check_config_requires_a_config_and_reports_config_errors() {
+    let output = postquay(&["serve", "--check-config"]);
+    assert_eq!(output.status.code(), Some(2));
+    let value = envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("missing_config"));
+
+    let output = postquay(&[
+        "serve",
+        "--config",
+        "/tmp/absent-postquay.toml",
+        "--check-config",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let report = check_report(&output);
+    assert_eq!(report["ok"].as_bool(), Some(false));
+    let config = report["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|item| item["name"].as_str() == Some("config"))
+        .expect("config check");
+    assert_eq!(config["code"].as_str(), Some("config_unreadable"));
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("\"ready\":true"),
+        "the diagnostic must not print a readiness line"
+    );
+}
+
+#[test]
+fn serve_check_config_accepts_the_flag_in_either_order() {
+    let output = postquay(&[
+        "serve",
+        "--check-config",
+        "--config",
+        "/tmp/absent-postquay.toml",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let report = check_report(&output);
+    assert_eq!(
+        report["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|item| item["name"].as_str() == Some("config"))
+            .expect("config check")["code"]
+            .as_str(),
+        Some("config_unreadable")
+    );
+
+    for arguments in [
+        &[
+            "serve",
+            "--config",
+            "/tmp/a.toml",
+            "--check-config",
+            "extra",
+        ][..],
+        &[
+            "serve",
+            "--config",
+            "/tmp/a.toml",
+            "--check-config",
+            "--check-config",
+        ][..],
+        &[
+            "serve",
+            "--config",
+            "/tmp/a.toml",
+            "--config",
+            "/tmp/b.toml",
+        ][..],
+    ] {
+        let output = postquay(arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some("unsupported_command"),
+            "{arguments:?}"
+        );
     }
 }

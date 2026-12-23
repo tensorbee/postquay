@@ -82,6 +82,19 @@ pub fn message_json(message: &MessageRecord, seq: Option<i64>) -> Value {
             "hostname": message.actor_hostname.as_deref().unwrap_or("unknown"),
             "agent": message.actor_agent_name.as_deref().unwrap_or("unknown"),
         },
+        "attachments": message
+            .attachments
+            .iter()
+            .map(|attachment| {
+                json!({
+                    "file_id": attachment.index,
+                    "name": attachment.name,
+                    "size_bytes": attachment.size_bytes,
+                    "sha256": attachment.sha256,
+                    "verified": true,
+                })
+            })
+            .collect::<Vec<_>>(),
     });
     if let Some(seq) = seq {
         value["seq"] = json!(seq);
@@ -184,7 +197,15 @@ pub fn events_page(
             .query_map(params![channel_id, first, MAX_EVENT_PAGE as i64], event_row)
             .map_err(|_| AuthError::Internal)?;
         for row in rows {
-            let event = row.map_err(|_| AuthError::Internal)?;
+            let mut event = row.map_err(|_| AuthError::Internal)?;
+            if let Some(message) = &mut event.message {
+                message.attachments = crate::server::uploads::attachments_for_message(
+                    &transaction,
+                    channel_id,
+                    &message.message_id,
+                )
+                .unwrap_or_default();
+            }
             let bytes = serialized_len(&event_json(&event));
             // Always include at least one event, so one maximal message can
             // never produce a page the client refuses.
@@ -316,12 +337,19 @@ pub fn snapshot_page(
                         actor_username: row.get(17)?,
                         actor_hostname: row.get(18)?,
                         actor_agent_name: row.get(19)?,
+                        attachments: Vec::new(),
                     })
                 },
             )
             .map_err(|_| AuthError::Internal)?;
         for row in rows {
-            let message = row.map_err(|_| AuthError::Internal)?;
+            let mut message = row.map_err(|_| AuthError::Internal)?;
+            message.attachments = crate::server::uploads::attachments_for_message(
+                &transaction,
+                channel_id,
+                &message.message_id,
+            )
+            .unwrap_or_default();
             let bytes = serialized_len(&message_json(&message, Some(message.seq)));
             if !messages.is_empty() && serialized + bytes > MAX_PAGE_SERIALIZED_BYTES {
                 break;
@@ -397,6 +425,7 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelEvent> {
             actor_username: actor_username.clone(),
             actor_hostname: actor_hostname.clone(),
             actor_agent_name: actor_agent_name.clone(),
+            attachments: Vec::new(),
         }),
         None => None,
     };
@@ -470,6 +499,7 @@ mod tests {
             account_id,
             device_id,
             credential_id: Uuid::new_v4().to_string(),
+            token_hash: None,
             expires_at: "2026-01-01T00:15:00Z".to_owned(),
             org: OrgContext {
                 org_id,

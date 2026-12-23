@@ -138,7 +138,35 @@ pub struct MessageView {
     pub body_truncated: bool,
     pub requires_response: bool,
     pub created_at: String,
+    pub attachments: Vec<AttachmentView>,
     pub attribution: Option<AttributionView>,
+}
+
+/// One local attachment shown with a message. The portable name, size and
+/// verification state are displayed; the digest and cache path stay in the JSON
+/// response. The state comes from the journal, never from the message body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentView {
+    pub file_id: i64,
+    pub name: String,
+    pub size_bytes: u64,
+    pub state: String,
+    pub error: Option<String>,
+}
+
+impl AttachmentView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            file_id: value.get("file_id")?.as_i64()?,
+            name: sanitize(value.get("name")?.as_str()?, MAX_FIELD),
+            size_bytes: value.get("size_bytes")?.as_u64()?,
+            state: sanitize(value.get("state")?.as_str()?, MAX_FIELD),
+            error: value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(|error| sanitize(error, MAX_FIELD)),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -694,6 +722,17 @@ impl MessageView {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             created_at: sanitize(&text(value, "created_at")?, MAX_FIELD),
+            attachments: value
+                .get("attachments")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .take(crate::attachments::MAX_ATTACHMENTS)
+                        .filter_map(AttachmentView::from_value)
+                        .collect()
+                })
+                .unwrap_or_default(),
             attribution: AttributionView::from_value(value),
         })
     }
@@ -1627,6 +1666,7 @@ mod tests {
                 body_truncated: false,
                 requires_response: true,
                 created_at: "2026-01-01T00:00:00Z".into(),
+                attachments: Vec::new(),
                 attribution: Some(AttributionView {
                     agent: "infra".into(),
                     account_id: "local".into(),
@@ -1872,6 +1912,54 @@ mod tests {
     }
 
     #[test]
+    fn attachment_metadata_is_bounded_and_shown_with_the_message() {
+        let value = serde_json::json!({
+            "thread_id": "t1",
+            "subject": "evidence",
+            "state": "open",
+            "messages": [{
+                "message_id": "m1",
+                "sender": "infra",
+                "kind": "answer",
+                "subject": "",
+                "body": "see attached",
+                "requires_response": false,
+                "created_at": "2026-01-01T00:00:00Z",
+                "attachments": [
+                    {"file_id": 1, "name": "Report.txt", "size_bytes": 2048,
+                     "sha256": "a", "state": "verified"},
+                    {"file_id": 2, "name": "bad\u{7}name", "size_bytes": 1,
+                     "sha256": "b", "state": "corrupt", "error": "digest_mismatch"}
+                ],
+            }],
+        });
+        let parsed = ThreadView::from_value(&value).expect("thread");
+        assert_eq!(parsed.messages[0].attachments.len(), 2);
+        assert_eq!(parsed.messages[0].attachments[0].file_id, 1);
+        assert_eq!(parsed.messages[0].attachments[0].name, "Report.txt");
+        assert_eq!(parsed.messages[0].attachments[0].size_bytes, 2048);
+        assert_eq!(parsed.messages[0].attachments[0].state, "verified");
+        assert_eq!(parsed.messages[0].attachments[1].state, "corrupt");
+        assert_eq!(
+            parsed.messages[0].attachments[1].error.as_deref(),
+            Some("digest_mismatch")
+        );
+        assert!(!parsed.messages[0].attachments[1].name.contains('\u{7}'));
+
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel("c1", "cleanroom", vec![parsed])]));
+        let screen = text(&render(&state, 100, 30, true));
+        assert!(
+            screen.contains("[file 1] Report.txt (2 KiB, verified)"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("[file 2] badname (1 B, corrupt) · digest_mismatch"),
+            "{screen}"
+        );
+    }
+
+    #[test]
     fn no_color_clears_every_cell_style() {
         let mut state = LiveState::default();
         state.apply(snapshot(vec![channel(
@@ -2039,6 +2127,7 @@ mod tests {
                 body_truncated: false,
                 requires_response: false,
                 created_at: "2026-01-01T00:00:00Z".into(),
+                attachments: Vec::new(),
                 attribution: None,
             })
             .collect();
@@ -2079,6 +2168,7 @@ mod tests {
                     body_truncated: false,
                     requires_response: false,
                     created_at: "2026-01-01T00:00:00Z".into(),
+                    attachments: Vec::new(),
                     attribution: None,
                 }
             })
