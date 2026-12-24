@@ -12,12 +12,13 @@
 //! coordinator to vacant with revision + 1 and no new lease. Nothing deletes
 //! data; purge is F-041.
 
+use crate::server::config::LifecycleConfig;
 use crate::server::context::AuthContext;
 use crate::server::coordination::{self, digest, stored_receipt, write_receipt};
 use crate::server::error::AuthError;
 use crate::server::events::{self, append_in_transaction, rfc3339_utc};
 use crate::server::membership::{
-    ChannelState, append_error, require_active_member, require_channel_admin, resolve_channel,
+    ChannelState, append_error, require_active_member, require_channel_admin, resolve_channel_any,
 };
 use crate::server::sessions;
 use crate::server::stream::StreamHub;
@@ -29,7 +30,9 @@ use uuid::Uuid;
 
 /// A lifecycle ticket is valid for five minutes.
 pub const PREVIEW_TTL_SECONDS: u64 = 300;
-/// The minimum restore window is seven days (S7-R4).
+/// The minimum restore window is seven days (S7-R4). Kept for callers that
+/// document the F-040 default; the `[lifecycle]` setting carries the value.
+#[allow(dead_code)]
 pub const RESTORE_WINDOW_SECONDS: u64 = 604_800;
 /// A lifecycle admin action requires a sign-in within ten minutes (S7-R3).
 pub const RECENT_SIGN_IN_SECONDS: u64 = 600;
@@ -146,7 +149,7 @@ pub struct LifecycleStatus {
     pub last_audit: Option<Value>,
 }
 
-fn validate_lifecycle(input: &LifecycleInput) -> Result<(), AuthError> {
+pub(crate) fn validate_lifecycle(input: &LifecycleInput) -> Result<(), AuthError> {
     if Uuid::parse_str(&input.operation_id).is_err() || Uuid::parse_str(&input.ticket_id).is_err() {
         return Err(AuthError::InvalidPayload);
     }
@@ -156,14 +159,14 @@ fn validate_lifecycle(input: &LifecycleInput) -> Result<(), AuthError> {
     Ok(())
 }
 
-fn lifecycle_digest(input: &LifecycleInput) -> String {
+pub(crate) fn lifecycle_digest(input: &LifecycleInput) -> String {
     digest(&[&input.channel_id, &input.ticket_id, &input.confirm])
 }
 
 /// Refuse a lifecycle admin action without a sign-in inside the window. The
 /// exchange time is read from the credential that issued this access token;
 /// refresh rotation copies it, so rotation is not a fresh sign-in (S7-R3).
-fn require_recent_sign_in(
+pub(crate) fn require_recent_sign_in(
     transaction: &Transaction<'_>,
     context: &AuthContext,
     now: SystemTime,
@@ -188,15 +191,15 @@ fn require_recent_sign_in(
 
 type PhaseTuple = (String, Option<String>, Option<String>, Option<i64>, i64);
 
-struct PhaseRow {
-    phase: String,
-    archived_at: Option<String>,
-    restore_deadline: Option<String>,
-    archived_generation: Option<i64>,
-    preview_revision: i64,
+pub(crate) struct PhaseRow {
+    pub(crate) phase: String,
+    pub(crate) archived_at: Option<String>,
+    pub(crate) restore_deadline: Option<String>,
+    pub(crate) archived_generation: Option<i64>,
+    pub(crate) preview_revision: i64,
 }
 
-fn load_phase(
+pub(crate) fn load_phase(
     transaction: &Transaction<'_>,
     channel_id: &str,
     state: ChannelState,
@@ -242,7 +245,14 @@ fn impact(
     transaction: &Transaction<'_>,
     channel_id: &str,
     phase: &PhaseRow,
+    settings: &LifecycleConfig,
 ) -> Result<Value, AuthError> {
+    let earliest_purge_at = earliest_purge_at(phase, settings);
+    let retention_until = retention_until(phase, settings);
+    let purge_inventory_estimate = purge_inventory_estimate(transaction, channel_id)?;
+    let unconfirmed = |last_seen: &str| -> bool {
+        matches!(&phase.archived_at, Some(archived) if last_seen < archived.as_str())
+    };
     let participants: i64 = transaction
         .query_row(
             "SELECT COUNT(DISTINCT account_id) FROM channel_memberships
@@ -320,7 +330,12 @@ fn impact(
             .map_err(|_| AuthError::Internal)?;
         rows.map(|row| {
             let (device_id, last_seen_at) = row.map_err(|_| AuthError::Internal)?;
-            Ok(json!({"device_id": device_id, "last_seen_at": last_seen_at}))
+            let unconfirmed = unconfirmed(&last_seen_at);
+            Ok(json!({
+                "device_id": device_id,
+                "last_seen_at": last_seen_at,
+                "unconfirmed": unconfirmed,
+            }))
         })
         .collect::<Result<Vec<_>, AuthError>>()?
     };
@@ -336,12 +351,70 @@ fn impact(
         "devices": devices,
         "archived_at": phase.archived_at,
         "restore_deadline": phase.restore_deadline,
-        "earliest_purge_at": phase.restore_deadline,
-        "legal_hold": false,
-        "retention_until": Value::Null,
-        "second_approver_required": false,
+        "earliest_purge_at": earliest_purge_at,
+        "purge_inventory_estimate": purge_inventory_estimate,
+        "legal_hold": settings.legal_hold,
+        "retention_until": retention_until,
+        "second_approver_required": settings.second_approver,
         "backup_expiry": Value::Null,
         "backup_expiry_known": false,
+    }))
+}
+
+/// The earliest purge time is `max(restore_deadline, archived_at + retention)`.
+pub(crate) fn earliest_purge_at(phase: &PhaseRow, settings: &LifecycleConfig) -> Option<String> {
+    let mut earliest = phase.restore_deadline.clone();
+    if let Some(retention) = retention_until(phase, settings) {
+        earliest = Some(match earliest {
+            Some(deadline) if deadline >= retention => deadline,
+            _ => retention,
+        });
+    }
+    earliest
+}
+
+fn retention_until(phase: &PhaseRow, settings: &LifecycleConfig) -> Option<String> {
+    if settings.retention_seconds == 0 {
+        return None;
+    }
+    let archived = phase.archived_at.as_deref()?;
+    let seconds = crate::server::sessions::parse_rfc3339_seconds(archived)?;
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds.max(0) as u64);
+    Some(rfc3339_utc(
+        base + Duration::from_secs(settings.retention_seconds),
+    ))
+}
+
+/// Counts per known kind, never content, for the purge preview.
+fn purge_inventory_estimate(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+) -> Result<Value, AuthError> {
+    let count = |table: &str, filter: &str| -> Result<i64, AuthError> {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1 {filter}");
+        transaction
+            .query_row(&sql, params![channel_id], |row| row.get(0))
+            .map_err(|_| AuthError::Internal)
+    };
+    Ok(json!({
+        "channel": count("channels", "")?,
+        "agent": count("channel_agents", "")?,
+        "membership": count("channel_memberships", "")?,
+        "invitation": count("invitations", "")?,
+        "event": count("events", "")?,
+        "message": count("messages", "")?,
+        "receipt": count("message_receipts", "")?,
+        "attachment": count("message_attachments", "")?,
+        "blob": count("blobs", "")?,
+        "upload": count("uploads", "")?,
+        "lease": count("coordinator_leases", "")?,
+        "notice": count("notice_receipts", "")?,
+        "coordinator": count("channel_coordinators", "")?,
+        "duty": count("named_duties", "")?,
+        "proposal": count("transfer_proposals", "")?,
+        "preview": count("transition_previews", "")?,
+        "override": count("override_audit", "")?,
+        "ticket": count("lifecycle_tickets", "")?,
     }))
 }
 
@@ -353,6 +426,7 @@ pub fn preview(
     context: &AuthContext,
     input: &PreviewInput,
     now: SystemTime,
+    settings: &LifecycleConfig,
 ) -> Result<PreviewOutcome, AuthError> {
     if Uuid::parse_str(&input.channel_id).is_err() {
         return Err(AuthError::NotFound);
@@ -363,7 +437,7 @@ pub fn preview(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     require_active_member(&transaction, context)?;
-    let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
+    let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
     require_recent_sign_in(&transaction, context, now)?;
@@ -371,7 +445,23 @@ pub fn preview(
     if phase.phase != input.action.required_phase() {
         return Err(AuthError::LifecycleConflict { phase: phase.phase });
     }
-    let impact = impact(&transaction, &channel.channel_id, &phase)?;
+    if input.action == LifecycleAction::Purge {
+        if settings.legal_hold {
+            return Err(AuthError::PurgeBlocked {
+                reason: "legal_hold",
+                earliest_purge_at: None,
+            });
+        }
+        if let Some(earliest) = earliest_purge_at(&phase, settings)
+            && now_text.as_str() < earliest.as_str()
+        {
+            return Err(AuthError::PurgeBlocked {
+                reason: "retention",
+                earliest_purge_at: Some(earliest),
+            });
+        }
+    }
+    let impact = impact(&transaction, &channel.channel_id, &phase, settings)?;
     let preview_revision = phase.preview_revision + 1;
     transaction
         .execute(
@@ -451,7 +541,7 @@ pub fn preview(
     })
 }
 
-fn load_ticket(
+pub(crate) fn load_ticket(
     transaction: &Transaction<'_>,
     context: &AuthContext,
     input: &LifecycleInput,
@@ -502,7 +592,7 @@ fn load_ticket(
     Ok(())
 }
 
-fn consume_ticket(
+pub(crate) fn consume_ticket(
     transaction: &Transaction<'_>,
     input: &LifecycleInput,
     now_text: &str,
@@ -521,7 +611,7 @@ fn consume_ticket(
 }
 
 #[allow(clippy::too_many_arguments)] // Explicit audit inputs keep one row readable.
-fn write_audit(
+pub(crate) fn write_audit(
     transaction: &Transaction<'_>,
     context: &AuthContext,
     channel_id: &str,
@@ -580,6 +670,7 @@ pub fn archive(
     context: &AuthContext,
     input: &LifecycleInput,
     now: SystemTime,
+    settings: &LifecycleConfig,
     hints: Option<&StreamHub>,
 ) -> Result<ArchiveOutcome, AuthError> {
     validate_lifecycle(input)?;
@@ -613,7 +704,7 @@ pub fn archive(
         return Ok(outcome);
     }
     require_active_member(&transaction, context)?;
-    let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
+    let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
     require_recent_sign_in(&transaction, context, now)?;
@@ -635,7 +726,7 @@ pub fn archive(
         return Err(AuthError::ConfirmationRequired);
     }
     consume_ticket(&transaction, input, &now_text)?;
-    let restore_deadline = rfc3339_utc(now + Duration::from_secs(RESTORE_WINDOW_SECONDS));
+    let restore_deadline = rfc3339_utc(now + Duration::from_secs(settings.restore_window_seconds));
     let updated = transaction
         .execute(
             "UPDATE channel_lifecycle
@@ -770,7 +861,7 @@ pub fn restore(
         return Ok(outcome);
     }
     require_active_member(&transaction, context)?;
-    let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
+    let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
     require_recent_sign_in(&transaction, context, now)?;
@@ -899,8 +990,8 @@ pub fn status(
     if Uuid::parse_str(channel_id).is_err() {
         return Err(AuthError::NotFound);
     }
-    let channel =
-        resolve_channel(connection, &context.org.org_id, channel_id)?.ok_or(AuthError::NotFound)?;
+    let channel = resolve_channel_any(connection, &context.org.org_id, channel_id)?
+        .ok_or(AuthError::NotFound)?;
     require_channel_admin_read(connection, context, &channel.channel_id)?;
     let phase = load_phase_read(connection, &channel.channel_id, channel.state)?;
     let (holder, revision): (Option<String>, i64) = connection

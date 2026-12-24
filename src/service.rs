@@ -1090,6 +1090,15 @@ pub fn channel_status(profile: &str, channel: &str) -> Result<Value, ServiceErro
     request_with("channel_status", Value::Object(fields), false)
 }
 
+pub fn job_status(profile: Option<&str>, job_id: &str) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    fields.insert("job_id".into(), json!(job_id));
+    request_with("job_status", Value::Object(fields), false)
+}
+
 pub fn sync_status(profile: Option<&str>, channel: Option<&str>) -> Result<Value, ServiceError> {
     let mut fields = Map::new();
     if let Some(profile) = profile {
@@ -1712,6 +1721,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "channel_archive"
         | "channel_restore"
         | "channel_status"
+        | "job_status"
         | "channel_list"
         | "profile_logout"
         | "roster_remote"
@@ -2074,6 +2084,12 @@ enum DeferredKind {
         profile_id: String,
         channel_id: String,
         channel: String,
+    },
+    /// One purge job status read (F-041).
+    JobStatus {
+        profile: String,
+        profile_id: String,
+        job_id: String,
     },
     /// One created duty (F-035).
     DutyCreate {
@@ -5979,6 +5995,9 @@ fn remote_command(
         "channel_status" => Some(channel_status_command(
             value, request_id, journal, profiles, workers,
         )),
+        "job_status" => Some(job_status_command(
+            value, request_id, journal, profiles, workers,
+        )),
         "channel_list" => Some(channel_list_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -6795,6 +6814,66 @@ fn channel_status_command(
                 profile_id: row.profile_id.clone(),
                 channel_id: resolved.channel_id,
                 channel: resolved.name,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Read one purge job's durable status (F-041).
+fn job_status_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "profile", "job_id"],
+        )?;
+        let profile = match value.get("profile").and_then(Value::as_str) {
+            Some(profile) => profile.to_owned(),
+            None => {
+                let rows = profiles::list(journal.connection()).map_err(profile_error_body)?;
+                let mut signed_in = rows
+                    .into_iter()
+                    .filter(|row| row.desired_state == profiles::SIGNED_IN);
+                let first = signed_in.next().ok_or_else(ErrorBody::profile_offline)?;
+                if signed_in.next().is_some() {
+                    return Err(ErrorBody::ambiguous_profile());
+                }
+                first.name
+            }
+        };
+        let job_id = field(value, "job_id")?;
+        if Uuid::parse_str(job_id).is_err() {
+            return Err(ErrorBody::invalid_payload());
+        }
+        let row = profile_access(journal, profiles, workers, &profile)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::JobStatus {
+                    job_id: job_id.to_owned(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::JobStatus {
+                profile: profile.to_owned(),
+                profile_id: row.profile_id.clone(),
+                job_id: job_id.to_owned(),
             },
             replies: vec![PendingReply {
                 profile_id: row.profile_id,
@@ -10654,6 +10733,39 @@ fn resolve_deferred(
                             }
                         }
                         Err(error) => return failure(request_id, error),
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::JobStatus {
+            profile,
+            profile_id: deferred_profile_id,
+            job_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::JobStatus(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("job_id".into(), json!(job_id));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
                     }
                     success(request_id, body)
                 }
@@ -18576,6 +18688,7 @@ mod tests {
                 "channel_archive",
                 "channel_restore",
                 "channel_status",
+                "job_status",
                 "profile_logout",
                 "send",
                 "reply",

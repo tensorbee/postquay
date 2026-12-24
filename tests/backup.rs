@@ -463,7 +463,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
             .expect("manifest");
     assert_eq!(manifest["format_version"].as_i64(), Some(1));
     assert_eq!(manifest["complete"].as_bool(), Some(true));
-    assert_eq!(manifest["schema_version"].as_i64(), Some(11));
+    assert_eq!(manifest["schema_version"].as_i64(), Some(12));
     assert_eq!(manifest["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(manifest["encryption"].as_str(), Some("none"));
     assert_eq!(manifest["deletions_available"].as_bool(), Some(false));
@@ -540,7 +540,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
         String::from_utf8_lossy(&restored.stdout)
     );
     let report = restored_report(&restored);
-    assert_eq!(report["schema_version"].as_i64(), Some(11));
+    assert_eq!(report["schema_version"].as_i64(), Some(12));
     assert_eq!(report["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(report["revocations"].as_u64(), Some(2));
     assert_eq!(report["deletions"].as_u64(), Some(0));
@@ -755,7 +755,23 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
         let connection = rusqlite::Connection::open(&database).expect("open the set database");
         connection
             .execute_batch(
-                "DROP TABLE message_attachments;
+                "DROP TRIGGER events_immutable_delete;
+                 CREATE TRIGGER events_immutable_delete
+                 BEFORE DELETE ON events
+                 BEGIN
+                     SELECT RAISE(ABORT, 'events are immutable');
+                 END;
+                 DROP TRIGGER messages_immutable_delete;
+                 CREATE TRIGGER messages_immutable_delete
+                 BEFORE DELETE ON messages
+                 BEGIN
+                     SELECT RAISE(ABORT, 'messages are immutable');
+                 END;
+                 DROP TABLE purge_inventory;
+                 DROP TABLE purge_approvals;
+                 DROP TABLE purge_jobs;
+                 DROP TABLE channel_tombstones;
+                 DROP TABLE message_attachments;
                  DROP TABLE uploads;
                  DROP TABLE blobs;
                  DROP TABLE override_audit;
@@ -823,7 +839,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     let restored_database = restored_data.join("server.sqlite3");
     assert_eq!(
         row_count(&restored_database, "PRAGMA user_version"),
-        11,
+        12,
         "serve migrates the restored set forward"
     );
     assert_eq!(
@@ -1028,7 +1044,7 @@ fi
     );
     assert_eq!(
         restored_report(&restored)["schema_version"].as_i64(),
-        Some(11)
+        Some(12)
     );
     let restored_server = TestServer::start(&restored_config, _replacement_dir);
     wait_until_ready(restored_server.address);

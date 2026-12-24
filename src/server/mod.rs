@@ -27,6 +27,7 @@ pub mod lifecycle;
 pub mod membership;
 pub mod messages;
 pub mod migrate;
+pub mod purge;
 pub mod roster;
 pub mod routes;
 pub mod sessions;
@@ -43,13 +44,14 @@ use crate::server::auth::config::AuthConfig;
 use crate::server::auth::jwks::{JwksCache, UreqFetcher};
 use crate::server::auth::{AccessTokenReader, DbAccessTokenReader};
 use crate::server::db::WriterClient;
+use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 use tokio::sync::Notify;
 
@@ -99,6 +101,52 @@ pub struct AuthRuntime {
     pub public_origin: Option<String>,
 }
 
+/// Per-channel count of open download streams. It is process state, never
+/// persisted. The count is the honest stand-in for OS-level open handles,
+/// which a process cannot reliably observe (S7-R2 decision 16).
+#[derive(Default)]
+pub struct DownloadTracker {
+    counts: Mutex<HashMap<String, u64>>,
+}
+
+impl DownloadTracker {
+    pub fn begin(self: &Arc<Self>, channel_id: &str) -> DownloadGuard {
+        if let Ok(mut counts) = self.counts.lock() {
+            *counts.entry(channel_id.to_owned()).or_insert(0) += 1;
+        }
+        DownloadGuard {
+            tracker: Arc::clone(self),
+            channel_id: channel_id.to_owned(),
+        }
+    }
+
+    pub fn count(&self, channel_id: &str) -> u64 {
+        self.counts
+            .lock()
+            .ok()
+            .and_then(|counts| counts.get(channel_id).copied())
+            .unwrap_or(0)
+    }
+}
+
+pub struct DownloadGuard {
+    tracker: Arc<DownloadTracker>,
+    channel_id: String,
+}
+
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.tracker.counts.lock()
+            && let Some(count) = counts.get_mut(&self.channel_id)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.channel_id);
+            }
+        }
+    }
+}
+
 /// Shared state for the HTTP handlers and the writer.
 #[derive(Clone)]
 pub struct AppState {
@@ -118,6 +166,10 @@ struct StateInner {
     /// One mutex per upload serialises the stage file work for that upload
     /// (S5-R1); two chunks at one offset can never interleave.
     upload_locks: Arc<uploads::UploadLocks>,
+    /// Open download streams per channel for the purge drain and report.
+    downloads: Arc<DownloadTracker>,
+    /// Wakes the purge worker after a request or at startup.
+    purge_notify: Arc<Notify>,
 }
 
 impl AppState {
@@ -132,6 +184,8 @@ impl AppState {
                 auth: RwLock::new(None),
                 stream: Arc::new(stream::StreamHub::new()),
                 upload_locks: Arc::new(uploads::UploadLocks::new()),
+                downloads: Arc::new(DownloadTracker::default()),
+                purge_notify: Arc::new(Notify::new()),
             }),
         }
     }
@@ -195,6 +249,16 @@ impl AppState {
     /// The per-upload stage locks shared by every chunk request.
     pub fn upload_locks(&self) -> Arc<uploads::UploadLocks> {
         Arc::clone(&self.inner.upload_locks)
+    }
+
+    /// The per-channel open download stream counter.
+    pub fn downloads(&self) -> Arc<DownloadTracker> {
+        Arc::clone(&self.inner.downloads)
+    }
+
+    /// Wake the purge worker after a committed purge request.
+    pub fn purge_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.inner.purge_notify)
     }
 
     pub fn schema_version(&self) -> i64 {
@@ -335,6 +399,7 @@ async fn serve_async(
         db::WRITER_QUEUE_CAPACITY,
         state.writer_up(),
         state.clock(),
+        config.lifecycle.clone(),
         Some(state.stream()),
     )
     .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
@@ -351,6 +416,17 @@ async fn serve_async(
         database: database.clone(),
         public_origin: config.public_origin.clone(),
     });
+    // Resume every non-completed purge job before readiness. The worker lists
+    // jobs on a read connection and never blocks startup on a draining wait.
+    {
+        let worker_state = state.clone();
+        let worker_database = database.clone();
+        let worker_data = config.data_dir.clone();
+        tokio::spawn(async move {
+            purge::worker(worker_state, worker_database, worker_data).await;
+        });
+        state.purge_notify().notify_one();
+    }
     state.set_ready();
     if state.readiness() != Readiness::Ready {
         return Err(ServeError::runtime(
@@ -672,5 +748,22 @@ mod tests {
         let state = state();
         assert_eq!(state.listen().to_string(), "127.0.0.1:0");
         assert_eq!(state.schema_version(), migrate::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn download_streams_are_counted_per_channel_and_released_on_drop() {
+        let state = state();
+        assert_eq!(state.downloads().count("channel-a"), 0);
+        let first = state.downloads().begin("channel-a");
+        let second = state.downloads().begin("channel-a");
+        let other = state.downloads().begin("channel-b");
+        assert_eq!(state.downloads().count("channel-a"), 2);
+        assert_eq!(state.downloads().count("channel-b"), 1);
+        drop(first);
+        assert_eq!(state.downloads().count("channel-a"), 1);
+        drop(second);
+        assert_eq!(state.downloads().count("channel-a"), 0);
+        drop(other);
+        assert_eq!(state.downloads().count("channel-b"), 0);
     }
 }

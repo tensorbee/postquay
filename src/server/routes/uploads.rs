@@ -505,9 +505,10 @@ pub async fn download_attachment(
         length,
         context,
         runtime.database.clone(),
-        record.channel_id,
+        record.channel_id.clone(),
         record.agent_id,
         state.clock(),
+        state.downloads().begin(&record.channel_id),
     );
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = status;
@@ -550,8 +551,11 @@ struct DownloadState {
     channel_id: String,
     agent_id: String,
     clock: Arc<dyn Clock>,
+    /// Keeps the per-channel open-stream count honest until the body is done.
+    _guard: crate::server::DownloadGuard,
 }
 
+#[allow(clippy::too_many_arguments)] // One stream needs the file, auth, database and drain guard.
 fn download_stream(
     file: tokio::fs::File,
     length: u64,
@@ -560,6 +564,7 @@ fn download_stream(
     channel_id: String,
     agent_id: String,
     clock: Arc<dyn Clock>,
+    guard: crate::server::DownloadGuard,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
     let state = DownloadState {
         file,
@@ -572,6 +577,7 @@ fn download_stream(
         channel_id,
         agent_id,
         clock,
+        _guard: guard,
     };
     stream::unfold(state, |mut state| async move {
         if state.remaining == 0 {

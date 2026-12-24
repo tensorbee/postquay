@@ -7,10 +7,10 @@
 //! and sets its version inside that transaction, so a failure leaves the
 //! previous version and no partial objects.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -25,6 +25,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (9, include_str!("schema/009_coordination.sql")),
     (10, include_str!("schema/010_transitions.sql")),
     (11, include_str!("schema/011_lifecycle.sql")),
+    (12, include_str!("schema/012_purge.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -149,6 +150,20 @@ const V11_INDEXES: &[&str] = &[
     "lifecycle_tickets_by_actor",
     "lifecycle_tickets_by_expiry",
     "lifecycle_audit_by_channel",
+];
+
+const V12_TABLES: &[&str] = &[
+    "purge_jobs",
+    "purge_inventory",
+    "purge_approvals",
+    "channel_tombstones",
+];
+const V12_INDEXES: &[&str] = &["purge_jobs_one_active", "purge_jobs_by_phase"];
+const V12_PURGE_DELETE_TRIGGERS: &[&str] = &[
+    "events_immutable_delete",
+    "messages_immutable_delete",
+    "blobs_immutable_delete",
+    "message_attachments_immutable_delete",
 ];
 
 #[derive(Debug)]
@@ -325,7 +340,8 @@ fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError
 /// lease and notice receipts; version 10 requires F-035's transition previews,
 /// transfer proposals, side-specific approvals, named duties and override
 /// audit; version 11 requires F-040's channel lifecycle, one-use action tickets,
-/// lifecycle audit and the credential sign-in time.
+/// lifecycle audit and the credential sign-in time; version 12 requires F-041's
+/// purge job, inventory, approvals, tombstones and purge-aware delete triggers.
 fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
     if version == 0 {
         return Ok(());
@@ -485,6 +501,24 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             missing.push("column refresh_credentials.authenticated_at".to_owned());
         }
     }
+    if version >= 12 {
+        for table in V12_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V12_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        for trigger in V12_PURGE_DELETE_TRIGGERS {
+            match trigger_sql(connection, trigger)? {
+                Some(sql) if sql.contains("phase = 'purging'") => {}
+                _ => missing.push(format!("purge-aware trigger {trigger}")),
+            }
+        }
+    }
     if !missing.is_empty() {
         return Err(MigrationError::InvalidSchema { missing });
     }
@@ -498,6 +532,17 @@ fn object_exists(connection: &Connection, kind: &str, name: &str) -> Result<bool
         |row| row.get(0),
     )?;
     Ok(count == 1)
+}
+
+fn trigger_sql(connection: &Connection, name: &str) -> Result<Option<String>, MigrationError> {
+    let sql: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+            rusqlite::params![name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(sql)
 }
 
 fn column_exists(
@@ -1872,5 +1917,150 @@ mod tests {
         let mut connection = Connection::open(&path).expect("open");
         let error = run(&mut connection).expect_err("refused");
         assert_eq!(error.code(), "invalid_schema");
+    }
+
+    #[test]
+    fn migrates_a_version_eleven_database_and_recreates_purge_triggers() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..11] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 11);
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        for table in V12_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        for index in V12_INDEXES {
+            assert!(
+                object_exists(&connection, "index", index).expect("lookup"),
+                "missing {index}"
+            );
+        }
+        for trigger in V12_PURGE_DELETE_TRIGGERS {
+            let sql = trigger_sql(&connection, trigger)
+                .expect("lookup")
+                .expect("trigger");
+            assert!(
+                sql.contains("phase = 'purging'"),
+                "{trigger} must permit deletion only while purging"
+            );
+        }
+        // The audit CHECK accepts the approval action added by 012.
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000040', 'https://id.example.test', 'subject-1',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO lifecycle_audit
+                     (audit_id, channel_id, actor_account_id, action, preview_revision,
+                      generation, detail_json, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000050',
+                         '00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000040', 'purge_approve', 0, 1, '{}',
+                         '2026-01-01T00:00:00Z');",
+            )
+            .expect("purge_approve audit row");
+        // Deletion outside purging still raises the immutable error.
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, org_id, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000010', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .expect("channel");
+        connection
+            .execute(
+                "INSERT INTO channel_lifecycle (channel_id, phase, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', 'open', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .expect("lifecycle");
+        connection
+            .execute(
+                "INSERT INTO events (channel_id, seq, event_id, kind, payload, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', 1,
+                         '00000000-0000-4000-8000-000000000060', 'direct', '{}',
+                         '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .expect("event");
+        assert!(
+            connection
+                .execute(
+                    "DELETE FROM events WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                    [],
+                )
+                .is_err(),
+            "an open channel's events stay immutable"
+        );
+        connection
+            .execute(
+                "UPDATE channel_lifecycle SET phase = 'purging'
+                 WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                [],
+            )
+            .expect("purging");
+        connection
+            .execute(
+                "DELETE FROM events WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                [],
+            )
+            .expect("a purging channel's events are deletable");
+    }
+
+    #[test]
+    fn a_failed_version_twelve_migration_leaves_version_eleven_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..11] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            12,
+            "CREATE TABLE partial_purge (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 11);
+        assert!(!object_exists(&connection, "table", "partial_purge").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "purge_jobs").expect("lookup"));
+        let sql = trigger_sql(&connection, "events_immutable_delete")
+            .expect("lookup")
+            .expect("trigger");
+        assert!(
+            !sql.contains("phase = 'purging'"),
+            "a failed 012 must not recreate the trigger"
+        );
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_twelve_schema() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .execute_batch("DROP INDEX purge_jobs_one_active")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        match error {
+            MigrationError::InvalidSchema { missing } => {
+                assert!(
+                    missing
+                        .iter()
+                        .any(|item| item.contains("purge_jobs_one_active"))
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

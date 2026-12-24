@@ -1747,8 +1747,16 @@ fn no_local_migration_is_added_for_lifecycle() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 11, "F-040 owns server schema 011 only");
-    for table in ["channel_lifecycle", "lifecycle_tickets", "lifecycle_audit"] {
+    assert_eq!(version, 12, "F-040 owns server 011; F-041 owns server 012");
+    for table in [
+        "channel_lifecycle",
+        "lifecycle_tickets",
+        "lifecycle_audit",
+        "purge_jobs",
+        "purge_inventory",
+        "purge_approvals",
+        "channel_tombstones",
+    ] {
         let exists: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",

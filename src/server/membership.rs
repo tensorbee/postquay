@@ -1365,7 +1365,28 @@ pub(crate) fn require_active_member(
     }
 }
 
+/// Resolve a channel for a data route. A channel in the `purging` phase is
+/// refused `channel_not_open` before any content or membership lookup, so no
+/// data route can serve or mutate while the purge job runs (F-041). Admin
+/// lifecycle and job routes use `resolve_channel_any` so they can still report
+/// the phase and the conflict.
 pub(crate) fn resolve_channel(
+    connection: &Connection,
+    org_id: &str,
+    channel_id: &str,
+) -> Result<Option<ChannelRow>, AuthError> {
+    let channel = resolve_channel_any(connection, org_id, channel_id)?;
+    if let Some(channel) = &channel
+        && channel.phase == "purging"
+    {
+        return Err(AuthError::ChannelNotOpen);
+    }
+    Ok(channel)
+}
+
+/// Resolve a channel without refusing the `purging` phase. Admin lifecycle and
+/// job routes use this to answer `lifecycle_conflict` or a job status.
+pub(crate) fn resolve_channel_any(
     connection: &Connection,
     org_id: &str,
     channel_id: &str,
@@ -3129,6 +3150,7 @@ mod tests {
             WRITER_QUEUE_CAPACITY,
             Arc::new(AtomicBool::new(false)),
             Arc::new(FixedClock::at(1_000)),
+            crate::server::config::LifecycleConfig::default(),
             None,
         )
         .expect("writer");
@@ -3270,6 +3292,7 @@ mod tests {
             WRITER_QUEUE_CAPACITY,
             Arc::new(AtomicBool::new(false)),
             Arc::new(FixedClock::at(1_000)),
+            crate::server::config::LifecycleConfig::default(),
             None,
         )
         .expect("writer");

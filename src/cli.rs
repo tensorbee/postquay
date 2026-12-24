@@ -118,6 +118,14 @@ enum BackupCommand {
     },
 }
 
+enum JobCommand {
+    /// Read one purge job's durable status (F-041).
+    Status {
+        profile: Option<String>,
+        job_id: String,
+    },
+}
+
 enum Route {
     Demo,
     Tui,
@@ -163,6 +171,7 @@ enum Route {
     },
     Channel(ChannelCommand),
     Backup(BackupCommand),
+    Job(JobCommand),
     Bind {
         path: String,
         channel: String,
@@ -301,6 +310,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
         Route::Channel(command) => channel_command(command),
         Route::Backup(command) => backup_command(command),
+        Route::Job(command) => job_command(command),
         Route::Bind {
             path,
             channel,
@@ -381,6 +391,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "profile"
                         | "queue"
                         | "backup"
+                        | "job"
                         | "coordination"
                 ) =>
         {
@@ -393,6 +404,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "serve" => route_serve(rest),
         [first, rest @ ..] if first == "channel" => route_channel(rest),
         [first, rest @ ..] if first == "backup" => route_backup(rest),
+        [first, rest @ ..] if first == "job" => route_job(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
         [first, rest @ ..] if first == "roster" => route_roster(rest),
         [first, rest @ ..] if first == "sync" => route_sync(rest),
@@ -968,6 +980,53 @@ fn route_backup(args: &[String]) -> Route {
 
 fn backup_arguments_error() -> ErrorBody {
     crate::backup::BackupError::invalid_arguments().to_error_body()
+}
+
+fn route_job(args: &[String]) -> Route {
+    match args {
+        [status, job_id, rest @ ..] if status == "status" => {
+            let mut profile: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json || Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let profile = profile;
+            Route::Job(JobCommand::Status {
+                profile,
+                job_id: job_id.clone(),
+            })
+        }
+        [] => Route::Failure(ErrorBody::missing_command()),
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn job_command(command: JobCommand) -> ExitCode {
+    match command {
+        JobCommand::Status { profile, job_id } => {
+            service_result(service::job_status(profile.as_deref(), &job_id))
+        }
+    }
 }
 
 fn route_sync(args: &[String]) -> Route {
@@ -2418,7 +2477,8 @@ fn service_exit_code(code: &str) -> u8 {
         | "consent_required"
         | "duty_exists"
         | "successor_revoked"
-        | "coordinator_vacant" => 6,
+        | "coordinator_vacant"
+        | "lifecycle_conflict" => 6,
         "uncertain_outcome" => 7,
         "channel_not_open"
         | "invalid_recipient"
@@ -2649,6 +2709,9 @@ Usage:
   postquay channel status --profile NAME --channel NAME --json
                                 Show a channel's phase, deadline, coordinator
                                 revision and last lifecycle audit.
+  postquay job status JOB_ID [--profile NAME] --json
+                                Show one purge job's phase, checkpoint, counts,
+                                honest residual report and terminal outcome.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -2959,6 +3022,10 @@ mod tests {
         assert_eq!(service_exit_code("no_eligible_device"), 2);
         assert_eq!(service_exit_code("stale_generation"), 6);
         assert_eq!(service_exit_code("operation_conflict"), 6);
+        assert_eq!(service_exit_code("stale_preview"), 6);
+        assert_eq!(service_exit_code("lifecycle_conflict"), 6);
+        assert_eq!(service_exit_code("purge_blocked"), 2);
+        assert_eq!(service_exit_code("reauth_required"), 5);
         assert_eq!(service_exit_code("uncertain_outcome"), 7);
         assert_eq!(service_exit_code("queue_expired"), 4);
         assert_eq!(service_exit_code("cursor_expired"), 4);
@@ -3128,6 +3195,41 @@ mod tests {
         assert_eq!(list.exit_code(), 4);
         assert!(!list.description.contains("complete in the background"));
         assert!(list.description.contains("retry"));
+    }
+
+    #[test]
+    fn job_status_is_an_operator_json_route() {
+        let id = "00000000-0000-4000-8000-0000000000f1";
+        match route(
+            &args(&["job", "status", id, "--profile", "eng", "--json"]),
+            false,
+        ) {
+            Route::Job(JobCommand::Status { profile, job_id }) => {
+                assert_eq!(profile.as_deref(), Some("eng"));
+                assert_eq!(job_id, id);
+            }
+            _ => panic!("expected the job status route"),
+        }
+        match route(&args(&["job", "status", id, "--json"]), false) {
+            Route::Job(JobCommand::Status { profile, job_id }) => {
+                assert_eq!(profile, None);
+                assert_eq!(job_id, id);
+            }
+            _ => panic!("expected the profile-optional job status route"),
+        }
+        assert!(matches!(
+            route(&args(&["job", "status", id]), false),
+            Route::Failure(error) if error.code == "json_required"
+        ));
+        assert!(matches!(
+            route(&args(&["job", "status", "not-a-uuid", "--json"]), false),
+            Route::Failure(error) if error.code == "json_required"
+        ));
+        assert!(matches!(
+            route(&args(&["job", "status", id, "--json"]), true),
+            Route::Failure(error) if error.code == "operator_forbidden"
+        ));
+        assert!(help().contains("postquay job status JOB_ID [--profile NAME] --json"));
     }
 
     #[test]

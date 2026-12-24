@@ -204,6 +204,12 @@ pub enum AuthError {
     LifecycleConflict {
         phase: String,
     },
+    /// A purge is refused by policy, retention or a missing second approval
+    /// (F-041). `earliest_purge_at` is present for a retention refusal.
+    PurgeBlocked {
+        reason: &'static str,
+        earliest_purge_at: Option<String>,
+    },
     /// A duty name is empty, over 64 characters or contains control characters.
     InvalidDutyName,
     Internal,
@@ -292,6 +298,7 @@ impl AuthError {
             Self::InvalidDutyName => "invalid_name",
             Self::ReauthRequired => "reauth_required",
             Self::LifecycleConflict { .. } => "lifecycle_conflict",
+            Self::PurgeBlocked { .. } => "purge_blocked",
             Self::Internal => "internal_error",
         }
     }
@@ -358,6 +365,7 @@ impl AuthError {
             | Self::DutyExists
             | Self::SuccessorRevoked
             | Self::LifecycleConflict { .. }
+            | Self::PurgeBlocked { .. }
             | Self::CoordinatorVacant => StatusCode::CONFLICT,
             Self::UploadSizeMismatch | Self::UploadDigestMismatch | Self::InvalidAttachmentName => {
                 StatusCode::BAD_REQUEST
@@ -565,6 +573,9 @@ impl AuthError {
             Self::LifecycleConflict { .. } => {
                 "The channel lifecycle phase does not allow this action."
             }
+            Self::PurgeBlocked { .. } => {
+                "The purge is blocked by policy, retention or a missing second approval."
+            }
             Self::Internal => "The server could not complete the request.",
         }
     }
@@ -631,6 +642,13 @@ impl IntoResponse for AuthError {
             }
             Self::LifecycleConflict { phase } => {
                 body["phase"] = json!(phase);
+            }
+            Self::PurgeBlocked {
+                reason,
+                earliest_purge_at,
+            } => {
+                body["reason"] = json!(reason);
+                body["earliest_purge_at"] = json!(earliest_purge_at);
             }
             _ => {}
         }

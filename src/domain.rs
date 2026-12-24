@@ -271,6 +271,14 @@ impl ErrorBody {
         )
     }
 
+    pub fn ambiguous_profile() -> Self {
+        Self::new(
+            "ambiguous_profile",
+            false,
+            "More than one signed-in profile exists. Pass --profile.",
+        )
+    }
+
     pub fn ambiguous_remote_channel() -> Self {
         Self::new(
             "ambiguous_remote_channel",
@@ -742,6 +750,10 @@ impl ErrorBody {
                 false,
                 "The channel lifecycle phase does not allow this action.",
             ),
+            "purge_blocked" => (
+                false,
+                "The purge is blocked by policy, retention or a missing second approval.",
+            ),
             "insufficient_storage" => (
                 true,
                 "The server does not have enough free space for this upload.",
@@ -826,6 +838,7 @@ impl ErrorBody {
             "last_admin" => "last_admin",
             "reauth_required" => "reauth_required",
             "lifecycle_conflict" => "lifecycle_conflict",
+            "purge_blocked" => "purge_blocked",
             _ => "remote_error",
         };
         Self::new(static_code, retryable, description)
@@ -856,6 +869,7 @@ impl ErrorBody {
             | "unknown_binding"
             | "unknown_profile"
             | "ambiguous_channel"
+            | "ambiguous_profile"
             | "ambiguous_remote_channel"
             | "unknown_agent"
             | "invite_not_found"
@@ -900,6 +914,7 @@ impl ErrorBody {
             | "lifecycle_conflict"
             | "coordinator_vacant" => 6,
             "confirmation_required" => 2,
+            "purge_blocked" => 2,
             "uncertain_outcome" => 7,
             "channel_not_open"
             | "invalid_recipient"
@@ -1101,6 +1116,7 @@ mod tests {
             ("successor_revoked", 6),
             ("coordinator_vacant", 6),
             ("confirmation_required", 2),
+            ("purge_blocked", 2),
             ("operator_forbidden", 5),
         ] {
             let body = ErrorBody::invite_error(code);

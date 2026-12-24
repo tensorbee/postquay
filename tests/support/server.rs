@@ -187,7 +187,7 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr) {
         Some(true),
         "unexpected readiness line: {line:?}"
     );
-    assert_eq!(readiness["schema_version"].as_u64(), Some(11));
+    assert_eq!(readiness["schema_version"].as_u64(), Some(12));
     let address: SocketAddr = readiness["listen"]
         .as_str()
         .expect("listen string")

@@ -1569,6 +1569,7 @@ mod tests {
             WRITER_QUEUE_CAPACITY,
             Arc::new(AtomicBool::new(false)),
             Arc::new(FixedClock::at(1_000)),
+            crate::server::config::LifecycleConfig::default(),
             None,
         )
         .expect("writer");

@@ -11,6 +11,7 @@ use crate::server::claims::{
     self, ClaimInput, ClaimOutcome, EffectRecordInput, EffectRecordOutcome, EffectResolveInput,
     EffectResolveOutcome, ReleaseInput, ReleaseOutcome, RenewInput, RenewOutcome,
 };
+use crate::server::config::LifecycleConfig;
 use crate::server::context::{AuthContext, MembershipState, OrgRole};
 use crate::server::coordination::{
     self, AcknowledgeInput, AcknowledgeOutcome, GrantInput, GrantOutcome, LeaseInput, LeaseOutcome,
@@ -298,6 +299,56 @@ pub enum WriteRequest {
         input: crate::server::lifecycle::LifecycleInput,
         reply: oneshot::Sender<Result<crate::server::lifecycle::RestoreOutcome, AuthError>>,
     },
+    /// Record one second approver for a purge ticket (F-041).
+    PurgeApprove {
+        context: AuthContext,
+        input: crate::server::purge::PurgeApproveInput,
+        reply: oneshot::Sender<Result<crate::server::purge::PurgeApproveOutcome, AuthError>>,
+    },
+    /// Request a purge; the phase CAS races restore (F-041).
+    PurgeRequest {
+        context: AuthContext,
+        input: crate::server::lifecycle::LifecycleInput,
+        reply: oneshot::Sender<Result<crate::server::purge::PurgeRequestOutcome, AuthError>>,
+    },
+    /// Advance one purge job step inside a short writer transaction (F-041).
+    PurgeStep {
+        job_id: String,
+        reply: oneshot::Sender<Result<crate::server::purge::PurgeStepAction, AuthError>>,
+    },
+    /// Mark the drain complete (F-041).
+    PurgeDrainClear {
+        job_id: String,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    /// Record what the drain is waiting on (F-041).
+    PurgeDrainWait {
+        job_id: String,
+        waiting_on: String,
+        held_backups: i64,
+        held_backup_latest: Option<String>,
+        open_streams: i64,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    /// Record file deletion counts (F-041).
+    PurgeFilesDone {
+        job_id: String,
+        report: crate::server::purge::PurgeFileReport,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    /// Record the post-cleanup scan (F-041).
+    PurgeScanDone {
+        job_id: String,
+        report: crate::server::purge::PurgeScanReport,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    /// Record a content-free failure for a purge job (F-041).
+    PurgeFail {
+        job_id: String,
+        error_class: String,
+        report: serde_json::Value,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
     /// Create one named duty (F-035).
     DutyCreate {
         context: AuthContext,
@@ -411,6 +462,7 @@ impl Writer {
         capacity: usize,
         up: Arc<AtomicBool>,
         clock: Arc<dyn crate::server::Clock>,
+        lifecycle: LifecycleConfig,
         hints: Option<Arc<StreamHub>>,
     ) -> Result<Self, WriterError> {
         let (sender, receiver) = sync_channel::<WriteRequest>(capacity);
@@ -949,6 +1001,7 @@ impl Writer {
                                 &context,
                                 &input,
                                 clock.now(),
+                                &lifecycle,
                             );
                             let _ = reply.send(result);
                         }
@@ -962,6 +1015,7 @@ impl Writer {
                                 &context,
                                 &input,
                                 clock.now(),
+                                &lifecycle,
                                 hints.as_deref(),
                             );
                             let _ = reply.send(result);
@@ -977,6 +1031,107 @@ impl Writer {
                                 &input,
                                 clock.now(),
                                 hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PurgeApprove {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::purge::approve(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PurgeRequest {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::purge::request(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                &lifecycle,
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PurgeStep { job_id, reply } => {
+                            let result =
+                                crate::server::purge::step(&mut connection, &job_id, clock.now());
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PurgeDrainClear { job_id, reply } => {
+                            let result = crate::server::purge::drain_clear(
+                                &mut connection,
+                                &job_id,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PurgeDrainWait {
+                            job_id,
+                            waiting_on,
+                            held_backups,
+                            held_backup_latest,
+                            open_streams,
+                            reply,
+                        } => {
+                            let result = crate::server::purge::drain_wait(
+                                &mut connection,
+                                &job_id,
+                                &waiting_on,
+                                held_backups,
+                                held_backup_latest.as_deref(),
+                                open_streams,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PurgeFilesDone {
+                            job_id,
+                            report,
+                            reply,
+                        } => {
+                            let result = crate::server::purge::files_done(
+                                &mut connection,
+                                &job_id,
+                                &report,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PurgeScanDone {
+                            job_id,
+                            report,
+                            reply,
+                        } => {
+                            let result = crate::server::purge::scan_done(
+                                &mut connection,
+                                &job_id,
+                                &report,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PurgeFail {
+                            job_id,
+                            error_class,
+                            report,
+                            reply,
+                        } => {
+                            let result = crate::server::purge::fail(
+                                &mut connection,
+                                &job_id,
+                                &error_class,
+                                &report,
+                                clock.now(),
                             );
                             let _ = reply.send(result);
                         }
@@ -2037,6 +2192,170 @@ impl WriterClient {
         Ok(receiver)
     }
 
+    pub fn try_purge_approve(
+        &self,
+        context: AuthContext,
+        input: crate::server::purge::PurgeApproveInput,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::purge::PurgeApproveOutcome, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PurgeApprove {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_purge_request(
+        &self,
+        context: AuthContext,
+        input: crate::server::lifecycle::LifecycleInput,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::purge::PurgeRequestOutcome, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PurgeRequest {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_purge_step(
+        &self,
+        job_id: String,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::purge::PurgeStepAction, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(&self.sender, WriteRequest::PurgeStep { job_id, reply })?;
+        Ok(receiver)
+    }
+
+    pub fn try_purge_drain_clear(
+        &self,
+        job_id: String,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PurgeDrainClear { job_id, reply },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_purge_drain_wait(
+        &self,
+        job_id: String,
+        waiting_on: String,
+        held_backups: i64,
+        held_backup_latest: Option<String>,
+        open_streams: i64,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PurgeDrainWait {
+                job_id,
+                waiting_on,
+                held_backups,
+                held_backup_latest,
+                open_streams,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_purge_files_done(
+        &self,
+        job_id: String,
+        report: crate::server::purge::PurgeFileReport,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PurgeFilesDone {
+                job_id,
+                report,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_purge_scan_done(
+        &self,
+        job_id: String,
+        report: crate::server::purge::PurgeScanReport,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PurgeScanDone {
+                job_id,
+                report,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_purge_fail(
+        &self,
+        job_id: String,
+        error_class: String,
+        report: serde_json::Value,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PurgeFail {
+                job_id,
+                error_class,
+                report,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
     pub fn try_coordinator_override(
         &self,
         context: AuthContext,
@@ -2104,6 +2423,7 @@ mod tests {
             WRITER_QUEUE_CAPACITY,
             Arc::new(AtomicBool::new(false)),
             Arc::new(test_support::FixedClock::at(0)),
+            crate::server::config::LifecycleConfig::default(),
             None,
         )
         .expect("writer")
@@ -2263,6 +2583,7 @@ mod tests {
             WRITER_QUEUE_CAPACITY,
             Arc::clone(&up),
             Arc::new(test_support::FixedClock::at(0)),
+            crate::server::config::LifecycleConfig::default(),
             None,
         )
         .expect("writer");

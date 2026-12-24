@@ -275,6 +275,10 @@ pub enum WorkerRequest {
     LifecycleStatus {
         channel_id: String,
     },
+    /// Read one purge job's durable status (F-041).
+    JobStatus {
+        job_id: String,
+    },
     /// Create one named duty (F-035).
     DutyCreate {
         channel_id: String,
@@ -635,6 +639,8 @@ pub enum WorkerOutcome {
     LifecycleAction(Value),
     /// One lifecycle status read (F-040).
     LifecycleStatus(Value),
+    /// One purge job status read (F-041).
+    JobStatus(Value),
     /// One transfer or leave receipt read by the operator terminal (F-038).
     Receipt(Value),
     /// One created duty (F-035).
@@ -1942,6 +1948,18 @@ fn run_job(
             }) {
                 Ok(body) => WorkerReport {
                     outcome: WorkerOutcome::LifecycleStatus(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::JobStatus { job_id } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.job_status(&identity.origin, token, &job_id)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::JobStatus(body),
                     status: WorkerStatus::Connected,
                     last_sync: Some(now_text()),
                 },
