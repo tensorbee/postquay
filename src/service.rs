@@ -577,7 +577,7 @@ fn daemon_loop(
         // writes and verifies the cache. The service only settles the row.
         let mut hydration_index = 0;
         while hydration_index < pending_hydrations.len() {
-            let done = pending_hydrations[hydration_index].poll(journal);
+            let done = pending_hydrations[hydration_index].poll(journal, files);
             if done {
                 let entry = pending_hydrations.remove(hydration_index);
                 if let Some(mut connection) = entry.connection
@@ -590,7 +590,11 @@ fn daemon_loop(
                 && Instant::now() >= pending_hydrations[hydration_index].deadline
             {
                 pending_hydrations[hydration_index].timed_out = true;
-                pending_hydrations[hydration_index].fail_download(journal, "download_failed");
+                pending_hydrations[hydration_index].fail_download(
+                    journal,
+                    files,
+                    "download_failed",
+                );
                 if let Some(mut connection) = pending_hydrations[hydration_index].connection.take()
                     && let Some(outcome) = pending_hydrations[hydration_index].outcome.take()
                 {
@@ -1020,6 +1024,23 @@ pub fn channel_leave(
 
 pub fn channel_list() -> Result<Value, ServiceError> {
     request_with("channel_list", json!({}), false)
+}
+
+/// Leave the caller's account from one remote channel (F-039). The account and
+/// device come from the profile; the command is deferred under the worker
+/// budget.
+pub fn channel_account_leave(
+    profile: &str,
+    channel: &str,
+    transfer_admin_to: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    if let Some(transfer) = transfer_admin_to {
+        fields.insert("transfer_admin_to".into(), json!(transfer));
+    }
+    request_with("channel_account_leave", Value::Object(fields), false)
 }
 
 pub fn sync_status(profile: Option<&str>, channel: Option<&str>) -> Result<Value, ServiceError> {
@@ -1639,6 +1660,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "channel_join"
         | "channel_leave_preview"
         | "channel_leave"
+        | "channel_account_leave"
         | "channel_list"
         | "profile_logout"
         | "roster_remote"
@@ -1968,6 +1990,14 @@ enum DeferredKind {
         channel_id: String,
         channel: String,
         action: String,
+        operation_id: String,
+    },
+    /// One account leave (F-039).
+    AccountLeave {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
         operation_id: String,
     },
     /// One created duty (F-035).
@@ -2459,7 +2489,7 @@ struct PendingHydration {
 }
 
 impl PendingHydration {
-    fn poll(&mut self, journal: &mut Journal) -> bool {
+    fn poll(&mut self, journal: &mut Journal, files: &FilePool) -> bool {
         if self.outcome.is_some() {
             return true;
         }
@@ -2468,18 +2498,18 @@ impl PendingHydration {
         };
         match receiver.try_recv() {
             Ok(report) => {
-                self.apply(journal, report);
+                self.apply(journal, files, report);
                 true
             }
             Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => {
-                self.fail_download(journal, "download_failed");
+                self.fail_download(journal, files, "download_failed");
                 true
             }
         }
     }
 
-    fn apply(&mut self, journal: &mut Journal, report: WorkerReport) {
+    fn apply(&mut self, journal: &mut Journal, files: &FilePool, report: WorkerReport) {
         match report.outcome {
             WorkerOutcome::AttachmentDownloaded { outcome, .. } => match outcome {
                 DownloadOutcome::Verified {
@@ -2488,60 +2518,99 @@ impl PendingHydration {
                     path,
                 } => {
                     let path_text = path.to_string_lossy().to_string();
-                    if attachments::mark_verified(
-                        journal.connection(),
-                        &self.channel_id,
-                        &self.message_id,
-                        self.attachment_index,
-                        Some(&path_text),
-                    )
-                    .is_err()
-                    {
-                        self.outcome =
-                            Some(failure(self.request_id.clone(), bindings::journal_error()));
-                        return;
+                    let channel_id = self.channel_id.clone();
+                    let message_id = self.message_id.clone();
+                    let index = self.attachment_index;
+                    let settled =
+                        settle_hydration(journal, &channel_id, &message_id, index, |connection| {
+                            attachments::mark_verified(
+                                connection,
+                                &channel_id,
+                                &message_id,
+                                index,
+                                Some(&path_text),
+                            )
+                        });
+                    match settled {
+                        Ok(true) => {
+                            let name = attachments::load_attachment(
+                                journal.connection(),
+                                &self.channel_id,
+                                &self.message_id,
+                                self.attachment_index,
+                            )
+                            .ok()
+                            .flatten()
+                            .map(|row| row.name)
+                            .unwrap_or_default();
+                            self.outcome = Some(Envelope::success(
+                                self.request_id.clone(),
+                                context_with_session(&self.context, &self.grant),
+                                serde_json::json!({
+                                    "message_id": self.message_id,
+                                    "file_id": self.attachment_index,
+                                    "name": name,
+                                    "size_bytes": size_bytes,
+                                    "sha256": sha256,
+                                    "state": "verified",
+                                    "path": path_text,
+                                }),
+                            ));
+                        }
+                        Ok(false) => {
+                            // A detach committed while the download was in
+                            // flight. The cache file arrived after the detach
+                            // sweep, so remove it and record no verified row.
+                            files.remove(&path);
+                            self.outcome = Some(failure(
+                                self.request_id.clone(),
+                                ErrorBody::channel_detached(),
+                            ));
+                        }
+                        Err(error) => {
+                            self.outcome = Some(failure(self.request_id.clone(), error));
+                        }
                     }
-                    let name = attachments::load_attachment(
-                        journal.connection(),
-                        &self.channel_id,
-                        &self.message_id,
-                        self.attachment_index,
-                    )
-                    .ok()
-                    .flatten()
-                    .map(|row| row.name)
-                    .unwrap_or_default();
-                    self.outcome = Some(Envelope::success(
-                        self.request_id.clone(),
-                        context_with_session(&self.context, &self.grant),
-                        serde_json::json!({
-                            "message_id": self.message_id,
-                            "file_id": self.attachment_index,
-                            "name": name,
-                            "size_bytes": size_bytes,
-                            "sha256": sha256,
-                            "state": "verified",
-                            "path": path_text,
-                        }),
-                    ));
                 }
                 DownloadOutcome::Corrupt { error, path } => {
                     let path_text = path.as_ref().map(|path| path.to_string_lossy().to_string());
-                    let _ = attachments::mark_corrupt(
-                        journal.connection(),
-                        &self.channel_id,
-                        &self.message_id,
-                        self.attachment_index,
-                        &error,
-                        path_text.as_deref(),
-                    );
-                    self.outcome = Some(failure(
-                        self.request_id.clone(),
-                        attachments::attachment_not_verified(),
-                    ));
+                    let channel_id = self.channel_id.clone();
+                    let message_id = self.message_id.clone();
+                    let index = self.attachment_index;
+                    let settled =
+                        settle_hydration(journal, &channel_id, &message_id, index, |connection| {
+                            attachments::mark_corrupt(
+                                connection,
+                                &channel_id,
+                                &message_id,
+                                index,
+                                &error,
+                                path_text.as_deref(),
+                            )
+                        });
+                    match settled {
+                        Ok(true) => {
+                            self.outcome = Some(failure(
+                                self.request_id.clone(),
+                                attachments::attachment_not_verified(),
+                            ));
+                        }
+                        Ok(false) => {
+                            if let Some(path) = &path {
+                                files.remove(path);
+                            }
+                            self.outcome = Some(failure(
+                                self.request_id.clone(),
+                                ErrorBody::channel_detached(),
+                            ));
+                        }
+                        Err(error) => {
+                            self.outcome = Some(failure(self.request_id.clone(), error));
+                        }
+                    }
                 }
                 DownloadOutcome::Failed => {
-                    self.fail_download(journal, "download_failed");
+                    self.fail_download(journal, files, "download_failed");
                 }
             },
             WorkerOutcome::Failed(worker_failure) => {
@@ -2557,36 +2626,74 @@ impl PendingHydration {
                     WorkerFailure::OrgMismatch => ErrorBody::profile_org_mismatch(),
                     WorkerFailure::Uncertain => ErrorBody::uncertain_outcome(),
                 };
-                let _ = attachments::mark_corrupt(
-                    journal.connection(),
-                    &self.channel_id,
-                    &self.message_id,
-                    self.attachment_index,
-                    "download_failed",
-                    None,
-                );
-                self.outcome = Some(failure(self.request_id.clone(), error));
+                let channel_id = self.channel_id.clone();
+                let message_id = self.message_id.clone();
+                let index = self.attachment_index;
+                let settled =
+                    settle_hydration(journal, &channel_id, &message_id, index, |connection| {
+                        attachments::mark_corrupt(
+                            connection,
+                            &channel_id,
+                            &message_id,
+                            index,
+                            "download_failed",
+                            None,
+                        )
+                    });
+                self.outcome = Some(match settled {
+                    Ok(false) => failure(self.request_id.clone(), ErrorBody::channel_detached()),
+                    _ => failure(self.request_id.clone(), error),
+                });
             }
             _ => {
-                self.fail_download(journal, "download_failed");
+                self.fail_download(journal, files, "download_failed");
             }
         }
     }
 
-    fn fail_download(&mut self, journal: &mut Journal, error: &str) {
-        let _ = attachments::mark_corrupt(
-            journal.connection(),
-            &self.channel_id,
-            &self.message_id,
-            self.attachment_index,
-            error,
-            None,
-        );
-        self.outcome = Some(failure(
-            self.request_id.clone(),
-            ErrorBody::remote_unavailable(),
-        ));
+    fn fail_download(&mut self, journal: &mut Journal, _files: &FilePool, error: &str) {
+        // A transport failure reports no path: the worker removes its own cache
+        // temp file before it returns `Failed` (F-039 keeps the same contract).
+        let channel_id = self.channel_id.clone();
+        let message_id = self.message_id.clone();
+        let index = self.attachment_index;
+        let settled = settle_hydration(journal, &channel_id, &message_id, index, |connection| {
+            attachments::mark_corrupt(connection, &channel_id, &message_id, index, error, None)
+        });
+        self.outcome = Some(match settled {
+            Ok(false) => failure(self.request_id.clone(), ErrorBody::channel_detached()),
+            _ => failure(self.request_id.clone(), ErrorBody::remote_unavailable()),
+        });
     }
+}
+
+/// Settle one hydration result only while the channel is still attached. The
+/// detached check and the write share one short `BEGIN IMMEDIATE` transaction,
+/// so a detach cannot land between them; on a detached channel the optimistic
+/// `hydrating` row returns to `remote` and nothing else is written (F-039).
+fn settle_hydration(
+    journal: &mut Journal,
+    channel_id: &str,
+    message_id: &str,
+    attachment_index: i64,
+    write: impl FnOnce(&rusqlite::Connection) -> Result<(), ErrorBody>,
+) -> Result<bool, ErrorBody> {
+    let transaction = journal
+        .connection_mut()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| bindings::journal_error())?;
+    if bindings::channel_detached(&transaction, channel_id)? {
+        attachments::reset_hydration(&transaction, channel_id, message_id, attachment_index)?;
+        transaction
+            .commit()
+            .map_err(|_| bindings::journal_error())?;
+        return Ok(false);
+    }
+    write(&transaction)?;
+    transaction
+        .commit()
+        .map_err(|_| bindings::journal_error())?;
+    Ok(true)
 }
 
 /// One remote attachment send being driven by the daemon after the command
@@ -3989,7 +4096,14 @@ fn start_hydration(
         };
     }
     let nonce = Uuid::new_v4().to_string();
-    let temp = attachments::cache_temp_file(spool.state_dir(), &nonce);
+    if attachments::prepare_cache_channel(spool.state_dir(), &context.channel_id).is_err() {
+        return reply(ErrorBody::new(
+            "download_failed",
+            true,
+            "The attachment cache directory could not be prepared.",
+        ));
+    }
+    let temp = attachments::cache_temp_file(spool.state_dir(), &context.channel_id, &nonce);
     let final_path =
         attachments::cache_file(spool.state_dir(), &context.channel_id, message_id, file_id);
     let quarantine_path = attachments::quarantine_file(
@@ -4552,6 +4666,118 @@ fn dispatch_async(
                     (success(domain::request_id(), Value::Null), false)
                 }
             }
+        }
+        "channel_detach" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "channel",
+                        "profile",
+                        "keep_held",
+                        "discard_pending",
+                        "export",
+                        "remove_cache",
+                    ],
+                )?;
+                let channel = field(value, "channel")?;
+                let profile = field(value, "profile")?;
+                let options = bindings::DetachOptions {
+                    keep_held: optional_switch(value, "keep_held")?,
+                    discard_pending: optional_switch(value, "discard_pending")?,
+                    export: optional_text(value, "export", 4096)?.map(PathBuf::from),
+                    remove_cache: optional_switch(value, "remove_cache")?,
+                };
+                // The detach transaction deletes the binding rows and, with
+                // `--remove-cache`, the local claim rows. Capture the remote
+                // session target and active leases first so the best-effort
+                // cleanup can still run after the reply (F-039, S5-R3).
+                let resolved =
+                    bindings::resolve_channel(journal.connection(), channel, Some(profile)).ok();
+                let target = resolved.as_ref().and_then(|resolved| {
+                    bindings::remote_session_target(journal.connection(), &resolved.channel_id)
+                        .ok()
+                        .flatten()
+                });
+                let leases = resolved
+                    .as_ref()
+                    .map(|resolved| {
+                        crate::claims::active_leases(journal.connection())
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|lease| lease.channel_id == resolved.channel_id)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let data = bindings::detach(
+                    journal.connection_mut(),
+                    spool_dir.state_dir(),
+                    files,
+                    spool_dir,
+                    channel,
+                    profile,
+                    &options,
+                )?;
+                Ok((data, target, leases))
+            })();
+            match result {
+                Ok((data, target, leases)) => {
+                    let mut background = Vec::new();
+                    if let Some(target) = target {
+                        // A local detach never waits on the network: an offline
+                        // or signed-out profile simply skips both steps.
+                        background.extend(release_leases_for(
+                            journal, profiles, workers, &target, &leases,
+                        ));
+                        if let Some(deferred) =
+                            session_background_for(journal, profiles, workers, &target, false)
+                        {
+                            background.push(deferred);
+                        }
+                    }
+                    pending_result = Some(DispatchResult::ReplyThenBackground(
+                        success(request_id, data),
+                        false,
+                        background,
+                    ));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
+        }
+        "channel_reattach" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "channel",
+                        "profile",
+                        "root",
+                        "agent",
+                    ],
+                )?;
+                let channel = field(value, "channel")?;
+                let profile = field(value, "profile")?;
+                let root = optional_text(value, "root", 4096)?;
+                let agent = optional_text(value, "agent", 32)?;
+                bindings::reattach(
+                    journal.connection_mut(),
+                    channel,
+                    profile,
+                    root.as_deref(),
+                    agent.as_deref(),
+                )
+            })();
+            (command_result(request_id, result), false)
         }
         "bind" => {
             let result = (|| {
@@ -5650,6 +5876,9 @@ fn remote_command(
         "channel_leave" => Some(channel_leave_command(
             value, request_id, journal, profiles, workers,
         )),
+        "channel_account_leave" => Some(channel_account_leave_command(
+            value, request_id, journal, profiles, workers,
+        )),
         "channel_list" => Some(channel_list_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -5780,11 +6009,11 @@ fn dispatch_with(
         }
         DispatchResult::DeferredHydration(mut hydration) => {
             let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
-            while !hydration.poll(journal) && Instant::now() < deadline {
+            while !hydration.poll(journal, files) && Instant::now() < deadline {
                 thread::sleep(WORKER_POLL);
             }
             if hydration.outcome.is_none() {
-                hydration.fail_download(journal, "download_failed");
+                hydration.fail_download(journal, files, "download_failed");
             }
             let envelope = hydration
                 .outcome
@@ -6182,6 +6411,75 @@ fn channel_leave_command(
                 channel_id: resolved.channel_id,
                 channel: resolved.name,
                 action: "leave".to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Leave the caller's whole account from one channel (F-039). The account comes
+/// from the profile token; the body carries only an optional admin transfer
+/// target. After the server commits, the daemon holds queued and uncertain rows
+/// with `membership_revoked`, exactly as an agent departure does.
+fn channel_account_leave_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "transfer_admin_to",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let transfer = optional_uuid(value, "transfer_admin_to")?;
+        let (resolved, _agent_id) = resolve_leave_channel(journal.connection(), channel, profile)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_leave)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let mut body = json!({"operation_id": operation_id});
+        if let Some(transfer) = transfer {
+            body["transfer_admin_to_agent_id"] = json!(transfer);
+        }
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::AccountLeave {
+                    channel_id: remote_channel_id,
+                    body,
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::AccountLeave {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
                 operation_id,
             },
             replies: vec![PendingReply {
@@ -9821,6 +10119,65 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
+        DeferredKind::AccountLeave {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::AccountLeft(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    // The account left this channel: queued and uncertain rows
+                    // become held drafts; held drafts, upload progress and spool
+                    // copies survive.
+                    if let Err(error) = messages::hold_channel_drafts(
+                        journal.connection_mut(),
+                        &channel_id,
+                        "membership_revoked",
+                    ) {
+                        return failure(request_id, error);
+                    }
+                    match snapshot::leave_local(journal.connection(), &channel_id) {
+                        Ok(local) => {
+                            if let Some(object) = body.as_object_mut() {
+                                object.insert("local".into(), local);
+                            }
+                        }
+                        Err(error) => return failure(request_id, error),
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
         DeferredKind::TransitionApply {
             profile,
             profile_id: deferred_profile_id,
@@ -10573,13 +10930,26 @@ fn session_background(
     channel_id: &str,
     start: bool,
 ) -> Option<DeferredRemote> {
-    let (profile_id, remote_channel_id, agent_id) =
-        bindings::remote_session_target(journal.connection(), channel_id).ok()??;
-    let row = profiles::find_by_id(journal.connection(), &profile_id).ok()??;
+    let target = bindings::remote_session_target(journal.connection(), channel_id).ok()??;
+    session_background_for(journal, profiles, workers, &target, start)
+}
+
+/// The same session job from an already resolved `(profile_id,
+/// remote_channel_id, agent_id)` target. Detach resolves it before its
+/// transaction deletes the binding rows (F-039).
+fn session_background_for(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    target: &(String, String, String),
+    start: bool,
+) -> Option<DeferredRemote> {
+    let (profile_id, remote_channel_id, agent_id) = target;
+    let row = profiles::find_by_id(journal.connection(), profile_id).ok()??;
     if row.desired_state != profiles::SIGNED_IN {
         return None;
     }
-    if let Some(entry) = profiles.by_id(&profile_id)
+    if let Some(entry) = profiles.by_id(profile_id)
         && matches!(
             entry.status.as_str(),
             profiles::REAUTH_REQUIRED | profiles::LOCKED
@@ -10592,20 +10962,20 @@ fn session_background(
     }
     let request = if start {
         WorkerRequest::StartSession {
-            channel_id: remote_channel_id,
-            agent_id,
+            channel_id: remote_channel_id.clone(),
+            agent_id: agent_id.clone(),
         }
     } else {
         WorkerRequest::EndSession {
-            channel_id: remote_channel_id,
+            channel_id: remote_channel_id.clone(),
         }
     };
-    let receiver = workers.submit(&profile_id, request)?;
+    let receiver = workers.submit(profile_id, request)?;
     Some(DeferredRemote {
         request_id: domain::request_id(),
         kind: DeferredKind::Session,
         replies: vec![PendingReply {
-            profile_id,
+            profile_id: profile_id.clone(),
             receiver,
             report: None,
         }],
@@ -10686,18 +11056,34 @@ fn release_channel_leases(
     let Ok(leases) = crate::claims::active_leases(journal.connection()) else {
         return Vec::new();
     };
-    let Ok(Some((profile_id, remote_channel_id, _agent_id))) =
-        bindings::remote_session_target(journal.connection(), channel_id)
-    else {
+    let Ok(Some(target)) = bindings::remote_session_target(journal.connection(), channel_id) else {
         return Vec::new();
     };
-    let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
+    let leases: Vec<crate::claims::LeaseRow> = leases
+        .into_iter()
+        .filter(|lease| lease.channel_id == channel_id)
+        .collect();
+    release_leases_for(journal, profiles, workers, &target, &leases)
+}
+
+/// The same best-effort release from a pre-resolved target and lease set. A
+/// detach captures both before its transaction, because `--remove-cache`
+/// deletes the local claim rows and the binding rows (F-039).
+fn release_leases_for(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    target: &(String, String, String),
+    leases: &[crate::claims::LeaseRow],
+) -> Vec<DeferredRemote> {
+    let (profile_id, remote_channel_id, _agent_id) = target;
+    let Ok(Some(row)) = profiles::find_by_id(journal.connection(), profile_id) else {
         return Vec::new();
     };
     if row.desired_state != profiles::SIGNED_IN {
         return Vec::new();
     }
-    if let Some(entry) = profiles.by_id(&profile_id)
+    if let Some(entry) = profiles.by_id(profile_id)
         && matches!(
             entry.status.as_str(),
             profiles::REAUTH_REQUIRED | profiles::LOCKED
@@ -10709,12 +11095,9 @@ fn release_channel_leases(
         return Vec::new();
     }
     let mut jobs = Vec::new();
-    for lease in leases
-        .into_iter()
-        .filter(|lease| lease.channel_id == channel_id)
-    {
+    for lease in leases {
         let Some(receiver) = workers.submit(
-            &profile_id,
+            profile_id,
             WorkerRequest::ReleaseLease {
                 channel_id: remote_channel_id.clone(),
                 lease_id: lease.lease_id.clone(),
@@ -10728,7 +11111,7 @@ fn release_channel_leases(
         jobs.push(DeferredRemote {
             request_id: domain::request_id(),
             kind: DeferredKind::ReleaseLease {
-                lease_id: lease.lease_id,
+                lease_id: lease.lease_id.clone(),
                 fencing: lease.fencing,
             },
             replies: vec![PendingReply {
@@ -10875,6 +11258,14 @@ fn apply_events_page(
     last_sync: &str,
 ) -> Result<(), ErrorBody> {
     let value: Value = serde_json::from_str(&page.body).map_err(|_| invalid_remote_response())?;
+    // A detach may have committed while this page was in flight. Nothing from
+    // the page is applied: no message, no cursor advance and no runtime head.
+    // The ingest rechecks inside its own transaction (F-039).
+    if bindings::channel_detached(journal.connection(), channel_id)? {
+        sync_runtime.stop_follow_up(channel_id);
+        sync_runtime.take_hint(channel_id);
+        return Ok(());
+    }
     match page.status {
         200 => {
             let parsed = sync::parse_events_page(&value)?;
@@ -10912,6 +11303,11 @@ fn apply_events_page(
                         sync_runtime.clear_gap(channel_id);
                     }
                     sync_runtime.continue_with(channel_id);
+                }
+                sync::IngestResult::Detached => {
+                    // The detach landed inside the applying transaction.
+                    sync_runtime.stop_follow_up(channel_id);
+                    sync_runtime.take_hint(channel_id);
                 }
             }
             Ok(())
@@ -10958,6 +11354,13 @@ fn apply_snapshot_page(
     last_sync: &str,
 ) -> Result<(), ErrorBody> {
     let value: Value = serde_json::from_str(&page.body).map_err(|_| invalid_remote_response())?;
+    // A detach may have committed while this snapshot page was in flight
+    // (F-039). Nothing from the page is applied.
+    if bindings::channel_detached(journal.connection(), channel_id)? {
+        sync_runtime.stop_follow_up(channel_id);
+        sync_runtime.take_hint(channel_id);
+        return Ok(());
+    }
     match page.status {
         200 => {
             let parsed = sync::parse_snapshot_page(&value)?;
@@ -10977,6 +11380,10 @@ fn apply_snapshot_page(
                     // Replay the tail from the pinned head through the events
                     // route so nothing appended between pages is missed.
                     sync_runtime.continue_with(channel_id);
+                }
+                sync::SnapshotResult::Detached => {
+                    sync_runtime.stop_follow_up(channel_id);
+                    sync_runtime.take_hint(channel_id);
                 }
             }
             Ok(())
@@ -11056,18 +11463,31 @@ fn drain_worker_events(
 ) {
     while let Ok(event) = events.try_recv() {
         match event {
-            WorkerEvent::Hint { profile_id, hint } => sync_runtime.note_hint(
-                &profile_id,
-                &hint.channel_id,
-                hint.head_seq,
-                hint.generation,
-            ),
+            WorkerEvent::Hint { profile_id, hint } => {
+                // A detached channel accepts no server result (F-039); a hint
+                // must not schedule a fetch that would only be discarded.
+                if bindings::channel_detached(journal.connection(), &hint.channel_id)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                sync_runtime.note_hint(
+                    &profile_id,
+                    &hint.channel_id,
+                    hint.head_seq,
+                    hint.generation,
+                );
+            }
             WorkerEvent::Ready {
                 profile_id,
                 channels,
             } => {
                 let channels: Vec<(String, i64)> = channels
                     .into_iter()
+                    .filter(|channel| {
+                        !bindings::channel_detached(journal.connection(), &channel.channel_id)
+                            .unwrap_or(false)
+                    })
                     .map(|channel| (channel.channel_id, channel.head_seq))
                     .collect();
                 sync_runtime.note_ready(&profile_id, &channels);
@@ -11106,11 +11526,15 @@ fn drain_worker_events(
                 offset,
             } => {
                 // Content-free progress for a hydrating row. A stale event for a
-                // row that has already settled is ignored by the state guard.
+                // row that has already settled is ignored by the state guard, and
+                // a detached channel records no progress (F-039).
                 let _ = journal.connection().execute(
                     "UPDATE message_attachments SET download_offset = ?4
                      WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = ?3
-                       AND verification_state = 'hydrating'",
+                       AND verification_state = 'hydrating'
+                       AND EXISTS(SELECT 1 FROM channels c
+                                  WHERE c.channel_id = message_attachments.channel_id
+                                    AND c.detached_at IS NULL)",
                     rusqlite::params![channel_id, message_id, attachment_index, offset as i64],
                 );
             }
@@ -11641,6 +12065,14 @@ fn optional_text(value: &Value, name: &str, maximum: usize) -> Result<Option<Str
     }
 }
 
+fn optional_switch(value: &Value, name: &str) -> Result<bool, ErrorBody> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(invalid_request()),
+    }
+}
+
 fn parse_login_account(value: &Value) -> Result<LoginAccount, ErrorBody> {
     let account = value
         .get("account")
@@ -11958,6 +12390,75 @@ mod tests {
             )
             .expect("file pool"),
         )
+    }
+
+    /// One pending hydration for an in-memory journal row. The worker is never
+    /// started; the test feeds the report directly.
+    fn pending_hydration(
+        channel_id: &str,
+        agent_id: &str,
+        message_id: &str,
+        file_id: i64,
+    ) -> PendingHydration {
+        let context = bindings::Context {
+            channel_id: channel_id.to_owned(),
+            channel: "cleanroom".into(),
+            generation: 1,
+            agent_id: agent_id.to_owned(),
+            agent: "infra".into(),
+            binding: "cleanroom".into(),
+            desired: "running".into(),
+            root: "/synthetic/workspace".into(),
+            profile: Some("engineering".into()),
+            profile_id: Some(Uuid::new_v4().to_string()),
+            remote_channel_id: Some(Uuid::new_v4().to_string()),
+            organisation_id: Some("org-synthetic".into()),
+            connection: Some("online".into()),
+        };
+        let grant = Grant {
+            session_id: Uuid::new_v4().to_string(),
+            instance_id: Uuid::new_v4().to_string(),
+            binding_id: Uuid::new_v4().to_string(),
+            channel_id: channel_id.to_owned(),
+            channel: "cleanroom".into(),
+            generation: 1,
+            agent_id: agent_id.to_owned(),
+            agent: "infra".into(),
+            account_id: "account-synthetic".into(),
+            username: "synthetic".into(),
+            hostname: "host-synthetic".into(),
+            device_id: "00000000-0000-4000-8000-0000000000d1".into(),
+            root: "/synthetic/workspace".into(),
+            actions: vec!["attachment".into()],
+            expires_at: Instant::now() + Duration::from_secs(60),
+            expires_at_epoch: 0,
+            revoked_at: None,
+        };
+        PendingHydration {
+            request_id: Uuid::new_v4().to_string(),
+            connection: None,
+            deadline: Instant::now() + Duration::from_secs(60),
+            timed_out: false,
+            context,
+            grant,
+            channel_id: channel_id.to_owned(),
+            message_id: message_id.to_owned(),
+            attachment_index: file_id,
+            receiver: None,
+            outcome: None,
+        }
+    }
+
+    fn wait_for_file_removal(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "file still exists: {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[derive(Default)]
@@ -18861,9 +19362,11 @@ mod tests {
         };
 
         // A verified download records the cache reference and the state.
+        let files = test_files();
         let cache_path = PathBuf::from("/synthetic/cache/attachments/1");
         hydration.apply(
             &mut journal,
+            &files,
             report(DownloadOutcome::Verified {
                 size_bytes: 4,
                 sha256: sha256.clone(),
@@ -18887,6 +19390,7 @@ mod tests {
         hydration.outcome = None;
         hydration.apply(
             &mut journal,
+            &files,
             report(DownloadOutcome::Corrupt {
                 error: crate::attachments::DIGEST_MISMATCH.to_owned(),
                 path: Some(quarantine.clone()),
@@ -18906,7 +19410,7 @@ mod tests {
 
         // A transport failure is retryable and never claims `verified`.
         hydration.outcome = None;
-        hydration.apply(&mut journal, report(DownloadOutcome::Failed));
+        hydration.apply(&mut journal, &files, report(DownloadOutcome::Failed));
         assert_eq!(state(&journal), "corrupt");
         assert_eq!(recorded_error(&journal).as_deref(), Some("download_failed"));
         let failed = hydration.outcome.as_ref().expect("failed envelope");
@@ -18915,6 +19419,154 @@ mod tests {
             Some("remote_unavailable")
         );
         assert!(failed.error.as_ref().is_some_and(|error| error.retryable));
+    }
+
+    #[test]
+    fn a_detached_channel_discards_a_hydration_result_and_removes_the_cache_file() {
+        let directory = tempfile::tempdir().expect("cache");
+        let (mut journal, _profile_id, channel_id, agent_id) = queue_environment();
+        let timestamp = "2026-01-01T00:00:00Z";
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels
+                 SET desired_state = 'stopped', observed_state = 'detached',
+                     detached_at = ?2, cache_cleared_at = ?2
+                 WHERE channel_id = ?1",
+                rusqlite::params![channel_id, timestamp],
+            )
+            .unwrap();
+        let message_id = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'question', 1, 'subject', 'q', ?4)",
+                rusqlite::params![&channel_id, &message_id, &agent_id, timestamp],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, blob_id, verification_state, created_at)
+                 VALUES (?1, ?2, 1, 'remote', 'Evidence.bin', 4, ?3, ?4, 'hydrating', ?5)",
+                rusqlite::params![
+                    &channel_id,
+                    &message_id,
+                    "a".repeat(64),
+                    Uuid::new_v4().to_string(),
+                    timestamp
+                ],
+            )
+            .unwrap();
+        let cache = directory
+            .path()
+            .join("cache")
+            .join("attachments")
+            .join(&channel_id)
+            .join(&message_id)
+            .join("1");
+        std::fs::create_dir_all(cache.parent().expect("parent")).expect("cache dir");
+        std::fs::write(&cache, b"bytes").expect("cache file");
+        let files = test_files();
+        let mut hydration = pending_hydration(&channel_id, &agent_id, &message_id, 1);
+        hydration.apply(
+            &mut journal,
+            &files,
+            WorkerReport {
+                outcome: WorkerOutcome::AttachmentDownloaded {
+                    channel_id: channel_id.clone(),
+                    message_id: message_id.clone(),
+                    attachment_index: 1,
+                    outcome: DownloadOutcome::Verified {
+                        size_bytes: 4,
+                        sha256: "a".repeat(64),
+                        path: cache.clone(),
+                    },
+                },
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            },
+        );
+        assert_eq!(
+            hydration
+                .outcome
+                .as_ref()
+                .and_then(|envelope| envelope.error.as_ref())
+                .map(|error| error.code),
+            Some("channel_detached")
+        );
+        let (state, cache_path): (String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT verification_state, cache_path FROM message_attachments
+                 WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = 1",
+                rusqlite::params![&channel_id, &message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "remote", "the optimistic hydrating state is reset");
+        assert_eq!(cache_path, None, "no verified cache reference is stored");
+        wait_for_file_removal(&cache);
+
+        // A `--remove-cache` detach already deleted the row: a corrupt result
+        // still removes its quarantined file and writes no row.
+        journal
+            .connection()
+            .execute(
+                "DELETE FROM message_attachments WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+            )
+            .unwrap();
+        let quarantine = directory
+            .path()
+            .join("cache")
+            .join("quarantine")
+            .join(&channel_id)
+            .join(&message_id)
+            .join("1.nonce");
+        std::fs::create_dir_all(quarantine.parent().expect("parent")).expect("quarantine dir");
+        std::fs::write(&quarantine, b"bad").expect("quarantine file");
+        hydration.outcome = None;
+        hydration.apply(
+            &mut journal,
+            &files,
+            WorkerReport {
+                outcome: WorkerOutcome::AttachmentDownloaded {
+                    channel_id: channel_id.clone(),
+                    message_id: message_id.clone(),
+                    attachment_index: 1,
+                    outcome: DownloadOutcome::Corrupt {
+                        error: crate::attachments::DIGEST_MISMATCH.to_owned(),
+                        path: Some(quarantine.clone()),
+                    },
+                },
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            },
+        );
+        assert_eq!(
+            hydration
+                .outcome
+                .as_ref()
+                .and_then(|envelope| envelope.error.as_ref())
+                .map(|error| error.code),
+            Some("channel_detached")
+        );
+        wait_for_file_removal(&quarantine);
+        let rows: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM message_attachments WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "a detached cache removal is not repopulated");
     }
 
     #[test]
@@ -19209,6 +19861,280 @@ mod tests {
         assert!(payload.contains(&root_id), "{payload}");
     }
     #[test]
+    fn a_detached_channel_discards_an_in_flight_sync_page_with_or_without_cache_removal() {
+        fn run(cache_cleared: bool, last_seq: i64, state: &str) {
+            let (mut journal, _profile_id, channel_id, agent_id) = queue_environment();
+            let timestamp = "2026-01-01T00:00:00Z";
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels
+                     SET desired_state = 'stopped', observed_state = 'detached',
+                         detached_at = ?2,
+                         cache_cleared_at = CASE WHEN ?3 = 1 THEN ?2 ELSE NULL END
+                     WHERE channel_id = ?1",
+                    rusqlite::params![channel_id, timestamp, cache_cleared as i64],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO sync_cursors
+                     (channel_id, device_id, last_seq, snapshot_head, snapshot_generation,
+                      state, last_error, updated_at)
+                     VALUES (?1, ?2, ?3, NULL, NULL, ?4, NULL, ?5)",
+                    rusqlite::params![
+                        channel_id,
+                        "00000000-0000-4000-8000-0000000000d1",
+                        last_seq,
+                        state,
+                        timestamp
+                    ],
+                )
+                .unwrap();
+            let message_id = Uuid::new_v4().to_string();
+            let body = json!({
+                "events": [{
+                    "seq": last_seq + 1,
+                    "event_id": Uuid::new_v4().to_string(),
+                    "kind": "message_published",
+                    "payload": {},
+                    "created_at": timestamp,
+                    "attribution": {
+                        "account_id": "unknown",
+                        "device_id": "unknown",
+                        "agent_id": agent_id.clone(),
+                        "agent": "infra",
+                        "username": "unknown",
+                        "hostname": "unknown",
+                        "session_id": "unknown"
+                    },
+                    "message": {
+                        "seq": last_seq + 1,
+                        "message_id": message_id.clone(),
+                        "thread_id": message_id.clone(),
+                        "parent_id": null,
+                        "sender_agent_id": agent_id.clone(),
+                        "recipient_agent_id": null,
+                        "sender": "infra",
+                        "recipient": null,
+                        "kind": "status",
+                        "requires_response": false,
+                        "subject": "detached",
+                        "body": "must not be stored",
+                        "created_at": timestamp,
+                        "attribution": {
+                            "account_id": "unknown",
+                            "device_id": "unknown",
+                            "agent_id": agent_id,
+                            "agent": "infra",
+                            "username": "unknown",
+                            "hostname": "unknown",
+                            "session_id": "unknown"
+                        }
+                    }
+                }],
+                "next_after_seq": last_seq + 1,
+                "head_seq": last_seq + 1,
+                "generation": 1,
+                "visible_from_seq": 1,
+                "has_more": false
+            })
+            .to_string();
+            let page = crate::workers::RemotePage {
+                status: 200,
+                body,
+                retry_after: None,
+            };
+            let mut runtime = SyncRuntime::default();
+            let mut coordination = snapshot::CoordinationCache::default();
+            apply_events_page(
+                &mut journal,
+                &mut runtime,
+                &mut coordination,
+                &channel_id,
+                "00000000-0000-4000-8000-0000000000d1",
+                &page,
+                timestamp,
+            )
+            .unwrap();
+            let (stored_last, stored_state, snapshot_head): (i64, String, Option<i64>) = journal
+                .connection()
+                .query_row(
+                    "SELECT last_seq, state, snapshot_head FROM sync_cursors
+                     WHERE channel_id = ?1",
+                    rusqlite::params![channel_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(stored_last, last_seq, "the cursor stays put");
+            assert_eq!(stored_state, state);
+            assert_eq!(snapshot_head, None);
+            let events: i64 = journal
+                .connection()
+                .query_row(
+                    "SELECT count(*) FROM events WHERE channel_id = ?1",
+                    rusqlite::params![channel_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let messages: i64 = journal
+                .connection()
+                .query_row(
+                    "SELECT count(*) FROM messages WHERE channel_id = ?1",
+                    rusqlite::params![channel_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(events, 0, "no event row after a detach");
+            assert_eq!(messages, 0, "no inbox row after a detach");
+            assert!(!runtime.has_hint(&channel_id), "the hint is dropped");
+        }
+
+        run(false, 5, "idle");
+        run(true, 2, "snapshot");
+    }
+
+    #[test]
+    fn detaching_a_running_channel_queues_the_same_lease_release_and_session_end_as_stop() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let _capability = harness.remote_capability(workspace.path());
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels WHERE name = 'remote'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("remote channel id");
+        let agent_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships
+                 WHERE channel_id = ?1 AND origin = 'remote_self'",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .expect("remote agent");
+        let expected_lease = Uuid::new_v4().to_string();
+        crate::claims::record_grant(
+            harness.journal.connection(),
+            &expected_lease,
+            &channel_id,
+            &Uuid::new_v4().to_string(),
+            1,
+            &agent_id,
+            &Uuid::new_v4().to_string(),
+            "00000000-0000-4000-8000-0000000000d1",
+            "2026-01-01T00:10:00Z",
+        )
+        .expect("claim lease");
+        let request = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "channel_detach",
+            "channel": "remote",
+            "profile": "engineering",
+        });
+        let DispatchResult::ReplyThenBackground(envelope, false, background) = dispatch_async(
+            &request,
+            &mut harness.journal,
+            &mut harness.lifecycle,
+            &mut harness.sessions,
+            harness.store.as_ref(),
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.preflight,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &harness.spool_dir,
+            &mut harness.coordination,
+        ) else {
+            panic!("a detach answers first and cleans up in the background");
+        };
+        assert!(envelope.error.is_none(), "{envelope:?}");
+        assert_eq!(background.len(), 2, "one release and one session end");
+        match &background[0].kind {
+            DeferredKind::ReleaseLease { lease_id, .. } => {
+                assert_eq!(lease_id, &expected_lease)
+            }
+            _ => panic!("the detach must release the active claim like a stop"),
+        }
+        match &background[1].kind {
+            DeferredKind::Session => {}
+            _ => panic!("the detach must end the remote session like a stop"),
+        }
+        let (desired, observed, detached_at): (String, String, Option<String>) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state, detached_at
+                 FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("channel state");
+        assert_eq!(desired, "stopped");
+        assert_eq!(observed, "detached");
+        assert!(detached_at.is_some());
+
+        // An offline profile skips both best-effort steps but still detaches
+        // immediately; the reply never waits on the network.
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let _capability = harness.remote_capability(workspace.path());
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET desired_state = 'signed_out',
+                     observed_state = 'signed_out'",
+                [],
+            )
+            .expect("signed out profile");
+        let request = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "channel_detach",
+            "channel": "remote",
+            "profile": "engineering",
+        });
+        let DispatchResult::ReplyThenBackground(envelope, false, background) = dispatch_async(
+            &request,
+            &mut harness.journal,
+            &mut harness.lifecycle,
+            &mut harness.sessions,
+            harness.store.as_ref(),
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.preflight,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &harness.spool_dir,
+            &mut harness.coordination,
+        ) else {
+            panic!("a detach answers first");
+        };
+        assert!(envelope.error.is_none(), "{envelope:?}");
+        assert!(background.is_empty(), "an offline profile skips cleanup");
+        assert_eq!(
+            harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT observed_state FROM channels WHERE name = 'remote'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .expect("channel state"),
+            "detached"
+        );
+    }
+
+    #[test]
     fn operator_coordination_is_forbidden_for_an_agent_session() {
         let mut harness = Harness::new();
         for command in [
@@ -19216,6 +20142,30 @@ mod tests {
             "transition",
             "transition_preview",
             "coordination_grant",
+        ] {
+            let response = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": command,
+                "session": "not-a-capability",
+                "profile": "eng",
+                "channel": "remote",
+            }));
+            assert_eq!(
+                response.error.as_ref().map(|error| error.code),
+                Some("operator_forbidden"),
+                "{command}: {response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_lifecycle_commands_refuse_an_agent_session() {
+        let mut harness = Harness::new();
+        for command in [
+            "channel_detach",
+            "channel_reattach",
+            "channel_account_leave",
         ] {
             let response = harness.dispatch(&json!({
                 "version": PROTOCOL_VERSION,

@@ -61,6 +61,12 @@ enum ChannelCommand {
         successor: Option<String>,
         yes: bool,
     },
+    AccountLeave {
+        profile: String,
+        channel: String,
+        transfer_admin_to: Option<String>,
+        yes: bool,
+    },
     ListAll,
     Start {
         name: String,
@@ -783,6 +789,26 @@ fn route_channel(args: &[String]) -> Route {
             }
             _ => Route::Failure(ErrorBody::unsupported()),
         },
+        "account-leave" => match parse_command_args(
+            &args[1..],
+            &["profile", "channel", "transfer-admin-to"],
+            &["yes", "json"],
+        ) {
+            Ok((positionals, mut values, switches)) if positionals.is_empty() => {
+                let (Some(profile), Some(channel)) =
+                    (values.remove("profile"), values.remove("channel"))
+                else {
+                    return Route::Failure(ErrorBody::unsupported());
+                };
+                Route::Channel(ChannelCommand::AccountLeave {
+                    profile,
+                    channel,
+                    transfer_admin_to: values.remove("transfer-admin-to"),
+                    yes: switches.contains("yes"),
+                })
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
         "list" => match parse_command_args(&args[1..], &[], &["all", "json"]) {
             Ok((positionals, _, switches))
                 if positionals.is_empty() && switches.contains("all") =>
@@ -1292,6 +1318,12 @@ fn channel_command(command: ChannelCommand) -> ExitCode {
             successor,
             yes,
         } => channel_leave(&profile, &channel, successor.as_deref(), yes),
+        ChannelCommand::AccountLeave {
+            profile,
+            channel,
+            transfer_admin_to,
+            yes,
+        } => channel_account_leave(&profile, &channel, transfer_admin_to.as_deref(), yes),
         ChannelCommand::ListAll => service_result(service::channel_list()),
         ChannelCommand::Start { name, profile } => {
             service_result(service::channel_start(&name, profile.as_deref()))
@@ -1562,6 +1594,43 @@ fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: boo
         channel,
         &preview_id,
         proposal_id.as_deref(),
+    ))
+}
+
+/// Leave the caller's whole account from one channel (F-039). No preview: the
+/// operator confirms the channel name on a terminal, or passes `--yes`.
+fn channel_account_leave(
+    profile: &str,
+    channel: &str,
+    transfer_admin_to: Option<&str>,
+    yes: bool,
+) -> ExitCode {
+    eprintln!(
+        "Leave {channel} as the account on profile {profile}; its agents, sessions, work and duties are revoked or returned."
+    );
+    if let Some(transfer) = transfer_admin_to {
+        eprintln!("Transfer the channel admin role to agent {transfer}.");
+    }
+    if !yes {
+        if !io::stdin().is_terminal() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        eprint!("Type the channel name to confirm leaving {channel}: ");
+        if io::stderr().flush().is_err() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_err() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        if answer.trim() != channel {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+    }
+    service_result(service::channel_account_leave(
+        profile,
+        channel,
+        transfer_admin_to,
     ))
 }
 
@@ -2420,6 +2489,13 @@ Usage:
                                 or return it to unassigned, clear or transfer
                                 the coordinator role, revoke the membership and
                                 keep held drafts and spool copies.
+  postquay channel account-leave --profile NAME --channel NAME
+                [--transfer-admin-to AGENT_ID] [--yes]
+                                Leave this channel as the account: revoke its
+                                memberships, end its sessions, retire its agents
+                                and names, return its work and duties and clear
+                                a held coordinator role. Requires a successor
+                                for the last channel admin.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.

@@ -8,6 +8,7 @@
 //! isolation on every tenant route. TLS termination and channel data routes
 //! arrive in later stories; no TLS is claimed here.
 
+pub mod account_leave;
 pub mod agents;
 pub mod auth;
 pub mod check;

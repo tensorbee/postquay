@@ -48,6 +48,9 @@ pub enum AuthError {
     MemberExists,
     /// The change would leave the organisation without an active human admin.
     LastAdmin,
+    /// The change would leave the channel without an active channel admin
+    /// (F-039). Same code as the organisation guard, channel-scoped.
+    LastChannelAdmin,
     /// A channel or agent short name is not a valid short name.
     InvalidName,
     /// A channel with that name already exists in the organisation.
@@ -221,7 +224,7 @@ impl AuthError {
             Self::NotFound => "not_found",
             Self::AccountNotFound => "account_not_found",
             Self::MemberExists => "member_exists",
-            Self::LastAdmin => "last_admin",
+            Self::LastAdmin | Self::LastChannelAdmin => "last_admin",
             Self::InvalidName => "invalid_name",
             Self::ChannelExists => "channel_exists",
             Self::AgentNameTaken => "agent_name_taken",
@@ -313,6 +316,7 @@ impl AuthError {
             Self::NotFound | Self::AccountNotFound | Self::InviteNotFound => StatusCode::NOT_FOUND,
             Self::MemberExists
             | Self::LastAdmin
+            | Self::LastChannelAdmin
             | Self::ChannelExists
             | Self::AgentNameTaken
             | Self::InviteExists
@@ -407,6 +411,9 @@ impl AuthError {
             Self::MemberExists => "The account already belongs to this organisation.",
             Self::LastAdmin => {
                 "The change would leave the organisation without an active human administrator."
+            }
+            Self::LastChannelAdmin => {
+                "The change would leave the channel without an active administrator; name a successor with transfer_admin_to_agent_id."
             }
             Self::InvalidName => {
                 "Channel and agent names must be lowercase names up to 32 characters, starting with a letter."
@@ -644,6 +651,8 @@ mod tests {
         assert_eq!(AuthError::AccountNotFound.status(), StatusCode::NOT_FOUND);
         assert_eq!(AuthError::MemberExists.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::LastAdmin.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::LastChannelAdmin.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::LastChannelAdmin.code(), "last_admin");
         assert_eq!(AuthError::InvalidName.status(), StatusCode::BAD_REQUEST);
         assert_eq!(AuthError::ChannelExists.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::AgentNameTaken.status(), StatusCode::CONFLICT);
@@ -845,6 +854,7 @@ mod tests {
             AuthError::AccountNotFound,
             AuthError::MemberExists,
             AuthError::LastAdmin,
+            AuthError::LastChannelAdmin,
             AuthError::InvalidName,
             AuthError::ChannelExists,
             AuthError::AgentNameTaken,

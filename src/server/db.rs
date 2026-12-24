@@ -273,6 +273,13 @@ pub enum WriteRequest {
         input: ApplyInput,
         reply: oneshot::Sender<Result<ApplyOutcome, AuthError>>,
     },
+    /// Leave the caller's account from one channel (F-039).
+    AccountLeave {
+        context: AuthContext,
+        input: crate::server::account_leave::AccountLeaveInput,
+        reply:
+            oneshot::Sender<Result<crate::server::account_leave::AccountLeaveOutcome, AuthError>>,
+    },
     /// Create one named duty (F-035).
     DutyCreate {
         context: AuthContext,
@@ -892,6 +899,20 @@ impl Writer {
                             reply,
                         } => {
                             let result = transitions::apply(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::AccountLeave {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::account_leave::account_leave(
                                 &mut connection,
                                 &context,
                                 &input,
@@ -1837,6 +1858,29 @@ impl WriterClient {
         send_request(
             &self.sender,
             WriteRequest::TransitionApply {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_account_leave(
+        &self,
+        context: AuthContext,
+        input: crate::server::account_leave::AccountLeaveInput,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::account_leave::AccountLeaveOutcome, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::AccountLeave {
                 context,
                 input,
                 reply,

@@ -99,15 +99,28 @@ pub struct Cursor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestResult {
-    Advanced { has_more: bool },
+    Advanced {
+        has_more: bool,
+    },
     Duplicate,
-    Gap { expected: i64, got: i64 },
+    Gap {
+        expected: i64,
+        got: i64,
+    },
+    /// The channel was detached while this page was in flight (F-039). Nothing
+    /// was stored and the cursor was not touched.
+    Detached,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotResult {
-    Advanced { has_more: bool },
+    Advanced {
+        has_more: bool,
+    },
     Complete,
+    /// The channel was detached while this page was in flight (F-039). Nothing
+    /// was stored and the cursor was not touched.
+    Detached,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -707,6 +720,11 @@ pub fn ingest_events(
     device_id: &str,
     page: &EventsPage,
 ) -> Result<IngestResult, ErrorBody> {
+    // A detached channel never accepts a server page: the bindings are gone
+    // and the cache may have been cleared (F-039).
+    if bindings::channel_detached(connection, channel_id)? {
+        return Ok(IngestResult::Detached);
+    }
     let current = ensure_cursor(connection, channel_id, device_id, page.visible_from_seq)?;
     if page.events.is_empty() {
         mark_state(
@@ -767,6 +785,11 @@ pub fn ingest_events(
     }
     let own = own_agents(connection, channel_id)?;
     let transaction = connection.transaction().map_err(|_| journal_error())?;
+    // Recheck inside the applying transaction so a detach cannot land between
+    // the check above and the first write (F-039).
+    if bindings::channel_detached(&transaction, channel_id)? {
+        return Ok(IngestResult::Detached);
+    }
     for event in &page.events {
         ensure_actor(
             &transaction,
@@ -841,6 +864,10 @@ pub fn ingest_snapshot(
     device_id: &str,
     page: &SnapshotPage,
 ) -> Result<SnapshotResult, ErrorBody> {
+    // A detached channel never accepts a snapshot page (F-039).
+    if bindings::channel_detached(connection, channel_id)? {
+        return Ok(SnapshotResult::Detached);
+    }
     let current = ensure_cursor(connection, channel_id, device_id, page.visible_from_seq)?;
     if page.snapshot_head < current.last_seq {
         // A head below the cursor cannot rebuild anything; keep the cursor and
@@ -858,6 +885,9 @@ pub fn ingest_snapshot(
     }
     let own = own_agents(connection, channel_id)?;
     let transaction = connection.transaction().map_err(|_| journal_error())?;
+    if bindings::channel_detached(&transaction, channel_id)? {
+        return Ok(SnapshotResult::Detached);
+    }
     for message in &page.messages {
         insert_message(
             &transaction,
@@ -1828,6 +1858,112 @@ mod tests {
         assert_eq!(
             channel_generation, 7,
             "the local channel learns the pinned generation"
+        );
+    }
+
+    #[test]
+    fn a_detached_channel_discards_an_in_flight_events_or_snapshot_page() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let own: String = journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1 AND origin = 'remote_self'",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let peer = Uuid::new_v4().to_string();
+        // One applied page leaves the cursor at 1.
+        ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(vec![event(1, &peer, "builder")], 1, false),
+        )
+        .unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels
+                 SET desired_state = 'stopped', observed_state = 'detached',
+                     detached_at = '2026-01-01T00:00:00Z',
+                     cache_cleared_at = '2026-01-01T00:00:00Z'
+                 WHERE channel_id = ?1",
+                params![channel_id],
+            )
+            .unwrap();
+        let before = cursor(journal.connection(), &channel_id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.last_seq, 1);
+
+        let events = ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(vec![event(2, &peer, "builder")], 2, false),
+        )
+        .unwrap();
+        assert_eq!(events, IngestResult::Detached);
+        let after = cursor(journal.connection(), &channel_id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.last_seq, before.last_seq, "the cursor stays put");
+        assert_eq!(after.state, before.state);
+        let event_count: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM events WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_count, 1, "no page row is stored after a detach");
+
+        let message_id = Uuid::new_v4().to_string();
+        let snapshot = SnapshotPage {
+            channel_id: channel_id.clone(),
+            generation: 1,
+            snapshot_head: 4,
+            visible_from_seq: 1,
+            messages: vec![RemoteMessage {
+                seq: 4,
+                message_id: message_id.clone(),
+                thread_id: message_id,
+                parent_id: None,
+                sender_agent_id: peer.clone(),
+                recipient_agent_id: Some(own),
+                sender: "builder".to_owned(),
+                recipient: Some("infra".to_owned()),
+                kind: "question".to_owned(),
+                requires_response: true,
+                subject: "detached".to_owned(),
+                body: "must not be stored".to_owned(),
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+                attribution: None,
+            }],
+            next_after_seq: 4,
+            has_more: false,
+        };
+        let result =
+            ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &snapshot).unwrap();
+        assert_eq!(result, SnapshotResult::Detached);
+        let after = cursor(journal.connection(), &channel_id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.last_seq, before.last_seq);
+        let message_count: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM messages WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            message_count, 0,
+            "a snapshot page stores nothing after a detach"
         );
     }
 

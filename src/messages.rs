@@ -1478,6 +1478,9 @@ pub fn barrier_for(
             return Ok(Some("grant_revoked"));
         }
     }
+    if channel.0 == "detached" {
+        return Ok(Some("channel_detached"));
+    }
     if channel.0 == "membership_revoked" || channel.1.as_deref() == Some("membership_revoked") {
         return Ok(Some("membership_revoked"));
     }
@@ -1524,6 +1527,22 @@ pub fn hold_channel_drafts(
         mark_membership_revoked(&transaction, channel_id)?;
     }
     transaction.commit().map_err(|_| journal_error())?;
+    Ok(entries.len())
+}
+
+/// Move every queued or uncertain row of one channel to `held_drafts` inside a
+/// caller-owned transaction (F-039 detach). Unlike `hold_channel_drafts`, the
+/// detach reason is not a server-observed barrier, so the channel state is
+/// left for the caller to mark `detached`.
+pub fn hold_channel_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+    reason: &str,
+) -> Result<usize, ErrorBody> {
+    let entries = channel_queue_entries(transaction, channel_id)?;
+    for entry in &entries {
+        move_to_held(transaction, entry, reason)?;
+    }
     Ok(entries.len())
 }
 

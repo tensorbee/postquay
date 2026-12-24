@@ -28,6 +28,8 @@ pub const PROPOSAL_CLOSED: &str = "proposal_closed";
 pub const WORK_TRANSFERRED: &str = "work_transferred";
 /// F-037: one committed voluntary departure, with IDs, integers and booleans.
 pub const MEMBER_LEFT: &str = "member_left";
+/// F-039: one committed human account departure from a channel.
+pub const ACCOUNT_LEFT: &str = "account_left";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributionSnapshot {

@@ -44,3 +44,4 @@ Generated from done stories and completion records.
 | F-036 | Transfer work and selected duties together | S06 | M | not measured | 2026-12-23 |
 | F-037 | Leave, revoke and hand over | S06 | S | not measured | 2026-12-23 |
 | F-038 | Live coordination terminal | S06 | S | not measured | 2026-12-24 |
+| F-039 | Local detach and membership management | S07 | S | not measured | 2026-12-24 |

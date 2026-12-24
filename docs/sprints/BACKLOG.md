@@ -46,7 +46,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-036 | Transfer work and selected duties together | S06 | M | done | - | F-035 |
 | F-037 | Leave, revoke and hand over | S06 | S | done | - | F-036 |
 | F-038 | Live coordination terminal | S06 | S | done | - | F-037 |
-| F-039 | Local detach and membership management | S07 | S | pending | - | F-022, F-037 |
+| F-039 | Local detach and membership management | S07 | S | done | - | F-022, F-037 |
 | F-040 | Archive, restore and generation fencing | S07 | M | pending | - | F-026, F-037 |
 | F-041 | Resumable purge job | S07 | M | pending | - | F-030, F-040 |
 | F-042 | Deletion records and backup reconciliation | S07 | M | pending | - | F-032, F-041 |

@@ -579,6 +579,18 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Leave the caller's account from one channel (F-039). The account and
+    /// device come from the token; the body carries only the operation ID and
+    /// an optional admin transfer target.
+    fn account_leave(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     /// Create one named duty (F-035).
     fn duty_create(
         &self,
@@ -1177,6 +1189,20 @@ impl RemoteApi for UreqRemoteApi {
     ) -> Result<HttpResponse, ClientError> {
         bearer_post(
             &format!("{origin}/v1/channels/{channel_id}/transitions"),
+            access_token,
+            body,
+        )
+    }
+
+    fn account_leave(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/account-leave"),
             access_token,
             body,
         )

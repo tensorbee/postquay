@@ -253,6 +253,12 @@ pub enum WorkerRequest {
         body: Value,
         operation_id: String,
     },
+    /// Leave the caller's whole account from one channel (F-039).
+    AccountLeave {
+        channel_id: String,
+        body: Value,
+        operation_id: String,
+    },
     /// Create one named duty (F-035).
     DutyCreate {
         channel_id: String,
@@ -602,6 +608,8 @@ pub enum WorkerOutcome {
     TransitionPreview(Value),
     /// One applied transfer preview (F-035).
     TransitionApplied(Value),
+    /// One committed account leave (F-039).
+    AccountLeft(Value),
     /// One transfer or leave receipt read by the operator terminal (F-038).
     Receipt(Value),
     /// One created duty (F-035).
@@ -1851,6 +1859,26 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::AccountLeave {
+            channel_id,
+            body,
+            operation_id,
+        } => match account_leave(
+            cache,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            body,
+            &operation_id,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::AccountLeft(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         WorkerRequest::DutyCreate { channel_id, body } => {
             match remote_body(cache, identity, store, remote, |token| {
                 remote.duty_create(&identity.origin, token, &channel_id, &body)
@@ -2720,6 +2748,24 @@ fn transition_apply(
     body["operation_id"] = serde_json::json!(operation_id);
     mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
         remote.transition_apply(&identity.origin, token, channel_id, &body)
+    })
+}
+
+/// Leave the caller's whole account from one channel (F-039). The body carries
+/// the operation ID and an optional admin transfer target; the server derives
+/// the account and device from the access token. A lost response is settled
+/// through the same operation ID.
+fn account_leave(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    body: Value,
+    operation_id: &str,
+) -> Result<Value, WorkerFailure> {
+    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
+        remote.account_leave(&identity.origin, token, channel_id, &body)
     })
 }
 

@@ -51,6 +51,9 @@ pub struct ErrorBody {
     /// transition, leave or coordinator mutation carries it so the caller can
     /// settle the result with `agent receipt OPERATION_ID` (S4-R1).
     pub operation_id: Option<String>,
+    /// Content-free counts attached to a refusal, such as `pending_work`'s
+    /// `{queued, uncertain, held}` (F-039). Never a body, subject or path.
+    pub details: Option<Value>,
 }
 
 impl ErrorBody {
@@ -60,7 +63,14 @@ impl ErrorBody {
             retryable,
             description: description.into(),
             operation_id: None,
+            details: None,
         }
+    }
+
+    /// Attach content-free details to a refusal (F-039).
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     /// Attach the persisted operation ID to an uncertain outcome.
@@ -406,6 +416,54 @@ impl ErrorBody {
         )
     }
 
+    /// A detach or reattach is available only for a remote profile channel
+    /// (F-039).
+    pub fn unsupported_detach() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "Detaching or reattaching a channel is available only on remote profile channels.",
+        )
+    }
+
+    /// Pending queued, uncertain or held work needs an explicit settle flag
+    /// before a detach (F-039).
+    pub fn pending_work(details: Value) -> Self {
+        Self::new(
+            "pending_work",
+            false,
+            "Queued, uncertain or held work must be kept or discarded before detaching.",
+        )
+        .with_details(details)
+    }
+
+    /// The channel is already detached (F-039).
+    pub fn channel_detached() -> Self {
+        Self::new(
+            "channel_detached",
+            false,
+            "The channel is detached; reattach it before starting it.",
+        )
+    }
+
+    /// The channel is not detached, so reattach has nothing to restore (F-039).
+    pub fn channel_not_detached() -> Self {
+        Self::new(
+            "channel_not_detached",
+            false,
+            "The channel is not detached.",
+        )
+    }
+
+    /// The export destination could not be written (F-039).
+    pub fn export_failed() -> Self {
+        Self::new(
+            "export_failed",
+            false,
+            "The pending-work export could not be written to the requested directory.",
+        )
+    }
+
     #[allow(dead_code)] // Used by the exit-code unit test and future callers.
     pub fn cursor_expired() -> Self {
         Self::new(
@@ -653,6 +711,10 @@ impl ErrorBody {
                 false,
                 "The coordinator role is vacant; request it or use an admin grant.",
             ),
+            "last_admin" => (
+                false,
+                "The change would leave the channel without an active administrator; name a successor.",
+            ),
             "insufficient_storage" => (
                 true,
                 "The server does not have enough free space for this upload.",
@@ -734,6 +796,7 @@ impl ErrorBody {
             "duty_exists" => "duty_exists",
             "successor_revoked" => "successor_revoked",
             "coordinator_vacant" => "coordinator_vacant",
+            "last_admin" => "last_admin",
             _ => "remote_error",
         };
         Self::new(static_code, retryable, description)
@@ -826,6 +889,7 @@ impl ErrorBody {
             | "attachment_not_verified"
             | "request_too_large" => 2,
             "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
+            "pending_work" | "channel_detached" | "channel_not_detached" | "export_failed" => 2,
             _ => 2,
         }
     }
@@ -877,6 +941,9 @@ impl Envelope {
                 });
                 if let Some(operation_id) = &error.operation_id {
                     body["operation_id"] = json!(operation_id);
+                }
+                if let Some(details) = &error.details {
+                    body["details"] = details.clone();
                 }
                 object.insert("error".into(), body);
             }

@@ -69,6 +69,8 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("--check-config"));
     assert!(help.contains("postquay backup create --config PATH --output DIR"));
     assert!(help.contains("postquay backup restore --config PATH --set DIR"));
+    assert!(help.contains("postquay channel account-leave"));
+    assert!(help.contains("--transfer-admin-to AGENT_ID"));
     assert!(help.contains("--encrypt-to RECIPIENT"));
     assert!(help.contains("--decrypt-with IDENTITY"));
     assert!(help.contains("session_required"));
@@ -242,6 +244,27 @@ fn assert_session_required(output: &Output, operation: &str) {
         Some(false),
         "{operation}"
     );
+    assert_uuid(&value);
+}
+
+#[test]
+fn channel_account_leave_requires_a_terminal_confirmation_or_yes() {
+    let output = postquay(&[
+        "channel",
+        "account-leave",
+        "--profile",
+        "ops",
+        "--channel",
+        "pilot",
+        "--json",
+    ]);
+    let value = envelope(&output);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        value["error"]["code"].as_str(),
+        Some("confirmation_required")
+    );
+    assert!(output.stderr.is_empty() || String::from_utf8_lossy(&output.stderr).contains("Leave"));
     assert_uuid(&value);
 }
 

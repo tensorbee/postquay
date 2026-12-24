@@ -8,7 +8,7 @@
 //! so two hosts cannot disagree about which file a manifest entry means.
 
 use crate::domain::ErrorBody;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -228,6 +228,28 @@ pub fn reconcile_hydrations(connection: &Connection) -> Result<usize, ErrorBody>
         .map_err(|_| journal_error())
 }
 
+/// Return one interrupted hydration to `remote` when a local detach discarded
+/// its in-flight result (F-039). Only a `hydrating` row is touched; a settled
+/// or already-removed row stays as it is.
+pub fn reset_hydration(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+    file_id: i64,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE message_attachments
+             SET verification_state = 'remote', error = NULL, verified_at = NULL,
+                 download_offset = 0
+             WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = ?3
+               AND origin = 'remote' AND verification_state = 'hydrating'",
+            params![channel_id, message_id, file_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
 /// Append the explicit evidence list to the shared request digest. An empty
 /// list keeps the F-027 digest byte for byte, so an S04 resolution replays.
 pub fn evidence_digest(base: &str, evidence: &[EvidenceRef]) -> String {
@@ -326,9 +348,27 @@ pub fn quarantine_file(
         .join(format!("{file_id}.{nonce}"))
 }
 
-/// `<state>/cache/tmp/<nonce>`.
-pub fn cache_temp_file(state_dir: &Path, nonce: &str) -> PathBuf {
-    state_dir.join(CACHE_DIR).join(CACHE_TMP_DIR).join(nonce)
+/// `<state>/cache/tmp/<channel>/<nonce>`.
+///
+/// The channel segment keeps one channel's in-flight hydration out of another
+/// channel's cache removal (F-039): a detach can clear its own temp files
+/// without deleting a different channel's partial download.
+pub fn cache_temp_file(state_dir: &Path, channel_id: &str, nonce: &str) -> PathBuf {
+    state_dir
+        .join(CACHE_DIR)
+        .join(CACHE_TMP_DIR)
+        .join(channel_id)
+        .join(nonce)
+}
+
+/// Create one channel's owner-only cache temp directory (F-039).
+pub fn prepare_cache_channel(state_dir: &Path, channel_id: &str) -> io::Result<()> {
+    let directory = state_dir
+        .join(CACHE_DIR)
+        .join(CACHE_TMP_DIR)
+        .join(channel_id);
+    std::fs::create_dir_all(&directory)?;
+    private_dir(&directory)
 }
 
 /// Create the cache roots owner-only (0700). Every cache file is created 0600
@@ -368,18 +408,151 @@ fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The cache temp file is not a durable record; a restart removes every temp
-/// file because no in-flight hydration survives it.
+/// The cache temp files are not durable records; a restart removes every temp
+/// file because no in-flight hydration survives it. F-039 nests them under a
+/// channel directory, so the walk reads one level down.
 pub fn cache_temp_files(state_dir: &Path) -> io::Result<Vec<PathBuf>> {
     let directory = state_dir.join(CACHE_DIR).join(CACHE_TMP_DIR);
-    match std::fs::read_dir(&directory) {
-        Ok(entries) => Ok(entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .collect()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut files = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            match std::fs::read_dir(&path) {
+                Ok(children) => files.extend(
+                    children
+                        .filter_map(Result::ok)
+                        .map(|child| child.path())
+                        .filter(|child| child.is_file()),
+                ),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        } else {
+            files.push(path);
+        }
     }
+    Ok(files)
+}
+
+/// Every file still present under one channel's cache roots (F-039 cache
+/// removal). The caller submits these paths to the file pool; the walk itself
+/// reads directory entries only, never file content.
+pub fn channel_cache_files(state_dir: &Path, channel_id: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for root in [ATTACHMENTS_DIR, QUARANTINE_DIR, CACHE_TMP_DIR] {
+        collect_files(
+            &state_dir.join(CACHE_DIR).join(root).join(channel_id),
+            &mut files,
+        );
+    }
+    files
+}
+
+fn collect_files(directory: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, files);
+        } else {
+            files.push(path);
+        }
+    }
+}
+
+/// The local cache rows and file paths a detach removes inside the caller's
+/// transaction (F-039). The caller deletes the returned files after the
+/// transaction commits, on the file pool; this function never touches the disk.
+pub struct ChannelCacheRows {
+    pub cache_files: Vec<PathBuf>,
+    pub spool_ids: Vec<String>,
+}
+
+/// Delete one remote channel's local cache rows and reset its sync cursor. The
+/// channel row, memberships, agents, bindings and server identity stay; F-042
+/// reuses the same row-level clear once a purged channel's quarantine settles.
+pub fn clear_channel_cache_rows(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+) -> Result<ChannelCacheRows, ErrorBody> {
+    let mut cache_files = Vec::new();
+    {
+        let mut statement = transaction
+            .prepare(
+                "SELECT cache_path FROM message_attachments
+                 WHERE channel_id = ?1 AND cache_path IS NOT NULL",
+            )
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map(params![channel_id], |row| row.get::<_, String>(0))
+            .map_err(|_| journal_error())?;
+        for row in rows {
+            cache_files.push(PathBuf::from(row.map_err(|_| journal_error())?));
+        }
+    }
+    let spool_ids: Vec<String> = {
+        let mut statement = transaction
+            .prepare("SELECT spool_id FROM spool_files WHERE channel_id = ?1 ORDER BY spool_id")
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map(params![channel_id], |row| row.get::<_, String>(0))
+            .map_err(|_| journal_error())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| journal_error())?
+    };
+    let visible_from_seq: i64 = transaction
+        .query_row(
+            "SELECT COALESCE(
+                 (SELECT visible_from_seq FROM memberships
+                  WHERE channel_id = ?1 AND origin = 'remote_self'
+                  ORDER BY joined_at, agent_id LIMIT 1),
+                 (SELECT MIN(visible_from_seq) FROM memberships WHERE channel_id = ?1),
+                 1
+             )",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+
+    // Row deletion runs in the caller's short transaction. Claims and effect
+    // intents are local cache too, so no row keeps pointing at a deleted
+    // message after a detach.
+    for statement in [
+        "DELETE FROM claim_effect_intents WHERE channel_id = ?1",
+        "DELETE FROM claim_leases WHERE channel_id = ?1",
+        "DELETE FROM upload_progress WHERE channel_id = ?1",
+        "DELETE FROM outbox WHERE channel_id = ?1",
+        "DELETE FROM held_drafts WHERE channel_id = ?1",
+        "DELETE FROM message_attachments WHERE channel_id = ?1",
+        "DELETE FROM messages WHERE channel_id = ?1",
+        "DELETE FROM events WHERE channel_id = ?1",
+        "DELETE FROM spool_files WHERE channel_id = ?1",
+    ] {
+        transaction
+            .execute(statement, params![channel_id])
+            .map_err(|_| journal_error())?;
+    }
+    transaction
+        .execute(
+            "UPDATE sync_cursors
+             SET last_seq = MAX(?2 - 1, 0), snapshot_head = NULL,
+                 snapshot_generation = NULL, state = 'snapshot', last_error = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1",
+            params![channel_id, visible_from_seq],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(ChannelCacheRows {
+        cache_files,
+        spool_ids,
+    })
 }
 
 fn invalid_payload() -> ErrorBody {
@@ -895,8 +1068,15 @@ mod tests {
             Some("2.nonce")
         );
         assert!(quarantine.starts_with(state.join(CACHE_DIR).join(QUARANTINE_DIR)));
-        let temp = cache_temp_file(state, "nonce");
+        let temp = cache_temp_file(state, channel, "nonce");
         assert!(temp.starts_with(state.join(CACHE_DIR).join(CACHE_TMP_DIR)));
+        assert_eq!(
+            temp.parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str()),
+            Some(channel),
+            "one channel's temp files stay out of another channel's cache removal"
+        );
         // No portable name or server path is ever used as a disk name.
         assert!(!final_path.to_string_lossy().contains("Report.txt"));
         assert!(final_path.as_os_str().len() < MAX_PATH_BYTES);
@@ -1069,11 +1249,14 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            prepare_cache_channel(directory.path(), "11111111-1111-4111-8111-111111111111")
+                .expect("channel cache");
             for relative in [
                 CACHE_DIR,
                 &format!("{CACHE_DIR}/{ATTACHMENTS_DIR}"),
                 &format!("{CACHE_DIR}/{QUARANTINE_DIR}"),
                 &format!("{CACHE_DIR}/{CACHE_TMP_DIR}"),
+                &format!("{CACHE_DIR}/{CACHE_TMP_DIR}/11111111-1111-4111-8111-111111111111"),
             ] {
                 let mode = std::fs::metadata(directory.path().join(relative))
                     .expect("metadata")

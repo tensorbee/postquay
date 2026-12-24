@@ -106,6 +106,7 @@ pub enum Handler {
     TransitionApply,
     DutyCreate,
     CoordinatorOverride,
+    AccountLeave,
 }
 
 #[derive(Debug, Clone)]
@@ -409,6 +410,12 @@ pub const ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: Method::POST,
+        path: "/v1/channels/{channel_id}/account-leave",
+        auth: AuthClass::Tenant,
+        handler: Handler::AccountLeave,
+    },
+    RouteSpec {
+        method: Method::POST,
         path: "/v1/channels/{channel_id}/duties",
         auth: AuthClass::Tenant,
         handler: Handler::DutyCreate,
@@ -566,6 +573,7 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::CoordinatorOverride) => {
             post(routes::transitions::override_proposal)
         }
+        (Method::POST, Handler::AccountLeave) => post(routes::channels::account_leave),
         (Method::POST, Handler::CreateUpload) => post(routes::uploads::create_upload),
         (Method::PATCH, Handler::UploadChunk) => patch(routes::uploads::upload_chunk),
         (Method::GET, Handler::UploadStatus) => get(routes::uploads::upload_status),
@@ -1150,7 +1158,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 55);
+        assert_eq!(ROUTES.len(), 56);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1196,6 +1204,7 @@ mod tests {
                 | "/v1/channels/{channel_id}/transitions/preview"
                 | "/v1/channels/{channel_id}/transitions"
                 | "/v1/channels/{channel_id}/transitions/override"
+                | "/v1/channels/{channel_id}/account-leave"
                 | "/v1/channels/{channel_id}/duties"
                 | "/v1/channels/{channel_id}/uploads"
                 | "/v1/uploads/{upload_id}"

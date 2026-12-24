@@ -457,6 +457,69 @@ fn parse_after_seq(query: &HashMap<String, String>) -> Result<i64, AuthError> {
     }
 }
 
+fn parse_account_leave(
+    value: &Value,
+    channel_id: String,
+) -> Result<crate::server::account_leave::AccountLeaveInput, AuthError> {
+    let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
+    if object.contains_key("session_id") {
+        return Err(AuthError::OperatorForbidden);
+    }
+    if object.contains_key("account_id") || object.contains_key("agent_id") {
+        return Err(AuthError::InvalidPayload);
+    }
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "operation_id" | "transfer_admin_to_agent_id"))
+    {
+        return Err(AuthError::InvalidPayload);
+    }
+    let operation_id = object
+        .get("operation_id")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?
+        .to_owned();
+    let transfer_admin_to_agent_id = match object.get("transfer_admin_to_agent_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
+    Ok(crate::server::account_leave::AccountLeaveInput {
+        channel_id,
+        operation_id,
+        transfer_admin_to_agent_id,
+    })
+}
+
+/// `POST /v1/channels/{channel_id}/account-leave`.
+pub async fn account_leave(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let value = match payload {
+        Ok(Json(value)) => value,
+        Err(_) => return AuthError::InvalidPayload.into_response(),
+    };
+    let input = match parse_account_leave(&value, channel_id) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let receiver = match runtime.writer.try_account_leave(context, input) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +542,52 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn account_leave_refuses_a_session_and_caller_identity_fields() {
+        let channel = "00000000-0000-4000-8000-0000000000c1".to_owned();
+        assert_eq!(
+            parse_account_leave(
+                &json!({"operation_id": "00000000-0000-4000-8000-0000000000f1", "session_id": "s"}),
+                channel.clone(),
+            )
+            .unwrap_err(),
+            AuthError::OperatorForbidden
+        );
+        for body in [
+            json!({"operation_id": "00000000-0000-4000-8000-0000000000f1", "account_id": "forged"}),
+            json!({"operation_id": "00000000-0000-4000-8000-0000000000f1", "agent_id": "forged"}),
+            json!({"operation_id": "00000000-0000-4000-8000-0000000000f1", "name": "forged"}),
+            json!({"transfer_admin_to_agent_id": "00000000-0000-4000-8000-0000000000a2"}),
+            json!({"operation_id": "op", "transfer_admin_to_agent_id": 7}),
+        ] {
+            assert!(
+                matches!(
+                    parse_account_leave(&body, channel.clone()).unwrap_err(),
+                    AuthError::InvalidPayload
+                ),
+                "{body}"
+            );
+        }
+        let input = parse_account_leave(
+            &json!({
+                "operation_id": "00000000-0000-4000-8000-0000000000f1",
+                "transfer_admin_to_agent_id": "00000000-0000-4000-8000-0000000000a2",
+            }),
+            channel.clone(),
+        )
+        .expect("valid");
+        assert_eq!(
+            input.transfer_admin_to_agent_id.as_deref(),
+            Some("00000000-0000-4000-8000-0000000000a2")
+        );
+        let input = parse_account_leave(
+            &json!({"operation_id": "00000000-0000-4000-8000-0000000000f1"}),
+            channel,
+        )
+        .expect("valid");
+        assert_eq!(input.transfer_admin_to_agent_id, None);
     }
 
     #[test]
