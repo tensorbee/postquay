@@ -142,33 +142,59 @@ pub async fn events(
         return AuthError::Internal.into_response();
     };
     let database = runtime.database.clone();
+    let reader_context = context.clone();
+    let reader_channel = channel_id.clone();
     let result = tokio::task::spawn_blocking(move || {
         let connection =
             crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
-        crate::server::sync::events_page(
+        let page = crate::server::sync::events_page(
             &connection,
-            &context,
-            &channel_id,
+            &reader_context,
+            &reader_channel,
             after_seq,
             crate::server::sync::DEFAULT_RETAINED_FROM_SEQ,
+        )?;
+        // S6-R7: the read connection decides whether this page carries an
+        // undelivered notice; only then does the route submit one writer
+        // transaction. A page with no such receipt submits no write.
+        let needs_delivery = crate::server::coordination::has_undelivered_notice(
+            &connection,
+            &reader_context,
+            &reader_channel,
+            page.next_after_seq,
         )
+        .unwrap_or(false);
+        Ok::<_, AuthError>((page, needs_delivery))
     })
     .await;
     match result {
-        Ok(Ok(page)) => Json(json!({
-            "events": page
-                .events
-                .iter()
-                .map(crate::server::sync::event_json)
-                .collect::<Vec<_>>(),
-            "next_after_seq": page.next_after_seq,
-            "head_seq": page.head_seq,
-            "generation": page.generation,
-            "visible_from_seq": page.visible_from_seq,
-            "has_more": page.has_more,
-            "limit": MAX_EVENT_PAGE,
-        }))
-        .into_response(),
+        Ok(Ok((page, needs_delivery))) => {
+            if needs_delivery {
+                // Marking is best effort: the page is returned even if the
+                // writer is unavailable or the short transaction fails.
+                if let Ok(receiver) = runtime.writer.try_mark_notices_delivered(
+                    context,
+                    channel_id,
+                    page.next_after_seq,
+                ) {
+                    let _ = receiver.await;
+                }
+            }
+            Json(json!({
+                "events": page
+                    .events
+                    .iter()
+                    .map(crate::server::sync::event_json)
+                    .collect::<Vec<_>>(),
+                "next_after_seq": page.next_after_seq,
+                "head_seq": page.head_seq,
+                "generation": page.generation,
+                "visible_from_seq": page.visible_from_seq,
+                "has_more": page.has_more,
+                "limit": MAX_EVENT_PAGE,
+            }))
+            .into_response()
+        }
         Ok(Err(error)) => error.into_response(),
         Err(_) => AuthError::Internal.into_response(),
     }

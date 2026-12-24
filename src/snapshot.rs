@@ -8,10 +8,12 @@
 //! is never modified.
 
 use crate::domain::ErrorBody;
+use crate::messages;
 use crate::profiles::{self, ProfileRuntime};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CHANNELS: usize = 100;
 const MAX_BINDINGS_PER_CHANNEL: usize = 10;
@@ -24,10 +26,293 @@ const MAX_CHANNEL_BUDGET: usize = 128 * 1024;
 /// Leave room for the response envelope and request metadata.
 const WIRE_RESERVE: usize = 16 * 1024;
 
+/// A coordination read older than this is stale and blocks a mutation until the
+/// operator refreshes it.
+pub const COORDINATION_STALE_AFTER: Duration = Duration::from_secs(30);
+/// The bounded uncertain-effect list carried by the snapshot block.
+pub const MAX_UNCERTAIN_EFFECTS: usize = 8;
+
+/// One notice receipt remembered for the operator's own agent (F-038).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandDownReceipt {
+    pub event_id: String,
+    pub revision: i64,
+    pub acknowledged: bool,
+}
+
+/// One read-only uncertain effect: IDs and a state word only, never the opaque
+/// `effect_ref`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncertainEffect {
+    pub effect_id: String,
+    pub work_id: String,
+    pub phase: String,
+}
+
+/// The operation ID of the latest transfer or leave, so the handover view can
+/// read its receipt through the reused receipt command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastTransition {
+    pub operation_id: String,
+    pub kind: String,
+}
+
+/// One channel's in-memory coordination cache entry (F-038). It is never
+/// persisted: the service rebuilds it from the next server read, and a restart
+/// leaves every channel `stale` until the operator fetches again (S6-R1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedCoordination {
+    pub generation: i64,
+    pub holder_agent_id: Option<String>,
+    pub holder_agent_name: Option<String>,
+    pub revision: i64,
+    pub self_request: i64,
+    pub self_agent_id: Option<String>,
+    pub fetched_at: Instant,
+    pub fetched_at_epoch: i64,
+    pub invalidated: bool,
+    pub my_stand_down: Option<StandDownReceipt>,
+    pub pending_proposals_count: usize,
+    pub assignments_count: usize,
+    pub duties_count: usize,
+    pub reconcile_required_count: usize,
+    pub uncertain_effects: Vec<UncertainEffect>,
+    pub last_transition: Option<LastTransition>,
+}
+
+/// The daemon's coordination cache, keyed by local channel ID. IDs, integers,
+/// state words and bounded labels only; never a body, reason, handover text,
+/// uncertain-effect reference or invitation secret.
+#[derive(Debug, Clone, Default)]
+pub struct CoordinationCache {
+    entries: HashMap<String, CachedCoordination>,
+}
+
+impl CoordinationCache {
+    /// Fill one entry from a successful coordination read. The previous
+    /// `last_transition` survives, because the read route does not carry it.
+    pub fn fill(
+        &mut self,
+        channel_id: &str,
+        generation: i64,
+        self_agent_id: Option<String>,
+        read: &Value,
+    ) {
+        let holder_agent_id = read
+            .pointer("/coordinator/holder_agent_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let holder_agent_name = holder_agent_id.as_ref().and_then(|holder| {
+            read.get("eligible_members")
+                .and_then(Value::as_array)
+                .and_then(|members| {
+                    members.iter().find_map(|member| {
+                        (member.get("agent_id").and_then(Value::as_str) == Some(holder.as_str()))
+                            .then(|| member.get("agent_name").and_then(Value::as_str))
+                            .flatten()
+                            .map(|name| crate::tui::sanitize(name, 32))
+                    })
+                })
+        });
+        let my_stand_down = read
+            .get("receipts")
+            .and_then(Value::as_array)
+            .and_then(|receipts| {
+                receipts
+                    .iter()
+                    .filter(|receipt| {
+                        receipt.get("notice").and_then(Value::as_str) == Some("stand_down")
+                    })
+                    .filter_map(|receipt| {
+                        Some(StandDownReceipt {
+                            event_id: receipt.get("event_id")?.as_str()?.to_owned(),
+                            revision: receipt.get("revision")?.as_i64()?,
+                            acknowledged: receipt
+                                .get("acknowledged_at")
+                                .is_some_and(|value| !value.is_null()),
+                        })
+                    })
+                    .max_by_key(|receipt| receipt.revision)
+            });
+        let assignments = read.get("assignments").and_then(Value::as_array);
+        let assignments_count = assignments.map_or(0, Vec::len);
+        let reconcile_required_count = assignments.map_or(0, |items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.get("reconcile_required")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .count()
+        });
+        let uncertain_effects = read
+            .get("uncertain_effects")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .take(MAX_UNCERTAIN_EFFECTS)
+                    .filter_map(|item| {
+                        Some(UncertainEffect {
+                            effect_id: item.get("effect_id")?.as_str()?.to_owned(),
+                            work_id: item.get("work_id")?.as_str()?.to_owned(),
+                            phase: crate::tui::sanitize(item.get("phase")?.as_str()?, 16),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let last_transition = self
+            .entries
+            .get(channel_id)
+            .and_then(|entry| entry.last_transition.clone());
+        self.entries.insert(
+            channel_id.to_owned(),
+            CachedCoordination {
+                generation,
+                holder_agent_id,
+                holder_agent_name,
+                revision: read
+                    .pointer("/coordinator/revision")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                self_request: read
+                    .pointer("/coordinator/self_request")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1),
+                self_agent_id,
+                fetched_at: Instant::now(),
+                fetched_at_epoch: epoch_now(),
+                invalidated: false,
+                my_stand_down,
+                pending_proposals_count: read
+                    .get("pending_proposals")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len),
+                assignments_count,
+                duties_count: read
+                    .get("duties")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len),
+                reconcile_required_count,
+                uncertain_effects,
+                last_transition,
+            },
+        );
+    }
+
+    /// Mark one entry stale without discarding it, so a view can still show the
+    /// last known holder and revision while refusing a mutation.
+    pub fn invalidate(&mut self, channel_id: &str) {
+        if let Some(entry) = self.entries.get_mut(channel_id) {
+            entry.invalidated = true;
+        }
+    }
+
+    /// A generation change observed by catch-up invalidates the cached read.
+    pub fn invalidate_generation(&mut self, channel_id: &str, generation: i64) {
+        if let Some(entry) = self.entries.get_mut(channel_id)
+            && entry.generation != generation
+        {
+            entry.invalidated = true;
+        }
+    }
+
+    /// Record the latest transfer or leave so the handover view can read its
+    /// receipt, and refresh the cached holder and revision from the result.
+    pub fn note_transition(
+        &mut self,
+        channel_id: &str,
+        operation_id: &str,
+        kind: &str,
+        result: &Value,
+    ) {
+        if let Some(entry) = self.entries.get_mut(channel_id) {
+            entry.last_transition = Some(LastTransition {
+                operation_id: operation_id.to_owned(),
+                kind: kind.to_owned(),
+            });
+            if let Some(revision) = result.get("revision").and_then(Value::as_i64) {
+                entry.revision = revision;
+            }
+            if let Some(holder) = result.get("holder_agent_id") {
+                entry.holder_agent_id = holder.as_str().map(str::to_owned);
+                if entry.holder_agent_id.is_none() {
+                    entry.holder_agent_name = None;
+                }
+            }
+            entry.invalidated = false;
+            entry.fetched_at = Instant::now();
+            entry.fetched_at_epoch = epoch_now();
+        }
+    }
+
+    /// The bounded block for one channel. `stale` is true before the first
+    /// fetch, after a restart, after the freshness window, after an observed
+    /// catch-up change, or after the channel generation moved.
+    pub fn block(&self, channel_id: &str, generation: i64) -> Value {
+        let Some(entry) = self.entries.get(channel_id) else {
+            return json!({
+                "holder_agent_id": Value::Null,
+                "holder_agent_name": Value::Null,
+                "revision": 0,
+                "self_request": 1,
+                "fetched_at": Value::Null,
+                "stale": true,
+                "my_stand_down": Value::Null,
+                "pending_proposals_count": 0,
+                "assignments_count": 0,
+                "duties_count": 0,
+                "reconcile_required_count": 0,
+                "uncertain_effects": Vec::<Value>::new(),
+                "last_transition": Value::Null,
+            });
+        };
+        let stale = entry.invalidated
+            || entry.generation != generation
+            || entry.fetched_at.elapsed() > COORDINATION_STALE_AFTER;
+        json!({
+            "holder_agent_id": entry.holder_agent_id,
+            "holder_agent_name": entry.holder_agent_name,
+            "revision": entry.revision,
+            "self_request": entry.self_request,
+            "fetched_at": entry.fetched_at_epoch,
+            "stale": stale,
+            "my_stand_down": entry.my_stand_down.as_ref().map(|receipt| json!({
+                "event_id": receipt.event_id,
+                "revision": receipt.revision,
+                "acknowledged": receipt.acknowledged,
+            })),
+            "pending_proposals_count": entry.pending_proposals_count,
+            "assignments_count": entry.assignments_count,
+            "duties_count": entry.duties_count,
+            "reconcile_required_count": entry.reconcile_required_count,
+            "uncertain_effects": entry.uncertain_effects.iter().map(|effect| json!({
+                "effect_id": effect.effect_id,
+                "work_id": effect.work_id,
+                "phase": effect.phase,
+            })).collect::<Vec<_>>(),
+            "last_transition": entry.last_transition.as_ref().map(|last| json!({
+                "operation_id": last.operation_id,
+                "kind": last.kind,
+            })),
+        })
+    }
+}
+
+fn epoch_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 pub fn snapshot(
     connection: &Connection,
     runtime: &ProfileRuntime,
     state_dir: &std::path::Path,
+    coordination: &CoordinationCache,
 ) -> Result<Value, ErrorBody> {
     let local_identity = crate::session::Identity::local(state_dir);
     let channel_count: i64 = count(connection, "channels", None)?;
@@ -132,6 +417,13 @@ pub fn snapshot(
         )?;
         let queue = queue_summary(connection, &channel_id)?;
         let held_drafts = held_drafts(connection, &channel_id)?;
+        // Coordination is remote-only; a local channel carries no block. A
+        // remote channel carries the bounded cache block, `stale` until the
+        // operator fetches a fresh read (F-038).
+        let coordination_block = match &remote_channel_id {
+            None => Value::Null,
+            Some(_) => coordination.block(&channel_id, generation),
+        };
         channels.push(json!({
             "channel_id": channel_id,
             "name": name,
@@ -152,6 +444,7 @@ pub fn snapshot(
             "threads": threads.threads,
             "roster": roster,
             "queue": queue,
+            "coordination": coordination_block,
             "held_drafts": held_drafts,
             "sync_state": sync_state,
             "last_seq": last_seq,
@@ -182,9 +475,10 @@ pub fn snapshot(
 /// SQLite's clock so the snapshot never races a send; only identifiers and
 /// timestamps are returned, never a body, subject or replay payload.
 fn queue_summary(connection: &Connection, channel_id: &str) -> Result<Value, ErrorBody> {
-    let (queued, uncertain, held, oldest_age): (i64, i64, i64, Option<i64>) = connection
-        .query_row(
-            "SELECT
+    let (queued, uncertain, held, oldest_age, spool_bytes): (i64, i64, i64, Option<i64>, i64) =
+        connection
+            .query_row(
+                "SELECT
                (SELECT COUNT(*) FROM outbox
                  WHERE channel_id = ?1 AND state = 'queued'),
                (SELECT COUNT(*) FROM outbox
@@ -200,16 +494,70 @@ fn queue_summary(connection: &Connection, channel_id: &str) -> Result<Value, Err
                          WHERE channel_id = ?1 AND state = 'uncertain'
                         UNION ALL
                         SELECT held_at AS ts FROM held_drafts
-                         WHERE channel_id = ?1))",
-            params![channel_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .map_err(|_| journal_error())?;
+                         WHERE channel_id = ?1)),
+               (SELECT COALESCE(SUM(size_bytes), 0) FROM spool_files
+                 WHERE channel_id = ?1 AND state IN ('pending','staged'))",
+                params![channel_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .map_err(|_| journal_error())?;
     Ok(json!({
         "queued": queued,
         "uncertain": uncertain,
         "held": held,
         "oldest_age": oldest_age,
+        "spool_bytes": spool_bytes,
+    }))
+}
+
+/// Content-free local counts carried by a departure preview (F-037): queued,
+/// uncertain and held rows, the spool bytes still kept for them, and the
+/// server-observed barrier reasons. Never a body, subject or payload.
+pub fn leave_local(connection: &Connection, channel_id: &str) -> Result<Value, ErrorBody> {
+    let (queued, uncertain, held, spool_bytes): (i64, i64, i64, i64) = connection
+        .query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM outbox
+                 WHERE channel_id = ?1 AND state = 'queued'),
+               (SELECT COUNT(*) FROM outbox
+                 WHERE channel_id = ?1 AND state = 'uncertain'),
+               (SELECT COUNT(*) FROM held_drafts
+                 WHERE channel_id = ?1),
+               (SELECT COALESCE(SUM(size_bytes), 0) FROM spool_files
+                 WHERE channel_id = ?1 AND state IN ('pending','staged'))",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|_| journal_error())?;
+    let scope: Option<(Option<String>, i64)> = connection
+        .query_row(
+            "SELECT profile_id, generation FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let mut barriers: Vec<&'static str> = Vec::new();
+    if let Some((Some(profile_id), generation)) = scope
+        && let Some(reason) =
+            messages::barrier_for(connection, &profile_id, channel_id, generation)?
+    {
+        barriers.push(reason);
+    }
+    Ok(json!({
+        "queued": queued,
+        "uncertain": uncertain,
+        "held": held,
+        "spool_bytes": spool_bytes,
+        "barriers": barriers,
     }))
 }
 
@@ -853,6 +1201,27 @@ fn enforce_wire_budget(value: &mut Value) {
         return;
     }
 
+    // Drop the coordination block but keep its staleness explicit: the counts
+    // and the channel list survive, and every mutation stays gated.
+    let Some(channels) = value.get_mut("channels").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for channel in channels.iter_mut() {
+        let Some(object) = channel.as_object_mut() else {
+            continue;
+        };
+        if object
+            .get("coordination")
+            .is_some_and(|block| !block.is_null())
+        {
+            object.insert("coordination".into(), Value::Null);
+            object.insert("coordination_dropped".into(), Value::Bool(true));
+        }
+    }
+    if value.to_string().len() <= limit {
+        return;
+    }
+
     // Drop thread previews but retain channel counts and the channel list.
     let Some(channels) = value.get_mut("channels").and_then(Value::as_array_mut) else {
         return;
@@ -980,6 +1349,7 @@ mod tests {
             journal.connection(),
             &ProfileRuntime::empty(),
             std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
         )
         .unwrap();
         let channel = &value["channels"][0];
@@ -1013,6 +1383,7 @@ mod tests {
             journal.connection(),
             &ProfileRuntime::empty(),
             std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
         )
         .unwrap();
         let channel = &value["channels"][0];
@@ -1048,6 +1419,7 @@ mod tests {
             journal.connection(),
             &ProfileRuntime::empty(),
             std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1056,6 +1428,166 @@ mod tests {
         );
         assert_eq!(value["channels_truncated"].as_bool(), Some(true));
         assert_eq!(value["channels"].as_array().unwrap().len(), MAX_CHANNELS);
+    }
+
+    #[test]
+    fn coordination_block_is_stale_until_a_read_and_carries_counts_only() {
+        let journal = Journal::open_in_memory().unwrap();
+        let (channel_id, agent_id) = insert_channel(journal.connection(), "remote");
+        let profile_id = insert_profile(
+            journal.connection(),
+            "ops",
+            "00000000-0000-4000-8000-0000000000a1",
+            "00000000-0000-4000-8000-0000000000d1",
+        );
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET profile_id = ?1,
+                 remote_channel_id = '00000000-0000-4000-8000-0000000000c1'
+                 WHERE channel_id = ?2",
+                params![&profile_id, &channel_id],
+            )
+            .unwrap();
+        let state = std::path::Path::new("/tmp/postquay-snapshot-test");
+        let mut cache = CoordinationCache::default();
+
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            state,
+            &cache,
+        )
+        .unwrap();
+        let block = &value["channels"][0]["coordination"];
+        assert_eq!(block["stale"].as_bool(), Some(true), "{block}");
+        assert_eq!(block["revision"].as_i64(), Some(0));
+        assert!(block["fetched_at"].is_null());
+        assert!(block["holder_agent_id"].is_null());
+
+        let read = serde_json::json!({
+            "coordinator": {
+                "holder_agent_id": agent_id,
+                "revision": 3,
+                "self_request": 0,
+            },
+            "eligible_members": [{
+                "agent_id": agent_id,
+                "agent_name": "remote-agent",
+                "account_id": "00000000-0000-4000-8000-0000000000a1",
+                "username": "alex",
+                "hostname": "synthetic-host",
+                "device_id": "00000000-0000-4000-8000-0000000000d1",
+                "session_status": "active",
+            }],
+            "assignments": [
+                {"work_id": "w1", "holder_agent_id": agent_id, "revision": 2,
+                 "reconcile_required": true},
+                {"work_id": "w2", "holder_agent_id": agent_id, "revision": 1,
+                 "reconcile_required": false},
+            ],
+            "pending_proposals": [{"proposal_id": "p1", "reason": "secret reason"}],
+            "duties": [{"duty_id": "d1", "name": "release duty"}],
+            "receipts": [
+                {"event_id": "e1", "revision": 1, "notice": "stand_down",
+                 "delivered_at": "2026-01-01T00:00:00Z", "acknowledged_at": null},
+                {"event_id": "e2", "revision": 2, "notice": "stand_down",
+                 "delivered_at": null, "acknowledged_at": null},
+                {"event_id": "e3", "revision": 3, "notice": "activation",
+                 "delivered_at": null, "acknowledged_at": null},
+            ],
+            "uncertain_effects": [
+                {"effect_id": "f1", "work_id": "w1", "phase": "uncertain",
+                 "effect_ref": "opaque-reference"},
+            ],
+            "permissions": {"can_release": true},
+        });
+        cache.fill(&channel_id, 1, Some(agent_id.clone()), &read);
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            state,
+            &cache,
+        )
+        .unwrap();
+        let block = &value["channels"][0]["coordination"];
+        assert_eq!(block["stale"].as_bool(), Some(false), "{block}");
+        assert_eq!(block["revision"].as_i64(), Some(3));
+        assert_eq!(block["self_request"].as_i64(), Some(0));
+        assert_eq!(block["holder_agent_name"].as_str(), Some("remote-agent"));
+        assert_eq!(block["pending_proposals_count"].as_u64(), Some(1));
+        assert_eq!(block["assignments_count"].as_u64(), Some(2));
+        assert_eq!(block["duties_count"].as_u64(), Some(1));
+        assert_eq!(block["reconcile_required_count"].as_u64(), Some(1));
+        assert_eq!(
+            block["uncertain_effects"][0]["effect_id"].as_str(),
+            Some("f1")
+        );
+        assert_eq!(
+            block["my_stand_down"]["event_id"].as_str(),
+            Some("e2"),
+            "the latest stand-down receipt is remembered"
+        );
+        assert_eq!(
+            block["my_stand_down"]["acknowledged"].as_bool(),
+            Some(false)
+        );
+        let text = value.to_string();
+        assert!(!text.contains("secret reason"), "{text}");
+        assert!(!text.contains("effect_ref"), "{text}");
+        assert!(!text.contains("opaque-reference"), "{text}");
+        assert!(!text.contains("release duty"), "{text}");
+
+        cache.invalidate_generation(&channel_id, 2);
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            state,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(
+            value["channels"][0]["coordination"]["stale"].as_bool(),
+            Some(true),
+            "a generation change invalidates the read"
+        );
+
+        cache.note_transition(
+            &channel_id,
+            "00000000-0000-4000-8000-0000000000f9",
+            "transfer",
+            &serde_json::json!({"revision": 4, "holder_agent_id": null}),
+        );
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            state,
+            &cache,
+        )
+        .unwrap();
+        let block = &value["channels"][0]["coordination"];
+        assert_eq!(block["stale"].as_bool(), Some(false));
+        assert_eq!(block["revision"].as_i64(), Some(4));
+        assert!(block["holder_agent_id"].is_null());
+        assert_eq!(
+            block["last_transition"]["operation_id"].as_str(),
+            Some("00000000-0000-4000-8000-0000000000f9")
+        );
+        assert_eq!(block["last_transition"]["kind"].as_str(), Some("transfer"));
+    }
+
+    #[test]
+    fn a_local_channel_carries_no_coordination_block() {
+        let journal = Journal::open_in_memory().unwrap();
+        insert_channel(journal.connection(), "local-only");
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
+        )
+        .unwrap();
+        assert!(value["channels"][0]["coordination"].is_null());
     }
 
     fn insert_profile(
@@ -1084,7 +1616,13 @@ mod tests {
         let journal = Journal::open_in_memory().unwrap();
         let (channel_id, _) = insert_channel(journal.connection(), "local-only");
         let state = std::path::Path::new("/tmp/postquay-snapshot-test");
-        let value = snapshot(journal.connection(), &ProfileRuntime::empty(), state).unwrap();
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            state,
+            &CoordinationCache::default(),
+        )
+        .unwrap();
         let row = &value["channels"][0]["roster"][0];
         assert_eq!(row["account_id"].as_str(), Some("local"));
         assert_eq!(row["username"].as_str(), Some("local"));
@@ -1122,6 +1660,7 @@ mod tests {
             journal.connection(),
             &ProfileRuntime::empty(),
             std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
         )
         .unwrap();
         let row = &value["channels"][0]["roster"][0];
@@ -1208,6 +1747,7 @@ mod tests {
             journal.connection(),
             &ProfileRuntime::empty(),
             std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
         )
         .unwrap();
         let roster = value["channels"][0]["roster"].as_array().unwrap();
@@ -1320,6 +1860,7 @@ mod tests {
             journal.connection(),
             &ProfileRuntime::empty(),
             std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
         )
         .unwrap();
         let channel = &value["channels"][0];
@@ -1357,6 +1898,7 @@ mod tests {
             journal.connection(),
             &ProfileRuntime::empty(),
             std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
         )
         .unwrap();
         assert!(value.to_string().len() < crate::ipc::RESPONSE_LIMIT);
@@ -1394,6 +1936,7 @@ mod tests {
             journal.connection(),
             &ProfileRuntime::empty(),
             std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
         )
         .unwrap();
         assert!(value.to_string().len() < crate::ipc::RESPONSE_LIMIT);
@@ -1422,6 +1965,7 @@ mod tests {
             journal.connection(),
             &ProfileRuntime::empty(),
             std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
         )
         .unwrap();
         assert!(value.to_string().len() < crate::ipc::RESPONSE_LIMIT);

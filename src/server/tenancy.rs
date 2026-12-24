@@ -9,6 +9,7 @@
 
 use crate::server::auth::tokens;
 use crate::server::context::{AuthContext, MembershipState, OrgContext, OrgKind, OrgRole};
+use crate::server::coordination;
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -576,6 +577,7 @@ fn end_device_sessions(
             params![now_text, org_id, device_id],
         )
         .map_err(|_| AuthError::Internal)?;
+    coordination::end_leases_for_device(transaction, org_id, device_id)?;
     Ok(())
 }
 
@@ -594,6 +596,7 @@ fn end_account_sessions(
             params![now_text, org_id, account_id],
         )
         .map_err(|_| AuthError::Internal)?;
+    coordination::end_leases_for_account(transaction, org_id, account_id)?;
     Ok(())
 }
 

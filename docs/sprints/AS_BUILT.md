@@ -36,3 +36,9 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S05 · [F-030 Evidence inspection and recovery](as-built/S05/F-030.md) · 2026-12-23
 - S05 · [F-031 DigitalOcean deployment package](as-built/S05/F-031.md) · 2026-12-23
 - S05 · [F-032 Off-host backup and restore drill](as-built/S05/F-032.md) · 2026-12-23
+- S06 · [F-033 Exclusive work claims](as-built/S06/F-033.md) · 2026-12-23
+- S06 · [F-034 Optional channel coordinator](as-built/S06/F-034.md) · 2026-12-23
+- S06 · [F-035 Transfer proposals and consent](as-built/S06/F-035.md) · 2026-12-23
+- S06 · [F-036 Transfer work and selected duties together](as-built/S06/F-036.md) · 2026-12-23
+- S06 · [F-037 Leave, revoke and hand over](as-built/S06/F-037.md) · 2026-12-23
+- S06 · [F-038 Live coordination terminal](as-built/S06/F-038.md) · 2026-12-24

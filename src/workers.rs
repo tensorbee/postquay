@@ -156,6 +156,113 @@ pub enum WorkerRequest {
         channel_id: String,
         operation_id: String,
     },
+    /// Read one account-keyed transfer or leave receipt for the operator
+    /// terminal (F-038). Unlike `FetchOperation`, it accepts a mutation receipt
+    /// that carries a kind and a result instead of a message ID.
+    FetchReceipt {
+        operation_id: String,
+    },
+    /// Grant one execution lease (F-033).
+    Claim {
+        channel_id: String,
+        agent_id: String,
+        message_id: String,
+        operation_id: String,
+        generation: i64,
+    },
+    /// Renew one active execution lease (F-033).
+    RenewLease {
+        channel_id: String,
+        lease_id: String,
+        session_id: String,
+        fencing: i64,
+        operation_id: String,
+    },
+    /// Release one execution lease (F-033).
+    ReleaseLease {
+        channel_id: String,
+        lease_id: String,
+        session_id: String,
+        fencing: i64,
+        operation_id: String,
+    },
+    /// Record one external-effect checkpoint (F-033).
+    RecordEffect {
+        channel_id: String,
+        lease_id: String,
+        session_id: String,
+        fencing: i64,
+        operation_id: String,
+        effect_id: String,
+        effect_ref: String,
+        phase: String,
+    },
+    /// Resolve one uncertain external effect (F-033).
+    ResolveEffect {
+        channel_id: String,
+        effect_id: String,
+        operation_id: String,
+        resolution: String,
+    },
+    /// Read the bounded coordination view (F-034).
+    CoordinationRead {
+        channel_id: String,
+    },
+    /// Request the vacant coordinator role (F-034).
+    CoordinationRequest {
+        channel_id: String,
+        agent_id: String,
+        operation_id: String,
+    },
+    /// Release the caller's coordinator role (F-034).
+    CoordinationRelease {
+        channel_id: String,
+        agent_id: String,
+        operation_id: String,
+    },
+    /// Acknowledge one notice receipt (F-034).
+    CoordinationAcknowledge {
+        channel_id: String,
+        agent_id: String,
+        event_id: String,
+        operation_id: String,
+    },
+    /// Fill a vacant coordinator role by an admin grant (F-034).
+    CoordinationGrant {
+        channel_id: String,
+        agent_id: String,
+        target_agent_id: String,
+        operation_id: String,
+    },
+    /// Change the per-channel vacant-role policy (F-034).
+    CoordinationPolicy {
+        channel_id: String,
+        operation_id: String,
+        self_request: i64,
+    },
+    /// One expiring transfer preview (F-035).
+    TransitionPreview {
+        channel_id: String,
+        agent_id: String,
+        body: Value,
+    },
+    /// Apply one preview: offer, request, accept, decline or cancel (F-035).
+    TransitionApply {
+        channel_id: String,
+        agent_id: String,
+        body: Value,
+        operation_id: String,
+    },
+    /// Create one named duty (F-035).
+    DutyCreate {
+        channel_id: String,
+        body: Value,
+    },
+    /// Apply an operator override (F-035).
+    CoordinatorOverride {
+        channel_id: String,
+        body: Value,
+    },
     /// Reserve one manifest entry on the server (F-029).
     ReserveUpload {
         channel_id: String,
@@ -290,6 +397,10 @@ pub struct PublishRequest {
     pub attachments: Vec<AttachmentRef>,
     /// Explicit evidence references of a resolution (F-030). Empty otherwise.
     pub evidence: Vec<crate::attachments::EvidenceRef>,
+    /// The named execution lease of a reply (F-033). Both fields are present or
+    /// absent together.
+    pub lease_id: Option<String>,
+    pub fencing: Option<i64>,
 }
 
 /// One queued or uncertain row handed to the worker for receipt reconciliation
@@ -461,6 +572,43 @@ pub enum WorkerOutcome {
         seq: i64,
     },
     OperationMissing,
+    ClaimGranted {
+        lease_id: String,
+        fencing: i64,
+        expires_at: String,
+        session_id: String,
+        replayed: bool,
+        existing: bool,
+    },
+    LeaseRenewed {
+        expires_at: String,
+    },
+    LeaseReleased {
+        state: String,
+    },
+    EffectRecorded {
+        phase: String,
+        recorded_at: String,
+    },
+    EffectResolved {
+        resolution: String,
+        resolved_at: String,
+    },
+    /// The bounded coordination view (F-034).
+    Coordination(Value),
+    /// One committed coordinator mutation (F-034).
+    CoordinatorTransition(Value),
+    /// One expiring transfer preview (F-035).
+    TransitionPreview(Value),
+    /// One applied transfer preview (F-035).
+    TransitionApplied(Value),
+    /// One transfer or leave receipt read by the operator terminal (F-038).
+    Receipt(Value),
+    /// One created duty (F-035).
+    DutyCreated(Value),
+    /// One applied operator override (F-035).
+    CoordinatorOverridden(Value),
+    /// One committed server upload referenced by a publish (F-029).
     UploadReserved {
         upload_id: String,
         offset: u64,
@@ -1349,6 +1497,384 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::FetchReceipt { operation_id } => {
+            match fetch_receipt(cache, identity, store, remote, &operation_id) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::Receipt(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::Claim {
+            channel_id,
+            agent_id,
+            message_id,
+            operation_id,
+            generation,
+        } => match claim_lease(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &message_id,
+            &operation_id,
+            generation,
+        ) {
+            Ok(granted) => WorkerReport {
+                outcome: WorkerOutcome::ClaimGranted {
+                    lease_id: granted.lease_id,
+                    fencing: granted.fencing,
+                    expires_at: granted.expires_at,
+                    session_id: granted.session_id,
+                    replayed: granted.replayed,
+                    existing: granted.existing,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::RenewLease {
+            channel_id,
+            lease_id,
+            session_id,
+            fencing,
+            operation_id,
+        } => match remote_body(cache, identity, store, remote, |token| {
+            remote.renew_lease(
+                &identity.origin,
+                token,
+                &channel_id,
+                &lease_id,
+                &serde_json::json!({
+                    "operation_id": operation_id,
+                    "session_id": session_id,
+                    "fencing": fencing,
+                }),
+            )
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::LeaseRenewed {
+                    expires_at: body
+                        .get("expires_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::ReleaseLease {
+            channel_id,
+            lease_id,
+            session_id,
+            fencing,
+            operation_id,
+        } => match remote_body(cache, identity, store, remote, |token| {
+            remote.release_lease(
+                &identity.origin,
+                token,
+                &channel_id,
+                &lease_id,
+                &serde_json::json!({
+                    "operation_id": operation_id,
+                    "session_id": session_id,
+                    "fencing": fencing,
+                }),
+            )
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::LeaseReleased {
+                    state: body
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("released")
+                        .to_owned(),
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::RecordEffect {
+            channel_id,
+            lease_id,
+            session_id,
+            fencing,
+            operation_id,
+            effect_id,
+            effect_ref,
+            phase,
+        } => match remote_body(cache, identity, store, remote, |token| {
+            remote.record_effect(
+                &identity.origin,
+                token,
+                &channel_id,
+                &lease_id,
+                &serde_json::json!({
+                    "operation_id": operation_id,
+                    "session_id": session_id,
+                    "fencing": fencing,
+                    "effect_id": effect_id,
+                    "effect_ref": effect_ref,
+                    "phase": phase,
+                }),
+            )
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::EffectRecorded {
+                    phase: body
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&phase)
+                        .to_owned(),
+                    recorded_at: body
+                        .get("recorded_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::ResolveEffect {
+            channel_id,
+            effect_id,
+            operation_id,
+            resolution,
+        } => match remote_body(cache, identity, store, remote, |token| {
+            remote.resolve_effect(
+                &identity.origin,
+                token,
+                &channel_id,
+                &effect_id,
+                &serde_json::json!({
+                    "operation_id": operation_id,
+                    "resolution": resolution,
+                }),
+            )
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::EffectResolved {
+                    resolution: body
+                        .get("resolution")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&resolution)
+                        .to_owned(),
+                    resolved_at: body
+                        .get("resolved_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CoordinationRead { channel_id } => {
+            match coordination_read(cache, identity, store, remote, &channel_id) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::Coordination(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::CoordinationRequest {
+            channel_id,
+            agent_id,
+            operation_id,
+        } => match coordination_transition(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            "request",
+            &operation_id,
+            None,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::CoordinatorTransition(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CoordinationRelease {
+            channel_id,
+            agent_id,
+            operation_id,
+        } => match coordination_transition(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            "release",
+            &operation_id,
+            None,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::CoordinatorTransition(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CoordinationAcknowledge {
+            channel_id,
+            agent_id,
+            event_id,
+            operation_id,
+        } => match coordination_transition(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            "acknowledge",
+            &operation_id,
+            Some(&event_id),
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::CoordinatorTransition(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CoordinationGrant {
+            channel_id,
+            agent_id,
+            target_agent_id,
+            operation_id,
+        } => match coordination_grant(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &target_agent_id,
+            &operation_id,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::CoordinatorTransition(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CoordinationPolicy {
+            channel_id,
+            operation_id,
+            self_request,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            remote.coordination_action(
+                &identity.origin,
+                token,
+                &channel_id,
+                "policy",
+                &serde_json::json!({
+                    "operation_id": operation_id,
+                    "self_request": self_request,
+                }),
+            )
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::CoordinatorTransition(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::TransitionPreview {
+            channel_id,
+            agent_id,
+            body,
+        } => match transition_preview(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            body,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::TransitionPreview(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::TransitionApply {
+            channel_id,
+            agent_id,
+            body,
+            operation_id,
+        } => match transition_apply(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            body,
+            &operation_id,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::TransitionApplied(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::DutyCreate { channel_id, body } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.duty_create(&identity.origin, token, &channel_id, &body)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::DutyCreated(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::CoordinatorOverride { channel_id, body } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.transition_override(&identity.origin, token, &channel_id, &body)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::CoordinatorOverridden(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::ReserveUpload {
             channel_id,
             agent_id,
@@ -1964,6 +2490,284 @@ where
     Ok(response.body)
 }
 
+/// Read the bounded coordination view (F-034).
+fn coordination_read(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+) -> Result<Value, WorkerFailure> {
+    remote_body(cache, identity, store, remote, |token| {
+        remote.coordination_read(&identity.origin, token, channel_id)
+    })
+}
+
+/// Settle one mutation whose write call ended without an answer. The receipt
+/// lookup reuses the same operation ID the mutation carried: a found
+/// account-keyed mutation receipt is the committed result, and a missing or
+/// unusable answer leaves the outcome uncertain (exit 7), never success or
+/// failure (S4-R1, S6 sprint review finding 1).
+fn settle_mutation(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    operation_id: &str,
+) -> Result<Value, WorkerFailure> {
+    let response = match call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_operation(&identity.origin, token, operation_id)
+    }) {
+        Ok(response) => response,
+        Err(_) => return Err(WorkerFailure::Uncertain),
+    };
+    if response.status != 200 {
+        return Err(WorkerFailure::Uncertain);
+    }
+    let Some(mut result) = response
+        .body
+        .get("result")
+        .filter(|result| result.is_object())
+        .cloned()
+    else {
+        // A message receipt cannot prove this mutation committed.
+        return Err(WorkerFailure::Uncertain);
+    };
+    result["replayed"] = serde_json::json!(true);
+    Ok(result)
+}
+
+/// Run one mutation and reconcile a lost response through the same operation
+/// ID. A refusal with an answer keeps its own error; a transport failure may
+/// have committed, so it is settled from the receipt or reported uncertain.
+fn mutation_with_recovery<F>(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    operation_id: &str,
+    call: F,
+) -> Result<Value, WorkerFailure>
+where
+    F: FnMut(&str) -> Result<HttpResponse, ClientError>,
+{
+    match remote_body(cache, identity, store, remote, call) {
+        Ok(body) => Ok(body),
+        Err(WorkerFailure::Unavailable | WorkerFailure::Uncertain) => {
+            settle_mutation(cache, identity, store, remote, operation_id)
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
+/// Read the current revision (and lease or receipt) before one transition. The
+/// server remains the authority; the read only supplies the revision the
+/// caller must present.
+#[allow(clippy::too_many_arguments)]
+fn coordination_transition(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    action: &str,
+    operation_id: &str,
+    event_id: Option<&str>,
+) -> Result<Value, WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let state = coordination_read(cache, identity, store, remote, channel_id)?;
+    let revision = state
+        .pointer("/coordinator/revision")
+        .and_then(Value::as_i64)
+        .ok_or(WorkerFailure::InvalidResponse)?;
+    let body = match action {
+        "request" => serde_json::json!({
+            "operation_id": operation_id,
+            "session_id": session_id,
+            "revision": revision,
+        }),
+        "release" => {
+            let holder = state
+                .pointer("/coordinator/holder_agent_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| WorkerFailure::Remote("not_coordinator".to_owned()))?;
+            let lease = state
+                .get("lease")
+                .filter(|lease| !lease.is_null())
+                .ok_or_else(|| WorkerFailure::Remote("lease_superseded".to_owned()))?;
+            let lease_id = lease
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .ok_or(WorkerFailure::InvalidResponse)?;
+            let fencing = lease
+                .get("fencing")
+                .and_then(Value::as_i64)
+                .ok_or(WorkerFailure::InvalidResponse)?;
+            serde_json::json!({
+                "operation_id": operation_id,
+                "session_id": session_id,
+                "holder_agent_id": holder,
+                "revision": revision,
+                "lease_id": lease_id,
+                "fencing": fencing,
+            })
+        }
+        "acknowledge" => {
+            let event_id = event_id.ok_or(WorkerFailure::InvalidResponse)?;
+            let receipts = state
+                .get("receipts")
+                .and_then(Value::as_array)
+                .ok_or(WorkerFailure::InvalidResponse)?;
+            let receipt = receipts
+                .iter()
+                .find(|receipt| receipt.get("event_id").and_then(Value::as_str) == Some(event_id))
+                .ok_or_else(|| WorkerFailure::Remote("not_found".to_owned()))?;
+            let revision = receipt
+                .get("revision")
+                .and_then(Value::as_i64)
+                .ok_or(WorkerFailure::InvalidResponse)?;
+            serde_json::json!({
+                "operation_id": operation_id,
+                "event_id": event_id,
+                "revision": revision,
+                "session_id": session_id,
+            })
+        }
+        _ => return Err(WorkerFailure::InvalidResponse),
+    };
+    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
+        remote.coordination_action(&identity.origin, token, channel_id, action, &body)
+    })
+}
+
+/// Read the current revision before an admin grant; the server checks the
+/// target and authority.
+#[allow(clippy::too_many_arguments)]
+fn coordination_grant(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    target_agent_id: &str,
+    operation_id: &str,
+) -> Result<Value, WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let state = coordination_read(cache, identity, store, remote, channel_id)?;
+    let revision = state
+        .pointer("/coordinator/revision")
+        .and_then(Value::as_i64)
+        .ok_or(WorkerFailure::InvalidResponse)?;
+    let body = serde_json::json!({
+        "operation_id": operation_id,
+        "session_id": session_id,
+        "target_agent_id": target_agent_id,
+        "revision": revision,
+    });
+    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
+        remote.coordination_action(&identity.origin, token, channel_id, "grant", &body)
+    })
+}
+
+/// One expiring transfer preview. The worker injects the session ID it just
+/// ensured; the service never supplies an identity the session does not bind.
+#[allow(clippy::too_many_arguments)]
+fn transition_preview(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    mut body: Value,
+) -> Result<Value, WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    body["session_id"] = serde_json::json!(session_id);
+    remote_body(cache, identity, store, remote, |token| {
+        remote.transition_preview(&identity.origin, token, channel_id, &body)
+    })
+}
+
+/// Apply one preview. The worker injects the session and the operation ID so a
+/// lost response can be recovered through `GET /v1/operations/{operation_id}`.
+#[allow(clippy::too_many_arguments)]
+fn transition_apply(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    mut body: Value,
+    operation_id: &str,
+) -> Result<Value, WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    body["session_id"] = serde_json::json!(session_id);
+    body["operation_id"] = serde_json::json!(operation_id);
+    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
+        remote.transition_apply(&identity.origin, token, channel_id, &body)
+    })
+}
+
+/// One account-keyed transfer or leave receipt for the operator terminal
+/// (F-038). It returns the server's bounded receipt body (IDs, kind, a state
+/// word and timestamps) and never a body, reason or reference.
+fn fetch_receipt(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    operation_id: &str,
+) -> Result<Value, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_operation(&identity.origin, token, operation_id)
+    })?;
+    match response.status {
+        200 => {
+            let body = response.body;
+            let object = body
+                .as_object()
+                .ok_or(WorkerFailure::InvalidResponse)?
+                .clone();
+            // Keep only the documented receipt fields; never echo an unknown
+            // server field into the terminal.
+            let mut receipt = serde_json::Map::new();
+            for key in [
+                "operation_id",
+                "channel_id",
+                "message_id",
+                "seq",
+                "kind",
+                "result",
+                "created_at",
+            ] {
+                if let Some(value) = object.get(key)
+                    && !value.is_null()
+                {
+                    receipt.insert(key.to_owned(), value.clone());
+                }
+            }
+            Ok(Value::Object(receipt))
+        }
+        404 => Err(WorkerFailure::Remote("not_found".to_owned())),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
 /// Find this profile's agent in a remote channel roster. The account ID comes
 /// from the verified profile row; caller-supplied identity is never used. A
 /// transport or server error just means no membership could be attributed; an
@@ -2150,6 +2954,10 @@ fn publish_body(request: &PublishRequest, session_id: &str) -> Value {
     });
     if !request.evidence.is_empty() {
         body["evidence"] = crate::attachments::evidence_json(&request.evidence);
+    }
+    if let (Some(lease_id), Some(fencing)) = (&request.lease_id, request.fencing) {
+        body["lease_id"] = serde_json::json!(lease_id);
+        body["fencing"] = serde_json::json!(fencing);
     }
     body
 }
@@ -2765,6 +3573,61 @@ fn fetch_operation(
             body_i64(&response.body, "seq").ok_or(WorkerFailure::InvalidResponse)?,
         ))),
         404 => Ok(None),
+        _ => Err(remote_failure(&response)),
+    }
+}
+
+/// One granted lease as the worker reports it.
+struct GrantedLease {
+    lease_id: String,
+    fencing: i64,
+    expires_at: String,
+    session_id: String,
+    replayed: bool,
+    existing: bool,
+}
+
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly.
+fn claim_lease(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    message_id: &str,
+    operation_id: &str,
+    generation: i64,
+) -> Result<GrantedLease, WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    let body = serde_json::json!({
+        "operation_id": operation_id,
+        "session_id": session_id,
+        "generation": generation,
+    });
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.claim_message(&identity.origin, token, channel_id, message_id, &body)
+    })?;
+    match response.status {
+        200 | 201 => Ok(GrantedLease {
+            lease_id: body_string(&response.body, "lease_id")?,
+            fencing: body_i64(&response.body, "fencing").ok_or(WorkerFailure::InvalidResponse)?,
+            expires_at: body_string(&response.body, "expires_at")?,
+            session_id,
+            replayed: response
+                .body
+                .get("replayed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            existing: response
+                .body
+                .get("existing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
         _ => Err(remote_failure(&response)),
     }
 }
@@ -3779,6 +4642,8 @@ mod tests {
             body: "hello".to_owned(),
             attachments: Vec::new(),
             evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
         }
     }
 
@@ -3820,6 +4685,132 @@ mod tests {
             retry_after: None,
             status: 404,
             body: serde_json::json!({"error": {"code": "not_found"}}),
+        }
+    }
+
+    /// The committed result a transition or coordinator mutation stores in its
+    /// account-keyed receipt. `GET /v1/operations/{id}` returns it under
+    /// `result` with the receipt kind (S6-R2).
+    fn mutation_receipt_response() -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 200,
+            body: serde_json::json!({
+                "operation_id": "00000000-0000-4000-8000-0000000000f1",
+                "channel_id": "00000000-0000-4000-8000-0000000000c1",
+                "kind": "transfer",
+                "result": {
+                    "proposal_id": "proposal",
+                    "state": "pending",
+                    "preview_id": "preview",
+                },
+                "created_at": "2026-01-01T00:00:00Z",
+            }),
+        }
+    }
+
+    fn coordination_state_response() -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 200,
+            body: serde_json::json!({
+                "coordinator": {"holder_agent_id": "agent", "revision": 2},
+                "lease": {"lease_id": "lease", "fencing": 3, "expires_at": "2026-01-01T00:05:00Z"},
+                "receipts": [],
+            }),
+        }
+    }
+
+    /// A remote whose mutation call loses its response. `fetch_operation`
+    /// answers with the scripted receipt, so a test proves whether the worker
+    /// settles from the same operation ID or reports an uncertain outcome.
+    struct DroppedMutation {
+        applies: AtomicUsize,
+        fetches: AtomicUsize,
+        last_operation: Mutex<Option<String>>,
+        receipt: fn() -> HttpResponse,
+    }
+
+    impl DroppedMutation {
+        fn with_receipt(receipt: fn() -> HttpResponse) -> Self {
+            Self {
+                applies: AtomicUsize::new(0),
+                fetches: AtomicUsize::new(0),
+                last_operation: Mutex::new(None),
+                receipt,
+            }
+        }
+    }
+
+    impl RemoteApi for DroppedMutation {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("the token is cached")
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn create_session(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            Ok(session_response())
+        }
+        fn coordination_read(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            Ok(coordination_state_response())
+        }
+        fn coordination_action(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            self.applies.fetch_add(1, Ordering::SeqCst);
+            Err(ClientError::ServiceUnavailable)
+        }
+        fn transition_apply(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            self.applies.fetch_add(1, Ordering::SeqCst);
+            Err(ClientError::ServiceUnavailable)
+        }
+        fn fetch_operation(
+            &self,
+            _: &str,
+            _: &str,
+            operation_id: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            *self
+                .last_operation
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(operation_id.to_owned());
+            Ok((self.receipt)())
         }
     }
 
@@ -4216,6 +5207,167 @@ mod tests {
             assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
             assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
             assert_eq!(remote.refreshes.load(Ordering::SeqCst), refreshes);
+        }
+    }
+
+    #[test]
+    fn a_dropped_transition_commit_is_settled_from_the_same_operation_receipt() {
+        // The server committed the transition but the response was lost. The
+        // worker reads the account-keyed receipt with the same operation ID and
+        // returns the stored result instead of reporting a failure.
+        let remote = DroppedMutation::with_receipt(mutation_receipt_response);
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let body = serde_json::json!({"action": "offer", "preview_id": "preview"});
+        let result = transition_apply(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            "channel",
+            "agent",
+            body,
+            "00000000-0000-4000-8000-0000000000f1",
+        )
+        .expect("the receipt settles the mutation");
+        assert_eq!(result["state"].as_str(), Some("pending"));
+        assert_eq!(result["proposal_id"].as_str(), Some("proposal"));
+        assert_eq!(result["replayed"].as_bool(), Some(true));
+        assert_eq!(remote.applies.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            remote.last_operation.lock().unwrap().as_deref(),
+            Some("00000000-0000-4000-8000-0000000000f1"),
+            "the lookup reuses the mutation's operation ID"
+        );
+    }
+
+    #[test]
+    fn a_dropped_transition_without_a_receipt_is_uncertain_not_a_failure() {
+        // Neither the write nor the lookup answered: the outcome is uncertain
+        // and the worker never reports success or a clean failure.
+        let remote = DroppedMutation::with_receipt(not_found);
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let body = serde_json::json!({"action": "leave", "preview_id": "preview"});
+        let result = transition_apply(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            "channel",
+            "agent",
+            body,
+            "00000000-0000-4000-8000-0000000000f1",
+        );
+        assert_eq!(result, Err(WorkerFailure::Uncertain));
+        assert_eq!(remote.applies.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_dropped_coordinator_request_is_settled_from_its_receipt() {
+        let remote = DroppedMutation::with_receipt(mutation_receipt_response);
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let result = coordination_transition(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            "channel",
+            "agent",
+            "request",
+            "00000000-0000-4000-8000-0000000000f1",
+            None,
+        )
+        .expect("the receipt settles the request");
+        assert_eq!(result["state"].as_str(), Some("pending"));
+        assert_eq!(result["replayed"].as_bool(), Some(true));
+        assert_eq!(remote.applies.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_dropped_coordinator_request_without_a_receipt_is_uncertain() {
+        let remote = DroppedMutation::with_receipt(not_found);
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let result = coordination_transition(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            "channel",
+            "agent",
+            "release",
+            "00000000-0000-4000-8000-0000000000f1",
+            None,
+        );
+        assert_eq!(result, Err(WorkerFailure::Uncertain));
+        assert_eq!(remote.applies.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_operator_receipt_keeps_only_documented_fields() {
+        fn full_receipt() -> Result<HttpResponse, ClientError> {
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: serde_json::json!({
+                    "operation_id": "00000000-0000-4000-8000-0000000000f1",
+                    "channel_id": "00000000-0000-4000-8000-0000000000c1",
+                    "message_id": "00000000-0000-4000-8000-0000000000e1",
+                    "seq": 7,
+                    "kind": "transfer",
+                    "result": "committed",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "body": "synthetic body",
+                    "reason": "operator override",
+                    "effect_ref": "opaque",
+                    "access_token": "pqa_SYNTHETIC",
+                }),
+            })
+        }
+
+        let remote = ScriptedRemote {
+            fetch: Some(full_receipt),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, _sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let receipt = fetch_receipt(
+            &mut cache,
+            &identity(),
+            &store,
+            &remote,
+            "00000000-0000-4000-8000-0000000000f1",
+        )
+        .expect("receipt");
+        assert_eq!(receipt["kind"], "transfer");
+        assert_eq!(receipt["result"], "committed");
+        for key in ["body", "reason", "effect_ref", "access_token"] {
+            assert!(receipt.get(key).is_none(), "{key} leaked: {receipt}");
         }
     }
 

@@ -345,11 +345,6 @@ mod acceptance {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     }
 
-    fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-        listener.local_addr().expect("local address").port()
-    }
-
     fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
@@ -719,16 +714,20 @@ mod acceptance {
         start_gnome_keyring();
         let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let server_port = free_port();
-        let origin = format!("http://127.0.0.1:{server_port}");
+        // `serve` binds an ephemeral loopback port and reports the bound
+        // address on its readiness line, so the harness never reserves a port
+        // and releases it before the server binds (S06 fix finding 7). The
+        // configured public origin appears only in invitation links, which
+        // this test redeems directly.
         let config = write_config(
             server_dir.path(),
-            &format!("127.0.0.1:{server_port}"),
-            &origin,
+            "127.0.0.1:0",
+            "https://comms.example.test",
             &issuer,
         );
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = format!("http://{}", server.address);
 
         let home = private_tempdir();
         let daemon = start_daemon(home.path());
@@ -882,18 +881,19 @@ mod acceptance {
         start_gnome_keyring();
         let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
-        let server_port = free_port();
-        let proxy_port = free_port();
-        let proxy_origin = format!("http://127.0.0.1:{proxy_port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{server_port}"),
-            &proxy_origin,
-            &issuer,
+        // Bind the proxy listener before writing the config, so its ephemeral
+        // port is known for the public origin, and hand the same listener to
+        // the proxy after the server reports its bound address. Neither port
+        // is reserved and released before it is bound (S06 fix finding 7).
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind the proxy listener");
+        let proxy_origin = format!(
+            "http://{}",
+            proxy_listener.local_addr().expect("proxy address")
         );
+        let config = write_config(server_dir.path(), "127.0.0.1:0", &proxy_origin, &issuer);
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
-        let proxy = DroppingProxy::start(server.address, proxy_port);
+        let proxy = DroppingProxy::from_listener(proxy_listener, server.address);
 
         let home = private_tempdir();
         let daemon = start_daemon(home.path());

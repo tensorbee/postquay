@@ -484,6 +484,18 @@ pub fn create_channel(
         &input.agent_name,
         &now_text,
     )?;
+    // Every channel owns exactly one coordinator row: vacant at revision 0
+    // with the member-delegated policy (F-034, S6-R6). The row is created with
+    // the channel so a later read never has to write.
+    transaction
+        .execute(
+            "INSERT INTO channel_coordinators
+             (channel_id, holder_agent_id, revision, self_request, lease_fencing,
+              updated_at, updated_by_agent_id, updated_by_account_id)
+             VALUES (?1, NULL, 0, 1, 0, ?2, NULL, NULL)",
+            params![channel_id, now_text],
+        )
+        .map_err(|_| AuthError::Internal)?;
     transaction
         .execute(
             "INSERT INTO channel_memberships (

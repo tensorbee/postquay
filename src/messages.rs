@@ -40,6 +40,20 @@ const REPLY_FIELDS: &[&str] = &[
     "allow_queue",
 ];
 
+/// A remote reply additionally carries the optional named lease (F-033). The
+/// local parser keeps `REPLY_FIELDS` and refuses the lease fields.
+const REMOTE_REPLY_FIELDS: &[&str] = &[
+    "operation_id",
+    "parent_id",
+    "kind",
+    "subject",
+    "body",
+    "requires_response",
+    "allow_queue",
+    "lease_id",
+    "fencing",
+];
+
 const RESOLVE_FIELDS: &[&str] = &[
     "operation_id",
     "parent_id",
@@ -348,6 +362,10 @@ pub struct RemoteMessage {
     pub subject: String,
     pub body: String,
     pub allow_queue: bool,
+    /// The named execution lease of a reply (F-033). Both fields are present or
+    /// absent together; an S04 reply carries neither.
+    pub lease_id: Option<String>,
+    pub fencing: Option<i64>,
     /// The ordered attachment manifest committed with the outbox row (F-029).
     /// Empty for an S04 send.
     pub attachments: Vec<ManifestEntry>,
@@ -413,6 +431,8 @@ pub fn send_remote_with_attachments(
                 subject.to_owned(),
                 body.to_owned(),
                 allow_queue,
+                None,
+                None,
                 staged,
                 &[],
             )
@@ -440,6 +460,8 @@ pub fn send_remote_with_attachments(
                 subject.to_owned(),
                 body.to_owned(),
                 allow_queue,
+                None,
+                None,
                 staged,
                 &[],
             )
@@ -466,7 +488,7 @@ pub fn reply_remote_with_attachments(
     fields: &Map<String, Value>,
     staged: &[ManifestEntry],
 ) -> Result<RemoteMessage, ErrorBody> {
-    reject_unknown(fields, REPLY_FIELDS)?;
+    reject_unknown(fields, REMOTE_REPLY_FIELDS)?;
     let operation_id = operation_id(fields)?;
     let parent_id = operation_id_from(fields, "parent_id")?;
     let kind = string(fields, "kind")?;
@@ -498,6 +520,13 @@ pub fn reply_remote_with_attachments(
         return Err(invalid_payload());
     }
     let allow_queue = optional_bool(fields, "allow_queue")?.unwrap_or(false);
+    let lease_id = optional_string(fields, "lease_id")?;
+    let fencing = optional_i64(fields, "fencing")?;
+    match (&lease_id, fencing) {
+        (None, None) => {}
+        (Some(lease_id), Some(fencing)) if Uuid::parse_str(lease_id).is_ok() && fencing >= 1 => {}
+        _ => return Err(invalid_payload()),
+    }
     stage_remote(
         connection,
         context,
@@ -508,6 +537,8 @@ pub fn reply_remote_with_attachments(
         subject.to_owned(),
         body.to_owned(),
         allow_queue,
+        lease_id.map(str::to_owned),
+        fencing,
         staged,
         &[],
     )
@@ -541,6 +572,8 @@ pub fn resolve_remote(
         String::new(),
         body.to_owned(),
         allow_queue,
+        None,
+        None,
         &[],
         evidence,
     )
@@ -557,6 +590,8 @@ fn stage_remote(
     subject: String,
     body: String,
     allow_queue: bool,
+    lease_id: Option<String>,
+    fencing: Option<i64>,
     staged: &[ManifestEntry],
     evidence: &[attachments::EvidenceRef],
 ) -> Result<RemoteMessage, ErrorBody> {
@@ -571,6 +606,10 @@ fn stage_remote(
         "subject": subject,
         "body": body,
     });
+    if let Some(lease_id) = &lease_id {
+        payload["lease_id"] = json!(lease_id);
+        payload["fencing"] = json!(fencing.unwrap_or(1));
+    }
     if !evidence.is_empty() {
         payload["evidence"] = attachments::evidence_json(evidence);
     }
@@ -604,6 +643,12 @@ fn stage_remote(
             &subject,
             &body,
         );
+        let base = match (&lease_id, fencing) {
+            (Some(lease_id), Some(fencing)) => {
+                crate::server::messages::lease_digest(&base, lease_id, fencing)
+            }
+            _ => base,
+        };
         let base = attachments::evidence_digest(&base, evidence);
         let digest = attachments::outbox_digest(&base, staged);
         if stored_digest != digest {
@@ -626,6 +671,8 @@ fn stage_remote(
             // send; a later retry cannot silently turn a plain send into a
             // queued one.
             allow_queue: stored_allow_queue,
+            lease_id: lease_id.clone(),
+            fencing,
             attachments: stored_manifest,
             evidence: evidence.to_vec(),
             payload: stored_payload.unwrap_or(payload),
@@ -641,6 +688,12 @@ fn stage_remote(
         &subject,
         &body,
     );
+    let base = match (&lease_id, fencing) {
+        (Some(lease_id), Some(fencing)) => {
+            crate::server::messages::lease_digest(&base, lease_id, fencing)
+        }
+        _ => base,
+    };
     let base = attachments::evidence_digest(&base, evidence);
     let digest = attachments::outbox_digest(&base, staged);
     let staged_files = attachments::staged_files(staged);
@@ -717,6 +770,8 @@ fn stage_remote(
         subject,
         body,
         allow_queue,
+        lease_id,
+        fencing,
         attachments: staged.to_vec(),
         evidence: evidence.to_vec(),
         payload,
@@ -1195,6 +1250,8 @@ pub struct ReplayFields {
     pub subject: String,
     pub body: String,
     pub evidence: Vec<attachments::EvidenceRef>,
+    pub lease_id: Option<String>,
+    pub fencing: Option<i64>,
 }
 
 /// Recover the exact send fields of a queued row for a replay. Returns `None`
@@ -1275,6 +1332,23 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
     if !evidence.is_empty() && kind != threads::RESOLUTION {
         return None;
     }
+    let lease_id = match object.get("lease_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if Uuid::parse_str(value).is_ok() => Some(value.clone()),
+        Some(_) => return None,
+    };
+    let fencing = match object.get("fencing") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(value)) => match value.as_i64() {
+            Some(fencing) if fencing >= 1 => Some(fencing),
+            _ => return None,
+        },
+        Some(_) => return None,
+    };
+    match (&lease_id, fencing) {
+        (None, None) | (Some(_), Some(_)) => {}
+        _ => return None,
+    }
     let base = remote_digest(
         &entry.message_id,
         kind,
@@ -1283,6 +1357,12 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
         &subject,
         &body,
     );
+    let base = match (&lease_id, fencing) {
+        (Some(lease_id), Some(fencing)) => {
+            crate::server::messages::lease_digest(&base, lease_id, fencing)
+        }
+        _ => base,
+    };
     let base = attachments::evidence_digest(&base, &evidence);
     let manifest = manifest_from_json(&entry.staged_files);
     if attachments::outbox_digest(&base, &manifest) != entry.digest {
@@ -1295,6 +1375,8 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
         subject,
         body,
         evidence,
+        lease_id,
+        fencing,
     })
 }
 
@@ -1414,8 +1496,45 @@ pub fn hold_draft(
     entry: &QueueEntry,
     reason: &str,
 ) -> Result<(), ErrorBody> {
-    let payload = entry.payload.clone().unwrap_or_default();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
+    move_to_held(&transaction, entry, reason)?;
+    if reason == "membership_revoked" {
+        mark_membership_revoked(&transaction, &entry.channel_id)?;
+    }
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Move every queued or uncertain row of one channel to `held_drafts` in one
+/// journal transaction (F-037). Held drafts, their staged-file manifest,
+/// `upload_progress` rows and spool copies survive; no row is marked `failed`
+/// and no replay is attempted. The channel records the server-observed
+/// `membership_revoked` state so later sends are held by the barrier.
+pub fn hold_channel_drafts(
+    connection: &mut Connection,
+    channel_id: &str,
+    reason: &str,
+) -> Result<usize, ErrorBody> {
+    let entries = channel_queue_entries(connection, channel_id)?;
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    for entry in &entries {
+        move_to_held(&transaction, entry, reason)?;
+    }
+    if reason == "membership_revoked" {
+        mark_membership_revoked(&transaction, channel_id)?;
+    }
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(entries.len())
+}
+
+fn move_to_held(
+    transaction: &rusqlite::Transaction<'_>,
+    entry: &QueueEntry,
+    reason: &str,
+) -> Result<(), ErrorBody> {
+    let payload = entry.payload.clone().unwrap_or_default();
+    // Read the stored manifest from the outbox row, so a caller that built a
+    // QueueEntry without the staged files still keeps the spool references.
     let staged_files: Option<String> = transaction
         .query_row(
             "SELECT staged_files FROM outbox
@@ -1463,20 +1582,67 @@ pub fn hold_draft(
             ],
         )
         .map_err(|_| journal_error())?;
-    if reason == "membership_revoked" {
-        transaction
-            .execute(
-                "UPDATE channels
-                 SET observed_state = 'membership_revoked',
-                     last_error = 'membership_revoked',
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                 WHERE channel_id = ?1",
-                params![&entry.channel_id],
-            )
-            .map_err(|_| journal_error())?;
-    }
-    transaction.commit().map_err(|_| journal_error())?;
     Ok(())
+}
+
+fn mark_membership_revoked(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+) -> Result<(), ErrorBody> {
+    transaction
+        .execute(
+            "UPDATE channels
+             SET observed_state = 'membership_revoked',
+                 last_error = 'membership_revoked',
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1",
+            params![channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Every queued or uncertain row for one channel, for the departure hold.
+pub fn channel_queue_entries(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<Vec<QueueEntry>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT o.channel_id, c.remote_channel_id, c.profile_id,
+                    o.sender_agent_id, o.operation_id, o.message_id, o.generation,
+                    o.digest, o.staged_files, o.payload, o.allow_queue, o.state,
+                    o.queued_at, o.expires_at, o.uncertain_since, o.remote_seq
+             FROM outbox o
+             JOIN channels c ON c.channel_id = o.channel_id
+             WHERE o.channel_id = ?1 AND o.state IN ('queued','uncertain')
+             ORDER BY o.created_at, o.operation_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id], |row| {
+            Ok(QueueEntry {
+                channel_id: row.get(0)?,
+                remote_channel_id: row.get(1)?,
+                profile_id: row.get(2)?,
+                sender_agent_id: row.get(3)?,
+                operation_id: row.get(4)?,
+                message_id: row.get(5)?,
+                generation: row.get(6)?,
+                digest: row.get(7)?,
+                staged_files: row.get(8)?,
+                payload: row.get(9)?,
+                allow_queue: row.get::<_, i64>(10)? != 0,
+                state: row.get(11)?,
+                queued_at: row.get(12)?,
+                expires_at: row.get(13)?,
+                uncertain_since: row.get(14)?,
+                remote_seq: row.get(15)?,
+            })
+        })
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
 }
 
 fn age_seconds(timestamp: Option<&str>) -> Option<i64> {
@@ -1755,6 +1921,11 @@ pub struct ResubmitSource {
     pub state: String,
     pub expires_at: Option<String>,
     pub held: bool,
+    /// The S4-R3 barrier a held draft was moved with. A held
+    /// `stale_generation` draft is refused before any remote lookup, because
+    /// the local generation can still equal the draft's until catch-up lands
+    /// and a stale draft is never rebased (S4-R3).
+    pub reason: Option<String>,
 }
 
 #[allow(clippy::type_complexity)] // One row of the resubmit source columns.
@@ -1767,7 +1938,7 @@ pub fn resubmit_source(
         .query_row(
             "SELECT h.channel_id, c.remote_channel_id, c.profile_id,
                     h.sender_agent_id, h.operation_id, h.message_id, h.generation,
-                    h.digest, h.payload
+                    h.digest, h.payload, h.reason
              FROM held_drafts h
              JOIN channels c ON c.channel_id = h.channel_id
              WHERE h.operation_id = ?1",
@@ -1787,6 +1958,7 @@ pub fn resubmit_source(
                     state: "held".to_owned(),
                     expires_at: None,
                     held: true,
+                    reason: row.get(9)?,
                 })
             },
         )
@@ -1902,6 +2074,7 @@ pub fn resubmit_source(
         state,
         expires_at,
         held: false,
+        reason: None,
     })
 }
 
@@ -2723,12 +2896,15 @@ fn validate_local_reply(
         return Err(invalid_parent());
     };
     let thread = load_thread(connection, &context.channel_id, &thread_id)?;
+    // The local journal has no work projection in S06, so the local rule is the
+    // F-027 table unchanged (F-036).
     threads::validate_reply(
         kind,
         parent_id,
         &context.agent_id,
         &attribution.account_id,
         &thread,
+        None,
         status_marker,
     )
     .map_err(reply_error)?;
@@ -2927,6 +3103,14 @@ fn optional_bool(fields: &Map<String, Value>, name: &str) -> Result<Option<bool>
     match fields.get(name) {
         None => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid_payload()),
+    }
+}
+
+fn optional_i64(fields: &Map<String, Value>, name: &str) -> Result<Option<i64>, ErrorBody> {
+    match fields.get(name) {
+        None => Ok(None),
+        Some(Value::Number(value)) => value.as_i64().map(Some).ok_or_else(invalid_payload),
         Some(_) => Err(invalid_payload()),
     }
 }
@@ -4017,6 +4201,124 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outbox, 1);
+    }
+
+    #[test]
+    fn a_channel_departure_holds_queued_rows_and_keeps_held_progress() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let queued = Uuid::new_v4().to_string();
+        let spool_id = Uuid::new_v4().to_string();
+        let sha = "c".repeat(64);
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO spool_files
+                 (spool_id, channel_id, profile_id, name, size_bytes, sha256,
+                  state, created_at, staged_at)
+                 VALUES (?1, ?2, ?3, 'departure.bin', 8, ?4, 'pending',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), NULL)",
+                params![
+                    &spool_id,
+                    &context.channel_id,
+                    context.profile_id.as_deref(),
+                    &sha
+                ],
+            )
+            .unwrap();
+        let manifest =
+            ManifestEntry::new(spool_id.clone(), 1, "departure.bin".into(), 8, sha.clone());
+        send_remote_with_attachments(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&queued, true, "queued body"),
+            std::slice::from_ref(&manifest),
+        )
+        .unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE upload_progress SET upload_id = ?4, offset = 3, state = 'uploading'
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+                params![
+                    &context.channel_id,
+                    &context.agent_id,
+                    &queued,
+                    Uuid::new_v4().to_string()
+                ],
+            )
+            .unwrap();
+
+        // A draft held earlier by another barrier survives untouched.
+        let held = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&held, true, "held body"),
+        )
+        .unwrap();
+        let entry = queue_entry(journal.connection(), &held)
+            .unwrap()
+            .expect("held source");
+        hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+
+        let moved = hold_channel_drafts(
+            journal.connection_mut(),
+            &context.channel_id,
+            "membership_revoked",
+        )
+        .unwrap();
+        assert_eq!(moved, 1);
+
+        let outbox: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(outbox, 0, "every queued row left the sync queue");
+        let mut statement = journal
+            .connection()
+            .prepare("SELECT operation_id, reason FROM held_drafts ORDER BY operation_id")
+            .unwrap();
+        let rows: Vec<(String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().any(|(operation, reason)| {
+                operation == &queued && reason == "membership_revoked"
+            })
+        );
+        assert!(
+            rows.iter()
+                .any(|(operation, reason)| { operation == &held && reason == "stale_generation" })
+        );
+        let (offset, state): (i64, String) = journal
+            .connection()
+            .query_row(
+                "SELECT offset, state FROM upload_progress WHERE operation_id = ?1",
+                params![&queued],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("upload progress survives the departure");
+        assert_eq!(offset, 3);
+        assert_eq!(state, "uploading");
+        let spool: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM spool_files", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(spool, 1, "the spool copy survives the departure");
+        let (observed, last_error): (String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state, last_error FROM channels WHERE channel_id = ?1",
+                params![&context.channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(observed, "membership_revoked");
+        assert_eq!(last_error.as_deref(), Some("membership_revoked"));
     }
 
     #[test]

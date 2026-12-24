@@ -489,6 +489,116 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    fn claim_message(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _message_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn renew_lease(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _lease_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn release_lease(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _lease_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn record_effect(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _lease_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn resolve_effect(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _effect_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Read the bounded coordination view (F-034).
+    fn coordination_read(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// One coordinator mutation. `action` is one of the six fixed route words.
+    fn coordination_action(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _action: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Create one expiring transfer preview (F-035).
+    fn transition_preview(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Apply one preview (F-035).
+    fn transition_apply(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Create one named duty (F-035).
+    fn duty_create(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Apply an operator override (F-035).
+    fn transition_override(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn reserve_upload(
         &self,
         _origin: &str,
@@ -939,6 +1049,164 @@ impl RemoteApi for UreqRemoteApi {
         bearer_get(
             &format!("{origin}/v1/operations/{operation_id}"),
             access_token,
+        )
+    }
+
+    fn claim_message(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        message_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/messages/{message_id}/claim"),
+            access_token,
+            body,
+        )
+    }
+
+    fn renew_lease(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        lease_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/leases/{lease_id}/renew"),
+            access_token,
+            body,
+        )
+    }
+
+    fn release_lease(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        lease_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/leases/{lease_id}/release"),
+            access_token,
+            body,
+        )
+    }
+
+    fn record_effect(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        lease_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/leases/{lease_id}/effects"),
+            access_token,
+            body,
+        )
+    }
+
+    fn resolve_effect(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        effect_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/effects/{effect_id}/resolve"),
+            access_token,
+            body,
+        )
+    }
+
+    fn coordination_read(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/channels/{channel_id}/coordination"),
+            access_token,
+        )
+    }
+
+    fn coordination_action(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        action: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/coordination/{action}"),
+            access_token,
+            body,
+        )
+    }
+
+    fn transition_preview(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/transitions/preview"),
+            access_token,
+            body,
+        )
+    }
+
+    fn transition_apply(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/transitions"),
+            access_token,
+            body,
+        )
+    }
+
+    fn duty_create(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/duties"),
+            access_token,
+            body,
+        )
+    }
+
+    fn transition_override(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/transitions/override"),
+            access_token,
+            body,
         )
     }
 

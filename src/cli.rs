@@ -55,6 +55,12 @@ enum ChannelCommand {
         stdin: bool,
         yes: bool,
     },
+    Leave {
+        profile: String,
+        channel: String,
+        successor: Option<String>,
+        yes: bool,
+    },
     ListAll,
     Start {
         name: String,
@@ -91,6 +97,31 @@ enum Route {
     AgentThread(String),
     AgentReceipt(String),
     AgentAttachment(String, i64),
+    AgentClaim(String),
+    AgentRenew(String),
+    AgentRelease(String),
+    AgentEffectRecord,
+    AgentEffectResolve,
+    AgentCoordination,
+    AgentCoordinationGrant(String),
+    AgentCoordinationPolicy(bool),
+    AgentTransition(String, Option<String>),
+    AgentTransitionPreview,
+    AgentTransitionApply,
+    CoordinationDutyCreate {
+        profile: String,
+        channel: String,
+        name: String,
+        holder: Option<String>,
+    },
+    CoordinationOverride {
+        profile: String,
+        channel: String,
+        preview_id: String,
+        reason: String,
+        confirm: String,
+        reconcile_required: bool,
+    },
     AgentOther,
     Service(ServiceCommand),
     Serve {
@@ -183,6 +214,49 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentAttachment(message_id, file_id) => {
             agent_attachment(session.as_deref(), &message_id, file_id)
         }
+        Route::AgentClaim(message_id) => agent_claim(session.as_deref(), &message_id),
+        Route::AgentRenew(lease_id) => agent_renew(session.as_deref(), &lease_id),
+        Route::AgentRelease(lease_id) => agent_release(session.as_deref(), &lease_id),
+        Route::AgentEffectRecord => agent_effect(session.as_deref(), "effect_record"),
+        Route::AgentEffectResolve => agent_effect(session.as_deref(), "effect_resolve"),
+        Route::AgentCoordination => agent_coordination(session.as_deref()),
+        Route::AgentCoordinationGrant(agent_id) => {
+            agent_coordination_grant(session.as_deref(), &agent_id)
+        }
+        Route::AgentCoordinationPolicy(enabled) => {
+            agent_coordination_policy(session.as_deref(), enabled)
+        }
+        Route::AgentTransition(action, event_id) => {
+            agent_transition(session.as_deref(), &action, event_id.as_deref())
+        }
+        Route::AgentTransitionPreview => agent_transition_preview(session.as_deref()),
+        Route::AgentTransitionApply => agent_transition_apply(session.as_deref()),
+        Route::CoordinationDutyCreate {
+            profile,
+            channel,
+            name,
+            holder,
+        } => service_result(service::coordination_duty_create(
+            &profile,
+            &channel,
+            &name,
+            holder.as_deref(),
+        )),
+        Route::CoordinationOverride {
+            profile,
+            channel,
+            preview_id,
+            reason,
+            confirm,
+            reconcile_required,
+        } => service_result(service::coordination_override(
+            &profile,
+            &channel,
+            &preview_id,
+            &reason,
+            &confirm,
+            reconcile_required,
+        )),
         Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
         Route::Serve { config, check } => {
@@ -274,6 +348,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "profile"
                         | "queue"
                         | "backup"
+                        | "coordination"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -293,6 +368,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "profile" => route_profile(rest),
         [first, rest @ ..] if first == "device" => route_device(rest),
         [first, rest @ ..] if first == "queue" => route_queue(rest),
+        [first, rest @ ..] if first == "coordination" => route_coordination(rest),
         [_, ..] => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -348,6 +424,135 @@ fn route_queue(args: &[String]) -> Route {
                 Route::QueueDiscard(operation_id.clone())
             } else {
                 Route::QueueResubmit(operation_id.clone())
+            }
+        }
+        [] => Route::Failure(ErrorBody::missing_command()),
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn route_coordination(args: &[String]) -> Route {
+    match args {
+        [
+            duty,
+            create,
+            profile_flag,
+            profile,
+            channel_flag,
+            channel,
+            name_flag,
+            name,
+            json,
+        ] if duty.as_str() == "duty"
+            && create.as_str() == "create"
+            && profile_flag.as_str() == "--profile"
+            && channel_flag.as_str() == "--channel"
+            && name_flag.as_str() == "--name"
+            && json.as_str() == "--json" =>
+        {
+            Route::CoordinationDutyCreate {
+                profile: profile.clone(),
+                channel: channel.clone(),
+                name: name.clone(),
+                holder: None,
+            }
+        }
+        [
+            duty,
+            create,
+            profile_flag,
+            profile,
+            channel_flag,
+            channel,
+            name_flag,
+            name,
+            holder_flag,
+            holder,
+            json,
+        ] if duty.as_str() == "duty"
+            && create.as_str() == "create"
+            && profile_flag.as_str() == "--profile"
+            && channel_flag.as_str() == "--channel"
+            && name_flag.as_str() == "--name"
+            && holder_flag.as_str() == "--holder"
+            && json.as_str() == "--json" =>
+        {
+            if Uuid::parse_str(holder).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::CoordinationDutyCreate {
+                profile: profile.clone(),
+                channel: channel.clone(),
+                name: name.clone(),
+                holder: Some(holder.clone()),
+            }
+        }
+        [
+            command,
+            profile_flag,
+            profile,
+            channel_flag,
+            channel,
+            preview_flag,
+            preview,
+            reason_flag,
+            reason,
+            confirm_flag,
+            confirm,
+            json,
+        ] if command.as_str() == "override"
+            && profile_flag.as_str() == "--profile"
+            && channel_flag.as_str() == "--channel"
+            && preview_flag.as_str() == "--preview"
+            && reason_flag.as_str() == "--reason"
+            && confirm_flag.as_str() == "--confirm"
+            && json.as_str() == "--json" =>
+        {
+            if Uuid::parse_str(preview).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::CoordinationOverride {
+                profile: profile.clone(),
+                channel: channel.clone(),
+                preview_id: preview.clone(),
+                reason: reason.clone(),
+                confirm: confirm.clone(),
+                reconcile_required: false,
+            }
+        }
+        [
+            command,
+            profile_flag,
+            profile,
+            channel_flag,
+            channel,
+            preview_flag,
+            preview,
+            reason_flag,
+            reason,
+            confirm_flag,
+            confirm,
+            reconcile_flag,
+            json,
+        ] if command.as_str() == "override"
+            && profile_flag.as_str() == "--profile"
+            && channel_flag.as_str() == "--channel"
+            && preview_flag.as_str() == "--preview"
+            && reason_flag.as_str() == "--reason"
+            && confirm_flag.as_str() == "--confirm"
+            && reconcile_flag.as_str() == "--reconcile-required"
+            && json.as_str() == "--json" =>
+        {
+            if Uuid::parse_str(preview).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::CoordinationOverride {
+                profile: profile.clone(),
+                channel: channel.clone(),
+                preview_id: preview.clone(),
+                reason: reason.clone(),
+                confirm: confirm.clone(),
+                reconcile_required: true,
             }
         }
         [] => Route::Failure(ErrorBody::missing_command()),
@@ -553,6 +758,26 @@ fn route_channel(args: &[String]) -> Route {
                 Route::Channel(ChannelCommand::Join {
                     profile,
                     stdin: switches.contains("stdin"),
+                    yes: switches.contains("yes"),
+                })
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        "leave" => match parse_command_args(
+            &args[1..],
+            &["profile", "channel", "successor"],
+            &["yes", "json"],
+        ) {
+            Ok((positionals, mut values, switches)) if positionals.is_empty() => {
+                let (Some(profile), Some(channel)) =
+                    (values.remove("profile"), values.remove("channel"))
+                else {
+                    return Route::Failure(ErrorBody::unsupported());
+                };
+                Route::Channel(ChannelCommand::Leave {
+                    profile,
+                    channel,
+                    successor: values.remove("successor"),
                     yes: switches.contains("yes"),
                 })
             }
@@ -885,6 +1110,74 @@ fn route_agent(args: &[String]) -> Route {
                 _ => Route::Failure(ErrorBody::invalid_payload()),
             }
         }
+        "claim" if args.len() == 3 && args[2] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentClaim(args[1].clone())
+        }
+        "renew" if args.len() == 3 && args[2] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentRenew(args[1].clone())
+        }
+        "release" if args.len() == 3 && args[2] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentRelease(args[1].clone())
+        }
+        "effect" => match args {
+            [_, record, stdin, json]
+                if record == "record" && stdin == "--stdin" && json == "--json" =>
+            {
+                Route::AgentEffectRecord
+            }
+            [_, resolve, stdin, json]
+                if resolve == "resolve" && stdin == "--stdin" && json == "--json" =>
+            {
+                Route::AgentEffectResolve
+            }
+            _ => Route::Failure(ErrorBody::stdin_required()),
+        },
+        "coordination" if exact(args, &["coordination", "--json"]) => Route::AgentCoordination,
+        "coordination" if args.len() == 4 && args[1] == "grant" && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[2]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentCoordinationGrant(args[2].clone())
+        }
+        "coordination"
+            if args.len() == 5
+                && args[1] == "policy"
+                && args[2] == "--self-request"
+                && args[4] == "--json" =>
+        {
+            match args[3].as_str() {
+                "on" => Route::AgentCoordinationPolicy(true),
+                "off" => Route::AgentCoordinationPolicy(false),
+                _ => Route::Failure(ErrorBody::invalid_payload()),
+            }
+        }
+        "transition-preview" if exact(args, &["transition-preview", "--stdin", "--json"]) => {
+            Route::AgentTransitionPreview
+        }
+        "transition" if exact(args, &["transition", "--stdin", "--json"]) => {
+            Route::AgentTransitionApply
+        }
+        "transition" if exact(args, &["transition", "request", "--json"]) => {
+            Route::AgentTransition("request".to_owned(), None)
+        }
+        "transition" if exact(args, &["transition", "release", "--json"]) => {
+            Route::AgentTransition("release".to_owned(), None)
+        }
+        "transition" if args.len() == 4 && args[1] == "acknowledge" && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[2]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentTransition("acknowledge".to_owned(), Some(args[2].clone()))
+        }
         "send" | "reply" => match parse_message_args(args) {
             Ok(attachments) if operation == "send" => Route::AgentSend(attachments),
             Ok(attachments) => Route::AgentReply(attachments),
@@ -993,6 +1286,12 @@ fn channel_command(command: ChannelCommand) -> ExitCode {
             stdin,
             yes,
         } => channel_join(&profile, stdin, yes),
+        ChannelCommand::Leave {
+            profile,
+            channel,
+            successor,
+            yes,
+        } => channel_leave(&profile, &channel, successor.as_deref(), yes),
         ChannelCommand::ListAll => service_result(service::channel_list()),
         ChannelCommand::Start { name, profile } => {
             service_result(service::channel_start(&name, profile.as_deref()))
@@ -1156,6 +1455,116 @@ fn channel_join(profile: &str, from_stdin: bool, yes: bool) -> ExitCode {
     service_result(service::channel_join(profile, &invitation))
 }
 
+fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: bool) -> ExitCode {
+    let preview = match service::channel_leave_preview(profile, channel, successor) {
+        Ok(value) => value,
+        Err(error) => return service_failure(error),
+    };
+    if preview.get("ok").and_then(Value::as_bool) != Some(true) {
+        return print_service_value(&preview);
+    }
+    let data = preview.get("data").cloned().unwrap_or(Value::Null);
+    let preview_id = data
+        .get("preview_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let proposal_id = data
+        .get("proposal_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let count = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_array)
+            .map(|items| items.len())
+            .unwrap_or(0)
+    };
+    let successor_name = data
+        .get("target_agent_id")
+        .and_then(Value::as_str)
+        .unwrap_or("unassigned");
+    let coordinator = match data.get("coordinator").and_then(Value::as_object) {
+        Some(coordinator) => format!(
+            "{} (revision {})",
+            coordinator
+                .get("disposition")
+                .and_then(Value::as_str)
+                .unwrap_or("vacant"),
+            coordinator
+                .get("revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        ),
+        None => "not held".to_owned(),
+    };
+    eprintln!(
+        "Leave {channel} as agent {} on profile {profile}; successor {successor_name}.",
+        data.get("agent_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+    );
+    eprintln!(
+        "Held work {}; duties {}; returned to unassigned {}; coordinator {coordinator}.",
+        data.get("impact")
+            .and_then(|impact| impact.get("work_count"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        data.get("impact")
+            .and_then(|impact| impact.get("duty_count"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        count("will_be_unassigned"),
+    );
+    if let Some(local) = data.get("local").and_then(Value::as_object) {
+        eprintln!(
+            "Local queue: {} queued, {} uncertain, {} held, {} spool bytes; barriers {}.",
+            local.get("queued").and_then(Value::as_i64).unwrap_or(0),
+            local.get("uncertain").and_then(Value::as_i64).unwrap_or(0),
+            local.get("held").and_then(Value::as_i64).unwrap_or(0),
+            local
+                .get("spool_bytes")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            local
+                .get("barriers")
+                .and_then(Value::as_array)
+                .map(|barriers| barriers.len())
+                .unwrap_or(0),
+        );
+    }
+    if let Some(warnings) = data.get("warnings").and_then(Value::as_array)
+        && !warnings.is_empty()
+    {
+        for warning in warnings {
+            if let Some(warning) = warning.as_str() {
+                eprintln!("Warning: {warning}");
+            }
+        }
+    }
+    if !yes {
+        if !io::stdin().is_terminal() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        eprint!("Type the channel name to confirm leaving {channel}: ");
+        if io::stderr().flush().is_err() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_err() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        if answer.trim() != channel {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+    }
+    service_result(service::channel_leave(
+        profile,
+        channel,
+        &preview_id,
+        proposal_id.as_deref(),
+    ))
+}
+
 fn bind_command(path: String, channel: String, agent: String, profile: Option<String>) -> ExitCode {
     match absolute_path(&path) {
         Ok(path) => service_result(service::bind(&path, &channel, &agent, profile.as_deref())),
@@ -1254,6 +1663,110 @@ fn agent_attachment(session: Option<&str>, message_id: &str, file_id: i64) -> Ex
         return failure(ErrorBody::session_required());
     };
     service_result(service::attachment(session, message_id, file_id))
+}
+
+fn agent_claim(session: Option<&str>, message_id: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    fields.insert("message_id".into(), serde_json::json!(message_id));
+    service_result(service::claim(session, serde_json::Value::Object(fields)))
+}
+
+fn agent_renew(session: Option<&str>, lease_id: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    fields.insert("lease_id".into(), serde_json::json!(lease_id));
+    service_result(service::renew(session, serde_json::Value::Object(fields)))
+}
+
+fn agent_release(session: Option<&str>, lease_id: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    fields.insert("lease_id".into(), serde_json::json!(lease_id));
+    service_result(service::release(session, serde_json::Value::Object(fields)))
+}
+
+fn agent_effect(session: Option<&str>, command: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    let result = match command {
+        "effect_resolve" => service::effect_resolve(session, payload),
+        _ => service::effect_record(session, payload),
+    };
+    service_result(result)
+}
+
+fn agent_coordination(session: Option<&str>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::coordination(session))
+}
+
+fn agent_coordination_grant(session: Option<&str>, target_agent_id: &str) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::coordination_grant(session, target_agent_id))
+}
+
+fn agent_coordination_policy(session: Option<&str>, self_request: bool) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::coordination_policy(session, self_request))
+}
+
+fn agent_transition(session: Option<&str>, action: &str, event_id: Option<&str>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::transition(session, action, event_id))
+}
+
+fn agent_transition_preview(session: Option<&str>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    service_result(service::transition_preview(session, payload))
+}
+
+fn agent_transition_apply(session: Option<&str>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    let payload = match stdin_payload() {
+        Ok(payload) => payload,
+        Err(error) => return failure(error),
+    };
+    service_result(service::transition_apply(session, payload))
 }
 
 fn session_launch(
@@ -1681,8 +2194,25 @@ fn service_exit_code(code: &str) -> u8 {
         | "session_closed"
         | "profile_logged_out"
         | "forbidden"
-        | "not_requester" => 5,
+        | "not_requester"
+        | "grant_required"
+        | "not_coordinator" => 5,
         "stale_generation" | "operation_conflict" => 6,
+        "claim_held"
+        | "lease_superseded"
+        | "lease_expired"
+        | "effect_uncertain"
+        | "invalid_effect_state"
+        | "coordinator_held"
+        | "stale_revision"
+        | "coordinator_lease_conflict"
+        | "stale_preview"
+        | "proposal_closed"
+        | "handover_required"
+        | "consent_required"
+        | "duty_exists"
+        | "successor_revoked"
+        | "coordinator_vacant" => 6,
         "uncertain_outcome" => 7,
         "channel_not_open"
         | "invalid_recipient"
@@ -1845,7 +2375,9 @@ Postquay 0.1.0
 
 Usage:
   postquay demo                 Open the offline sandbox preview.
-  postquay tui                  Open the live local operator view and controls.
+  postquay tui                  Open the live local operator view and controls;
+                                C H T J V L open coordination, handover,
+                                transfer, join, departure and detach.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
@@ -1882,6 +2414,12 @@ Usage:
                                 --profile is given.
   postquay channel join --profile NAME [--stdin] [--yes]
                                 Preview and redeem a masked invitation.
+  postquay channel leave --profile NAME --channel NAME [--successor AGENT_ID] [--yes]
+                                Preview and confirm this agent's own departure;
+                                transfer a consenting successor's selected work
+                                or return it to unassigned, clear or transfer
+                                the coordinator role, revoke the membership and
+                                keep held drafts and spool copies.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -1935,11 +2473,73 @@ Usage:
                                 Resolve a thread as its requester from JSON on
                                 stdin. Local channels commit locally; profile
                                 channels defer.
+  postquay agent claim MESSAGE_ID --json
+                                Acquire an exclusive execution lease on a
+                                remote message from JSON on stdin; a local
+                                channel returns unsupported.
+  postquay agent renew LEASE_ID --json
+                                Extend an active remote lease by 120 seconds.
+  postquay agent release LEASE_ID --json
+                                Release an active remote lease.
+  postquay agent effect record --stdin --json
+                                Record an external-effect checkpoint on a
+                                remote lease.
+  postquay agent effect resolve --stdin --json
+                                Resolve an uncertain external effect.
+  postquay agent coordination --json
+                                Read the bounded coordinator view: holder, role
+                                revision, lease, eligible members, assignments,
+                                receipts and permissions. A local channel
+                                returns unsupported.
+  postquay agent coordination grant AGENT_ID --json
+                                Fill a vacant coordinator role as a channel or
+                                organisation admin.
+  postquay agent coordination policy --self-request on|off --json
+                                Set the vacant-role policy; a policy change
+                                never advances the role revision.
+  postquay agent transition request --json
+                                Request the vacant coordinator role using the
+                                current revision.
+  postquay agent transition release --json
+                                Release the coordinator role with the acting
+                                device's live lease.
+  postquay agent transition acknowledge EVENT_ID --json
+                                Acknowledge one notice receipt without changing
+                                current authority.
+  postquay agent transition-preview --stdin --json
+                                Create an expiring, actor-bound transfer preview
+                                over exact work, duty and coordinator items, or
+                                a departure preview with action \"leave\" and an
+                                optional successor_agent_id. The body carries
+                                target_agent_id (transfers), successor_agent_id
+                                (leave), work_ids, duty_ids, include_coordinator,
+                                handover_ref and proposal_id as needed.
+  postquay agent transition --stdin --json
+                                Apply one preview: offer, request, accept,
+                                decline, cancel or leave. Offer and request
+                                create a pending proposal; a non-completing
+                                accept is side-specific, and the accept that
+                                completes both sides commits the work, duties
+                                and optional role with their new revisions.
+                                Leave ends this agent's session and membership;
+                                a successor is named only through a consenting
+                                approved proposal, and the coordinator role
+                                moves only when that proposal includes it.
+  postquay coordination duty create --profile NAME --channel NAME --name NAME [--holder AGENT_ID] --json
+                                Create one named duty as a channel or
+                                organisation admin.
+  postquay coordination override --profile NAME --channel NAME --preview PREVIEW_ID --reason REASON --confirm PHRASE [--reconcile-required] --json
+                                Apply an audited operator override. The phrase
+                                is OVERRIDE followed by the first 8 characters
+                                of the channel UUID; never available to an
+                                agent session.
   postquay agent inbox --json   List messages addressed to this agent.
   postquay agent thread ID --json
                                 Read a thread this agent participates in.
   postquay agent receipt OPERATION_ID --json
-                                Read a sender-scoped operation receipt.
+                                Read a caller-scoped operation receipt; a
+                                transfer receipt is readable by the target and
+                                the outgoing holder.
   postquay agent attachment MESSAGE_ID FILE_ID --json
                                 Return the verified local reference of one
                                 attachment, or hydrate it into the private cache.

@@ -1,26 +1,27 @@
-# Current Sprint, S05
+# Current Sprint, S06
 
-Branch: `sprint/s05`
+Branch: `sprint/s06`
 
-## S05, Files and operator pilot
+## S06, Safe work and role handover
 
-Milestone: Remote pilot
+Milestone: Coordination
 
-Goal: Move large evidence packages safely and run the first isolated DigitalOcean pilot.
+Goal: Coordinate a team without tying task ownership to one coding session.
 
-Exit: Resume a 150 MiB transfer over a broken link, verify bytes and restore a synthetic project on a replacement host.
+Exit: Transfer a task and coordinator role atomically. A delayed stand-down cannot revoke the replacement.
 
-Design: [docs/digitalocean.md](../digitalocean.md)
+Design: [docs/coordination.md](../coordination.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-028 | [plan](../../.claude/plans/F-028-design.md) | Bounded file spool and manifests | M | done | - | F-023 |
-| F-029 | [plan](../../.claude/plans/F-029-design.md) | Resumable attachment transport | M | done | - | F-028 |
-| F-030 | [plan](../../.claude/plans/F-030-design.md) | Evidence inspection and recovery | S | done | - | F-027, F-029 |
-| F-031 | [plan](../../.claude/plans/F-031-design.md) | DigitalOcean deployment package | M | done | - | F-018, F-020 |
-| F-032 | [plan](../../.claude/plans/F-032-design.md) | Off-host backup and restore drill | M | done | - | F-029, F-031 |
+| F-033 | [plan](../../.claude/plans/F-033-design.md) | Exclusive work claims | M | done | - | F-027 |
+| F-034 | [plan](../../.claude/plans/F-034-design.md) | Optional channel coordinator | M | done | - | F-021, F-033 |
+| F-035 | [plan](../../.claude/plans/F-035-design.md) | Transfer proposals and consent | M | done | - | F-033, F-034 |
+| F-036 | [plan](../../.claude/plans/F-036-design.md) | Transfer work and selected duties together | M | done | - | F-035 |
+| F-037 | [plan](../../.claude/plans/F-037-design.md) | Leave, revoke and hand over | S | done | - | F-036 |
+| F-038 | [plan](../../.claude/plans/F-038-design.md) | Live coordination terminal | S | done | - | F-037 |
 
 Ready to start: none
 

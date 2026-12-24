@@ -3,8 +3,11 @@
 
 pub mod admin;
 pub mod channels;
+pub mod claims;
+pub mod coordination;
 pub mod invitations;
 pub mod messages;
 pub mod org;
 pub mod sessions;
+pub mod transitions;
 pub mod uploads;

@@ -361,6 +361,9 @@ fn run_daemon(
     let mut sessions = Sessions::default();
     let mut preflight: HashMap<String, Preflight> = HashMap::new();
     let mut pending: Vec<PendingRemote> = Vec::new();
+    // F-038: an in-memory coordination cache. It is never persisted, so a
+    // restart leaves every channel `stale` until the operator fetches again.
+    let mut coordination = snapshot::CoordinationCache::default();
     // Reconcile only after readiness, on the workers. Replaying a provisioning
     // row or refreshing connection status never delays the ready line, and a
     // worker panic or authentication failure pauses only its own profile.
@@ -392,6 +395,24 @@ fn run_daemon(
         poll_scale: tuning.poll_scale,
         ..SyncRuntime::default()
     };
+    // Promote interrupted effect intents before any new claim can repeat the
+    // external action. Then renew every lease the daemon still believes active;
+    // a failed renewal marks it locally instead of reviving it.
+    let _ = crate::claims::mark_interrupted_uncertain(journal.connection());
+    for deferred in background_lease_renewals(&journal, &profiles, &mut workers) {
+        pending.push(PendingRemote {
+            deferred,
+            connection: None,
+            deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+        });
+    }
+    for deferred in background_effect_reports(&journal, &profiles, &mut workers) {
+        pending.push(PendingRemote {
+            deferred,
+            connection: None,
+            deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+        });
+    }
     // Expire consented rows that passed their deadline before any replay, then
     // reconcile queued and uncertain rows once the ready line is out. This is
     // bounded per profile and never delays startup.
@@ -443,6 +464,7 @@ fn run_daemon(
         &event_rx,
         &files,
         &spool,
+        &mut coordination,
     );
     accept.stop(&state);
     workers.stop_all();
@@ -487,6 +509,7 @@ fn daemon_loop(
     events: &Receiver<WorkerEvent>,
     files: &FilePool,
     spool_dir: &Spool,
+    coordination: &mut snapshot::CoordinationCache,
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
     let mut pending_attachments: Vec<PendingAttach> = Vec::new();
@@ -595,6 +618,7 @@ fn daemon_loop(
                     workers,
                     store,
                     sync_runtime,
+                    coordination,
                 );
                 if let Some(mut connection) = entry.connection {
                     let _ = connection.send(limit_response(envelope).to_string().as_bytes());
@@ -693,6 +717,7 @@ fn daemon_loop(
                     sync_runtime,
                     files,
                     spool_dir,
+                    coordination,
                 );
                 match result {
                     DispatchResult::Reply(envelope, stop) => {
@@ -959,6 +984,40 @@ pub fn channel_join(profile: &str, invitation: &str) -> Result<Value, ServiceErr
     )
 }
 
+/// Preview the caller's own departure from a remote channel (F-037). The
+/// daemon merges the local held-draft and spool counts into the response.
+pub fn channel_leave_preview(
+    profile: &str,
+    channel: &str,
+    successor: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    if let Some(successor) = successor {
+        fields.insert("successor_agent_id".into(), json!(successor));
+    }
+    request_with("channel_leave_preview", Value::Object(fields), false)
+}
+
+/// Apply a departure preview. The resolved proposal, when the preview named
+/// one, is passed back so the server can re-bind the same transfer scope.
+pub fn channel_leave(
+    profile: &str,
+    channel: &str,
+    preview_id: &str,
+    proposal_id: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("preview_id".into(), json!(preview_id));
+    if let Some(proposal_id) = proposal_id {
+        fields.insert("proposal_id".into(), json!(proposal_id));
+    }
+    request_with("channel_leave", Value::Object(fields), false)
+}
+
 pub fn channel_list() -> Result<Value, ServiceError> {
     request_with("channel_list", json!({}), false)
 }
@@ -1156,6 +1215,200 @@ pub fn receipt(session: &str, operation_id: &str) -> Result<Value, ServiceError>
     request_with(
         "receipt",
         json!({"session": session, "operation_id": operation_id}),
+        false,
+    )
+}
+
+pub fn claim(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("claim", Value::Object(fields), false)
+}
+
+pub fn renew(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("renew", Value::Object(fields), false)
+}
+
+pub fn release(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("release", Value::Object(fields), false)
+}
+
+pub fn effect_record(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("effect_record", Value::Object(fields), false)
+}
+
+pub fn effect_resolve(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("effect_resolve", Value::Object(fields), false)
+}
+
+/// Read the bounded coordination view (F-034). Local channels return
+/// `unsupported`; the service never simulates a server role.
+pub fn coordination(session: &str) -> Result<Value, ServiceError> {
+    request_with("agent_coordination", json!({"session": session}), false)
+}
+
+/// Apply one coordinator transition. The worker reads the current revision,
+/// lease or receipt and then submits the mutation.
+pub fn transition(
+    session: &str,
+    action: &str,
+    event_id: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = json!({"session": session, "action": action});
+    if let Some(event_id) = event_id {
+        fields["event_id"] = json!(event_id);
+    }
+    request_with("agent_transition", fields, false)
+}
+
+/// Fill a vacant coordinator role by an admin grant.
+pub fn coordination_grant(session: &str, target_agent_id: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "agent_coordination_grant",
+        json!({"session": session, "target_agent_id": target_agent_id}),
+        false,
+    )
+}
+
+/// Grant a vacant coordinator role from the operator terminal (F-038).
+pub fn coordination_grant_operator(
+    profile: &str,
+    channel: &str,
+    target_agent_id: &str,
+) -> Result<Value, ServiceError> {
+    request_with(
+        "coordination_grant",
+        json!({
+            "profile": profile,
+            "channel": channel,
+            "target_agent_id": target_agent_id,
+        }),
+        false,
+    )
+}
+
+/// Change the per-channel vacant-role policy.
+pub fn coordination_policy(session: &str, self_request: bool) -> Result<Value, ServiceError> {
+    request_with(
+        "agent_coordination_policy",
+        json!({"session": session, "self_request": if self_request { 1 } else { 0 }}),
+        false,
+    )
+}
+
+/// Create one expiring transfer preview (F-035). The worker injects the bound
+/// session; the payload carries only the selected scope.
+pub fn transition_preview(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("agent_transition_preview", Value::Object(fields), false)
+}
+
+/// Apply one preview (F-035).
+pub fn transition_apply(session: &str, fields: Value) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("session".into(), json!(session));
+    request_with("agent_transition_apply", Value::Object(fields), false)
+}
+
+/// Read the bounded coordination view for the operator terminal (F-038). The
+/// daemon resolves the profile's own agent; no agent session is involved.
+pub fn coordination_view(profile: &str, channel: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "coordination",
+        json!({"profile": profile, "channel": channel}),
+        false,
+    )
+}
+
+/// Preview a transfer or proposal action from the operator terminal (F-038).
+pub fn transition_preview_operator(
+    profile: &str,
+    channel: &str,
+    fields: Value,
+) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    request_with("transition_preview", Value::Object(fields), false)
+}
+
+/// Apply a transfer or proposal preview from the operator terminal (F-038).
+pub fn transition_operator(
+    profile: &str,
+    channel: &str,
+    fields: Value,
+) -> Result<Value, ServiceError> {
+    let mut fields = fields.as_object().cloned().unwrap_or_default();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    request_with("transition", Value::Object(fields), false)
+}
+
+/// Read the latest transfer or leave receipt from the operator terminal
+/// (F-038). It reads the account-keyed mutation receipt as well as a message
+/// receipt.
+pub fn receipt_operator(
+    profile: &str,
+    channel: &str,
+    operation_id: &str,
+) -> Result<Value, ServiceError> {
+    request_with(
+        "receipt",
+        json!({"profile": profile, "channel": channel, "operation_id": operation_id}),
+        false,
+    )
+}
+
+/// Create one named duty (F-035). Operator-only; never available to an agent
+/// session.
+pub fn coordination_duty_create(
+    profile: &str,
+    channel: &str,
+    name: &str,
+    holder_agent_id: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = json!({
+        "profile": profile,
+        "channel": channel,
+        "name": name,
+        "operation_id": Uuid::new_v4().to_string(),
+    });
+    if let Some(holder) = holder_agent_id {
+        fields["holder_agent_id"] = json!(holder);
+    }
+    request_with("coordination_duty_create", fields, false)
+}
+
+/// Apply an operator override (F-035). Operator-only; never available to an
+/// agent session.
+pub fn coordination_override(
+    profile: &str,
+    channel: &str,
+    preview_id: &str,
+    reason: &str,
+    confirm: &str,
+    reconcile_required: bool,
+) -> Result<Value, ServiceError> {
+    request_with(
+        "coordination_override",
+        json!({
+            "profile": profile,
+            "channel": channel,
+            "preview_id": preview_id,
+            "reason": reason,
+            "confirm": confirm,
+            "reconcile_required": reconcile_required,
+            "operation_id": Uuid::new_v4().to_string(),
+        }),
         false,
     )
 }
@@ -1384,6 +1637,8 @@ fn client_read_timeout(command: &str) -> Duration {
         "channel_create_remote"
         | "channel_join_preview"
         | "channel_join"
+        | "channel_leave_preview"
+        | "channel_leave"
         | "channel_list"
         | "profile_logout"
         | "roster_remote"
@@ -1395,6 +1650,23 @@ fn client_read_timeout(command: &str) -> Duration {
         | "resolve"
         | "receipt"
         | "attachment"
+        | "claim"
+        | "renew"
+        | "release"
+        | "effect_record"
+        | "effect_resolve"
+        | "coordination"
+        | "coordination_grant"
+        | "transition"
+        | "transition_preview"
+        | "agent_coordination"
+        | "agent_transition"
+        | "agent_coordination_grant"
+        | "agent_coordination_policy"
+        | "agent_transition_preview"
+        | "agent_transition_apply"
+        | "coordination_duty_create"
+        | "coordination_override"
         | "queue_resubmit" => ipc::DEFERRED_READ_TIMEOUT,
         _ => ipc::IO_TIMEOUT,
     }
@@ -1625,6 +1897,93 @@ enum DeferredKind {
     Receipt {
         channel_id: String,
         agent_id: String,
+        operation_id: String,
+    },
+    /// One execution lease grant (F-033).
+    Claim {
+        channel_id: String,
+        message_id: String,
+        operation_id: String,
+        agent_id: String,
+        device_id: String,
+        generation: i64,
+    },
+    /// One lease renewal (F-033).
+    RenewLease {
+        lease_id: String,
+        fencing: i64,
+    },
+    /// One lease release (F-033).
+    ReleaseLease {
+        lease_id: String,
+        fencing: i64,
+    },
+    /// One external-effect checkpoint (F-033).
+    EffectRecord {
+        effect_id: String,
+    },
+    /// One uncertain-effect resolution (F-033).
+    EffectResolve {
+        effect_id: String,
+    },
+    /// One bounded coordination read (F-034).
+    Coordination {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        /// The operator's own agent, when the read came from the terminal. The
+        /// daemon fills the in-memory cache only for an operator read (F-038).
+        self_agent_id: Option<String>,
+    },
+    /// One committed coordinator mutation (F-034).
+    CoordinatorTransition {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        action: String,
+        /// The persisted operation ID, so an uncertain outcome can be settled
+        /// with `agent receipt` (S4-R1).
+        operation_id: String,
+    },
+    /// One operator read of a transfer or leave receipt (F-038). It reads the
+    /// account-keyed mutation receipt as well as a message receipt.
+    ReceiptRead {
+        channel_id: String,
+        operation_id: String,
+    },
+    /// One expiring transfer preview (F-035).
+    TransitionPreview {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        action: String,
+    },
+    /// One applied preview (F-035).
+    TransitionApply {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        action: String,
+        operation_id: String,
+    },
+    /// One created duty (F-035).
+    DutyCreate {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        operation_id: String,
+    },
+    /// One applied operator override (F-035).
+    CoordinatorOverride {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
         operation_id: String,
     },
     /// One receipt reconciliation pass for a profile's queued and uncertain
@@ -2472,13 +2831,15 @@ impl PendingUpload {
                 .ok()
                 .flatten();
             let fields = entry.as_ref().and_then(messages::replay_fields);
-            let (kind, recipient, reply_to, subject, body) = match fields {
+            let (kind, recipient, reply_to, subject, body, lease_id, fencing) = match fields {
                 Some(fields) => (
                     fields.kind,
                     fields.recipient,
                     fields.reply_to,
                     fields.subject,
                     fields.body,
+                    fields.lease_id,
+                    fields.fencing,
                 ),
                 None => {
                     self.fail(journal, files, spool_dir, "invalid_payload");
@@ -2498,6 +2859,8 @@ impl PendingUpload {
                 body,
                 attachments,
                 evidence: Vec::new(),
+                lease_id,
+                fencing,
             };
             return match workers.submit(&self.profile_id, WorkerRequest::PublishMessage { request })
             {
@@ -3705,6 +4068,7 @@ fn handle_connection(
     sync_runtime: &mut SyncRuntime,
     files: &FilePool,
     spool_dir: &Spool,
+    coordination: &mut snapshot::CoordinationCache,
 ) -> DispatchResult {
     let buffer = match connection.recv(REQUEST_LIMIT) {
         Ok(buffer) => buffer,
@@ -3736,6 +4100,7 @@ fn handle_connection(
         sync_runtime,
         files,
         spool_dir,
+        coordination,
     )
 }
 
@@ -3752,6 +4117,7 @@ fn dispatch_async(
     sync_runtime: &mut SyncRuntime,
     files: &FilePool,
     spool_dir: &Spool,
+    coordination: &mut snapshot::CoordinationCache,
 ) -> DispatchResult {
     let request_id = match value.get("request_id").and_then(Value::as_str) {
         Some(id) => match Uuid::parse_str(id) {
@@ -3789,7 +4155,25 @@ fn dispatch_async(
 
     let agent_command = matches!(
         command,
-        "context" | "send" | "reply" | "resolve" | "inbox" | "thread" | "receipt" | "attachment"
+        "context"
+            | "send"
+            | "reply"
+            | "resolve"
+            | "inbox"
+            | "thread"
+            | "receipt"
+            | "attachment"
+            | "claim"
+            | "renew"
+            | "release"
+            | "effect_record"
+            | "effect_resolve"
+            | "agent_coordination"
+            | "agent_transition"
+            | "agent_coordination_grant"
+            | "agent_coordination_policy"
+            | "agent_transition_preview"
+            | "agent_transition_apply"
     );
     if !agent_command && value.get("session").is_some() {
         return DispatchResult::Reply(failure(request_id, ErrorBody::operator_forbidden()), false);
@@ -3798,12 +4182,24 @@ fn dispatch_async(
         .get("session")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if agent_command && session_token.is_none() {
+    // `receipt` is reused unchanged by an agent session and, without a session,
+    // by the operator terminal reading a mutation receipt (F-038).
+    if agent_command && session_token.is_none() && command != "receipt" {
         return DispatchResult::Reply(failure(request_id, ErrorBody::session_required()), false);
     }
     let session_token = session_token.unwrap_or_default();
 
-    if let Some(result) = remote_command(command, value, &request_id, journal, profiles, workers) {
+    if let Some(result) = remote_command(
+        command,
+        value,
+        &request_id,
+        journal,
+        profiles,
+        workers,
+        sessions,
+        &session_token,
+        coordination,
+    ) {
         return result;
     }
 
@@ -4007,7 +4403,8 @@ fn dispatch_async(
                         "The state directory is unavailable.",
                     )
                 })?;
-                let mut snapshot = snapshot::snapshot(journal.connection(), profiles, &state)?;
+                let mut snapshot =
+                    snapshot::snapshot(journal.connection(), profiles, &state, coordination)?;
                 if let Some(channels) = snapshot.get_mut("channels").and_then(Value::as_array_mut) {
                     for channel in channels {
                         let Some(channel_id) = channel
@@ -4131,11 +4528,17 @@ fn dispatch_async(
             match result {
                 Ok(data) => {
                     let mut background = Vec::new();
-                    if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str)
-                        && let Some(deferred) =
+                    if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str) {
+                        // Release claims before ending the session; a local stop
+                        // never waits on the network (docs/experience.md).
+                        background.extend(release_channel_leases(
+                            journal, profiles, workers, channel_id,
+                        ));
+                        if let Some(deferred) =
                             session_background(journal, profiles, workers, channel_id, false)
-                    {
-                        background.push(deferred);
+                        {
+                            background.push(deferred);
+                        }
                     }
                     pending_result = Some(DispatchResult::ReplyThenBackground(
                         success(request_id, data),
@@ -5019,7 +5422,7 @@ fn dispatch_async(
                         }
                     }
                 }
-                Ok((context, grant, operation_id, _, _)) => {
+                Ok((context, grant, operation_id, profile_id, _)) => {
                     match messages::receipt(journal.connection(), &context, &operation_id) {
                         Ok(data) => (
                             Envelope::success(
@@ -5029,6 +5432,36 @@ fn dispatch_async(
                             ),
                             false,
                         ),
+                        Err(error) if error.code == "unknown_receipt" && profile_id.is_some() => {
+                            // A transition, leave or coordinator mutation keeps
+                            // its receipt on the server only. Read the
+                            // account-keyed mutation receipt with the same
+                            // operation ID, so an uncertain outcome reported at
+                            // exit 7 can be settled (S4-R1).
+                            let profile_id = profile_id.expect("checked above");
+                            match submit_mutation_receipt(
+                                journal,
+                                profiles,
+                                workers,
+                                request_id.clone(),
+                                &profile_id,
+                                &context,
+                                &operation_id,
+                            ) {
+                                Ok(deferred) => {
+                                    pending_result =
+                                        Some(DispatchResult::Deferred(Box::new(deferred)));
+                                    (success(domain::request_id(), Value::Null), false)
+                                }
+                                Err(error) => {
+                                    pending_result = Some(DispatchResult::Reply(
+                                        failure(request_id, error),
+                                        false,
+                                    ));
+                                    (success(domain::request_id(), Value::Null), false)
+                                }
+                            }
+                        }
                         Err(error) => {
                             pending_result =
                                 Some(DispatchResult::Reply(failure(request_id, error), false));
@@ -5072,8 +5505,136 @@ fn remote_command(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+    coordination: &mut snapshot::CoordinationCache,
 ) -> Option<DispatchResult> {
     match command {
+        "receipt" if session_token.is_empty() => Some(receipt_operator_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "claim" => Some(claim_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "renew" => Some(renew_lease_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "release" => Some(release_lease_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "effect_record" => Some(effect_record_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "effect_resolve" => Some(effect_resolve_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "coordination_grant" => Some(coordination_grant_operator_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "coordination" => Some(coordination_view_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            coordination,
+        )),
+        "transition_preview" => Some(transition_preview_operator_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "transition" => Some(transition_operator_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "agent_coordination" => Some(coordination_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "agent_transition" => Some(transition_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "agent_coordination_grant" => Some(coordination_grant_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "agent_coordination_policy" => Some(coordination_policy_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "agent_transition_preview" => Some(transition_preview_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "agent_transition_apply" => Some(transition_apply_command(
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sessions,
+            session_token,
+        )),
+        "coordination_duty_create" => Some(coordination_duty_create_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "coordination_override" => Some(coordination_override_command(
+            value, request_id, journal, profiles, workers,
+        )),
         "channel_create_remote" => Some(channel_create_remote_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -5081,6 +5642,12 @@ fn remote_command(
             value, request_id, journal, profiles, workers,
         )),
         "channel_join" => Some(channel_join_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "channel_leave_preview" => Some(channel_leave_preview_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "channel_leave" => Some(channel_leave_command(
             value, request_id, journal, profiles, workers,
         )),
         "channel_list" => Some(channel_list_command(
@@ -5125,6 +5692,7 @@ fn dispatch(
     let spool_dir = Spool::open(directory.path()).expect("spool");
     let ops: Arc<dyn FileOps> = Arc::new(RealFs);
     let files = FilePool::start(2, 8, ops.clone()).expect("file pool");
+    let mut coordination = snapshot::CoordinationCache::default();
     dispatch_with(
         value,
         journal,
@@ -5137,6 +5705,7 @@ fn dispatch(
         sync_runtime,
         &files,
         &spool_dir,
+        &mut coordination,
     )
 }
 
@@ -5155,6 +5724,7 @@ fn dispatch_with(
     sync_runtime: &mut SyncRuntime,
     files: &FilePool,
     spool_dir: &Spool,
+    coordination: &mut snapshot::CoordinationCache,
 ) -> (Envelope, bool) {
     match dispatch_async(
         value,
@@ -5168,6 +5738,7 @@ fn dispatch_with(
         sync_runtime,
         files,
         spool_dir,
+        coordination,
     ) {
         DispatchResult::Reply(envelope, stop) => (envelope, stop),
         DispatchResult::Deferred(deferred) => {
@@ -5176,8 +5747,15 @@ fn dispatch_with(
             while !deferred.poll() && Instant::now() < deadline {
                 thread::sleep(WORKER_POLL);
             }
-            let envelope =
-                resolve_deferred(deferred, journal, profiles, workers, store, sync_runtime);
+            let envelope = resolve_deferred(
+                deferred,
+                journal,
+                profiles,
+                workers,
+                store,
+                sync_runtime,
+                coordination,
+            );
             (envelope, false)
         }
         DispatchResult::DeferredAttach(mut attach) => {
@@ -5221,7 +5799,15 @@ fn dispatch_with(
                 while !deferred.poll() && Instant::now() < deadline {
                     thread::sleep(WORKER_POLL);
                 }
-                let _ = resolve_deferred(deferred, journal, profiles, workers, store, sync_runtime);
+                let _ = resolve_deferred(
+                    deferred,
+                    journal,
+                    profiles,
+                    workers,
+                    store,
+                    sync_runtime,
+                    coordination,
+                );
             }
             (envelope, stop)
         }
@@ -5399,6 +5985,218 @@ fn channel_join_command(
     }
 }
 
+/// Resolve the operator's channel for a departure. A local channel is
+/// `unsupported` before any profile or worker work; a remote channel without a
+/// live membership is `membership_revoked`. The agent is the profile's own
+/// remote membership, never a body field.
+fn resolve_leave_channel(
+    connection: &rusqlite::Connection,
+    channel: &str,
+    profile: &str,
+) -> Result<(bindings::ChannelRef, String), ErrorBody> {
+    let resolved = match bindings::resolve_channel(connection, channel, Some(profile)) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            // A channel created locally has no profile, so a profile-scoped
+            // lookup does not find it. Recognise it by name and fail closed.
+            if error.code == "unknown_channel"
+                && let Ok(local) = bindings::resolve_channel(connection, channel, None)
+                && local.profile_id.is_none()
+            {
+                return Err(ErrorBody::unsupported_leave());
+            }
+            return Err(error);
+        }
+    };
+    if resolved.remote_channel_id.is_none() {
+        return Err(ErrorBody::unsupported_leave());
+    }
+    let agent_id = bindings::remote_session_target(connection, &resolved.channel_id)?
+        .map(|(_, _, agent_id)| agent_id)
+        .ok_or_else(ErrorBody::membership_revoked)?;
+    Ok((resolved, agent_id))
+}
+
+/// The operator's own agent for a remote channel (F-038). A local channel is
+/// refused with `unsupported` and the caller-supplied body never names an agent.
+fn resolve_operator_channel(
+    connection: &rusqlite::Connection,
+    channel: &str,
+    profile: &str,
+    unsupported: fn() -> ErrorBody,
+) -> Result<(bindings::ChannelRef, String), ErrorBody> {
+    let resolved = match bindings::resolve_channel(connection, channel, Some(profile)) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            if error.code == "unknown_channel"
+                && let Ok(local) = bindings::resolve_channel(connection, channel, None)
+                && local.profile_id.is_none()
+            {
+                return Err(unsupported());
+            }
+            return Err(error);
+        }
+    };
+    if resolved.remote_channel_id.is_none() {
+        return Err(unsupported());
+    }
+    let agent_id = bindings::remote_session_target(connection, &resolved.channel_id)?
+        .map(|(_, _, agent_id)| agent_id)
+        .ok_or_else(ErrorBody::membership_revoked)?;
+    Ok((resolved, agent_id))
+}
+
+fn channel_generation(connection: &rusqlite::Connection, channel_id: &str) -> Option<i64> {
+    connection
+        .query_row(
+            "SELECT generation FROM channels WHERE channel_id = ?1",
+            rusqlite::params![channel_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+}
+
+/// Preview the operator's own departure from a remote channel (F-037). The
+/// caller's agent is the profile's remote membership, never a body field.
+fn channel_leave_preview_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "successor_agent_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let successor = optional_uuid(value, "successor_agent_id")?;
+        let (resolved, agent_id) = resolve_leave_channel(journal.connection(), channel, profile)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_leave)?;
+        let mut body = json!({"action": "leave"});
+        if let Some(successor) = successor {
+            body["successor_agent_id"] = json!(successor);
+        }
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::TransitionPreview {
+                    channel_id: remote_channel_id,
+                    agent_id,
+                    body,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::TransitionPreview {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                action: "leave".to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Apply the operator's own departure preview (F-037). The daemon holds the
+/// channel's queued and uncertain rows with `membership_revoked` after the
+/// server commits, and preserves held drafts, upload progress and spool copies.
+fn channel_leave_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "preview_id",
+                "proposal_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let preview_id = field(value, "preview_id")?;
+        if Uuid::parse_str(preview_id).is_err() {
+            return Err(invalid_request());
+        }
+        let proposal_id = optional_uuid(value, "proposal_id")?;
+        let (resolved, agent_id) = resolve_leave_channel(journal.connection(), channel, profile)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_leave)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let mut body = json!({"action": "leave", "preview_id": preview_id});
+        if let Some(proposal_id) = proposal_id {
+            body["proposal_id"] = json!(proposal_id);
+        }
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::TransitionApply {
+                    channel_id: remote_channel_id,
+                    agent_id,
+                    body,
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::TransitionApply {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                action: "leave".to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
 fn channel_list_command(
     value: &Value,
     request_id: &str,
@@ -5548,6 +6346,14 @@ fn queue_resubmit_command(
             }
             return Err(barrier_body(reason));
         }
+        // A held draft pinned to a stale generation stays held even while the
+        // local generation still equals the draft's: catch-up has not landed
+        // yet, and a stale draft is never rebased (S4-R3). Refuse before any
+        // remote lookup so a resubmit cannot report `queued` for a row the
+        // next publish will refuse.
+        if source.held && source.reason.as_deref() == Some("stale_generation") {
+            return Err(barrier_body("stale_generation"));
+        }
         worker_profile(journal, profiles, workers, &source.profile_id)?;
         let profile_id = source.profile_id.clone();
         let receiver = workers
@@ -5609,6 +6415,1777 @@ fn device_set_label_command(
         Ok(DeferredRemote {
             request_id: request_id.to_owned(),
             kind: DeferredKind::DeviceLabel { row: row.clone() },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn lease_not_found() -> ErrorBody {
+    ErrorBody::new("not_found", false, "The lease was not found.")
+}
+
+fn lease_expired() -> ErrorBody {
+    ErrorBody::new(
+        "lease_expired",
+        false,
+        "The lease expired; acquire a fresh claim before acting.",
+    )
+}
+
+fn lease_superseded() -> ErrorBody {
+    ErrorBody::new(
+        "lease_superseded",
+        false,
+        "The lease is no longer the current claim; a newer fencing number superseded it.",
+    )
+}
+
+fn invalid_effect_state() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_effect_state",
+        false,
+        "The effect phase or resolution transition is not allowed.",
+    )
+}
+
+fn valid_effect_phase(phase: &str) -> bool {
+    matches!(
+        phase,
+        crate::claims::PHASE_INTENT
+            | crate::claims::PHASE_STARTED
+            | crate::claims::PHASE_COMPLETED
+            | crate::claims::PHASE_UNCERTAIN
+    )
+}
+
+fn valid_resolution(resolution: &str) -> bool {
+    matches!(
+        resolution,
+        crate::claims::RESOLUTION_COMPLETED
+            | crate::claims::RESOLUTION_NOT_STARTED
+            | crate::claims::RESOLUTION_UNKNOWN_ACCEPTED
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "operation_id",
+                "message_id",
+                "generation",
+            ],
+        )?;
+        let operation_id = field(value, "operation_id")?;
+        let message_id = field(value, "message_id")?;
+        if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(message_id).is_err() {
+            return Err(invalid_request());
+        }
+        let (context, grant) = authorize_session(sessions, session_token, journal, "claim")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let generation = match value.get("generation") {
+            None => context.generation,
+            Some(Value::Number(number)) => number.as_i64().ok_or_else(invalid_request)?,
+            Some(_) => return Err(invalid_request()),
+        };
+        if generation < 1 {
+            return Err(invalid_request());
+        }
+        if crate::claims::uncertain_blocks(journal.connection(), &context.channel_id, message_id)? {
+            return Err(ErrorBody::new(
+                "effect_uncertain",
+                false,
+                "An unresolved external effect holds this work for review.",
+            ));
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::Claim {
+                    channel_id: remote_channel_id,
+                    agent_id: context.agent_id.clone(),
+                    message_id: message_id.to_owned(),
+                    operation_id: operation_id.to_owned(),
+                    generation,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Claim {
+                channel_id: context.channel_id,
+                message_id: message_id.to_owned(),
+                operation_id: operation_id.to_owned(),
+                agent_id: context.agent_id,
+                device_id: grant.device_id,
+                generation,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn renew_lease_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "operation_id",
+                "lease_id",
+            ],
+        )?;
+        let operation_id = field(value, "operation_id")?;
+        let lease_id = field(value, "lease_id")?;
+        if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(lease_id).is_err() {
+            return Err(invalid_request());
+        }
+        let (context, _grant) = authorize_session(sessions, session_token, journal, "renew")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let lease = crate::claims::find_lease(journal.connection(), lease_id)?
+            .filter(|lease| lease.channel_id == context.channel_id)
+            .ok_or_else(lease_not_found)?;
+        match lease.state.as_str() {
+            crate::claims::ACTIVE => {}
+            crate::claims::EXPIRED => return Err(lease_expired()),
+            _ => return Err(lease_superseded()),
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::RenewLease {
+                    channel_id: remote_channel_id,
+                    lease_id: lease_id.to_owned(),
+                    session_id: lease.session_id.clone(),
+                    fencing: lease.fencing,
+                    operation_id: operation_id.to_owned(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::RenewLease {
+                lease_id: lease_id.to_owned(),
+                fencing: lease.fencing,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn release_lease_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "operation_id",
+                "lease_id",
+            ],
+        )?;
+        let operation_id = field(value, "operation_id")?;
+        let lease_id = field(value, "lease_id")?;
+        if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(lease_id).is_err() {
+            return Err(invalid_request());
+        }
+        let (context, _grant) = authorize_session(sessions, session_token, journal, "release")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let lease = crate::claims::find_lease(journal.connection(), lease_id)?
+            .filter(|lease| lease.channel_id == context.channel_id)
+            .ok_or_else(lease_not_found)?;
+        match lease.state.as_str() {
+            crate::claims::ACTIVE => {}
+            crate::claims::EXPIRED => return Err(lease_expired()),
+            _ => return Err(lease_superseded()),
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::ReleaseLease {
+                    channel_id: remote_channel_id,
+                    lease_id: lease_id.to_owned(),
+                    session_id: lease.session_id.clone(),
+                    fencing: lease.fencing,
+                    operation_id: operation_id.to_owned(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::ReleaseLease {
+                lease_id: lease_id.to_owned(),
+                fencing: lease.fencing,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effect_record_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "operation_id",
+                "lease_id",
+                "effect_id",
+                "effect_ref",
+                "phase",
+            ],
+        )?;
+        let operation_id = field(value, "operation_id")?;
+        let lease_id = field(value, "lease_id")?;
+        let effect_id = field(value, "effect_id")?;
+        let effect_ref = field(value, "effect_ref")?;
+        let phase = field(value, "phase")?;
+        if Uuid::parse_str(operation_id).is_err()
+            || Uuid::parse_str(lease_id).is_err()
+            || Uuid::parse_str(effect_id).is_err()
+        {
+            return Err(invalid_request());
+        }
+        if !valid_effect_phase(phase)
+            || effect_ref.is_empty()
+            || effect_ref.chars().count() > 256
+            || effect_ref.chars().any(char::is_control)
+        {
+            return Err(invalid_request());
+        }
+        let (context, _grant) =
+            authorize_session(sessions, session_token, journal, "effect_record")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let lease = crate::claims::find_lease(journal.connection(), lease_id)?
+            .filter(|lease| lease.channel_id == context.channel_id)
+            .ok_or_else(lease_not_found)?;
+        match lease.state.as_str() {
+            crate::claims::ACTIVE => {}
+            crate::claims::EXPIRED => return Err(lease_expired()),
+            _ => return Err(lease_superseded()),
+        }
+        let existing = crate::claims::find_effect(journal.connection(), effect_id)?;
+        match phase {
+            crate::claims::PHASE_INTENT => {
+                if let Some(effect) = &existing {
+                    if effect.lease_id != lease.lease_id {
+                        return Err(invalid_effect_state());
+                    }
+                } else {
+                    crate::claims::record_effect(
+                        journal.connection(),
+                        effect_id,
+                        &lease.lease_id,
+                        &context.channel_id,
+                        &lease.message_id,
+                        phase,
+                        effect_ref,
+                    )?;
+                }
+            }
+            _ => {
+                let Some(effect) = existing else {
+                    return Err(invalid_effect_state());
+                };
+                if effect.lease_id != lease.lease_id {
+                    return Err(invalid_effect_state());
+                }
+            }
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::RecordEffect {
+                    channel_id: remote_channel_id,
+                    lease_id: lease_id.to_owned(),
+                    session_id: lease.session_id.clone(),
+                    fencing: lease.fencing,
+                    operation_id: operation_id.to_owned(),
+                    effect_id: effect_id.to_owned(),
+                    effect_ref: effect_ref.to_owned(),
+                    phase: phase.to_owned(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::EffectRecord {
+                effect_id: effect_id.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effect_resolve_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "operation_id",
+                "effect_id",
+                "resolution",
+            ],
+        )?;
+        let operation_id = field(value, "operation_id")?;
+        let effect_id = field(value, "effect_id")?;
+        let resolution = field(value, "resolution")?;
+        if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(effect_id).is_err() {
+            return Err(invalid_request());
+        }
+        if !valid_resolution(resolution) {
+            return Err(invalid_request());
+        }
+        let (context, _grant) =
+            authorize_session(sessions, session_token, journal, "effect_resolve")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_claims)?;
+        let effect = crate::claims::find_effect(journal.connection(), effect_id)?
+            .filter(|effect| effect.channel_id == context.channel_id)
+            .ok_or_else(lease_not_found)?;
+        if effect.phase != crate::claims::PHASE_UNCERTAIN || effect.resolution.is_some() {
+            return Err(invalid_effect_state());
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::ResolveEffect {
+                    channel_id: remote_channel_id,
+                    effect_id: effect_id.to_owned(),
+                    operation_id: operation_id.to_owned(),
+                    resolution: resolution.to_owned(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::EffectResolve {
+                effect_id: effect_id.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Operator coordination read (F-038). The terminal never holds an agent
+/// session capability: the daemon resolves the profile's own agent from the
+/// local journal and the worker ensures the server session it needs.
+#[allow(clippy::too_many_arguments)]
+fn coordination_view_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    coordination: &mut snapshot::CoordinationCache,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "profile", "channel"],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let (resolved, agent_id) = resolve_operator_channel(
+            journal.connection(),
+            channel,
+            profile,
+            ErrorBody::unsupported_coordination,
+        )?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_coordination)?;
+        // A generation change observed since the last read invalidates it before
+        // the fresh fetch, so the block never mixes two generations.
+        coordination.invalidate_generation(&resolved.channel_id, resolved.generation);
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::CoordinationRead {
+                    channel_id: remote_channel_id,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Coordination {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                self_agent_id: Some(agent_id),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn operator_transition_action(action: &str) -> Result<(), ErrorBody> {
+    if matches!(
+        action,
+        "offer" | "request" | "release" | "accept" | "decline" | "cancel"
+    ) {
+        return Ok(());
+    }
+    if action == "override" {
+        return Err(ErrorBody::new(
+            "operator_forbidden",
+            false,
+            "The operator override has its own confirmed command.",
+        ));
+    }
+    Err(invalid_request())
+}
+
+/// Operator transfer preview (F-038): offer, request, accept, decline or cancel
+/// on behalf of the profile's own agent. The preview is expiring and bound to
+/// the caller's session, exactly as the agent command.
+#[allow(clippy::too_many_arguments)]
+fn transition_preview_operator_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "action",
+                "target_agent_id",
+                "successor_agent_id",
+                "work_ids",
+                "duty_ids",
+                "include_coordinator",
+                "handover_ref",
+                "proposal_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let action = field(value, "action")?;
+        operator_transition_action(action)?;
+        let target = optional_uuid(value, "target_agent_id")?;
+        let successor = optional_uuid(value, "successor_agent_id")?;
+        let work_ids = uuid_array(value, "work_ids")?;
+        let duty_ids = uuid_array(value, "duty_ids")?;
+        let include_coordinator = optional_flag(value, "include_coordinator")?;
+        let handover_ref = optional_uuid(value, "handover_ref")?;
+        let proposal_id = optional_uuid(value, "proposal_id")?;
+        if work_ids.len() + duty_ids.len() > 50 {
+            return Err(invalid_request());
+        }
+        if successor.is_some() {
+            return Err(invalid_request());
+        }
+        match action {
+            "offer" | "request" => {
+                if target.is_none()
+                    || proposal_id.is_some()
+                    || (work_ids.is_empty() && duty_ids.is_empty() && !include_coordinator)
+                {
+                    return Err(invalid_request());
+                }
+            }
+            _ => {
+                if proposal_id.is_none()
+                    || target.is_some()
+                    || include_coordinator
+                    || !work_ids.is_empty()
+                    || !duty_ids.is_empty()
+                    || handover_ref.is_some()
+                {
+                    return Err(invalid_request());
+                }
+            }
+        }
+        let (resolved, agent_id) = resolve_operator_channel(
+            journal.connection(),
+            channel,
+            profile,
+            ErrorBody::unsupported_transitions,
+        )?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_transitions)?;
+        let mut body = json!({"action": action});
+        if let Some(target) = target {
+            body["target_agent_id"] = json!(target);
+        }
+        if !work_ids.is_empty() {
+            body["work_ids"] = json!(work_ids);
+        }
+        if !duty_ids.is_empty() {
+            body["duty_ids"] = json!(duty_ids);
+        }
+        if include_coordinator {
+            body["include_coordinator"] = json!(true);
+        }
+        if let Some(handover_ref) = handover_ref {
+            body["handover_ref"] = json!(handover_ref);
+        }
+        if let Some(proposal_id) = proposal_id {
+            body["proposal_id"] = json!(proposal_id);
+        }
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::TransitionPreview {
+                    channel_id: remote_channel_id,
+                    agent_id,
+                    body,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::TransitionPreview {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                action: action.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Operator apply of a preview (F-038). A stale preview is refused by the
+/// server; the daemon always mints a fresh operation ID for receipt recovery.
+#[allow(clippy::too_many_arguments)]
+fn transition_operator_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "preview_id",
+                "action",
+                "proposal_id",
+                "successor_agent_id",
+                "work_ids",
+                "duty_ids",
+                "lease_id",
+                "fencing",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let action = field(value, "action")?;
+        operator_transition_action(action)?;
+        let preview_id = optional_uuid(value, "preview_id")?;
+        let proposal_id = optional_uuid(value, "proposal_id")?;
+        let successor = optional_uuid(value, "successor_agent_id")?;
+        let work_ids = uuid_array(value, "work_ids")?;
+        let duty_ids = uuid_array(value, "duty_ids")?;
+        let lease_id = optional_uuid(value, "lease_id")?;
+        let fencing = match value.get("fencing") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_i64().ok_or_else(invalid_request)?),
+        };
+        if work_ids.len() + duty_ids.len() > 50 {
+            return Err(invalid_request());
+        }
+        if successor.is_some() {
+            return Err(invalid_request());
+        }
+        let (resolved, agent_id) = resolve_operator_channel(
+            journal.connection(),
+            channel,
+            profile,
+            ErrorBody::unsupported_transitions,
+        )?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_transitions)?;
+
+        // Request and release are one-step server actions; they carry no
+        // preview, proposal, item or lease scope.
+        if matches!(action, "request" | "release") {
+            if preview_id.is_some()
+                || proposal_id.is_some()
+                || !work_ids.is_empty()
+                || !duty_ids.is_empty()
+                || lease_id.is_some()
+                || fencing.is_some()
+            {
+                return Err(invalid_request());
+            }
+            let operation_id = Uuid::new_v4().to_string();
+            let request = if action == "request" {
+                WorkerRequest::CoordinationRequest {
+                    channel_id: remote_channel_id,
+                    agent_id,
+                    operation_id: operation_id.clone(),
+                }
+            } else {
+                WorkerRequest::CoordinationRelease {
+                    channel_id: remote_channel_id,
+                    agent_id,
+                    operation_id: operation_id.clone(),
+                }
+            };
+            let receiver = workers
+                .submit(&row.profile_id, request)
+                .ok_or_else(ErrorBody::profile_offline)?;
+            return Ok(DeferredRemote {
+                request_id: request_id.to_owned(),
+                kind: DeferredKind::CoordinatorTransition {
+                    profile: resolved.profile.clone().unwrap_or_default(),
+                    profile_id: row.profile_id.clone(),
+                    channel_id: resolved.channel_id,
+                    channel: resolved.name,
+                    action: action.to_owned(),
+                    operation_id,
+                },
+                replies: vec![PendingReply {
+                    profile_id: row.profile_id,
+                    receiver,
+                    report: None,
+                }],
+            });
+        }
+
+        let preview_id = preview_id.ok_or_else(invalid_request)?;
+        match action {
+            "offer" => {
+                if proposal_id.is_some()
+                    || !work_ids.is_empty()
+                    || !duty_ids.is_empty()
+                    || lease_id.is_some()
+                    || fencing.is_some()
+                {
+                    return Err(invalid_request());
+                }
+            }
+            _ => {
+                if proposal_id.is_none() || !work_ids.is_empty() || !duty_ids.is_empty() {
+                    return Err(invalid_request());
+                }
+                if lease_id.is_some() != fencing.is_some()
+                    || fencing.is_some_and(|fencing| fencing < 1)
+                {
+                    return Err(invalid_request());
+                }
+            }
+        }
+        let operation_id = Uuid::new_v4().to_string();
+        let mut body = json!({"action": action, "preview_id": preview_id});
+        if let Some(proposal_id) = proposal_id {
+            body["proposal_id"] = json!(proposal_id);
+        }
+        if !work_ids.is_empty() {
+            body["work_ids"] = json!(work_ids);
+        }
+        if !duty_ids.is_empty() {
+            body["duty_ids"] = json!(duty_ids);
+        }
+        if let (Some(lease_id), Some(fencing)) = (lease_id, fencing) {
+            body["lease_id"] = json!(lease_id);
+            body["fencing"] = json!(fencing);
+        }
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::TransitionApply {
+                    channel_id: remote_channel_id,
+                    agent_id,
+                    body,
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::TransitionApply {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                action: action.to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Operator read of the latest transfer or leave receipt (F-038). It reads the
+/// account-keyed mutation receipt as well as a message receipt, and carries IDs,
+/// a kind and a state word only.
+fn receipt_operator_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "operation_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let operation_id = field(value, "operation_id")?;
+        if Uuid::parse_str(operation_id).is_err() {
+            return Err(invalid_request());
+        }
+        let resolved = bindings::resolve_channel(journal.connection(), channel, Some(profile))?;
+        if resolved.remote_channel_id.is_none() {
+            return Err(ErrorBody::unsupported_coordination());
+        }
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::FetchReceipt {
+                    operation_id: operation_id.to_owned(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::ReceiptRead {
+                channel_id: resolved.channel_id,
+                operation_id: operation_id.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coordination_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(value, &["version", "request_id", "command", "session"])?;
+        let (context, _grant) =
+            authorize_session(sessions, session_token, journal, "coordination")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::CoordinationRead {
+                    channel_id: remote_channel_id,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::Coordination {
+                profile: profiles
+                    .by_id(&profile_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_default(),
+                profile_id: profile_id.clone(),
+                channel_id: context.channel_id,
+                channel: context.channel,
+                self_agent_id: None,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transition_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "action",
+                "event_id",
+            ],
+        )?;
+        let action = field(value, "action")?;
+        if !matches!(action, "request" | "release" | "acknowledge") {
+            return Err(invalid_request());
+        }
+        let event_id = value.get("event_id").and_then(Value::as_str);
+        if action == "acknowledge" {
+            let event_id = event_id.ok_or_else(invalid_request)?;
+            if Uuid::parse_str(event_id).is_err() {
+                return Err(invalid_request());
+            }
+        } else if event_id.is_some() {
+            return Err(invalid_request());
+        }
+        let (context, _grant) = authorize_session(sessions, session_token, journal, "transition")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let request = match action {
+            "request" => WorkerRequest::CoordinationRequest {
+                channel_id: remote_channel_id,
+                agent_id: context.agent_id.clone(),
+                operation_id: operation_id.clone(),
+            },
+            "release" => WorkerRequest::CoordinationRelease {
+                channel_id: remote_channel_id,
+                agent_id: context.agent_id.clone(),
+                operation_id: operation_id.clone(),
+            },
+            "acknowledge" => WorkerRequest::CoordinationAcknowledge {
+                channel_id: remote_channel_id,
+                agent_id: context.agent_id.clone(),
+                event_id: event_id.expect("validated").to_owned(),
+                operation_id: operation_id.clone(),
+            },
+            _ => return Err(invalid_request()),
+        };
+        let receiver = workers
+            .submit(&profile_id, request)
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::CoordinatorTransition {
+                profile: profiles
+                    .by_id(&profile_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_default(),
+                profile_id: profile_id.clone(),
+                channel_id: context.channel_id,
+                channel: context.channel,
+                action: action.to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coordination_grant_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "target_agent_id",
+            ],
+        )?;
+        let target_agent_id = field(value, "target_agent_id")?;
+        if Uuid::parse_str(target_agent_id).is_err() {
+            return Err(invalid_request());
+        }
+        let (context, _grant) =
+            authorize_session(sessions, session_token, journal, "coordination_grant")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::CoordinationGrant {
+                    channel_id: remote_channel_id,
+                    agent_id: context.agent_id.clone(),
+                    target_agent_id: target_agent_id.to_owned(),
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::CoordinatorTransition {
+                profile: profiles
+                    .by_id(&profile_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_default(),
+                profile_id: profile_id.clone(),
+                channel_id: context.channel_id,
+                channel: context.channel,
+                action: "grant".to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Operator grant of a vacant coordinator role (F-038). The daemon resolves
+/// the profile's own agent; only a channel admin may grant.
+#[allow(clippy::too_many_arguments)]
+fn coordination_grant_operator_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "target_agent_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let target_agent_id = field(value, "target_agent_id")?;
+        if Uuid::parse_str(target_agent_id).is_err() {
+            return Err(invalid_request());
+        }
+        let (resolved, agent_id) = resolve_operator_channel(
+            journal.connection(),
+            channel,
+            profile,
+            ErrorBody::unsupported_coordination,
+        )?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::CoordinationGrant {
+                    channel_id: remote_channel_id,
+                    agent_id,
+                    target_agent_id: target_agent_id.to_owned(),
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::CoordinatorTransition {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                action: "grant".to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coordination_policy_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "self_request",
+            ],
+        )?;
+        let self_request = value
+            .get("self_request")
+            .and_then(Value::as_i64)
+            .ok_or_else(invalid_request)?;
+        if !matches!(self_request, 0 | 1) {
+            return Err(invalid_request());
+        }
+        let (context, _grant) =
+            authorize_session(sessions, session_token, journal, "coordination_policy")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::CoordinationPolicy {
+                    channel_id: remote_channel_id,
+                    operation_id: operation_id.clone(),
+                    self_request,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::CoordinatorTransition {
+                profile: profiles
+                    .by_id(&profile_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_default(),
+                profile_id: profile_id.clone(),
+                channel_id: context.channel_id,
+                channel: context.channel,
+                action: "policy".to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn uuid_array(value: &Value, name: &str) -> Result<Vec<String>, ErrorBody> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let text = item.as_str().ok_or_else(invalid_request)?;
+                if Uuid::parse_str(text).is_err() {
+                    return Err(invalid_request());
+                }
+                values.push(text.to_owned());
+            }
+            Ok(values)
+        }
+        Some(_) => Err(invalid_request()),
+    }
+}
+
+fn optional_flag(value: &Value, name: &str) -> Result<bool, ErrorBody> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(invalid_request()),
+    }
+}
+
+fn agent_transition_action(action: &str) -> Result<(), ErrorBody> {
+    if matches!(
+        action,
+        "offer" | "request" | "accept" | "decline" | "cancel" | "leave"
+    ) {
+        return Ok(());
+    }
+    if action == "override" {
+        return Err(ErrorBody::new(
+            "operator_forbidden",
+            false,
+            "The operator override is not available to an agent session; use `coordination override`.",
+        ));
+    }
+    Err(invalid_request())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transition_preview_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "action",
+                "target_agent_id",
+                "successor_agent_id",
+                "work_ids",
+                "duty_ids",
+                "include_coordinator",
+                "handover_ref",
+                "reconcile_required",
+                "proposal_id",
+            ],
+        )?;
+        let action = field(value, "action")?;
+        agent_transition_action(action)?;
+        let target = optional_uuid(value, "target_agent_id")?;
+        let successor = optional_uuid(value, "successor_agent_id")?;
+        let work_ids = uuid_array(value, "work_ids")?;
+        let duty_ids = uuid_array(value, "duty_ids")?;
+        let include_coordinator = optional_flag(value, "include_coordinator")?;
+        let handover_ref = optional_uuid(value, "handover_ref")?;
+        let reconcile_required = optional_flag(value, "reconcile_required")?;
+        let proposal_id = optional_uuid(value, "proposal_id")?;
+        if work_ids.len() + duty_ids.len() > 50 {
+            return Err(invalid_request());
+        }
+        match action {
+            "offer" | "request" => {
+                if target.is_none()
+                    || successor.is_some()
+                    || proposal_id.is_some()
+                    || reconcile_required
+                    || (work_ids.is_empty() && duty_ids.is_empty() && !include_coordinator)
+                {
+                    return Err(invalid_request());
+                }
+            }
+            "accept" | "decline" | "cancel" => {
+                if proposal_id.is_none()
+                    || target.is_some()
+                    || successor.is_some()
+                    || include_coordinator
+                    || !work_ids.is_empty()
+                    || !duty_ids.is_empty()
+                    || handover_ref.is_some()
+                    || reconcile_required
+                {
+                    return Err(invalid_request());
+                }
+            }
+            "leave" => {
+                // The departing agent comes from the session. A successor is
+                // named with `successor_agent_id`; the role disposition is
+                // derived from a consenting proposal, never requested.
+                if target.is_some() || include_coordinator || reconcile_required {
+                    return Err(invalid_request());
+                }
+            }
+            _ => return Err(invalid_request()),
+        }
+        let (context, _grant) = authorize_session(sessions, session_token, journal, "transition")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_transitions)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_transitions)?;
+        let mut body = json!({"action": action});
+        if let Some(target) = target {
+            body["target_agent_id"] = json!(target);
+        }
+        if let Some(successor) = successor {
+            body["successor_agent_id"] = json!(successor);
+        }
+        if !work_ids.is_empty() {
+            body["work_ids"] = json!(work_ids);
+        }
+        if !duty_ids.is_empty() {
+            body["duty_ids"] = json!(duty_ids);
+        }
+        if include_coordinator {
+            body["include_coordinator"] = json!(true);
+        }
+        if let Some(handover_ref) = handover_ref {
+            body["handover_ref"] = json!(handover_ref);
+        }
+        if let Some(proposal_id) = proposal_id {
+            body["proposal_id"] = json!(proposal_id);
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::TransitionPreview {
+                    channel_id: remote_channel_id,
+                    agent_id: context.agent_id.clone(),
+                    body,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::TransitionPreview {
+                profile: profiles
+                    .by_id(&profile_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_default(),
+                profile_id: profile_id.clone(),
+                channel_id: context.channel_id,
+                channel: context.channel,
+                action: action.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transition_apply_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "session",
+                "preview_id",
+                "action",
+                "proposal_id",
+                "successor_agent_id",
+                "work_ids",
+                "duty_ids",
+                "lease_id",
+                "fencing",
+            ],
+        )?;
+        let preview_id = field(value, "preview_id")?;
+        if Uuid::parse_str(preview_id).is_err() {
+            return Err(invalid_request());
+        }
+        let action = field(value, "action")?;
+        agent_transition_action(action)?;
+        let proposal_id = optional_uuid(value, "proposal_id")?;
+        let successor = optional_uuid(value, "successor_agent_id")?;
+        let work_ids = uuid_array(value, "work_ids")?;
+        let duty_ids = uuid_array(value, "duty_ids")?;
+        let lease_id = optional_uuid(value, "lease_id")?;
+        let fencing = match value.get("fencing") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_i64().ok_or_else(invalid_request)?),
+        };
+        if work_ids.len() + duty_ids.len() > 50 {
+            return Err(invalid_request());
+        }
+        match action {
+            "offer" | "request" => {
+                if proposal_id.is_some()
+                    || successor.is_some()
+                    || !work_ids.is_empty()
+                    || !duty_ids.is_empty()
+                    || lease_id.is_some()
+                    || fencing.is_some()
+                {
+                    return Err(invalid_request());
+                }
+            }
+            "accept" | "decline" | "cancel" => {
+                if proposal_id.is_none()
+                    || successor.is_some()
+                    || !work_ids.is_empty()
+                    || !duty_ids.is_empty()
+                {
+                    return Err(invalid_request());
+                }
+                if lease_id.is_some() != fencing.is_some()
+                    || fencing.is_some_and(|fencing| fencing < 1)
+                {
+                    return Err(invalid_request());
+                }
+            }
+            "leave" => {
+                if lease_id.is_some() || fencing.is_some() {
+                    return Err(invalid_request());
+                }
+            }
+            _ => return Err(invalid_request()),
+        }
+        let (context, _grant) = authorize_session(sessions, session_token, journal, "transition")?;
+        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+            .ok_or_else(ErrorBody::unsupported_transitions)?;
+        let remote_channel_id = context
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_transitions)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let mut body = json!({"action": action, "preview_id": preview_id});
+        if let Some(proposal_id) = proposal_id {
+            body["proposal_id"] = json!(proposal_id);
+        }
+        if let Some(successor) = successor {
+            body["successor_agent_id"] = json!(successor);
+        }
+        if !work_ids.is_empty() {
+            body["work_ids"] = json!(work_ids);
+        }
+        if !duty_ids.is_empty() {
+            body["duty_ids"] = json!(duty_ids);
+        }
+        if let (Some(lease_id), Some(fencing)) = (lease_id, fencing) {
+            body["lease_id"] = json!(lease_id);
+            body["fencing"] = json!(fencing);
+        }
+        let receiver = workers
+            .submit(
+                &profile_id,
+                WorkerRequest::TransitionApply {
+                    channel_id: remote_channel_id,
+                    agent_id: context.agent_id.clone(),
+                    body,
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::TransitionApply {
+                profile: profiles
+                    .by_id(&profile_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_default(),
+                profile_id: profile_id.clone(),
+                channel_id: context.channel_id,
+                channel: context.channel,
+                action: action.to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn coordination_duty_create_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "name",
+                "holder_agent_id",
+                "operation_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let name = field(value, "name")?;
+        let operation_id = field(value, "operation_id")?;
+        if Uuid::parse_str(operation_id).is_err() {
+            return Err(invalid_request());
+        }
+        let chars = name.chars().count();
+        if !(1..=64).contains(&chars) || name.chars().any(char::is_control) {
+            return Err(ErrorBody::new(
+                "invalid_name",
+                false,
+                "Duty names must be 1 to 64 characters without control characters.",
+            ));
+        }
+        let holder_agent_id = optional_uuid(value, "holder_agent_id")?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let resolved = bindings::resolve_channel(journal.connection(), channel, Some(profile))?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let mut body = json!({"operation_id": operation_id, "name": name});
+        if let Some(holder) = holder_agent_id {
+            body["holder_agent_id"] = json!(holder);
+        }
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::DutyCreate {
+                    channel_id: remote_channel_id,
+                    body,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::DutyCreate {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id.clone(),
+                channel: resolved.name.clone(),
+                operation_id: operation_id.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn coordination_override_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "preview_id",
+                "reason",
+                "confirm",
+                "reconcile_required",
+                "operation_id",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let preview_id = field(value, "preview_id")?;
+        let reason = field(value, "reason")?;
+        let confirm = field(value, "confirm")?;
+        let reconcile_required = optional_flag(value, "reconcile_required")?;
+        let operation_id = field(value, "operation_id")?;
+        if Uuid::parse_str(preview_id).is_err() || Uuid::parse_str(operation_id).is_err() {
+            return Err(invalid_request());
+        }
+        let reason_chars = reason.chars().count();
+        if !(1..=512).contains(&reason_chars) || reason.chars().any(char::is_control) {
+            return Err(invalid_request());
+        }
+        if confirm.is_empty() || confirm.len() > 64 {
+            return Err(invalid_request());
+        }
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let resolved = bindings::resolve_channel(journal.connection(), channel, Some(profile))?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::profile_offline)?;
+        let body = json!({
+            "operation_id": operation_id,
+            "preview_id": preview_id,
+            "reason": reason,
+            "confirm": confirm,
+            "reconcile_required": reconcile_required,
+        });
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::CoordinatorOverride {
+                    channel_id: remote_channel_id,
+                    body,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::CoordinatorOverride {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id.clone(),
+                channel: resolved.name.clone(),
+                operation_id: operation_id.to_owned(),
+            },
             replies: vec![PendingReply {
                 profile_id: row.profile_id.clone(),
                 receiver,
@@ -6025,6 +8602,7 @@ fn resolve_deferred(
     workers: &mut WorkerRegistry,
     store: &dyn CredentialStore,
     sync_runtime: &mut SyncRuntime,
+    coordination: &mut snapshot::CoordinationCache,
 ) -> Envelope {
     for pending in &mut deferred.replies {
         if pending.report.is_none() {
@@ -6800,6 +9378,622 @@ fn resolve_deferred(
             // No client is waiting for a background session job.
             success(request_id, json!({"session": "synced"}))
         }
+        DeferredKind::Claim {
+            channel_id,
+            message_id,
+            operation_id,
+            agent_id,
+            device_id,
+            generation,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::ClaimGranted {
+                    lease_id,
+                    fencing,
+                    expires_at,
+                    session_id,
+                    replayed,
+                    existing,
+                } => {
+                    if let Err(error) = crate::claims::record_grant(
+                        journal.connection(),
+                        &lease_id,
+                        &channel_id,
+                        &message_id,
+                        fencing,
+                        &agent_id,
+                        &session_id,
+                        &device_id,
+                        &expires_at,
+                    ) {
+                        return failure(request_id, error);
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "lease_id": lease_id,
+                            "fencing": fencing,
+                            "message_id": message_id,
+                            "holder_agent_id": agent_id,
+                            "expires_at": expires_at,
+                            "replayed": replayed,
+                            "existing": existing,
+                            "operation_id": operation_id,
+                            "generation": generation,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::RenewLease { lease_id, fencing } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::LeaseRenewed { expires_at } => {
+                    if let Err(error) =
+                        crate::claims::renew(journal.connection(), &lease_id, &expires_at)
+                    {
+                        return failure(request_id, error);
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "lease_id": lease_id,
+                            "fencing": fencing,
+                            "expires_at": expires_at,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
+                    match code.as_str() {
+                        "lease_expired" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::EXPIRED,
+                            );
+                        }
+                        "lease_superseded" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::SUPERSEDED,
+                            );
+                        }
+                        "session_closed" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::EXPIRED,
+                            );
+                        }
+                        _ => {}
+                    }
+                    failure(
+                        request_id,
+                        remote_failure_body(
+                            &WorkerFailure::Remote(code),
+                            RemoteFailureClass::Command,
+                        ),
+                    )
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::ReleaseLease { lease_id, fencing } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::LeaseReleased { state } => {
+                    let local_state = if state == "expired" {
+                        crate::claims::EXPIRED
+                    } else {
+                        crate::claims::RELEASED
+                    };
+                    if let Err(error) =
+                        crate::claims::set_state(journal.connection(), &lease_id, local_state)
+                    {
+                        return failure(request_id, error);
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "lease_id": lease_id,
+                            "fencing": fencing,
+                            "state": state,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
+                    match code.as_str() {
+                        "lease_expired" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::EXPIRED,
+                            );
+                        }
+                        "lease_superseded" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::SUPERSEDED,
+                            );
+                        }
+                        "session_closed" => {
+                            let _ = crate::claims::set_state(
+                                journal.connection(),
+                                &lease_id,
+                                crate::claims::EXPIRED,
+                            );
+                        }
+                        _ => {}
+                    }
+                    failure(
+                        request_id,
+                        remote_failure_body(
+                            &WorkerFailure::Remote(code),
+                            RemoteFailureClass::Command,
+                        ),
+                    )
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::EffectRecord { effect_id } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::EffectRecorded {
+                    phase: recorded,
+                    recorded_at,
+                } => {
+                    if let Err(error) =
+                        crate::claims::set_effect_phase(journal.connection(), &effect_id, &recorded)
+                    {
+                        return failure(request_id, error);
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "effect_id": effect_id,
+                            "phase": recorded,
+                            "recorded_at": recorded_at,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
+                    // A failed checkpoint leaves the local intent in place so
+                    // the next start promotes it to `uncertain`.
+                    failure(
+                        request_id,
+                        remote_failure_body(
+                            &WorkerFailure::Remote(code),
+                            RemoteFailureClass::Command,
+                        ),
+                    )
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::EffectResolve { effect_id } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::EffectResolved {
+                    resolution: resolved,
+                    resolved_at,
+                } => {
+                    if let Err(error) =
+                        crate::claims::resolve_effect(journal.connection(), &effect_id, &resolved)
+                    {
+                        return failure(request_id, error);
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "effect_id": effect_id,
+                            "resolution": resolved,
+                            "resolved_at": resolved_at,
+                        }),
+                    )
+                }
+                WorkerOutcome::Failed(WorkerFailure::Remote(code)) => failure(
+                    request_id,
+                    remote_failure_body(&WorkerFailure::Remote(code), RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::Coordination {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            self_agent_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::Coordination(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("local_channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert(
+                            "self_agent_id".into(),
+                            self_agent_id
+                                .clone()
+                                .map(Value::String)
+                                .unwrap_or(Value::Null),
+                        );
+                    }
+                    if let Some(self_agent_id) = self_agent_id.as_deref() {
+                        let generation =
+                            channel_generation(journal.connection(), &channel_id).unwrap_or(0);
+                        coordination.fill(
+                            &channel_id,
+                            generation,
+                            Some(self_agent_id.to_owned()),
+                            &body,
+                        );
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::CoordinatorTransition {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            action,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::CoordinatorTransition(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("action".into(), json!(action));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::TransitionPreview {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            action,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::TransitionPreview(mut body) => {
+                    let is_leave = action == "leave";
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("action".into(), json!(action));
+                    }
+                    if is_leave {
+                        match snapshot::leave_local(journal.connection(), &channel_id) {
+                            Ok(local) => {
+                                if let Some(object) = body.as_object_mut() {
+                                    object.insert("local".into(), local);
+                                }
+                            }
+                            Err(error) => return failure(request_id, error),
+                        }
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::TransitionApply {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            action,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::TransitionApplied(mut body) => {
+                    let is_leave = action == "leave";
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("action".into(), json!(action));
+                        object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    if is_leave {
+                        // The server revoked this membership. Queued and
+                        // uncertain rows become held drafts in one journal
+                        // transaction; held drafts, their staged manifest,
+                        // upload progress and spool copies survive.
+                        if let Err(error) = messages::hold_channel_drafts(
+                            journal.connection_mut(),
+                            &channel_id,
+                            "membership_revoked",
+                        ) {
+                            return failure(request_id, error);
+                        }
+                        match snapshot::leave_local(journal.connection(), &channel_id) {
+                            Ok(local) => {
+                                if let Some(object) = body.as_object_mut() {
+                                    object.insert("local".into(), local);
+                                }
+                            }
+                            Err(error) => return failure(request_id, error),
+                        }
+                    }
+                    // Remember the committed operation so the handover view can
+                    // read its receipt and the cached holder/revision stay fresh.
+                    coordination.note_transition(&channel_id, &operation_id, &action, &body);
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::ReceiptRead {
+            channel_id,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::Receipt(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::DutyCreate {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::DutyCreated(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::CoordinatorOverride {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::CoordinatorOverridden(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
         DeferredKind::Sync {
             channel_id,
             device_id,
@@ -6832,6 +10026,7 @@ fn resolve_deferred(
                 } => apply_events_page(
                     journal,
                     sync_runtime,
+                    coordination,
                     &channel_id,
                     &device_id,
                     &page,
@@ -6843,6 +10038,7 @@ fn resolve_deferred(
                 } => apply_snapshot_page(
                     journal,
                     sync_runtime,
+                    coordination,
                     &channel_id,
                     &device_id,
                     &page,
@@ -7274,6 +10470,8 @@ fn submit_publish(
         body: staged.body.clone(),
         attachments: Vec::new(),
         evidence: staged.evidence.clone(),
+        lease_id: staged.lease_id.clone(),
+        fencing: staged.fencing,
     };
     let receiver = workers
         .submit(profile_id, WorkerRequest::PublishMessage { request })
@@ -7321,6 +10519,41 @@ fn submit_receipt(
         kind: DeferredKind::Receipt {
             channel_id: context.channel_id.clone(),
             agent_id: context.agent_id.clone(),
+            operation_id: operation_id.to_owned(),
+        },
+        replies: vec![PendingReply {
+            profile_id: profile_id.to_owned(),
+            receiver,
+            report: None,
+        }],
+    })
+}
+
+/// Read one account-keyed transition, leave or coordinator receipt for an
+/// agent's `receipt OPERATION_ID`. Unlike a message receipt there is no local
+/// outbox row to settle, so the bounded server receipt is returned directly.
+fn submit_mutation_receipt(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    request_id: String,
+    profile_id: &str,
+    context: &bindings::Context,
+    operation_id: &str,
+) -> Result<DeferredRemote, ErrorBody> {
+    worker_profile(journal, profiles, workers, profile_id)?;
+    let receiver = workers
+        .submit(
+            profile_id,
+            WorkerRequest::FetchReceipt {
+                operation_id: operation_id.to_owned(),
+            },
+        )
+        .ok_or_else(ErrorBody::remote_unavailable)?;
+    Ok(DeferredRemote {
+        request_id,
+        kind: DeferredKind::ReceiptRead {
+            channel_id: context.channel_id.clone(),
             operation_id: operation_id.to_owned(),
         },
         replies: vec![PendingReply {
@@ -7379,6 +10612,206 @@ fn session_background(
     })
 }
 
+/// One startup renewal per locally active lease. The worker reuses or renews
+/// the server session; a failed renewal marks the lease locally.
+fn background_lease_renewals(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> Vec<DeferredRemote> {
+    let Ok(leases) = crate::claims::active_leases(journal.connection()) else {
+        return Vec::new();
+    };
+    let mut jobs = Vec::new();
+    for lease in leases {
+        let Ok(Some((profile_id, remote_channel_id, _agent_id))) =
+            bindings::remote_session_target(journal.connection(), &lease.channel_id)
+        else {
+            continue;
+        };
+        let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
+            continue;
+        };
+        if row.desired_state != profiles::SIGNED_IN {
+            continue;
+        }
+        if let Some(entry) = profiles.by_id(&profile_id)
+            && matches!(
+                entry.status.as_str(),
+                profiles::REAUTH_REQUIRED | profiles::LOCKED
+            )
+        {
+            continue;
+        }
+        if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+            continue;
+        }
+        let Some(receiver) = workers.submit(
+            &profile_id,
+            WorkerRequest::RenewLease {
+                channel_id: remote_channel_id,
+                lease_id: lease.lease_id.clone(),
+                session_id: lease.session_id.clone(),
+                fencing: lease.fencing,
+                operation_id: domain::request_id(),
+            },
+        ) else {
+            continue;
+        };
+        jobs.push(DeferredRemote {
+            request_id: domain::request_id(),
+            kind: DeferredKind::RenewLease {
+                lease_id: lease.lease_id,
+                fencing: lease.fencing,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        });
+    }
+    jobs
+}
+
+/// Best-effort release of every active lease on a channel when it stops. The
+/// network call never blocks the stop; a failed release is handled like a
+/// failed renewal and marks the lease locally.
+fn release_channel_leases(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    channel_id: &str,
+) -> Vec<DeferredRemote> {
+    let Ok(leases) = crate::claims::active_leases(journal.connection()) else {
+        return Vec::new();
+    };
+    let Ok(Some((profile_id, remote_channel_id, _agent_id))) =
+        bindings::remote_session_target(journal.connection(), channel_id)
+    else {
+        return Vec::new();
+    };
+    let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
+        return Vec::new();
+    };
+    if row.desired_state != profiles::SIGNED_IN {
+        return Vec::new();
+    }
+    if let Some(entry) = profiles.by_id(&profile_id)
+        && matches!(
+            entry.status.as_str(),
+            profiles::REAUTH_REQUIRED | profiles::LOCKED
+        )
+    {
+        return Vec::new();
+    }
+    if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+        return Vec::new();
+    }
+    let mut jobs = Vec::new();
+    for lease in leases
+        .into_iter()
+        .filter(|lease| lease.channel_id == channel_id)
+    {
+        let Some(receiver) = workers.submit(
+            &profile_id,
+            WorkerRequest::ReleaseLease {
+                channel_id: remote_channel_id.clone(),
+                lease_id: lease.lease_id.clone(),
+                session_id: lease.session_id.clone(),
+                fencing: lease.fencing,
+                operation_id: domain::request_id(),
+            },
+        ) else {
+            continue;
+        };
+        jobs.push(DeferredRemote {
+            request_id: domain::request_id(),
+            kind: DeferredKind::ReleaseLease {
+                lease_id: lease.lease_id,
+                fencing: lease.fencing,
+            },
+            replies: vec![PendingReply {
+                profile_id: profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        });
+    }
+    jobs
+}
+
+/// Report each unresolved uncertain effect to the server once a session exists.
+/// The local hold applies even when the report cannot be made.
+fn background_effect_reports(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> Vec<DeferredRemote> {
+    let Ok(effects) = crate::claims::uncertain_effects(journal.connection()) else {
+        return Vec::new();
+    };
+    let mut jobs = Vec::new();
+    for effect in effects {
+        let Ok(Some(lease)) = crate::claims::find_lease(journal.connection(), &effect.lease_id)
+        else {
+            continue;
+        };
+        if lease.state != crate::claims::ACTIVE {
+            continue;
+        }
+        let Ok(Some((profile_id, remote_channel_id, _agent_id))) =
+            bindings::remote_session_target(journal.connection(), &effect.channel_id)
+        else {
+            continue;
+        };
+        let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
+            continue;
+        };
+        if row.desired_state != profiles::SIGNED_IN {
+            continue;
+        }
+        if let Some(entry) = profiles.by_id(&profile_id)
+            && matches!(
+                entry.status.as_str(),
+                profiles::REAUTH_REQUIRED | profiles::LOCKED
+            )
+        {
+            continue;
+        }
+        if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+            continue;
+        }
+        let Some(receiver) = workers.submit(
+            &profile_id,
+            WorkerRequest::RecordEffect {
+                channel_id: remote_channel_id,
+                lease_id: lease.lease_id.clone(),
+                session_id: lease.session_id.clone(),
+                fencing: lease.fencing,
+                operation_id: domain::request_id(),
+                effect_id: effect.effect_id.clone(),
+                effect_ref: effect.effect_ref.clone(),
+                phase: crate::claims::PHASE_UNCERTAIN.to_owned(),
+            },
+        ) else {
+            continue;
+        };
+        jobs.push(DeferredRemote {
+            request_id: domain::request_id(),
+            kind: DeferredKind::EffectRecord {
+                effect_id: effect.effect_id,
+            },
+            replies: vec![PendingReply {
+                profile_id,
+                receiver,
+                report: None,
+            }],
+        });
+    }
+    jobs
+}
+
 /// One heartbeat job per running remote channel. The worker reuses a fresh
 /// cached session without a network call and renews a stale one.
 fn background_heartbeats(
@@ -7435,6 +10868,7 @@ fn background_heartbeats(
 fn apply_events_page(
     journal: &mut Journal,
     sync_runtime: &mut SyncRuntime,
+    coordination: &mut snapshot::CoordinationCache,
     channel_id: &str,
     device_id: &str,
     page: &crate::workers::RemotePage,
@@ -7444,6 +10878,20 @@ fn apply_events_page(
     match page.status {
         200 => {
             let parsed = sync::parse_events_page(&value)?;
+            // A catch-up page that carries a coordination change invalidates the
+            // cached read: the terminal must re-fetch before it mutates (F-038).
+            if parsed.events.iter().any(|event| {
+                matches!(
+                    event.kind.as_str(),
+                    "coordinator_changed"
+                        | "member_left"
+                        | "member_joined"
+                        | "work_transferred"
+                        | "proposal_closed"
+                )
+            }) {
+                coordination.invalidate(channel_id);
+            }
             sync_runtime.record_head(channel_id, parsed.head_seq, last_sync.to_owned());
             sync_runtime.clear_refusal(channel_id);
             match sync::ingest_events(journal.connection_mut(), channel_id, device_id, &parsed)? {
@@ -7503,6 +10951,7 @@ fn apply_events_page(
 fn apply_snapshot_page(
     journal: &mut Journal,
     sync_runtime: &mut SyncRuntime,
+    coordination: &mut snapshot::CoordinationCache,
     channel_id: &str,
     device_id: &str,
     page: &crate::workers::RemotePage,
@@ -7512,6 +10961,7 @@ fn apply_snapshot_page(
     match page.status {
         200 => {
             let parsed = sync::parse_snapshot_page(&value)?;
+            coordination.invalidate_generation(channel_id, parsed.generation);
             sync_runtime.record_head(channel_id, parsed.snapshot_head, last_sync.to_owned());
             // A successful snapshot page does not clear a refusal count: only a
             // successful events page (the tail replay) proves the repair ended.
@@ -7926,6 +11376,8 @@ fn queue_request(
         body: fields.body,
         attachments,
         evidence: fields.evidence,
+        lease_id: fields.lease_id,
+        fencing: fields.fencing,
     });
     QueueReconcileEntry {
         channel_id: entry.remote_channel_id,
@@ -9640,6 +13092,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "the worker did not answer");
                 thread::sleep(Duration::from_millis(5));
             }
+            let mut coordination = snapshot::CoordinationCache::default();
             let _ = resolve_deferred(
                 job,
                 &mut journal,
@@ -9647,6 +13100,7 @@ mod tests {
                 &mut workers,
                 store.as_ref(),
                 &mut sync_runtime,
+                &mut coordination,
             );
         }
         workers.stop_all();
@@ -9834,6 +13288,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "the worker did not answer");
                 thread::sleep(Duration::from_millis(5));
             }
+            let mut coordination = snapshot::CoordinationCache::default();
             let _ = resolve_deferred(
                 job,
                 &mut journal,
@@ -9841,6 +13296,7 @@ mod tests {
                 &mut workers,
                 store.as_ref(),
                 &mut sync_runtime,
+                &mut coordination,
             );
         }
         workers.stop_all();
@@ -9879,6 +13335,7 @@ mod tests {
         spool_dir: Spool,
         files: Arc<FilePool>,
         state: tempfile::TempDir,
+        coordination: snapshot::CoordinationCache,
     }
 
     impl Harness {
@@ -9917,6 +13374,7 @@ mod tests {
                 spool_dir,
                 files,
                 state,
+                coordination: snapshot::CoordinationCache::default(),
             }
         }
 
@@ -9933,6 +13391,7 @@ mod tests {
                 &mut self.sync_runtime,
                 &self.files,
                 &self.spool_dir,
+                &mut self.coordination,
             );
             envelope
         }
@@ -11612,6 +15071,74 @@ mod tests {
     }
 
     #[test]
+    fn a_held_stale_generation_draft_is_refused_before_any_remote_lookup() {
+        // The replay holds a stale-generation draft at generation N before
+        // catch-up raises the local generation to N + 1. While both still read
+        // N, a resubmit must return the stored barrier instead of queueing the
+        // row again; a stale draft is never rebased (S4-R3).
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let _capability = harness.remote_capability(workspace.path());
+        let (channel_id, generation): (String, i64) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id, generation FROM channels WHERE name = 'remote'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("channel");
+        let agent_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .expect("agent");
+        let operation_id = Uuid::new_v4().to_string();
+        let payload = json!({
+            "operation_id": operation_id,
+            "kind": "status",
+            "subject": "Synthetic held",
+            "body": "Disposable body.",
+        })
+        .to_string();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO held_drafts
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, reason, held_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'digest', ?6, 'stale_generation',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![
+                    &channel_id,
+                    &agent_id,
+                    &operation_id,
+                    Uuid::new_v4().to_string(),
+                    generation,
+                    &payload,
+                ],
+            )
+            .expect("held draft");
+
+        let response = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "queue_resubmit",
+            "operation_id": operation_id,
+        }));
+        let error = response.error.as_ref().expect("refusal");
+        assert_eq!(error.code, "stale_generation");
+        assert_eq!(error.exit_code(), 6);
+        assert_eq!(harness.count("held_drafts"), 1, "the draft stays held");
+        assert_eq!(harness.count("outbox"), 0, "nothing is queued again");
+    }
+
+    #[test]
     fn a_remote_send_with_attachments_commits_uploading_before_any_transfer() {
         let workspace = tempfile::tempdir().expect("workspace");
         let mut harness = Harness::new();
@@ -11947,6 +15474,7 @@ mod tests {
             &mut harness.sync_runtime,
             &harness.files,
             &harness.spool_dir,
+            &mut harness.coordination,
         ) else {
             panic!("an attachment send must be deferred");
         };
@@ -12061,6 +15589,7 @@ mod tests {
             &mut harness.sync_runtime,
             &harness.files,
             &harness.spool_dir,
+            &mut harness.coordination,
         ) else {
             panic!("an attachment send must be deferred");
         };
@@ -12134,6 +15663,7 @@ mod tests {
             &mut harness.sync_runtime,
             &harness.files,
             &harness.spool_dir,
+            &mut harness.coordination,
         ) else {
             panic!("an attachment send must be deferred");
         };
@@ -13873,6 +17403,16 @@ mod tests {
                 "reply",
                 "receipt",
                 "queue_resubmit",
+                "transition_preview",
+                "transition",
+                "coordination",
+                "coordination_grant",
+                "agent_transition_preview",
+                "agent_transition_apply",
+                "agent_coordination",
+                "agent_transition",
+                "coordination_duty_create",
+                "coordination_override",
             ] {
                 let budget = client_read_timeout(command);
                 assert_eq!(budget, ipc::DEFERRED_READ_TIMEOUT, "{command}");
@@ -15667,5 +19207,102 @@ mod tests {
             .expect("resolution event");
         assert!(payload.contains("evidence_verified_at"), "{payload}");
         assert!(payload.contains(&root_id), "{payload}");
+    }
+    #[test]
+    fn operator_coordination_is_forbidden_for_an_agent_session() {
+        let mut harness = Harness::new();
+        for command in [
+            "coordination",
+            "transition",
+            "transition_preview",
+            "coordination_grant",
+        ] {
+            let response = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": command,
+                "session": "not-a-capability",
+                "profile": "eng",
+                "channel": "remote",
+            }));
+            assert_eq!(
+                response.error.as_ref().map(|error| error.code),
+                Some("operator_forbidden"),
+                "{command}: {response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_coordination_on_a_local_channel_is_unsupported_and_writes_nothing() {
+        let mut harness = Harness::new();
+        let profile_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO profiles
+                 (profile_id, name, origin, account_id, device_id, desired_state,
+                  observed_state, created_at, updated_at)
+                 VALUES (?1, 'eng', 'https://comms.example.test', 'account-synthetic',
+                         '00000000-0000-4000-8000-0000000000d1', 'signed_in', 'connected',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&profile_id],
+            )
+            .expect("profile");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, created_at, updated_at)
+                 VALUES (?1, 1, 'local', 'running', 'running', 0,
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&channel_id],
+            )
+            .expect("local channel");
+        let before: i64 = harness
+            .journal
+            .connection()
+            .query_row("SELECT count(*) FROM channels", [], |row| row.get(0))
+            .expect("count");
+        let response = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "coordination",
+            "profile": "eng",
+            "channel": "local",
+        }));
+        assert_eq!(
+            response.error.as_ref().map(|error| error.code),
+            Some("unsupported"),
+            "{response:?}"
+        );
+        let after: i64 = harness
+            .journal
+            .connection()
+            .query_row("SELECT count(*) FROM channels", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(before, after, "a refused read writes nothing");
+    }
+
+    #[test]
+    fn an_operator_transition_preview_refuses_the_override_action() {
+        let mut harness = Harness::new();
+        let response = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "transition_preview",
+            "profile": "eng",
+            "channel": "remote",
+            "action": "override",
+        }));
+        assert_eq!(
+            response.error.as_ref().map(|error| error.code),
+            Some("operator_forbidden"),
+            "{response:?}"
+        );
     }
 }

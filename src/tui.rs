@@ -9,15 +9,17 @@
 //! retries until the service returns.
 
 use crate::service;
+use crate::snapshot::COORDINATION_STALE_AFTER;
 use crate::ui;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -78,7 +80,97 @@ pub struct ChannelView {
     pub held: usize,
     /// Age of the oldest waiting item, in seconds.
     pub oldest_age: Option<i64>,
+    /// Spool bytes still kept for queued and staged uploads on this channel.
+    pub spool_bytes: u64,
     pub held_drafts: Vec<HeldDraftView>,
+    /// The bounded coordination block, `None` for a local channel.
+    pub coordination: Option<CoordBlockView>,
+}
+
+/// The bounded per-channel coordination block carried by the snapshot (F-038).
+/// It shows the cached holder and revision, the staleness flag and counts; it
+/// never carries a reason, body, handover text or uncertain-effect reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordBlockView {
+    pub holder_agent_id: Option<String>,
+    pub holder_agent_name: Option<String>,
+    pub revision: i64,
+    pub self_request: i64,
+    pub stale: bool,
+    pub pending_proposals_count: usize,
+    pub assignments_count: usize,
+    pub duties_count: usize,
+    pub reconcile_required_count: usize,
+    pub uncertain_effects: Vec<UncertainView>,
+    pub last_transition: Option<(String, String)>,
+}
+
+impl CoordBlockView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            holder_agent_id: value
+                .get("holder_agent_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            holder_agent_name: value
+                .get("holder_agent_name")
+                .and_then(Value::as_str)
+                .map(|name| sanitize(name, 32)),
+            revision: value.get("revision").and_then(Value::as_i64).unwrap_or(0),
+            self_request: value
+                .get("self_request")
+                .and_then(Value::as_i64)
+                .unwrap_or(1),
+            stale: value.get("stale").and_then(Value::as_bool).unwrap_or(true),
+            pending_proposals_count: value
+                .get("pending_proposals_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            assignments_count: value
+                .get("assignments_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            duties_count: value
+                .get("duties_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            reconcile_required_count: value
+                .get("reconcile_required_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            uncertain_effects: value
+                .get("uncertain_effects")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .take(8)
+                        .filter_map(|item| {
+                            Some(UncertainView {
+                                effect_id: item.get("effect_id")?.as_str()?.to_owned(),
+                                work_id: item.get("work_id")?.as_str()?.to_owned(),
+                                phase: sanitize(
+                                    item.get("phase")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("uncertain"),
+                                    16,
+                                ),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            last_transition: value
+                .get("last_transition")
+                .filter(|last| !last.is_null())
+                .and_then(|last| {
+                    Some((
+                        last.get("operation_id")?.as_str()?.to_owned(),
+                        sanitize(last.get("kind")?.as_str()?, 16),
+                    ))
+                }),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,7 +382,7 @@ impl FormState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OperatorAction {
     CreateChannel {
         name: String,
@@ -305,14 +397,96 @@ pub enum OperatorAction {
     StopChannel(String),
     Pause,
     Resume,
+    /// Read the coordination view for one remote channel (F-038).
+    CoordinationRead {
+        channel: String,
+        profile: String,
+    },
+    /// Preview a transfer or proposal action from the terminal (F-038).
+    TransitionPreview {
+        channel: String,
+        profile: String,
+        body: Value,
+    },
+    /// Apply a transfer or proposal preview (F-038).
+    TransitionApply {
+        channel: String,
+        profile: String,
+        body: Value,
+    },
+    /// Preview the operator's own departure (F-038).
+    LeavePreview {
+        channel: String,
+        profile: String,
+        successor: Option<String>,
+    },
+    /// Apply the departure preview with the typed confirmation already given.
+    Leave {
+        channel: String,
+        profile: String,
+        preview_id: String,
+        proposal_id: Option<String>,
+    },
+    /// Preview an invitation without consuming it (F-038).
+    JoinPreview {
+        profile: String,
+        invitation: String,
+    },
+    /// Redeem the previewed invitation (F-038).
+    Join {
+        profile: String,
+        invitation: String,
+    },
+    /// Read the latest transfer or leave receipt (F-038).
+    Receipt {
+        channel: String,
+        profile: String,
+        operation_id: String,
+    },
+    /// Accept, decline or cancel one proposal from the handover view (F-038).
+    ProposalRespond {
+        channel: String,
+        profile: String,
+        proposal_id: String,
+        action: String,
+    },
+    /// Fill a vacant coordinator role by an admin grant (F-038).
+    CoordinationGrant {
+        channel: String,
+        profile: String,
+        target_agent_id: String,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl OperatorAction {
+    /// A mutation changes server or journal state and is gated on a fresh
+    /// snapshot; reads and previews are not.
+    pub fn is_mutation(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateChannel { .. }
+                | Self::Bind { .. }
+                | Self::StartChannel(_)
+                | Self::StopChannel(_)
+                | Self::Pause
+                | Self::Resume
+                | Self::TransitionApply { .. }
+                | Self::Leave { .. }
+                | Self::Join { .. }
+                | Self::CoordinationGrant { .. }
+                | Self::ProposalRespond { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ActionOutcome {
     pub ok: bool,
     pub message: String,
     pub channel_id: Option<String>,
     pub uncertain: bool,
+    /// The bounded response data, when a view needs structured state.
+    pub data: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,6 +507,623 @@ impl SnapshotError {
 impl From<String> for SnapshotError {
     fn from(message: String) -> Self {
         Self::Other(message)
+    }
+}
+
+/// The live coordination views (F-038). Each is a mode of the operator terminal
+/// and never an agent session: the daemon resolves the profile's own agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveView {
+    #[default]
+    Channels,
+    Coordinator,
+    Handover,
+    Transfer,
+    Join,
+    Departure,
+    Detach,
+}
+
+/// One bounded coordination read, parsed from the operator IPC response. IDs,
+/// integers, state words and bounded labels only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinationView {
+    pub channel_id: String,
+    pub channel: String,
+    pub profile: String,
+    pub self_agent_id: Option<String>,
+    pub holder_agent_id: Option<String>,
+    pub holder_agent_name: Option<String>,
+    pub revision: i64,
+    pub self_request: i64,
+    pub lease_fencing: Option<i64>,
+    pub lease_expires_at: Option<String>,
+    pub eligible: Vec<EligibleView>,
+    pub assignments: Vec<AssignmentView>,
+    pub duties: Vec<DutyView>,
+    pub proposals: Vec<ProposalView>,
+    pub receipts: Vec<ReceiptView>,
+    pub uncertain_effects: Vec<UncertainView>,
+    pub can_request: bool,
+    pub can_release: bool,
+    pub can_grant: bool,
+    pub can_accept: bool,
+    pub fetched_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EligibleView {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub session_status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignmentView {
+    pub work_id: String,
+    pub holder_agent_id: Option<String>,
+    pub revision: i64,
+    pub reconcile_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DutyView {
+    pub duty_id: String,
+    pub name: String,
+    pub holder_agent_id: Option<String>,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalView {
+    pub proposal_id: String,
+    pub action: String,
+    pub target_agent_id: Option<String>,
+    pub include_coordinator: bool,
+    pub item_count: usize,
+    pub state: String,
+    pub approved: Vec<String>,
+    pub expires_at: String,
+    pub reconcile_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptView {
+    pub event_id: String,
+    pub revision: i64,
+    pub notice: String,
+    pub delivered_at: Option<String>,
+    pub acknowledged_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncertainView {
+    pub effect_id: String,
+    pub work_id: String,
+    pub phase: String,
+}
+
+impl CoordinationView {
+    fn from_value(value: &Value) -> Option<Self> {
+        let channel_id = value.get("local_channel_id")?.as_str()?.to_owned();
+        let channel = value.get("channel")?.as_str()?.to_owned();
+        let profile = value.get("profile")?.as_str()?.to_owned();
+        let coordinator = value.get("coordinator")?;
+        let eligible = value
+            .get("eligible_members")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(EligibleView {
+                            agent_id: item.get("agent_id")?.as_str()?.to_owned(),
+                            agent_name: sanitize(
+                                item.get("agent_name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown"),
+                                32,
+                            ),
+                            session_status: sanitize(
+                                item.get("session_status")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown"),
+                                16,
+                            ),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let holder_agent_id = coordinator
+            .get("holder_agent_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let holder_agent_name = holder_agent_id.as_ref().and_then(|holder| {
+            eligible
+                .iter()
+                .find(|member| &member.agent_id == holder)
+                .map(|member| member.agent_name.clone())
+        });
+        let assignments = value
+            .get("assignments")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(AssignmentView {
+                            work_id: item.get("work_id")?.as_str()?.to_owned(),
+                            holder_agent_id: item
+                                .get("holder_agent_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            revision: item.get("revision")?.as_i64()?,
+                            reconcile_required: item
+                                .get("reconcile_required")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let duties = value
+            .get("duties")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(DutyView {
+                            duty_id: item.get("duty_id")?.as_str()?.to_owned(),
+                            name: sanitize(
+                                item.get("name").and_then(Value::as_str).unwrap_or("duty"),
+                                32,
+                            ),
+                            holder_agent_id: item
+                                .get("holder_agent_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            revision: item.get("revision").and_then(Value::as_i64).unwrap_or(0),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let proposals = value
+            .get("pending_proposals")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(ProposalView {
+                            proposal_id: item.get("proposal_id")?.as_str()?.to_owned(),
+                            action: sanitize(
+                                item.get("action")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown"),
+                                16,
+                            ),
+                            target_agent_id: item
+                                .get("target_agent_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            include_coordinator: item
+                                .get("include_coordinator")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            item_count: item.get("item_count").and_then(Value::as_u64).unwrap_or(0)
+                                as usize,
+                            state: sanitize(
+                                item.get("state")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown"),
+                                16,
+                            ),
+                            approved: item
+                                .get("approved")
+                                .and_then(Value::as_array)
+                                .map(|sides| {
+                                    sides
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .map(|side| sanitize(side, 16))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            expires_at: sanitize(
+                                item.get("expires_at").and_then(Value::as_str).unwrap_or(""),
+                                32,
+                            ),
+                            reconcile_required: item
+                                .get("reconcile_required")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let receipts = value
+            .get("receipts")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(ReceiptView {
+                            event_id: item.get("event_id")?.as_str()?.to_owned(),
+                            revision: item.get("revision")?.as_i64()?,
+                            notice: sanitize(
+                                item.get("notice")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("change"),
+                                16,
+                            ),
+                            delivered_at: item
+                                .get("delivered_at")
+                                .and_then(Value::as_str)
+                                .map(|text| sanitize(text, 32)),
+                            acknowledged_at: item
+                                .get("acknowledged_at")
+                                .and_then(Value::as_str)
+                                .map(|text| sanitize(text, 32)),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let uncertain_effects = value
+            .get("uncertain_effects")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .take(8)
+                    .filter_map(|item| {
+                        Some(UncertainView {
+                            effect_id: item.get("effect_id")?.as_str()?.to_owned(),
+                            work_id: item.get("work_id")?.as_str()?.to_owned(),
+                            phase: sanitize(
+                                item.get("phase")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("uncertain"),
+                                16,
+                            ),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let permissions = value.get("permissions");
+        let permission = |name: &str| {
+            permissions
+                .and_then(|permissions| permissions.get(name))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        let lease = value.get("lease").filter(|lease| !lease.is_null());
+        Some(Self {
+            channel_id,
+            channel: sanitize(&channel, MAX_FIELD),
+            profile: sanitize(&profile, MAX_FIELD),
+            self_agent_id: value
+                .get("self_agent_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            holder_agent_id,
+            holder_agent_name,
+            revision: coordinator
+                .get("revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            self_request: coordinator
+                .get("self_request")
+                .and_then(Value::as_i64)
+                .unwrap_or(1),
+            lease_fencing: lease
+                .and_then(|lease| lease.get("fencing"))
+                .and_then(Value::as_i64),
+            lease_expires_at: lease
+                .and_then(|lease| lease.get("expires_at"))
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 32)),
+            eligible,
+            assignments,
+            duties,
+            proposals,
+            receipts,
+            uncertain_effects,
+            can_request: permission("can_request"),
+            can_release: permission("can_release"),
+            can_grant: permission("can_grant"),
+            can_accept: permission("can_accept"),
+            fetched_at: Instant::now(),
+        })
+    }
+
+    pub fn holder_label(&self) -> String {
+        match (&self.holder_agent_id, &self.holder_agent_name) {
+            (Some(id), Some(name)) => format!("@{name} ({id})"),
+            (Some(id), None) => format!("@{id}"),
+            _ => "vacant".to_owned(),
+        }
+    }
+
+    pub fn is_self(&self, agent_id: &str) -> bool {
+        self.self_agent_id.as_deref() == Some(agent_id)
+    }
+}
+
+/// One expiring transfer preview, parsed for the confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewView {
+    pub preview_id: String,
+    pub action: String,
+    pub expires_at: String,
+    pub items: Vec<PreviewItem>,
+    pub unassigned: Vec<String>,
+    pub coordinator_disposition: Option<String>,
+    pub required_approvals: Vec<String>,
+    pub warnings: Vec<String>,
+    pub proposal_id: Option<String>,
+    pub successor_agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewItem {
+    pub kind: String,
+    pub id: String,
+    pub revision: i64,
+    pub current_holder_agent_id: Option<String>,
+}
+
+impl PreviewView {
+    fn from_value(value: &Value) -> Option<Self> {
+        let preview_id = value.get("preview_id")?.as_str()?.to_owned();
+        let items = value
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(PreviewItem {
+                            kind: sanitize(
+                                item.get("kind").and_then(Value::as_str).unwrap_or("item"),
+                                16,
+                            ),
+                            id: item.get("id")?.as_str()?.to_owned(),
+                            revision: item.get("revision").and_then(Value::as_i64).unwrap_or(0),
+                            current_holder_agent_id: item
+                                .get("current_holder_agent_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let unassigned = value
+            .get("will_be_unassigned")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let coordinator = value.get("coordinator").filter(|value| !value.is_null());
+        Some(Self {
+            preview_id,
+            action: sanitize(
+                value
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                16,
+            ),
+            expires_at: sanitize(
+                value
+                    .get("expires_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                32,
+            ),
+            items,
+            unassigned,
+            coordinator_disposition: coordinator
+                .and_then(|coordinator| coordinator.get("disposition"))
+                .and_then(Value::as_str)
+                .map(|disposition| sanitize(disposition, 16)),
+            required_approvals: value
+                .get("required_approvals")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|side| sanitize(side, 16))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            warnings: value
+                .get("warnings")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|warning| sanitize(warning, 48))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            proposal_id: value
+                .get("proposal_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            successor_agent_id: coordinator
+                .and_then(|coordinator| coordinator.get("successor_agent_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
+    }
+}
+
+/// One bounded invitation preview: never carries the secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinPreviewView {
+    pub origin: String,
+    pub organisation: String,
+    pub channel: String,
+    pub offered_agent: String,
+    pub inviter: String,
+    pub history: String,
+    pub expires_at: String,
+}
+
+impl JoinPreviewView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            origin: sanitize(value.get("origin")?.as_str()?, 96),
+            organisation: sanitize(
+                value
+                    .get("organisation_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                48,
+            ),
+            channel: sanitize(
+                value
+                    .get("channel_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                48,
+            ),
+            offered_agent: sanitize(
+                value
+                    .get("offered_agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                32,
+            ),
+            inviter: sanitize(
+                value
+                    .get("inviter")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                64,
+            ),
+            history: sanitize(
+                value
+                    .get("history_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("since_join"),
+                16,
+            ),
+            expires_at: sanitize(
+                value
+                    .get("expires_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                32,
+            ),
+        })
+    }
+}
+
+/// One local-only detach preview. It never contacts the server and never writes
+/// the journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachView {
+    pub channel_id: String,
+    pub channel: String,
+    pub queued: usize,
+    pub uncertain: usize,
+    pub held: usize,
+    pub spool_bytes: u64,
+}
+
+/// The keyboard-only form of a live coordination view. Untrusted text is
+/// sanitised before rendering; a masked field is never rendered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordForm {
+    pub kind: CoordFormKind,
+    pub fields: Vec<CoordField>,
+    pub focus: usize,
+    /// The channel ID the form is pinned to; a refresh cannot retarget it.
+    pub channel_id: String,
+    /// The channel name the IPC command needs.
+    pub channel_name: String,
+    pub profile: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoordFormKind {
+    /// J: profile and a masked invitation.
+    Join,
+    /// C: an admin grant to one eligible member.
+    Grant,
+    /// T: the typed transfer confirmation.
+    TransferConfirm {
+        target_agent_id: String,
+        work_ids: Vec<String>,
+        duty_ids: Vec<String>,
+        include_coordinator: bool,
+    },
+    /// V: the typed departure confirmation.
+    LeaveConfirm { proposal_id: Option<String> },
+    /// L: the typed local detach confirmation.
+    DetachConfirm,
+    /// J: the typed invitation confirmation after a preview.
+    JoinConfirm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordField {
+    pub label: &'static str,
+    pub value: String,
+    pub masked: bool,
+}
+
+impl CoordForm {
+    fn active_mut(&mut self) -> &mut String {
+        &mut self.fields[self.focus].value
+    }
+
+    fn toggle(&mut self) {
+        self.focus = (self.focus + 1) % self.fields.len();
+    }
+
+    /// The confirmation phrase a destructive step requires.
+    fn phrase(&self) -> Option<&'static str> {
+        match self.kind {
+            CoordFormKind::Join => None,
+            CoordFormKind::Grant => None,
+            CoordFormKind::TransferConfirm { .. } => Some("TRANSFER"),
+            CoordFormKind::LeaveConfirm { .. } => Some("LEAVE"),
+            CoordFormKind::DetachConfirm => Some("DETACH"),
+            CoordFormKind::JoinConfirm => Some("JOIN"),
+        }
+    }
+
+    /// Render a field, masking a secret without revealing its length or value.
+    pub fn display(&self, index: usize) -> String {
+        let field = &self.fields[index];
+        if field.masked {
+            if field.value.is_empty() {
+                String::new()
+            } else {
+                "•".repeat(field.value.chars().count().min(24))
+            }
+        } else {
+            sanitize(&field.value, MAX_FIELD)
+        }
     }
 }
 
@@ -535,6 +1326,11 @@ impl ChannelView {
                 .get("queue")
                 .and_then(|queue| queue.get("oldest_age"))
                 .and_then(Value::as_i64),
+            spool_bytes: value
+                .get("queue")
+                .and_then(|queue| queue.get("spool_bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             held_drafts: value
                 .get("held_drafts")
                 .and_then(Value::as_array)
@@ -544,6 +1340,10 @@ impl ChannelView {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default(),
+            coordination: value
+                .get("coordination")
+                .filter(|block| !block.is_null())
+                .and_then(CoordBlockView::from_value),
             threads,
         })
     }
@@ -847,6 +1647,75 @@ pub struct LiveState {
     pub too_small: bool,
     pub paused: bool,
     pub show_roster: bool,
+    /// The active live coordination view (F-038).
+    pub view: LiveView,
+    pub coord: Option<CoordinationView>,
+    pub coord_error: Option<String>,
+    pub coord_loading: bool,
+    pub preview: Option<PreviewView>,
+    pub join_preview: Option<JoinPreviewView>,
+    pub departure: Option<PreviewView>,
+    pub detach: Option<DetachView>,
+    pub last_receipt: Option<ReceiptResultView>,
+    pub coord_form: Option<CoordForm>,
+    /// The selected row in a coordination list (eligible, proposal, item).
+    pub selection: usize,
+    /// Selected work and duty IDs, plus `coordinator`, for a transfer.
+    pub transfer_selection: std::collections::BTreeSet<String>,
+    pub transfer_target: usize,
+    /// Channels hidden by a local detach for this run only.
+    pub hidden_channels: std::collections::BTreeSet<String>,
+    /// A previewed invitation waiting for the typed confirmation.
+    pub pending_join: Option<(String, String)>,
+    /// The channel a departure preview and its confirmation are pinned to.
+    pub departure_target: Option<(String, String, String)>,
+    /// The exact transfer scope sent for a preview, reused for the apply.
+    pub pending_transfer: Option<PendingTransfer>,
+    /// A follow-up action to submit once the current one finishes.
+    pub pending_action: Option<OperatorAction>,
+}
+
+/// The exact items and target a transfer preview was run for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTransfer {
+    pub target_agent_id: String,
+    pub work_ids: Vec<String>,
+    pub duty_ids: Vec<String>,
+    pub include_coordinator: bool,
+}
+
+/// The latest transfer or leave receipt read through the reused receipt command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptResultView {
+    pub operation_id: String,
+    pub kind: String,
+    pub revision: Option<i64>,
+    pub state: Option<String>,
+}
+
+impl ReceiptResultView {
+    fn from_value(value: &Value) -> Option<Self> {
+        let operation_id = value.get("operation_id")?.as_str()?.to_owned();
+        let kind = sanitize(
+            value
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("receipt"),
+            16,
+        );
+        let result = value.get("result");
+        Some(Self {
+            operation_id,
+            kind,
+            revision: result
+                .and_then(|result| result.get("revision"))
+                .and_then(Value::as_i64),
+            state: result
+                .and_then(|result| result.get("state"))
+                .and_then(Value::as_str)
+                .map(|state| sanitize(state, 16)),
+        })
+    }
 }
 
 impl LiveState {
@@ -945,12 +1814,17 @@ impl LiveState {
             self.selected_thread = None;
             return;
         };
-        if !self
-            .selected_channel
-            .as_ref()
-            .is_some_and(|id| snapshot.channels.iter().any(|channel| &channel.id == id))
-        {
-            self.selected_channel = snapshot.channels.first().map(|channel| channel.id.clone());
+        if !self.selected_channel.as_ref().is_some_and(|id| {
+            snapshot
+                .channels
+                .iter()
+                .any(|channel| &channel.id == id && !self.hidden_channels.contains(&channel.id))
+        }) {
+            self.selected_channel = snapshot
+                .channels
+                .iter()
+                .find(|channel| !self.hidden_channels.contains(&channel.id))
+                .map(|channel| channel.id.clone());
         }
         let channel = self.selected_channel();
         let valid_thread = self.selected_thread.as_ref().is_some_and(|id| {
@@ -960,15 +1834,6 @@ impl LiveState {
             self.selected_thread =
                 channel.and_then(|channel| channel.threads.first().map(|thread| thread.id.clone()));
         }
-    }
-
-    fn channel_index(&self) -> Option<usize> {
-        let snapshot = self.snapshot.as_ref()?;
-        let id = self.selected_channel.as_ref()?;
-        snapshot
-            .channels
-            .iter()
-            .position(|channel| &channel.id == id)
     }
 
     fn thread_index(&self) -> Option<usize> {
@@ -981,13 +1846,22 @@ impl LiveState {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        if snapshot.channels.is_empty() {
+        let visible: Vec<&ChannelView> = snapshot
+            .channels
+            .iter()
+            .filter(|channel| !self.hidden_channels.contains(&channel.id))
+            .collect();
+        if visible.is_empty() {
+            self.selected_channel = None;
             return;
         }
-        let current = self.channel_index().unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, snapshot.channels.len() as isize - 1) as usize;
-        self.selected_channel = Some(snapshot.channels[next].id.clone());
-        self.selected_thread = snapshot.channels[next]
+        let current = visible
+            .iter()
+            .position(|channel| Some(&channel.id) == self.selected_channel.as_ref())
+            .unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, visible.len() as isize - 1) as usize;
+        self.selected_channel = Some(visible[next].id.clone());
+        self.selected_thread = visible[next]
             .threads
             .first()
             .map(|thread| thread.id.clone());
@@ -1157,11 +2031,11 @@ impl LiveState {
         }
     }
 
-    pub fn apply_action(&mut self, outcome: ActionOutcome) {
+    pub fn apply_action(&mut self, action: &OperatorAction, outcome: ActionOutcome) {
         self.action_error = !outcome.ok;
         self.action_uncertain = outcome.uncertain;
-        self.action_notice = Some(outcome.message);
-        if let Some(channel_id) = outcome.channel_id {
+        self.action_notice = Some(outcome.message.clone());
+        if let Some(channel_id) = outcome.channel_id.clone() {
             if self.selected_channel.as_deref() != Some(channel_id.as_str()) {
                 self.selected_thread = None;
                 self.message_scroll = 0;
@@ -1169,6 +2043,138 @@ impl LiveState {
             }
             self.selected_channel = Some(channel_id);
         }
+        match action {
+            OperatorAction::CoordinationRead { .. } => {
+                self.coord_loading = false;
+                if outcome.ok {
+                    match outcome.data.as_ref().and_then(CoordinationView::from_value) {
+                        Some(coord) => {
+                            self.coord = Some(coord);
+                            self.coord_error = None;
+                            self.selection = 0;
+                            self.transfer_selection.clear();
+                            self.transfer_target = 0;
+                            if self.view == LiveView::Handover {
+                                self.schedule_receipt_read();
+                            }
+                        }
+                        None => {
+                            self.coord = None;
+                            self.coord_error =
+                                Some("The coordination read returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.coord = None;
+                    self.coord_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::TransitionPreview { .. } | OperatorAction::LeavePreview { .. } => {
+                self.coord_loading = false;
+                if outcome.ok {
+                    match outcome.data.as_ref().and_then(PreviewView::from_value) {
+                        Some(preview) if self.view == LiveView::Departure => {
+                            let proposal_id = preview.proposal_id.clone();
+                            self.departure = Some(preview);
+                            self.open_leave_confirm(proposal_id);
+                        }
+                        Some(preview) if self.view == LiveView::Transfer => {
+                            self.preview = Some(preview);
+                            self.open_transfer_confirm();
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.coord_error =
+                                Some("The preview returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.coord_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::TransitionApply { .. }
+            | OperatorAction::CoordinationGrant { .. }
+            | OperatorAction::ProposalRespond { .. } => {
+                if outcome.ok {
+                    self.preview = None;
+                    self.pending_transfer = None;
+                    self.schedule_coordination_read();
+                }
+            }
+            OperatorAction::Receipt { .. } => {
+                if outcome.ok
+                    && let Some(receipt) = outcome
+                        .data
+                        .as_ref()
+                        .and_then(ReceiptResultView::from_value)
+                {
+                    self.last_receipt = Some(receipt);
+                }
+            }
+            OperatorAction::JoinPreview { .. } => {
+                if outcome.ok {
+                    match outcome.data.as_ref().and_then(JoinPreviewView::from_value) {
+                        Some(preview) => {
+                            self.join_preview = Some(preview);
+                            self.open_join_confirm();
+                        }
+                        None => {
+                            self.clear_join();
+                            self.coord_error =
+                                Some("The invitation preview returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.clear_join();
+                }
+            }
+            OperatorAction::Join { .. } => {
+                self.clear_join();
+                if outcome.ok {
+                    self.view = LiveView::Channels;
+                }
+            }
+            OperatorAction::Leave { .. } if outcome.ok => {
+                self.departure = None;
+                self.view = LiveView::Channels;
+                if let Some(channel_id) = outcome.channel_id.clone() {
+                    self.hidden_channels.insert(channel_id);
+                }
+                self.schedule_coordination_read();
+            }
+            _ => {}
+        }
+    }
+
+    fn schedule_coordination_read(&mut self) {
+        if let Some((channel, profile)) = self.selected_remote() {
+            self.coord_loading = true;
+            self.pending_action = Some(OperatorAction::CoordinationRead { channel, profile });
+        }
+    }
+
+    fn schedule_receipt_read(&mut self) {
+        let Some((operation_id, _)) = self
+            .coordination_block()
+            .and_then(|block| block.last_transition.clone())
+        else {
+            return;
+        };
+        if self
+            .last_receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.operation_id == operation_id)
+        {
+            return;
+        }
+        let Some((channel, profile)) = self.selected_remote() else {
+            return;
+        };
+        self.pending_action = Some(OperatorAction::Receipt {
+            channel,
+            profile,
+            operation_id,
+        });
     }
 
     pub fn set_action_notice(&mut self, message: impl Into<String>, error: bool, uncertain: bool) {
@@ -1185,9 +2191,781 @@ impl LiveState {
         );
     }
 
+    /// The selected channel's bounded coordination block, when it has one.
+    pub fn coordination_block(&self) -> Option<&CoordBlockView> {
+        self.selected_channel()?.coordination.as_ref()
+    }
+
+    /// True when the view's coordination read is missing or older than 30 s.
+    /// The daemon invalidates its cache on a catch-up change and the server
+    /// refuses a superseded preview, so the operator must re-read before acting.
+    pub fn coord_is_stale(&self) -> bool {
+        self.coord
+            .as_ref()
+            .is_none_or(|coord| coord.fetched_at.elapsed() > COORDINATION_STALE_AFTER)
+    }
+
+    /// The mutation gate for a coordination action: the snapshot gate plus a
+    /// fresh coordination read for the selected channel.
+    pub fn coord_mutation_block(&self) -> Option<&'static str> {
+        if let Some(reason) = self.mutation_block() {
+            return Some(reason);
+        }
+        if self.coord_is_stale() {
+            return Some("Coordination is stale · press R in the view to re-read before changing.");
+        }
+        None
+    }
+
+    /// The selected channel and profile when it is a remote channel.
+    fn selected_remote(&self) -> Option<(String, String)> {
+        let channel = self.selected_channel()?;
+        let profile = channel.profile.clone()?;
+        channel.remote_channel_id.as_ref()?;
+        Some((channel.name.clone(), profile))
+    }
+
+    fn open_view(&mut self, view: LiveView) -> KeyAction {
+        match view {
+            LiveView::Join => {
+                let Some(profile) = self
+                    .selected_channel()
+                    .and_then(|channel| channel.profile.clone())
+                    .or_else(|| {
+                        self.snapshot
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.profiles.first())
+                            .map(|profile| profile.name.clone())
+                    })
+                else {
+                    self.set_action_notice(
+                        "Sign in to a profile before joining a channel.",
+                        true,
+                        false,
+                    );
+                    return KeyAction::Continue;
+                };
+                self.view = LiveView::Join;
+                self.coord_form = Some(CoordForm {
+                    kind: CoordFormKind::Join,
+                    fields: vec![
+                        CoordField {
+                            label: "Profile",
+                            value: profile,
+                            masked: false,
+                        },
+                        CoordField {
+                            label: "Invitation",
+                            value: String::new(),
+                            masked: true,
+                        },
+                    ],
+                    focus: 1,
+                    channel_id: String::new(),
+                    channel_name: String::new(),
+                    profile: String::new(),
+                    error: String::new(),
+                });
+                self.action_notice = None;
+                KeyAction::Continue
+            }
+            LiveView::Detach => {
+                let Some(channel) = self.selected_channel() else {
+                    self.set_action_notice("Select a channel first.", true, false);
+                    return KeyAction::Continue;
+                };
+                let detach = DetachView {
+                    channel_id: channel.id.clone(),
+                    channel: channel.name.clone(),
+                    queued: channel.queued,
+                    uncertain: channel.uncertain,
+                    held: channel.held,
+                    spool_bytes: channel.spool_bytes,
+                };
+                self.view = LiveView::Detach;
+                self.detach = Some(detach);
+                self.coord_form = None;
+                self.action_notice = None;
+                KeyAction::Continue
+            }
+            _ => {
+                let Some((channel, profile)) = self.selected_remote() else {
+                    self.set_action_notice(
+                        "Coordination is available only on remote profile channels.",
+                        true,
+                        false,
+                    );
+                    return KeyAction::Continue;
+                };
+                self.view = view;
+                self.coord = None;
+                self.coord_error = None;
+                self.preview = None;
+                self.departure = None;
+                self.last_receipt = None;
+                self.selection = 0;
+                self.transfer_selection.clear();
+                self.transfer_target = 0;
+                self.coord_loading = true;
+                self.action_notice = None;
+                if view == LiveView::Departure {
+                    let channel_id = self
+                        .selected_channel()
+                        .map(|channel| channel.id.clone())
+                        .unwrap_or_default();
+                    self.departure_target = Some((channel_id, channel.clone(), profile.clone()));
+                    KeyAction::Submit(OperatorAction::LeavePreview {
+                        channel,
+                        profile,
+                        successor: None,
+                    })
+                } else {
+                    KeyAction::Submit(OperatorAction::CoordinationRead { channel, profile })
+                }
+            }
+        }
+    }
+
+    fn handle_view_key(&mut self, code: KeyCode) -> KeyAction {
+        match code {
+            KeyCode::Char('q') | KeyCode::Char('Q') => KeyAction::Quit,
+            KeyCode::Esc => {
+                self.view = LiveView::Channels;
+                self.coord_form = None;
+                self.preview = None;
+                self.departure = None;
+                self.clear_join();
+                self.set_action_notice("Closed · no changes", false, false);
+                KeyAction::Continue
+            }
+            KeyCode::Up => {
+                self.selection = self.selection.saturating_sub(1);
+                KeyAction::Continue
+            }
+            KeyCode::Down => {
+                let len = self.view_list_len();
+                if self.selection + 1 < len {
+                    self.selection += 1;
+                }
+                KeyAction::Continue
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                if self.view == LiveView::Departure {
+                    return self.preview_leave();
+                }
+                let Some((channel, profile)) = self.selected_remote() else {
+                    return KeyAction::Continue;
+                };
+                self.coord_loading = true;
+                KeyAction::Submit(OperatorAction::CoordinationRead { channel, profile })
+            }
+            KeyCode::Char(' ') if self.view == LiveView::Transfer => {
+                self.toggle_transfer_item();
+                KeyAction::Continue
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') if self.view == LiveView::Transfer => {
+                let targets = self.transfer_targets().len();
+                if targets > 0 {
+                    self.transfer_target = (self.transfer_target + 1) % targets;
+                }
+                KeyAction::Continue
+            }
+            KeyCode::Enter => self.enter_view(),
+            KeyCode::Char('a') | KeyCode::Char('A') if self.view == LiveView::Handover => {
+                self.proposal_response("accept")
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') if self.view == LiveView::Handover => {
+                self.proposal_response("decline")
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') if self.view == LiveView::Handover => {
+                self.proposal_response("cancel")
+            }
+            KeyCode::Char('i') | KeyCode::Char('I') if self.view == LiveView::Handover => {
+                let operation = self
+                    .coordination_block()
+                    .and_then(|block| block.last_transition.clone())
+                    .map(|(operation_id, _)| operation_id);
+                match (operation, self.selected_remote()) {
+                    (Some(operation_id), Some((channel, profile))) => {
+                        KeyAction::Submit(OperatorAction::Receipt {
+                            channel,
+                            profile,
+                            operation_id,
+                        })
+                    }
+                    _ => {
+                        self.set_action_notice(
+                            "No transfer or departure receipt to read yet.",
+                            true,
+                            false,
+                        );
+                        KeyAction::Continue
+                    }
+                }
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') if self.view == LiveView::Coordinator => {
+                self.role_request()
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') if self.view == LiveView::Coordinator => {
+                self.role_release()
+            }
+            KeyCode::Char('g') | KeyCode::Char('G') if self.view == LiveView::Coordinator => {
+                self.open_grant_form()
+            }
+            _ => KeyAction::Continue,
+        }
+    }
+
+    fn view_list_len(&self) -> usize {
+        match self.view {
+            LiveView::Coordinator => self.coord.as_ref().map_or(0, |coord| coord.eligible.len()),
+            LiveView::Handover => self.coord.as_ref().map_or(0, |coord| coord.proposals.len()),
+            LiveView::Transfer => self
+                .coord
+                .as_ref()
+                .map_or(0, |coord| coord.assignments.len() + coord.duties.len() + 1),
+            LiveView::Departure => self.coord.as_ref().map_or(0, |coord| coord.eligible.len()),
+            _ => 0,
+        }
+    }
+
+    fn selected_successor(&self) -> Option<String> {
+        let coord = self.coord.as_ref()?;
+        coord
+            .eligible
+            .get(self.selection)
+            .filter(|member| !coord.is_self(&member.agent_id))
+            .map(|member| member.agent_id.clone())
+    }
+
+    pub fn transfer_targets(&self) -> Vec<EligibleView> {
+        let Some(coord) = self.coord.as_ref() else {
+            return Vec::new();
+        };
+        coord
+            .eligible
+            .iter()
+            .filter(|member| !coord.is_self(&member.agent_id))
+            .cloned()
+            .collect()
+    }
+
+    fn toggle_transfer_item(&mut self) {
+        let Some(coord) = self.coord.as_ref() else {
+            return;
+        };
+        let index = self.selection;
+        let key = if index < coord.assignments.len() {
+            Some(coord.assignments[index].work_id.clone())
+        } else if index < coord.assignments.len() + coord.duties.len() {
+            Some(
+                coord.duties[index - coord.assignments.len()]
+                    .duty_id
+                    .clone(),
+            )
+        } else if index == coord.assignments.len() + coord.duties.len() {
+            Some("coordinator".to_owned())
+        } else {
+            None
+        };
+        if let Some(key) = key
+            && !self.transfer_selection.remove(&key)
+        {
+            self.transfer_selection.insert(key);
+        }
+    }
+
+    fn enter_view(&mut self) -> KeyAction {
+        match self.view {
+            LiveView::Coordinator => KeyAction::Continue,
+            LiveView::Handover => KeyAction::Continue,
+            LiveView::Transfer => self.transfer_preview(),
+            LiveView::Departure => self.preview_leave(),
+            LiveView::Detach => self.open_detach_confirm(),
+            LiveView::Join | LiveView::Channels => KeyAction::Continue,
+        }
+    }
+
+    fn role_request(&mut self) -> KeyAction {
+        if let Some(reason) = self.coord_mutation_block() {
+            self.set_action_notice(reason, true, self.reconcile_required);
+            return KeyAction::Continue;
+        }
+        let Some(coord) = self.coord.as_ref() else {
+            return KeyAction::Continue;
+        };
+        if !coord.can_request {
+            self.set_action_notice(
+                "A request is not available: the role is held or the channel requires an admin grant.",
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        }
+        KeyAction::Submit(OperatorAction::TransitionApply {
+            channel: coord.channel.clone(),
+            profile: coord.profile.clone(),
+            body: json!({"action": "request"}),
+        })
+    }
+
+    fn role_release(&mut self) -> KeyAction {
+        if let Some(reason) = self.coord_mutation_block() {
+            self.set_action_notice(reason, true, self.reconcile_required);
+            return KeyAction::Continue;
+        }
+        let Some(coord) = self.coord.as_ref() else {
+            return KeyAction::Continue;
+        };
+        if !coord.can_release {
+            self.set_action_notice(
+                "Only the current holder with a live lease can release the role.",
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        }
+        KeyAction::Submit(OperatorAction::TransitionApply {
+            channel: coord.channel.clone(),
+            profile: coord.profile.clone(),
+            body: json!({"action": "release"}),
+        })
+    }
+
+    fn open_grant_form(&mut self) -> KeyAction {
+        if let Some(reason) = self.coord_mutation_block() {
+            self.set_action_notice(reason, true, self.reconcile_required);
+            return KeyAction::Continue;
+        }
+        let Some(coord) = self.coord.as_ref() else {
+            return KeyAction::Continue;
+        };
+        if !coord.can_grant {
+            self.set_action_notice("Only a channel admin can grant a vacant role.", true, false);
+            return KeyAction::Continue;
+        }
+        let target = self
+            .selected_successor()
+            .or_else(|| coord.eligible.first().map(|member| member.agent_id.clone()))
+            .unwrap_or_default();
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::Grant,
+            fields: vec![CoordField {
+                label: "Target agent",
+                value: target,
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: coord.channel_id.clone(),
+            channel_name: coord.channel.clone(),
+            profile: coord.profile.clone(),
+            error: String::new(),
+        });
+        KeyAction::Continue
+    }
+
+    fn transfer_preview(&mut self) -> KeyAction {
+        if let Some(reason) = self.coord_mutation_block() {
+            self.set_action_notice(reason, true, self.reconcile_required);
+            return KeyAction::Continue;
+        }
+        let Some(coord) = self.coord.as_ref() else {
+            return KeyAction::Continue;
+        };
+        let targets = self.transfer_targets();
+        let Some(target) = targets.get(self.transfer_target) else {
+            self.set_action_notice(
+                "Another eligible member is needed before offering a transfer.",
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        };
+        let work_ids: Vec<String> = coord
+            .assignments
+            .iter()
+            .filter(|assignment| self.transfer_selection.contains(&assignment.work_id))
+            .map(|assignment| assignment.work_id.clone())
+            .collect();
+        let duty_ids: Vec<String> = coord
+            .duties
+            .iter()
+            .filter(|duty| self.transfer_selection.contains(&duty.duty_id))
+            .map(|duty| duty.duty_id.clone())
+            .collect();
+        let include_coordinator = self.transfer_selection.contains("coordinator");
+        if work_ids.is_empty() && duty_ids.is_empty() && !include_coordinator {
+            self.set_action_notice(
+                "Select at least one work item, duty or the role.",
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        }
+        self.pending_transfer = Some(PendingTransfer {
+            target_agent_id: target.agent_id.clone(),
+            work_ids: work_ids.clone(),
+            duty_ids: duty_ids.clone(),
+            include_coordinator,
+        });
+        KeyAction::Submit(OperatorAction::TransitionPreview {
+            channel: coord.channel.clone(),
+            profile: coord.profile.clone(),
+            body: json!({
+                "action": "offer",
+                "target_agent_id": target.agent_id,
+                "work_ids": work_ids,
+                "duty_ids": duty_ids,
+                "include_coordinator": include_coordinator,
+            }),
+        })
+    }
+
+    fn proposal_response(&mut self, action: &str) -> KeyAction {
+        if let Some(reason) = self.coord_mutation_block() {
+            self.set_action_notice(reason, true, self.reconcile_required);
+            return KeyAction::Continue;
+        }
+        let Some(coord) = self.coord.as_ref() else {
+            return KeyAction::Continue;
+        };
+        let Some(proposal) = coord.proposals.get(self.selection) else {
+            self.set_action_notice("Select a proposal first.", true, false);
+            return KeyAction::Continue;
+        };
+        if !coord.can_accept {
+            self.set_action_notice(
+                "No proposal action is available for this operator's agent.",
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        }
+        KeyAction::Submit(OperatorAction::ProposalRespond {
+            channel: coord.channel.clone(),
+            profile: coord.profile.clone(),
+            proposal_id: proposal.proposal_id.clone(),
+            action: action.to_owned(),
+        })
+    }
+
+    fn preview_leave(&mut self) -> KeyAction {
+        let Some((channel_id, channel, profile)) = self.departure_scope() else {
+            return KeyAction::Continue;
+        };
+        self.departure_target = Some((channel_id, channel.clone(), profile.clone()));
+        let successor = self.selected_successor();
+        self.coord_loading = true;
+        KeyAction::Submit(OperatorAction::LeavePreview {
+            channel,
+            profile,
+            successor,
+        })
+    }
+
+    fn departure_scope(&self) -> Option<(String, String, String)> {
+        if let Some(coord) = self.coord.as_ref() {
+            return Some((
+                coord.channel_id.clone(),
+                coord.channel.clone(),
+                coord.profile.clone(),
+            ));
+        }
+        let channel = self.selected_channel()?;
+        let profile = channel.profile.clone()?;
+        Some((channel.id.clone(), channel.name.clone(), profile))
+    }
+
+    fn open_leave_confirm(&mut self, proposal_id: Option<String>) {
+        let Some(preview) = self.departure.as_ref() else {
+            return;
+        };
+        let Some((channel_id, channel, profile)) = self.departure_target.clone() else {
+            return;
+        };
+        let proposal_id = proposal_id.or_else(|| preview.proposal_id.clone());
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::LeaveConfirm { proposal_id },
+            fields: vec![CoordField {
+                label: "Type LEAVE",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id,
+            channel_name: channel,
+            profile,
+            error: String::new(),
+        });
+    }
+
+    fn open_transfer_confirm(&mut self) {
+        let Some(preview) = self.preview.as_ref() else {
+            return;
+        };
+        let Some(pending) = self.pending_transfer.clone() else {
+            return;
+        };
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::TransferConfirm {
+                target_agent_id: pending.target_agent_id,
+                work_ids: pending.work_ids,
+                duty_ids: pending.duty_ids,
+                include_coordinator: pending.include_coordinator,
+            },
+            fields: vec![CoordField {
+                label: "Type TRANSFER",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: self
+                .coord
+                .as_ref()
+                .map(|coord| coord.channel_id.clone())
+                .unwrap_or_default(),
+            channel_name: self
+                .coord
+                .as_ref()
+                .map(|coord| coord.channel.clone())
+                .unwrap_or_default(),
+            profile: self
+                .coord
+                .as_ref()
+                .map(|coord| coord.profile.clone())
+                .unwrap_or_default(),
+            error: String::new(),
+        });
+        let _ = preview;
+    }
+
+    /// Drop the invitation and its preview. The invitation secret is held only
+    /// while the J flow is in progress; every non-success exit clears it.
+    fn clear_join(&mut self) {
+        self.pending_join = None;
+        self.join_preview = None;
+    }
+
+    fn open_join_confirm(&mut self) {
+        let Some(preview) = self.join_preview.as_ref() else {
+            return;
+        };
+        let profile = self
+            .pending_join
+            .as_ref()
+            .map(|(p, _)| p.clone())
+            .unwrap_or_default();
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::JoinConfirm,
+            fields: vec![CoordField {
+                label: "Type JOIN",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: String::new(),
+            channel_name: String::new(),
+            profile,
+            error: String::new(),
+        });
+        let _ = preview;
+    }
+
+    fn open_detach_confirm(&mut self) -> KeyAction {
+        let Some(detach) = self.detach.as_ref() else {
+            return KeyAction::Continue;
+        };
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::DetachConfirm,
+            fields: vec![CoordField {
+                label: "Type DETACH",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: detach.channel_id.clone(),
+            channel_name: detach.channel.clone(),
+            profile: String::new(),
+            error: String::new(),
+        });
+        KeyAction::Continue
+    }
+
+    fn handle_coord_form_key(&mut self, mut form: CoordForm, code: KeyCode) -> KeyAction {
+        match code {
+            KeyCode::Esc => {
+                if matches!(form.kind, CoordFormKind::Join | CoordFormKind::JoinConfirm) {
+                    self.clear_join();
+                }
+                self.coord_form = None;
+                self.set_action_notice("Cancelled · no changes", false, false);
+                KeyAction::Continue
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                form.toggle();
+                form.error.clear();
+                self.coord_form = Some(form);
+                KeyAction::Continue
+            }
+            KeyCode::Backspace => {
+                form.active_mut().pop();
+                form.error.clear();
+                self.coord_form = Some(form);
+                KeyAction::Continue
+            }
+            KeyCode::Char(character) if !character.is_control() => {
+                if form.fields[form.focus].value.chars().count() < MAX_FORM_FIELD {
+                    form.active_mut().push(character);
+                }
+                form.error.clear();
+                self.coord_form = Some(form);
+                KeyAction::Continue
+            }
+            KeyCode::Enter => self.submit_coord_form(form),
+            _ => {
+                self.coord_form = Some(form);
+                KeyAction::Continue
+            }
+        }
+    }
+
+    fn submit_coord_form(&mut self, mut form: CoordForm) -> KeyAction {
+        let phrase = form.phrase();
+        if let Some(phrase) = phrase
+            && form.fields.last().map(|field| field.value.trim()) != Some(phrase)
+        {
+            form.error = format!("Type {phrase} exactly to confirm.");
+            self.coord_form = Some(form);
+            return KeyAction::Continue;
+        }
+        match &form.kind {
+            CoordFormKind::Join => {
+                let profile = form.fields[0].value.trim().to_owned();
+                let invitation = form.fields[1].value.clone();
+                if profile.is_empty() || invitation.is_empty() {
+                    form.error = "Both fields are required.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                self.coord_form = None;
+                self.pending_join = Some((profile.clone(), invitation.clone()));
+                KeyAction::Submit(OperatorAction::JoinPreview {
+                    profile,
+                    invitation,
+                })
+            }
+            CoordFormKind::Grant => {
+                if let Some(reason) = self.coord_mutation_block() {
+                    form.error = reason.to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                let target = form.fields[0].value.trim().to_owned();
+                if Uuid::parse_str(&target).is_err() {
+                    form.error = "A target agent UUID is required.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                self.coord_form = None;
+                KeyAction::Submit(OperatorAction::CoordinationGrant {
+                    channel: form.channel_name.clone(),
+                    profile: form.profile.clone(),
+                    target_agent_id: target,
+                })
+            }
+            CoordFormKind::TransferConfirm {
+                target_agent_id,
+                work_ids,
+                duty_ids,
+                include_coordinator,
+            } => {
+                if let Some(reason) = self.coord_mutation_block() {
+                    form.error = reason.to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                let Some(preview) = self.preview.clone() else {
+                    form.error = "The preview expired; run the preview again.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                };
+                self.coord_form = None;
+                self.preview = None;
+                let _ = (target_agent_id, work_ids, duty_ids, include_coordinator);
+                KeyAction::Submit(OperatorAction::TransitionApply {
+                    channel: form.channel_name.clone(),
+                    profile: form.profile.clone(),
+                    body: json!({
+                        "preview_id": preview.preview_id,
+                        "action": preview.action,
+                    }),
+                })
+            }
+            CoordFormKind::LeaveConfirm { proposal_id } => {
+                if let Some(reason) = self.coord_mutation_block() {
+                    form.error = reason.to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                let Some(preview) = self.departure.clone() else {
+                    form.error = "The departure preview expired; preview again.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                };
+                self.coord_form = None;
+                self.departure = None;
+                KeyAction::Submit(OperatorAction::Leave {
+                    channel: form.channel_name.clone(),
+                    profile: form.profile.clone(),
+                    preview_id: preview.preview_id,
+                    proposal_id: proposal_id.clone().or(preview.proposal_id),
+                })
+            }
+            CoordFormKind::JoinConfirm => {
+                if let Some(reason) = self.mutation_block() {
+                    self.clear_join();
+                    self.set_action_notice(reason, true, self.reconcile_required);
+                    return KeyAction::Continue;
+                }
+                let Some((profile, invitation)) = self.pending_join.take() else {
+                    form.error = "The invitation preview expired; preview again.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                };
+                self.coord_form = None;
+                KeyAction::Submit(OperatorAction::Join {
+                    profile,
+                    invitation,
+                })
+            }
+            CoordFormKind::DetachConfirm => {
+                let channel_id = form.channel_id.clone();
+                self.coord_form = None;
+                self.view = LiveView::Channels;
+                self.hidden_channels.insert(channel_id.clone());
+                if self.selected_channel.as_deref() == Some(channel_id.as_str()) {
+                    self.selected_channel = None;
+                    self.selected_thread = None;
+                }
+                self.set_action_notice(
+                    "Detached locally for this run · no server call, no journal write.",
+                    false,
+                    false,
+                );
+                KeyAction::Continue
+            }
+        }
+    }
+
     pub fn handle_key(&mut self, code: KeyCode) -> KeyAction {
         if let Some(form) = self.form.take() {
             return self.handle_form_key(form, code);
+        }
+        if let Some(form) = self.coord_form.take() {
+            return self.handle_coord_form_key(form, code);
+        }
+        if self.view != LiveView::Channels {
+            return self.handle_view_key(code);
         }
         match code {
             KeyCode::Up => {
@@ -1234,6 +3012,12 @@ impl LiveState {
             KeyCode::Char('x') | KeyCode::Char('X') => self.channel_action(true),
             KeyCode::Char('p') | KeyCode::Char('P') => KeyAction::Submit(OperatorAction::Pause),
             KeyCode::Char('u') | KeyCode::Char('U') => KeyAction::Submit(OperatorAction::Resume),
+            KeyCode::Char('c') | KeyCode::Char('C') => self.open_view(LiveView::Coordinator),
+            KeyCode::Char('h') | KeyCode::Char('H') => self.open_view(LiveView::Handover),
+            KeyCode::Char('t') | KeyCode::Char('T') => self.open_view(LiveView::Transfer),
+            KeyCode::Char('j') | KeyCode::Char('J') => self.open_view(LiveView::Join),
+            KeyCode::Char('v') | KeyCode::Char('V') => self.open_view(LiveView::Departure),
+            KeyCode::Char('l') | KeyCode::Char('L') => self.open_view(LiveView::Detach),
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => KeyAction::Quit,
             KeyCode::Char('r') | KeyCode::Char('R') => KeyAction::Refresh,
             KeyCode::Char('i') | KeyCode::Char('I') => {
@@ -1245,7 +3029,7 @@ impl LiveState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum KeyAction {
     Continue,
     Refresh,
@@ -1346,7 +3130,7 @@ fn describe(error: service::ServiceError) -> SnapshotError {
 /// terminal stays responsive; only one action is queued at a time.
 pub struct ActionWorker {
     requests: SyncSender<OperatorAction>,
-    results: Receiver<ActionOutcome>,
+    results: Receiver<(OperatorAction, ActionOutcome)>,
 }
 
 impl ActionWorker {
@@ -1356,7 +3140,7 @@ impl ActionWorker {
         std::thread::spawn(move || {
             while let Ok(action) = request_rx.recv() {
                 let outcome = execute(&action);
-                if result_tx.send(outcome).is_err() {
+                if result_tx.send((action, outcome)).is_err() {
                     break;
                 }
             }
@@ -1370,7 +3154,7 @@ impl ActionWorker {
         })
     }
 
-    pub fn try_result(&self) -> Option<ActionOutcome> {
+    pub fn try_result(&self) -> Option<(OperatorAction, ActionOutcome)> {
         self.results.try_recv().ok()
     }
 }
@@ -1387,6 +3171,86 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
         OperatorAction::StopChannel(name) => service::channel_stop(name, None),
         OperatorAction::Pause => service::pause(),
         OperatorAction::Resume => service::resume(),
+        OperatorAction::CoordinationRead { channel, profile } => {
+            service::coordination_view(profile, channel)
+        }
+        OperatorAction::TransitionPreview {
+            channel,
+            profile,
+            body,
+        } => service::transition_preview_operator(profile, channel, body.clone()),
+        OperatorAction::TransitionApply {
+            channel,
+            profile,
+            body,
+        } => service::transition_operator(profile, channel, body.clone()),
+        OperatorAction::LeavePreview {
+            channel,
+            profile,
+            successor,
+        } => service::channel_leave_preview(profile, channel, successor.as_deref()),
+        OperatorAction::Leave {
+            channel,
+            profile,
+            preview_id,
+            proposal_id,
+        } => service::channel_leave(profile, channel, preview_id, proposal_id.as_deref()),
+        OperatorAction::JoinPreview {
+            profile,
+            invitation,
+        } => service::channel_join_preview(profile, invitation),
+        OperatorAction::Join {
+            profile,
+            invitation,
+        } => service::channel_join(profile, invitation),
+        OperatorAction::Receipt {
+            channel,
+            profile,
+            operation_id,
+        } => service::receipt_operator(profile, channel, operation_id),
+        OperatorAction::CoordinationGrant {
+            channel,
+            profile,
+            target_agent_id,
+        } => service::coordination_grant_operator(profile, channel, target_agent_id),
+        OperatorAction::ProposalRespond {
+            channel,
+            profile,
+            proposal_id,
+            action: response,
+        } => {
+            // The server applies a proposal through an expiring preview, exactly
+            // as the agent CLI does. A failed preview leaves the proposal alone.
+            let preview = service::transition_preview_operator(
+                profile,
+                channel,
+                json!({"action": response, "proposal_id": proposal_id}),
+            );
+            return match preview {
+                Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    let preview_id = value
+                        .get("data")
+                        .and_then(|data| data.get("preview_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    match service::transition_operator(
+                        profile,
+                        channel,
+                        json!({
+                            "preview_id": preview_id,
+                            "action": response,
+                            "proposal_id": proposal_id,
+                        }),
+                    ) {
+                        Ok(value) => outcome_from_envelope(action, &value),
+                        Err(error) => outcome_from_error(error),
+                    }
+                }
+                Ok(value) => outcome_from_envelope(action, &value),
+                Err(error) => outcome_from_error(error),
+            };
+        }
     };
     match result {
         Ok(value) => outcome_from_envelope(action, &value),
@@ -1406,6 +3270,7 @@ fn outcome_from_envelope(action: &OperatorAction, value: &Value) -> ActionOutcom
             message: success_message(action, data),
             channel_id,
             uncertain: false,
+            data: data.cloned(),
         }
     } else {
         let code = value
@@ -1423,6 +3288,7 @@ fn outcome_from_envelope(action: &OperatorAction, value: &Value) -> ActionOutcom
             message: format!("{code} · {}", sanitize(description, 200)),
             channel_id: None,
             uncertain: false,
+            data: None,
         }
     }
 }
@@ -1485,6 +3351,32 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
                 format!("Service resumed (state {state}).")
             }
         }
+        OperatorAction::CoordinationRead { channel, .. } => {
+            format!("Read coordination for {channel}.")
+        }
+        OperatorAction::TransitionPreview { body, .. } => {
+            let action = body
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("offer");
+            format!("Preview ready · type TRANSFER to confirm {action}.")
+        }
+        OperatorAction::TransitionApply { .. } => {
+            "Transfer committed · the receipt is shown in H.".to_owned()
+        }
+        OperatorAction::LeavePreview { channel, .. } => {
+            format!("Departure preview ready for {channel} · type LEAVE to confirm.")
+        }
+        OperatorAction::Leave { channel, .. } => format!("Left {channel}."),
+        OperatorAction::JoinPreview { .. } => {
+            "Invitation preview ready · type JOIN to confirm.".to_owned()
+        }
+        OperatorAction::Join { .. } => "Joined the channel.".to_owned(),
+        OperatorAction::Receipt { .. } => "Receipt read.".to_owned(),
+        OperatorAction::CoordinationGrant { .. } => "Coordinator role granted.".to_owned(),
+        OperatorAction::ProposalRespond { action, .. } => {
+            format!("Proposal {action} submitted.")
+        }
     }
 }
 
@@ -1517,6 +3409,7 @@ fn outcome_from_error(error: service::ServiceError) -> ActionOutcome {
         message,
         channel_id: None,
         uncertain,
+        data: None,
     }
 }
 
@@ -1537,14 +3430,21 @@ pub fn run(color: bool) -> std::io::Result<()> {
                     Err(error) => state.stale(error.message().to_owned()),
                 }
             }
-            if let Some(outcome) = actions.try_result() {
+            if let Some((action, outcome)) = actions.try_result() {
                 state.action_pending = false;
-                state.apply_action(outcome);
+                state.apply_action(&action, outcome);
                 if state.action_uncertain {
                     state.reconcile_required = true;
                     state.reconcile_after = worker.current_sequence() + 1;
                 }
                 worker.request();
+                if let Some(next) = state.pending_action.take() {
+                    if actions.submit(next).is_err() {
+                        state.action_busy();
+                    } else {
+                        state.action_pending = true;
+                    }
+                }
             }
             terminal.draw(|frame| ui::draw_live(frame, &state, color))?;
             if event::poll(POLL_INTERVAL)? {
@@ -1565,7 +3465,11 @@ pub fn run(color: bool) -> std::io::Result<()> {
                             worker.request();
                         }
                         KeyAction::Submit(action) => {
-                            if let Some(reason) = state.mutation_block() {
+                            let blocked = action
+                                .is_mutation()
+                                .then(|| state.mutation_block())
+                                .flatten();
+                            if let Some(reason) = blocked {
                                 state.set_action_notice(reason, true, state.reconcile_required);
                             } else if actions.submit(action).is_err() {
                                 state.action_busy();
@@ -1643,7 +3547,9 @@ mod tests {
             uncertain: 0,
             held: 0,
             oldest_age: None,
+            spool_bytes: 0,
             held_drafts: Vec::new(),
+            coordination: None,
         }
     }
 
@@ -2328,12 +4234,16 @@ mod tests {
     fn an_old_snapshot_cannot_reconcile_an_uncertain_outcome() {
         let mut state = LiveState::default();
         state.apply(snapshot(vec![channel("c1", "alpha", vec![])]));
-        state.apply_action(ActionOutcome {
-            ok: false,
-            message: "Action outcome uncertain · refresh and verify before retrying.".into(),
-            channel_id: None,
-            uncertain: true,
-        });
+        state.apply_action(
+            &OperatorAction::Pause,
+            ActionOutcome {
+                ok: false,
+                message: "Action outcome uncertain · refresh and verify before retrying.".into(),
+                channel_id: None,
+                uncertain: true,
+                data: None,
+            },
+        );
         state.reconcile_required = true;
         state.reconcile_after = 8;
 
@@ -2423,12 +4333,16 @@ mod tests {
         ]));
         state.selected_channel = Some("c2".into());
         state.selected_thread = Some("t2".into());
-        state.apply_action(ActionOutcome {
-            ok: true,
-            message: "Channel beta is running (c2).".into(),
-            channel_id: Some("c2".into()),
-            uncertain: false,
-        });
+        state.apply_action(
+            &OperatorAction::StartChannel("beta".into()),
+            ActionOutcome {
+                ok: true,
+                message: "Channel beta is running (c2).".into(),
+                channel_id: Some("c2".into()),
+                uncertain: false,
+                data: None,
+            },
+        );
         assert_eq!(state.selected_channel.as_deref(), Some("c2"));
         assert_eq!(state.selected_thread.as_deref(), Some("t2"));
         assert!(
@@ -2439,12 +4353,19 @@ mod tests {
                 .contains("beta")
         );
 
-        state.apply_action(ActionOutcome {
-            ok: true,
-            message: "Created channel gamma (c3).".into(),
-            channel_id: Some("c3".into()),
-            uncertain: false,
-        });
+        state.apply_action(
+            &OperatorAction::CreateChannel {
+                name: "gamma".into(),
+                agent: "alpha".into(),
+            },
+            ActionOutcome {
+                ok: true,
+                message: "Created channel gamma (c3).".into(),
+                channel_id: Some("c3".into()),
+                uncertain: false,
+                data: None,
+            },
+        );
         assert_eq!(state.selected_channel.as_deref(), Some("c3"));
         assert_eq!(state.selected_thread, None);
     }
@@ -2525,5 +4446,460 @@ mod tests {
         );
         state.apply_reconciled(2, snapshot(vec![channel("c1", "cleanroom", vec![])]));
         assert!(state.mutation_block().is_none());
+    }
+    fn remote_channel(stale: bool) -> ChannelView {
+        let mut channel = channel("c1", "remote", vec![]);
+        channel.profile = Some("ops".into());
+        channel.profile_id = Some("00000000-0000-4000-8000-0000000000a1".into());
+        channel.remote_channel_id = Some("00000000-0000-4000-8000-0000000000c1".into());
+        channel.coordination = CoordBlockView::from_value(&serde_json::json!({
+            "holder_agent_id": "00000000-0000-4000-8000-0000000000a2",
+            "holder_agent_name": "builder",
+            "revision": 2,
+            "self_request": 1,
+            "stale": stale,
+            "pending_proposals_count": 0,
+            "assignments_count": 1,
+            "duties_count": 0,
+            "reconcile_required_count": 0,
+            "uncertain_effects": [],
+            "last_transition": {"operation_id": "00000000-0000-4000-8000-0000000000f1",
+                                "kind": "transfer"},
+        }));
+        channel
+    }
+
+    fn join_preview_value() -> Value {
+        serde_json::json!({
+            "origin": "https://issuer.invalid",
+            "organisation_name": "Synthetic",
+            "channel_name": "second",
+            "offered_agent": "builder",
+            "inviter": "infra",
+            "history_policy": "since_join",
+            "expires_at": "2026-01-01T00:10:00Z",
+        })
+    }
+
+    fn join_preview_action(state: &mut LiveState, invitation: &str) -> OperatorAction {
+        assert_eq!(state.handle_key(KeyCode::Char('j')), KeyAction::Continue);
+        assert_eq!(state.view, LiveView::Join);
+        for character in invitation.chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        match state.handle_key(KeyCode::Enter) {
+            KeyAction::Submit(action @ OperatorAction::JoinPreview { .. }) => action,
+            _ => panic!("the join form must submit a preview"),
+        }
+    }
+
+    fn join_outcome(ok: bool, message: &str, data: Option<Value>) -> ActionOutcome {
+        ActionOutcome {
+            ok,
+            message: message.into(),
+            channel_id: None,
+            uncertain: false,
+            data,
+        }
+    }
+
+    fn coordination_value() -> Value {
+        serde_json::json!({
+            "local_channel_id": "c1",
+            "channel": "remote",
+            "profile": "ops",
+            "self_agent_id": "00000000-0000-4000-8000-0000000000a1",
+            "coordinator": {
+                "holder_agent_id": "00000000-0000-4000-8000-0000000000a2",
+                "revision": 2,
+                "self_request": 1,
+            },
+            "lease": {"fencing": 1, "expires_at": "2026-01-01T00:10:00Z"},
+            "eligible_members": [
+                {"agent_id": "00000000-0000-4000-8000-0000000000a1",
+                 "agent_name": "infra", "session_status": "active"},
+                {"agent_id": "00000000-0000-4000-8000-0000000000a2",
+                 "agent_name": "builder", "session_status": "active"},
+            ],
+            "assignments": [{"work_id": "00000000-0000-4000-8000-0000000000b1",
+                             "holder_agent_id": "00000000-0000-4000-8000-0000000000a2",
+                             "revision": 1, "reconcile_required": false}],
+            "duties": [],
+            "pending_proposals": [],
+            "receipts": [{"event_id": "00000000-0000-4000-8000-0000000000e1",
+                          "revision": 2, "notice": "stand_down",
+                          "delivered_at": null, "acknowledged_at": null}],
+            "uncertain_effects": [{"effect_id": "00000000-0000-4000-8000-0000000000f2",
+                                   "work_id": "00000000-0000-4000-8000-0000000000b1",
+                                   "phase": "uncertain"}],
+            "permissions": {"can_request": true, "can_release": false,
+                            "can_grant": false, "can_accept": true},
+        })
+    }
+
+    #[test]
+    fn live_v_is_departure_and_l_is_detach() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let action = state.handle_key(KeyCode::Char('v'));
+        assert!(matches!(
+            action,
+            KeyAction::Submit(OperatorAction::LeavePreview { .. })
+        ));
+        assert_eq!(state.view, LiveView::Departure);
+        assert!(state.coord_loading);
+
+        assert_eq!(state.handle_key(KeyCode::Esc), KeyAction::Continue);
+        assert_eq!(state.view, LiveView::Channels);
+
+        let action = state.handle_key(KeyCode::Char('l'));
+        assert_eq!(action, KeyAction::Continue);
+        assert_eq!(state.view, LiveView::Detach);
+        assert_eq!(
+            state.detach.as_ref().map(|detach| detach.channel.as_str()),
+            Some("remote")
+        );
+    }
+
+    #[test]
+    fn demo_keys_change_nothing_in_live_mode() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Char('g'),
+            KeyCode::Char('A'),
+            KeyCode::Char('G'),
+            KeyCode::Char('k'),
+        ] {
+            assert_eq!(state.handle_key(code), KeyAction::Continue);
+        }
+        assert_eq!(state.view, LiveView::Channels);
+        assert!(state.action_notice.is_none());
+        assert!(state.pending_action.is_none());
+        // There is no acknowledgement action in the live operator protocol.
+        assert!(matches!(
+            OperatorAction::Receipt {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                operation_id: "00000000-0000-4000-8000-0000000000f1".into(),
+            },
+            OperatorAction::Receipt { .. }
+        ));
+    }
+
+    #[test]
+    fn a_stale_coordination_read_blocks_mutations_but_not_reads() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(true)]));
+        let mut coord = CoordinationView::from_value(&coordination_value()).expect("coord");
+        coord.fetched_at = Instant::now()
+            .checked_sub(COORDINATION_STALE_AFTER + Duration::from_secs(1))
+            .expect("backdate");
+        state.coord = Some(coord);
+        assert!(state.coord_mutation_block().is_some());
+        let action = state.handle_key(KeyCode::Char('c'));
+        assert!(matches!(
+            action,
+            KeyAction::Submit(OperatorAction::CoordinationRead { .. })
+        ));
+        assert_eq!(state.view, LiveView::Coordinator);
+        let action = state.handle_key(KeyCode::Char('e'));
+        assert_eq!(action, KeyAction::Continue);
+        assert!(
+            state
+                .action_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("stale")
+        );
+    }
+
+    #[test]
+    fn a_masked_invitation_is_never_rendered() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.handle_key(KeyCode::Char('j'));
+        assert_eq!(state.view, LiveView::Join);
+        for character in "postquay://secret-value#abcdef".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        let screen = text(&render(&state, 100, 30, true));
+        assert!(!screen.contains("secret-value"), "{screen}");
+        assert!(!screen.contains("abcdef"), "{screen}");
+        assert!(screen.contains('•'), "{screen}");
+    }
+
+    #[test]
+    fn a_failed_join_preview_drops_the_invitation() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let action = join_preview_action(&mut state, "postquay://invite#secret");
+        assert!(state.pending_join.is_some());
+        state.apply_action(
+            &action,
+            join_outcome(false, "remote_unavailable · retry the preview", None),
+        );
+        assert!(state.pending_join.is_none());
+        assert!(state.join_preview.is_none());
+        assert!(state.action_error);
+    }
+
+    #[test]
+    fn a_join_preview_without_usable_data_drops_the_invitation() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let action = join_preview_action(&mut state, "postquay://invite#secret");
+        state.apply_action(
+            &action,
+            join_outcome(true, "Preview ready", Some(serde_json::json!({}))),
+        );
+        assert!(state.pending_join.is_none());
+        assert!(state.join_preview.is_none());
+        assert!(
+            state
+                .coord_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no usable data")
+        );
+    }
+
+    #[test]
+    fn esc_on_the_join_confirmation_drops_the_invitation() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let action = join_preview_action(&mut state, "postquay://invite#secret");
+        state.apply_action(
+            &action,
+            join_outcome(true, "Preview ready", Some(join_preview_value())),
+        );
+        assert!(state.join_preview.is_some());
+        assert!(state.pending_join.is_some());
+        assert!(matches!(
+            state.coord_form.as_ref().map(|form| &form.kind),
+            Some(CoordFormKind::JoinConfirm)
+        ));
+        assert_eq!(state.handle_key(KeyCode::Esc), KeyAction::Continue);
+        assert!(state.coord_form.is_none());
+        assert!(state.pending_join.is_none());
+        assert!(state.join_preview.is_none());
+        assert_eq!(state.view, LiveView::Join);
+    }
+
+    #[test]
+    fn a_mutation_block_on_join_confirm_drops_the_invitation() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let action = join_preview_action(&mut state, "postquay://invite#secret");
+        state.apply_action(
+            &action,
+            join_outcome(true, "Preview ready", Some(join_preview_value())),
+        );
+        state.action_pending = true;
+        for character in "JOIN".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(state.coord_form.is_none());
+        assert!(state.pending_join.is_none());
+        assert!(state.join_preview.is_none());
+        assert!(
+            state
+                .action_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("still running")
+        );
+    }
+
+    #[test]
+    fn a_failed_join_drops_the_invitation_and_preview() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let preview = join_preview_action(&mut state, "postquay://invite#secret");
+        state.apply_action(
+            &preview,
+            join_outcome(true, "Preview ready", Some(join_preview_value())),
+        );
+        for character in "JOIN".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        let action = match state.handle_key(KeyCode::Enter) {
+            KeyAction::Submit(action @ OperatorAction::Join { .. }) => action,
+            _ => panic!("the join confirmation must submit a join"),
+        };
+        assert!(
+            state.pending_join.is_none(),
+            "the confirmation takes the invitation"
+        );
+        assert!(state.join_preview.is_some());
+        state.apply_action(
+            &action,
+            join_outcome(
+                false,
+                "invalid_invitation · the invitation was refused",
+                None,
+            ),
+        );
+        assert!(state.pending_join.is_none());
+        assert!(state.join_preview.is_none());
+        assert_eq!(state.view, LiveView::Join);
+    }
+
+    #[test]
+    fn leaving_the_join_view_drops_the_invitation() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let _ = join_preview_action(&mut state, "postquay://invite#secret");
+        assert!(state.pending_join.is_some());
+        assert!(state.coord_form.is_none());
+        assert_eq!(state.handle_key(KeyCode::Esc), KeyAction::Continue);
+        assert_eq!(state.view, LiveView::Channels);
+        assert!(state.pending_join.is_none());
+        assert!(state.join_preview.is_none());
+    }
+
+    #[test]
+    fn detach_requires_the_typed_phrase_and_hides_the_channel_for_the_run() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![
+            remote_channel(false),
+            channel("c2", "other", vec![]),
+        ]));
+        state.handle_key(KeyCode::Char('l'));
+        assert_eq!(state.view, LiveView::Detach);
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(state.coord_form.is_some());
+        for character in "DETACH".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert_eq!(state.view, LiveView::Channels);
+        assert!(state.hidden_channels.contains("c1"));
+        assert_eq!(state.selected_channel.as_deref(), None);
+        let screen = text(&render(&state, 100, 30, true));
+        assert!(screen.contains("other"), "{screen}");
+        assert!(!screen.contains("remote"), "{screen}");
+    }
+
+    #[test]
+    fn a_wrong_confirmation_phrase_does_not_detach() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.handle_key(KeyCode::Char('l'));
+        state.handle_key(KeyCode::Enter);
+        for character in "DETAC".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(state.coord_form.is_some());
+        assert!(state.hidden_channels.is_empty());
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .is_some_and(|form| form.error.contains("DETACH"))
+        );
+    }
+
+    #[test]
+    fn a_transfer_preview_opens_a_typed_confirmation_and_an_apply_re_reads() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.coord = CoordinationView::from_value(&coordination_value());
+        state.view = LiveView::Transfer;
+        state.selection = 0;
+        state.handle_key(KeyCode::Char(' '));
+        assert!(
+            state
+                .transfer_selection
+                .contains("00000000-0000-4000-8000-0000000000b1")
+        );
+        let action = state.handle_key(KeyCode::Enter);
+        assert!(matches!(
+            action,
+            KeyAction::Submit(OperatorAction::TransitionPreview { .. })
+        ));
+        state.apply_action(
+            &OperatorAction::TransitionPreview {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                body: serde_json::json!({"action": "offer"}),
+            },
+            ActionOutcome {
+                ok: true,
+                message: "Preview ready".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({
+                    "preview_id": "00000000-0000-4000-8000-0000000000d1",
+                    "action": "offer",
+                    "expires_at": "2026-01-01T00:10:00Z",
+                    "items": [{"kind": "work", "id": "00000000-0000-4000-8000-0000000000b1",
+                               "revision": 1,
+                               "current_holder_agent_id": "00000000-0000-4000-8000-0000000000a2"}],
+                    "will_be_unassigned": [],
+                    "coordinator": {"disposition": "vacant"},
+                    "required_approvals": ["target"],
+                    "warnings": [],
+                })),
+            },
+        );
+        assert!(state.coord_form.is_some());
+        let screen = text(&render(&state, 120, 34, true));
+        assert!(screen.contains("TRANSFER"), "{screen}");
+        assert!(
+            screen.contains("00000000-0000-4000-8000-0000000000b1"),
+            "{screen}"
+        );
+
+        state.apply_action(
+            &OperatorAction::TransitionApply {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                body: serde_json::json!({}),
+            },
+            ActionOutcome {
+                ok: true,
+                message: "Transfer committed".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({"revision": 3})),
+            },
+        );
+        assert!(matches!(
+            state.pending_action,
+            Some(OperatorAction::CoordinationRead { .. })
+        ));
+    }
+
+    #[test]
+    fn an_operator_forbidden_response_is_shown_without_mutating_the_view() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::Coordinator;
+        state.apply_action(
+            &OperatorAction::CoordinationRead {
+                channel: "remote".into(),
+                profile: "ops".into(),
+            },
+            ActionOutcome {
+                ok: false,
+                message: "operator_forbidden · the operator command refused a session".into(),
+                channel_id: None,
+                uncertain: false,
+                data: None,
+            },
+        );
+        assert_eq!(state.view, LiveView::Coordinator);
+        assert!(
+            state
+                .coord_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("operator_forbidden")
+        );
+        assert!(!state.coord_loading);
     }
 }

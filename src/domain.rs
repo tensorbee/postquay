@@ -31,6 +31,10 @@ pub const AGENT_OPERATIONS: &[&str] = &[
     "claim",
     "renew",
     "release",
+    "effect",
+    "coordination",
+    "transition",
+    "transition-preview",
     "send",
     "reply",
     "resolve",
@@ -43,6 +47,10 @@ pub struct ErrorBody {
     pub code: &'static str,
     pub retryable: bool,
     pub description: String,
+    /// The operation whose commit could not be confirmed. An uncertain
+    /// transition, leave or coordinator mutation carries it so the caller can
+    /// settle the result with `agent receipt OPERATION_ID` (S4-R1).
+    pub operation_id: Option<String>,
 }
 
 impl ErrorBody {
@@ -51,7 +59,14 @@ impl ErrorBody {
             code,
             retryable,
             description: description.into(),
+            operation_id: None,
         }
+    }
+
+    /// Attach the persisted operation ID to an uncertain outcome.
+    pub fn with_operation_id(mut self, operation_id: impl Into<String>) -> Self {
+        self.operation_id = Some(operation_id.into());
+        self
     }
 
     pub fn missing_command() -> Self {
@@ -353,6 +368,44 @@ impl ErrorBody {
         )
     }
 
+    /// Execution leases exist only on remote profile channels. A local channel
+    /// fails closed rather than simulating a server lease.
+    pub fn unsupported_claims() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "Execution claims are available only on remote profile channels.",
+        )
+    }
+
+    /// Coordination exists only on remote profile channels. A local channel
+    /// fails closed rather than simulating a server role.
+    pub fn unsupported_coordination() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "Coordination is available only on remote profile channels.",
+        )
+    }
+
+    /// Transfer previews and proposals exist only on remote profile channels.
+    pub fn unsupported_transitions() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "Transfer previews and proposals are available only on remote profile channels.",
+        )
+    }
+
+    /// Leaving a channel is a remote membership operation (F-037).
+    pub fn unsupported_leave() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "Leaving a channel is available only on remote profile channels.",
+        )
+    }
+
     #[allow(dead_code)] // Used by the exit-code unit test and future callers.
     pub fn cursor_expired() -> Self {
         Self::new(
@@ -527,6 +580,79 @@ impl ErrorBody {
                 true,
                 "The attachment download failed; retry `agent attachment MESSAGE_ID FILE_ID`.",
             ),
+            "claim_held" => (
+                false,
+                "Another agent holds an active claim on this message or its thread.",
+            ),
+            "lease_superseded" => (
+                false,
+                "The lease is no longer the current claim; a newer fencing number superseded it.",
+            ),
+            "lease_expired" => (
+                false,
+                "The lease expired; acquire a fresh claim before acting.",
+            ),
+            "effect_uncertain" => (
+                false,
+                "An unresolved external effect holds this work for review.",
+            ),
+            "invalid_effect_state" => (
+                false,
+                "The effect phase or resolution transition is not allowed.",
+            ),
+            "grant_required" => (
+                false,
+                "The channel requires an admin grant before a coordinator can be requested.",
+            ),
+            "coordinator_held" => (
+                false,
+                "Another agent already holds the channel coordinator role.",
+            ),
+            "stale_revision" => (
+                false,
+                "The coordinator revision is stale; refresh the channel and retry.",
+            ),
+            "coordinator_lease_conflict" => (
+                false,
+                "The role lease belongs to another session or device of this agent.",
+            ),
+            "not_coordinator" => (false, "The caller is not the channel coordinator."),
+            "stale_preview" => (
+                false,
+                "The transfer preview is unknown, expired, consumed or bound to stale revisions.",
+            ),
+            "proposal_closed" => (
+                false,
+                "The transfer proposal is expired or already resolved.",
+            ),
+            "handover_required" => (
+                false,
+                "A work or duty transfer needs a committed status handover reference.",
+            ),
+            "consent_required" => (
+                false,
+                "The selected successor has not consented to a fully approved transfer of these responsibilities.",
+            ),
+            "confirmation_required" => (
+                false,
+                "The operator override requires the exact confirmation phrase.",
+            ),
+            "operator_forbidden" => (
+                false,
+                "This operator-only route is not available inside an approved agent session.",
+            ),
+            "duty_exists" => (
+                false,
+                "An active duty with the same folded name already exists in this channel.",
+            ),
+            "successor_revoked" => (
+                false,
+                "The selected successor is not an active member of this channel.",
+            ),
+            "coordinator_vacant" => (
+                false,
+                "The coordinator role is vacant; request it or use an admin grant.",
+            ),
             "insufficient_storage" => (
                 true,
                 "The server does not have enough free space for this upload.",
@@ -594,6 +720,20 @@ impl ErrorBody {
             "unavailable" => "unavailable",
             "jwks_unavailable" => "jwks_unavailable",
             "internal_error" => "internal_error",
+            "grant_required" => "grant_required",
+            "not_coordinator" => "not_coordinator",
+            "coordinator_held" => "coordinator_held",
+            "stale_revision" => "stale_revision",
+            "coordinator_lease_conflict" => "coordinator_lease_conflict",
+            "stale_preview" => "stale_preview",
+            "proposal_closed" => "proposal_closed",
+            "handover_required" => "handover_required",
+            "consent_required" => "consent_required",
+            "confirmation_required" => "confirmation_required",
+            "operator_forbidden" => "operator_forbidden",
+            "duty_exists" => "duty_exists",
+            "successor_revoked" => "successor_revoked",
+            "coordinator_vacant" => "coordinator_vacant",
             _ => "remote_error",
         };
         Self::new(static_code, retryable, description)
@@ -647,8 +787,26 @@ impl ErrorBody {
             | "session_closed"
             | "profile_logged_out"
             | "forbidden"
-            | "not_requester" => 5,
+            | "not_requester"
+            | "grant_required"
+            | "not_coordinator" => 5,
             "stale_generation" | "operation_conflict" | "upload_offset_mismatch" => 6,
+            "claim_held"
+            | "lease_superseded"
+            | "lease_expired"
+            | "effect_uncertain"
+            | "invalid_effect_state"
+            | "coordinator_held"
+            | "stale_revision"
+            | "coordinator_lease_conflict"
+            | "stale_preview"
+            | "proposal_closed"
+            | "handover_required"
+            | "consent_required"
+            | "duty_exists"
+            | "successor_revoked"
+            | "coordinator_vacant" => 6,
+            "confirmation_required" => 2,
             "uncertain_outcome" => 7,
             "channel_not_open"
             | "invalid_recipient"
@@ -712,14 +870,15 @@ impl Envelope {
                 object.insert("data".into(), data.clone());
             }
             (_, Some(error)) => {
-                object.insert(
-                    "error".into(),
-                    json!({
-                        "code": error.code,
-                        "retryable": error.retryable,
-                        "description": error.description,
-                    }),
-                );
+                let mut body = json!({
+                    "code": error.code,
+                    "retryable": error.retryable,
+                    "description": error.description,
+                });
+                if let Some(operation_id) = &error.operation_id {
+                    body["operation_id"] = json!(operation_id);
+                }
+                object.insert("error".into(), body);
             }
             _ => {}
         }
@@ -838,11 +997,38 @@ mod tests {
             ("name_retired", 2),
             ("no_eligible_device", 2),
             ("operation_conflict", 6),
+            ("stale_preview", 6),
+            ("proposal_closed", 6),
+            ("handover_required", 6),
+            ("duty_exists", 6),
+            ("successor_revoked", 6),
+            ("coordinator_vacant", 6),
+            ("confirmation_required", 2),
+            ("operator_forbidden", 5),
         ] {
             let body = ErrorBody::invite_error(code);
             assert_eq!(body.code, code);
             assert_eq!(body.exit_code(), exit);
         }
+    }
+
+    #[test]
+    fn an_uncertain_mutation_carries_its_operation_id_at_exit_seven() {
+        // A transition, leave or coordinator mutation that may have committed
+        // reports exit 7 with the same operation ID, never success or failure.
+        let body = ErrorBody::uncertain_outcome().with_operation_id("op-1");
+        assert_eq!(body.exit_code(), 7);
+        assert_eq!(body.operation_id.as_deref(), Some("op-1"));
+        let envelope = Envelope::failure(request_id(), body).to_json();
+        assert_eq!(
+            envelope["error"]["code"].as_str(),
+            Some("uncertain_outcome")
+        );
+        assert_eq!(envelope["error"]["operation_id"].as_str(), Some("op-1"));
+        assert!(envelope.get("data").is_none());
+        // An error without an operation ID keeps the documented shape.
+        let plain = Envelope::failure(request_id(), ErrorBody::uncertain_outcome()).to_json();
+        assert!(plain["error"].get("operation_id").is_none());
     }
 
     #[test]

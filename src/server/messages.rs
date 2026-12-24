@@ -21,6 +21,7 @@ use crate::server::membership::{
 };
 use crate::server::sessions;
 use crate::server::stream::StreamHub;
+use crate::server::work;
 use crate::threads::{self, ThreadMessage};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -56,6 +57,11 @@ pub struct PublishInput {
     /// Explicit evidence references on a resolution (F-030, S5-R5). Empty for
     /// every other kind and for a resolution without evidence.
     pub evidence: Vec<crate::attachments::EvidenceRef>,
+    /// The named execution lease on the reply target (F-033). Both fields are
+    /// present or absent together. An S04 reply carries neither and keeps its
+    /// exact digest.
+    pub lease_id: Option<String>,
+    pub fencing: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +95,18 @@ pub fn validate_input(input: &PublishInput) -> Result<(), AuthError> {
         && Uuid::parse_str(reply_to).is_err()
     {
         return Err(AuthError::InvalidPayload);
+    }
+    match (&input.lease_id, input.fencing) {
+        (None, None) => {}
+        (Some(lease_id), Some(fencing)) => {
+            if Uuid::parse_str(lease_id).is_err() || fencing < 1 {
+                return Err(AuthError::InvalidPayload);
+            }
+            if input.kind == threads::QUESTION || input.reply_to.is_none() {
+                return Err(AuthError::InvalidPayload);
+            }
+        }
+        _ => return Err(AuthError::InvalidPayload),
     }
     if input.generation < 1 {
         return Err(AuthError::InvalidPayload);
@@ -363,12 +381,18 @@ pub fn publish_with_hints(
             &parent_thread,
             visible_from_seq,
         )?;
+        // F-036: the current work holder of the thread root may acknowledge and
+        // answer in place of the original recipient. A thread without a work row
+        // (a standalone status or a pre-008 thread) keeps the F-027 rule.
+        let work_holder =
+            work::holder(&transaction, &channel.channel_id, &parent_thread)?.flatten();
         threads::validate_reply(
             &input.kind,
             parent_id,
             &agent_id,
             &context.account_id,
             &thread,
+            work_holder.as_deref(),
             &input.subject,
         )
         .map_err(reply_error)?;
@@ -429,6 +453,112 @@ pub fn publish_with_hints(
     };
 
     let requires_response = i64::from(input.kind == threads::QUESTION);
+    // F-033: a named lease must be the current active claim on the reply target,
+    // held by the caller's agent and session with the current fencing number.
+    // Without a lease, ack/answer/clarification cannot bypass another agent's
+    // claim on the parent or the thread root (S6-R4).
+    if let (Some(lease_id), Some(fencing)) = (&input.lease_id, input.fencing) {
+        let parent = parent_id.as_deref().ok_or(AuthError::InvalidPayload)?;
+        let claim: Option<(String, String, String, i64, String, String)> = transaction
+            .query_row(
+                "SELECT message_id, holder_agent_id, session_id, fencing, state, expires_at
+                 FROM claims WHERE channel_id = ?1 AND lease_id = ?2",
+                params![channel.channel_id, lease_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| AuthError::Internal)?;
+        let Some((claim_message, holder, session, claim_fencing, state, expires_at)) = claim else {
+            return Err(AuthError::LeaseSuperseded);
+        };
+        if claim_message != parent
+            || holder != agent_id
+            || session != input.session_id
+            || claim_fencing != fencing
+        {
+            return Err(AuthError::LeaseSuperseded);
+        }
+        match state.as_str() {
+            "active" => {
+                if expires_at.as_str() <= now_text.as_str() {
+                    transaction
+                        .execute(
+                            "UPDATE claims SET state = 'expired'
+                             WHERE channel_id = ?1 AND lease_id = ?2 AND state = 'active'",
+                            params![channel.channel_id, lease_id],
+                        )
+                        .map_err(|_| AuthError::Internal)?;
+                    crate::server::claims::promote_effects_on_lease_end(
+                        &transaction,
+                        &channel.channel_id,
+                        lease_id,
+                        &now_text,
+                    )?;
+                    transaction.commit().map_err(|_| AuthError::Internal)?;
+                    return Err(AuthError::LeaseExpired);
+                }
+            }
+            "expired" => return Err(AuthError::LeaseExpired),
+            _ => return Err(AuthError::LeaseSuperseded),
+        }
+    } else if matches!(
+        input.kind.as_str(),
+        threads::ACK | threads::ANSWER | threads::CLARIFICATION
+    ) {
+        let parent = parent_id.as_deref().ok_or(AuthError::InvalidParent)?;
+        let mut targets = vec![parent];
+        if thread_id != parent {
+            targets.push(thread_id.as_str());
+        }
+        for message_id in targets {
+            let active: Option<(String, String, String, String)> = transaction
+                .query_row(
+                    "SELECT lease_id, holder_agent_id, session_id, expires_at FROM claims
+                     WHERE channel_id = ?1 AND message_id = ?2 AND state = 'active'",
+                    params![channel.channel_id, message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()
+                .map_err(|_| AuthError::Internal)?;
+            let Some((lease_id, holder, session, expires_at)) = active else {
+                continue;
+            };
+            if expires_at.as_str() <= now_text.as_str() {
+                transaction
+                    .execute(
+                        "UPDATE claims SET state = 'expired'
+                         WHERE channel_id = ?1 AND lease_id = ?2 AND state = 'active'",
+                        params![channel.channel_id, lease_id],
+                    )
+                    .map_err(|_| AuthError::Internal)?;
+                crate::server::claims::promote_effects_on_lease_end(
+                    &transaction,
+                    &channel.channel_id,
+                    &lease_id,
+                    &now_text,
+                )?;
+                continue;
+            }
+            // One active handler per addressed message across devices: a reply
+            // without a named lease is allowed only from the agent and session
+            // that hold the claim (docs/system.md).
+            if holder != agent_id || session != input.session_id {
+                return Err(AuthError::ClaimHeld {
+                    holder_agent_id: holder,
+                    expires_at,
+                });
+            }
+        }
+    }
     // F-030/S5-R5: each evidence reference must be a committed attachment row of
     // a message in this channel and this thread. The check runs inside the
     // resolution transaction so a concurrent purge cannot remove the reference
@@ -460,6 +590,18 @@ pub fn publish_with_hints(
             ],
         )
         .map_err(|_| AuthError::Internal)?;
+
+    // F-033: a committed root question starts the durable work row in the same
+    // transaction. A standalone status is informational and starts none.
+    if parent_id.is_none() && input.kind == threads::QUESTION {
+        crate::server::work::insert_root_question(
+            &transaction,
+            &channel.channel_id,
+            &input.message_id,
+            recipient_id.as_deref(),
+            &now_text,
+        )?;
+    }
 
     // Committed uploads are referenced in the same transaction as the message.
     // A foreign, incomplete or mismatched reference rolls the whole publish
@@ -603,7 +745,7 @@ pub fn receipt(
 /// the digest never depends on a name resolution that can change later. The
 /// client computes the same definition for its outbox dedupe.
 pub fn request_digest(input: &PublishInput) -> String {
-    let base = digest_fields(
+    let mut base = digest_fields(
         &input.message_id,
         &input.kind,
         input.recipient.as_deref().unwrap_or(""),
@@ -611,6 +753,9 @@ pub fn request_digest(input: &PublishInput) -> String {
         &input.subject,
         &input.body,
     );
+    if let (Some(lease_id), Some(fencing)) = (&input.lease_id, input.fencing) {
+        base = lease_digest(&base, lease_id, fencing);
+    }
     let base = crate::attachments::evidence_digest(&base, &input.evidence);
     if input.attachments.is_empty() {
         return base;
@@ -648,6 +793,20 @@ pub fn digest_fields(
         }
         hasher.update(field.as_bytes());
     }
+    let digest: [u8; 32] = hasher.finalize().into();
+    crate::server::invitations::hash_hex(&digest)
+}
+
+/// Append the optional named lease to a base publish digest. It is applied only
+/// when both fields are present, so an S04 reply keeps its exact digest and an
+/// S4-R1 replay survives.
+pub fn lease_digest(base: &str, lease_id: &str, fencing: i64) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update([0]);
+    hasher.update(lease_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(fencing.to_string().as_bytes());
     let digest: [u8; 32] = hasher.finalize().into();
     crate::server::invitations::hash_hex(&digest)
 }
@@ -853,6 +1012,8 @@ mod tests {
             requires_response: None,
             attachments: Vec::new(),
             evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
         }
     }
 
@@ -1232,6 +1393,8 @@ mod tests {
             requires_response: None,
             attachments: Vec::new(),
             evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
         };
         let result = publish(
             &mut connection,
@@ -1607,6 +1770,370 @@ mod tests {
     }
 
     #[test]
+    fn the_lease_fields_change_the_digest_only_when_present() {
+        let fixture_input = |lease_id: Option<String>, fencing: Option<i64>| PublishInput {
+            channel_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            message_id: "00000000-0000-4000-8000-000000000002".to_owned(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: "00000000-0000-4000-8000-000000000003".to_owned(),
+            kind: "answer".to_owned(),
+            recipient: None,
+            reply_to: Some("00000000-0000-4000-8000-000000000004".to_owned()),
+            subject: String::new(),
+            body: "Deployed.".to_owned(),
+            requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id,
+            fencing,
+        };
+        let plain = fixture_input(None, None);
+        let base = digest_fields(
+            &plain.message_id,
+            "answer",
+            "",
+            "00000000-0000-4000-8000-000000000004",
+            "",
+            "Deployed.",
+        );
+        assert_eq!(
+            request_digest(&plain),
+            base,
+            "an S04 reply without a lease keeps its exact digest"
+        );
+        let leased = fixture_input(
+            Some("00000000-0000-4000-8000-000000000005".to_owned()),
+            Some(1),
+        );
+        assert_ne!(request_digest(&leased), base);
+        assert_eq!(
+            request_digest(&leased),
+            lease_digest(&base, "00000000-0000-4000-8000-000000000005", 1)
+        );
+    }
+
+    fn insert_claim(
+        connection: &Connection,
+        fixture: &Fixture,
+        message_id: &str,
+        fencing: i64,
+    ) -> String {
+        let lease_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO claims
+                 (channel_id, message_id, lease_id, holder_agent_id, session_id, device_id,
+                  fencing, state, granted_at, expires_at, renewed_at, released_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active',
+                         '2026-01-01T00:00:00Z', '9999-12-31T23:59:59Z', NULL, NULL)",
+                params![
+                    fixture.channel_id,
+                    message_id,
+                    lease_id,
+                    fixture.member_agent,
+                    fixture.member_session.session_id,
+                    fixture.member_session.device_id,
+                    fencing
+                ],
+            )
+            .expect("claim");
+        lease_id
+    }
+
+    #[test]
+    fn a_named_lease_must_match_the_current_fencing_and_holder() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let question = question(&fixture);
+        let root = publish(
+            &mut connection,
+            &fixture.admin,
+            &question,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("question");
+        let lease_id = insert_claim(&connection, &fixture, &root.message_id, 1);
+        let answer = |fencing: i64| PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: fixture.member_session.session_id.clone(),
+            kind: "answer".to_owned(),
+            recipient: None,
+            reply_to: Some(root.message_id.clone()),
+            subject: String::new(),
+            body: "Deployed.".to_owned(),
+            requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id: Some(lease_id.clone()),
+            fencing: Some(fencing),
+        };
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.member,
+                &answer(2),
+                FixedClock::at(T0 + 20).now()
+            )
+            .expect_err("stale fencing"),
+            AuthError::LeaseSuperseded
+        );
+        publish(
+            &mut connection,
+            &fixture.member,
+            &answer(1),
+            FixedClock::at(T0 + 21).now(),
+        )
+        .expect("current fencing");
+    }
+
+    #[test]
+    fn a_resolution_is_not_refused_by_claim_held_but_a_named_lease_is_checked() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let question = question(&fixture);
+        let root = publish(
+            &mut connection,
+            &fixture.admin,
+            &question,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("question");
+        let lease_id = insert_claim(&connection, &fixture, &root.message_id, 1);
+        let answer = PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: fixture.member_session.session_id.clone(),
+            kind: "answer".to_owned(),
+            recipient: None,
+            reply_to: Some(root.message_id.clone()),
+            subject: String::new(),
+            body: "Deployed.".to_owned(),
+            requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
+        };
+        publish(
+            &mut connection,
+            &fixture.member,
+            &answer,
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("answer");
+
+        let resolution = |lease_id: Option<String>, fencing: Option<i64>| PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: fixture.admin_session.session_id.clone(),
+            kind: "resolution".to_owned(),
+            recipient: None,
+            reply_to: Some(root.message_id.clone()),
+            subject: String::new(),
+            body: String::new(),
+            requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id,
+            fencing,
+        };
+        // A named lease held by another agent is refused, even for a resolution.
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.admin,
+                &resolution(Some(lease_id), Some(1)),
+                FixedClock::at(T0 + 30).now()
+            )
+            .expect_err("wrong holder"),
+            AuthError::LeaseSuperseded
+        );
+        // Without a lease the requester resolves even while the member holds a
+        // claim: `resolution` is never refused by `claim_held`.
+        publish(
+            &mut connection,
+            &fixture.admin,
+            &resolution(None, None),
+            FixedClock::at(T0 + 31).now(),
+        )
+        .expect("resolution");
+    }
+
+    #[test]
+    fn a_clarification_to_a_later_message_is_refused_by_the_root_claim() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let question = question(&fixture);
+        let root = publish(
+            &mut connection,
+            &fixture.admin,
+            &question,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("question");
+        insert_claim(&connection, &fixture, &root.message_id, 1);
+        let clarification = |reply_to: &str| PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: fixture.admin_session.session_id.clone(),
+            kind: "clarification".to_owned(),
+            recipient: None,
+            reply_to: Some(reply_to.to_owned()),
+            subject: String::new(),
+            body: "Which environment?".to_owned(),
+            requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
+        };
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.admin,
+                &clarification(&root.message_id),
+                FixedClock::at(T0 + 20).now()
+            )
+            .expect_err("root claim"),
+            AuthError::ClaimHeld {
+                holder_agent_id: fixture.member_agent.clone(),
+                expires_at: "9999-12-31T23:59:59Z".to_owned(),
+            }
+        );
+        // The member posts a later clarification under its claim, then the
+        // requester's reply to that later message is still refused by the root.
+        let member_clarification = PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: fixture.member_session.session_id.clone(),
+            kind: "clarification".to_owned(),
+            recipient: None,
+            reply_to: Some(root.message_id.clone()),
+            subject: String::new(),
+            body: "Staging.".to_owned(),
+            requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
+        };
+        let later = publish(
+            &mut connection,
+            &fixture.member,
+            &member_clarification,
+            FixedClock::at(T0 + 21).now(),
+        )
+        .expect("member clarification");
+        assert_eq!(
+            publish(
+                &mut connection,
+                &fixture.admin,
+                &clarification(&later.message_id),
+                FixedClock::at(T0 + 22).now()
+            )
+            .expect_err("root claim covers a later message"),
+            AuthError::ClaimHeld {
+                holder_agent_id: fixture.member_agent.clone(),
+                expires_at: "9999-12-31T23:59:59Z".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_reply_without_a_lease_requires_the_claim_holding_session() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let question = question(&fixture);
+        let root = publish(
+            &mut connection,
+            &fixture.admin,
+            &question,
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("question");
+        insert_claim(&connection, &fixture, &root.message_id, 1);
+        // A second device and session for the same agent, created only in this
+        // test so the shared fixture's setup event count is unchanged.
+        let member_device_b = device(&connection, &fixture.member_account, "dev-member-b");
+        grant(
+            &connection,
+            &member_device_b,
+            &fixture.member.org.org_id,
+            &fixture.member_account,
+        );
+        let member_b = context(
+            &fixture.member.org.org_id,
+            &fixture.member_account,
+            &member_device_b,
+            OrgRole::Member,
+        );
+        let member_session_b = sessions::create_session(
+            &mut connection,
+            &member_b,
+            &CreateSessionInput {
+                channel_id: fixture.channel_id.clone(),
+                agent_id: fixture.member_agent.clone(),
+                tool_label: None,
+            },
+            FixedClock::at(T0 + 11).now(),
+        )
+        .expect("member session b");
+        let answer = |session_id: &str| PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: session_id.to_owned(),
+            kind: "answer".to_owned(),
+            recipient: None,
+            reply_to: Some(root.message_id.clone()),
+            subject: String::new(),
+            body: "Deployed.".to_owned(),
+            requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
+        };
+        // A second session of the same agent on another device cannot bypass
+        // the claim by omitting the lease (docs/system.md: one active handler
+        // per addressed message across devices).
+        assert_eq!(
+            publish(
+                &mut connection,
+                &member_b,
+                &answer(&member_session_b.session_id),
+                FixedClock::at(T0 + 20).now(),
+            )
+            .expect_err("another device of the holder"),
+            AuthError::ClaimHeld {
+                holder_agent_id: fixture.member_agent.clone(),
+                expires_at: "9999-12-31T23:59:59Z".to_owned(),
+            }
+        );
+        // The session that holds the claim may reply without naming it.
+        publish(
+            &mut connection,
+            &fixture.member,
+            &answer(&fixture.member_session.session_id),
+            FixedClock::at(T0 + 21).now(),
+        )
+        .expect("the holder's own session replies");
+    }
+
+    #[test]
     fn a_replay_survives_a_recipient_rename_and_reassignment() {
         let mut connection = migrated_connection();
         let fixture = fixture(&mut connection);
@@ -1762,6 +2289,8 @@ mod tests {
             requires_response: None,
             attachments: Vec::new(),
             evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
         };
         let first = publish(
             &mut connection,
@@ -1866,6 +2395,8 @@ mod tests {
             requires_response: None,
             attachments: Vec::new(),
             evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
         }
     }
 
@@ -2276,6 +2807,8 @@ mod tests {
                 requires_response: None,
                 attachments: Vec::new(),
                 evidence: Vec::new(),
+                lease_id: None,
+                fencing: None,
             },
             FixedClock::at(T0 + 30).now(),
         )
@@ -2395,6 +2928,8 @@ mod tests {
             requires_response: None,
             attachments: Vec::new(),
             evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
         };
         assert!(
             validate_input(&fixture_input(

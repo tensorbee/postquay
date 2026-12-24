@@ -1,0 +1,21 @@
+# F-033 working review, pass 2 (Claude microscope)
+
+Reviewed: the working tree on `sprint/s06` over `cc47181` (33 tracked files plus the eight new files), against `.claude/plans/F-033-design.md`, S6-R1 to S6-R5, docs/system.md § Agent handling and docs/coordination.md § Handover protocol step 6. DeepSeek's pass 1 fixes (session actions, exit map, startup effect report, fixtures, schema assertions, cfg gating) are confirmed in the code.
+
+Confirmed sound: fencing comes only from `claim_fencing_counters`; a stale active row is marked `expired` before a grant; a losing racer consumes no fencing number; the conditional publish digest keeps S04 replays; `mutation_receipts` is keyed `(channel_id, actor_account_id, operation_id)` and read only by the acting account; migration 008 backfills root questions; the effects route requires `session_id` and `fencing`; local channels fail closed; no effect reference is logged.
+
+## Findings
+
+1. **High: an interrupted effect is held only if its holder comes back to report it.** `src/server/claims.rs` `claim()` blocks only on `phase = 'uncertain'`. A holder that records `intent` or `started` and then crashes, loses its device, or whose lease expires or is released, leaves the row at `intent`/`started` on a lease that is no longer active. The next device's claim succeeds and can repeat the external action. pass 1's own known limit (expired-lease effect unresolvable) is the same defect. docs/system.md requires "If the outcome is uncertain, hold for review" independent of the old holder returning.
+   Fix: in one helper used inside the same transaction, whenever a lease leaves `active` (lazy expiry in claim, renew, release, publish and effect record; release; and later revoke/supersede in F-036/F-037) promote that lease's `intent` and `started` effects to `uncertain`. Also, before the hold check in `claim()`, promote any `intent`/`started` effect on the message or thread root whose lease is not active-and-unexpired. Such an effect is then resolvable through `effect resolve` by the recorder or an admin. Keep a `completed` effect untouched. Tests: started effect + lease expiry (advance the injected clock) → a second device's claim is 409 `effect_uncertain`; started effect + release → same; an `intent` effect on an expired lease → same; after admin resolve `not_started`, the claim succeeds with the next fencing. Update the local daemon note and docs/system.md / docs/coordination.md so the documented limit is removed.
+
+2. **Medium: a claim on a later message in a thread ignores an active claim on the thread root (S6-R4).** `claim()` checks for an active claim only on `input.message_id`. On a broadcast thread (no work holder) a second member, or the same agent from another session, can claim a later clarification while another holder's lease on the root is active, then reply naming its own lease; the named-lease path in `src/server/messages.rs` never checks the root. S6-R4 says a claim protects the whole thread.
+   Fix: in `claim()`, after the entitlement check, refuse with 409 `claim_held {holder_agent_id, expires_at}` when the thread root (if different) has an active unexpired claim held by a different agent or session (mark an expired root row expired, as elsewhere). A claim on the root while another session holds an active claim on a later message in that thread is likewise `claim_held`. Tests for both directions.
+
+3. **Medium: a reply without a lease bypasses another session's claim when the agent is the same.** The no-lease path in `src/server/messages.rs` allows the reply whenever `holder == agent_id`, so the losing device of the acceptance race can simply reply without naming a lease. "One active handler per addressed message across devices" (docs/system.md) requires the session to match. Fix: allow a no-lease ack/answer/clarification only when the active claim's holder agent and session both match the caller; otherwise 409 `claim_held`. Test: two sessions of one agent on two devices, device 1 holds the claim, device 2 replies without a lease → 409 `claim_held`; device 1 replies without a lease → 201.
+
+## Retests
+
+Not rerun in this pass; pass 1 reported 927 passed, 0 failed, with clean native and cross Clippy.
+
+Verdict: changes requested

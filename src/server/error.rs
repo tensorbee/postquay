@@ -138,6 +138,65 @@ pub enum AuthError {
     AttachmentQuotaExceeded,
     /// The pilot disk headroom threshold refuses a new reservation.
     InsufficientStorage,
+    /// Another agent holds an active claim on the message or its thread root.
+    ClaimHeld {
+        holder_agent_id: String,
+        expires_at: String,
+    },
+    /// The named lease is not the current active lease, or its fencing is stale.
+    LeaseSuperseded,
+    /// The named lease has expired; it is never revived.
+    LeaseExpired,
+    /// An unresolved uncertain external effect holds the work for review.
+    EffectUncertain {
+        effect_id: String,
+        effect_ref: String,
+    },
+    /// An effect phase or resolution transition is not allowed.
+    InvalidEffectState,
+    /// A vacant coordinator role requires an admin grant (S6-R6).
+    GrantRequired,
+    /// Another agent holds the channel coordinator role.
+    CoordinatorHeld {
+        holder_agent_id: String,
+        revision: i64,
+    },
+    /// The coordinator revision in the request is not the current revision.
+    StaleRevision,
+    /// A selected work, duty or coordinator item changed after the proposal was
+    /// created, so the transfer commit refuses the whole bundle (F-036).
+    StaleRevisionItems {
+        items: Vec<String>,
+    },
+    /// The presented role lease or fencing is not the acting device's lease.
+    CoordinatorLeaseConflict,
+    /// The caller is not the channel coordinator for this action.
+    NotCoordinator,
+    /// A preview is unknown, expired, consumed or bound to stale revisions.
+    StalePreview {
+        reason: &'static str,
+    },
+    /// A proposal is past expiry or already resolved.
+    ProposalClosed {
+        reason: &'static str,
+    },
+    /// A work or duty transfer needs a committed status handover reference.
+    HandoverRequired,
+    /// A leave names a successor without a fully consenting transfer proposal
+    /// (F-037).
+    ConsentRequired,
+    /// An operator override phrase is missing or wrong.
+    ConfirmationRequired,
+    /// An operator-only route was called inside an approved agent session.
+    OperatorForbidden,
+    /// An active duty with the same folded name already exists.
+    DutyExists,
+    /// The target membership is not active.
+    SuccessorRevoked,
+    /// The coordinator role is vacant; use a request or an admin grant.
+    CoordinatorVacant,
+    /// A duty name is empty, over 64 characters or contains control characters.
+    InvalidDutyName,
     Internal,
 }
 
@@ -202,6 +261,26 @@ impl AuthError {
             Self::InvalidEvidence => "invalid_evidence",
             Self::AttachmentQuotaExceeded => "attachment_quota_exceeded",
             Self::InsufficientStorage => "insufficient_storage",
+            Self::ClaimHeld { .. } => "claim_held",
+            Self::LeaseSuperseded => "lease_superseded",
+            Self::LeaseExpired => "lease_expired",
+            Self::EffectUncertain { .. } => "effect_uncertain",
+            Self::InvalidEffectState => "invalid_effect_state",
+            Self::GrantRequired => "grant_required",
+            Self::CoordinatorHeld { .. } => "coordinator_held",
+            Self::StaleRevision | Self::StaleRevisionItems { .. } => "stale_revision",
+            Self::CoordinatorLeaseConflict => "coordinator_lease_conflict",
+            Self::NotCoordinator => "not_coordinator",
+            Self::StalePreview { .. } => "stale_preview",
+            Self::ProposalClosed { .. } => "proposal_closed",
+            Self::HandoverRequired => "handover_required",
+            Self::ConsentRequired => "consent_required",
+            Self::ConfirmationRequired => "confirmation_required",
+            Self::OperatorForbidden => "operator_forbidden",
+            Self::DutyExists => "duty_exists",
+            Self::SuccessorRevoked => "successor_revoked",
+            Self::CoordinatorVacant => "coordinator_vacant",
+            Self::InvalidDutyName => "invalid_name",
             Self::Internal => "internal_error",
         }
     }
@@ -227,7 +306,10 @@ impl AuthError {
             | Self::AccountDisabled
             | Self::Forbidden
             | Self::InviteWrongAccount
-            | Self::NotRequester => StatusCode::FORBIDDEN,
+            | Self::NotRequester
+            | Self::GrantRequired
+            | Self::NotCoordinator
+            | Self::OperatorForbidden => StatusCode::FORBIDDEN,
             Self::NotFound | Self::AccountNotFound | Self::InviteNotFound => StatusCode::NOT_FOUND,
             Self::MemberExists
             | Self::LastAdmin
@@ -246,7 +328,23 @@ impl AuthError {
             | Self::NoEligibleDevice
             | Self::MembershipRevoked
             | Self::ThreadResolved
-            | Self::ThreadNotAnswered => StatusCode::CONFLICT,
+            | Self::ThreadNotAnswered
+            | Self::ClaimHeld { .. }
+            | Self::LeaseSuperseded
+            | Self::LeaseExpired
+            | Self::EffectUncertain { .. }
+            | Self::InvalidEffectState
+            | Self::CoordinatorHeld { .. }
+            | Self::StaleRevision
+            | Self::StaleRevisionItems { .. }
+            | Self::CoordinatorLeaseConflict
+            | Self::StalePreview { .. }
+            | Self::ProposalClosed { .. }
+            | Self::HandoverRequired
+            | Self::ConsentRequired
+            | Self::DutyExists
+            | Self::SuccessorRevoked
+            | Self::CoordinatorVacant => StatusCode::CONFLICT,
             Self::UploadSizeMismatch | Self::UploadDigestMismatch | Self::InvalidAttachmentName => {
                 StatusCode::BAD_REQUEST
             }
@@ -260,6 +358,7 @@ impl AuthError {
             | Self::InviteConsumed
             | Self::CursorExpired { .. } => StatusCode::GONE,
             Self::PayloadTooLarge | Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::ConfirmationRequired | Self::InvalidDutyName => StatusCode::BAD_REQUEST,
             Self::JwksUnavailable | Self::Unavailable | Self::InsufficientStorage => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -388,6 +487,61 @@ impl AuthError {
             Self::InsufficientStorage => {
                 "The server data directory is below the pilot disk headroom threshold."
             }
+            Self::ClaimHeld { .. } => {
+                "Another agent holds an active claim on this message or its thread."
+            }
+            Self::LeaseSuperseded => {
+                "The lease is no longer the current claim; a newer fencing number superseded it."
+            }
+            Self::LeaseExpired => "The lease expired; acquire a fresh claim before acting.",
+            Self::EffectUncertain { .. } => {
+                "An unresolved external effect holds this work for review."
+            }
+            Self::InvalidEffectState => "The effect phase or resolution transition is not allowed.",
+            Self::GrantRequired => {
+                "The channel requires an admin grant before a coordinator can be requested."
+            }
+            Self::CoordinatorHeld { .. } => {
+                "Another agent already holds the channel coordinator role."
+            }
+            Self::StaleRevision => {
+                "The coordinator revision is stale; refresh the channel and retry."
+            }
+            Self::StaleRevisionItems { .. } => {
+                "One or more selected items changed after the proposal was created; refresh and retry."
+            }
+            Self::CoordinatorLeaseConflict => {
+                "The role lease belongs to another session or device of this agent."
+            }
+            Self::NotCoordinator => "The caller is not the channel coordinator.",
+            Self::StalePreview { .. } => {
+                "The transfer preview is unknown, expired, consumed or bound to stale revisions."
+            }
+            Self::ProposalClosed { .. } => "The transfer proposal is expired or already resolved.",
+            Self::HandoverRequired => {
+                "A work or duty transfer needs a committed status handover reference."
+            }
+            Self::ConsentRequired => {
+                "The selected successor has not consented to a fully approved transfer of these responsibilities."
+            }
+            Self::ConfirmationRequired => {
+                "The operator override requires the exact confirmation phrase."
+            }
+            Self::OperatorForbidden => {
+                "This operator-only route is not available inside an approved agent session."
+            }
+            Self::DutyExists => {
+                "An active duty with the same folded name already exists in this channel."
+            }
+            Self::SuccessorRevoked => {
+                "The selected successor is not an active member of this channel."
+            }
+            Self::CoordinatorVacant => {
+                "The coordinator role is vacant; request it or use an admin grant."
+            }
+            Self::InvalidDutyName => {
+                "Duty names must be 1 to 64 characters without control characters."
+            }
             Self::Internal => "The server could not complete the request.",
         }
     }
@@ -424,6 +578,33 @@ impl IntoResponse for AuthError {
             }
             Self::UploadOffsetMismatch { offset } => {
                 body["offset"] = json!(offset);
+            }
+            Self::ClaimHeld {
+                holder_agent_id,
+                expires_at,
+            } => {
+                body["holder_agent_id"] = json!(holder_agent_id);
+                body["expires_at"] = json!(expires_at);
+            }
+            Self::EffectUncertain {
+                effect_id,
+                effect_ref,
+            } => {
+                body["effect_id"] = json!(effect_id);
+                body["effect_ref"] = json!(effect_ref);
+            }
+            Self::CoordinatorHeld {
+                holder_agent_id,
+                revision,
+            } => {
+                body["holder_agent_id"] = json!(holder_agent_id);
+                body["revision"] = json!(revision);
+            }
+            Self::StalePreview { reason } | Self::ProposalClosed { reason } => {
+                body["reason"] = json!(reason);
+            }
+            Self::StaleRevisionItems { items } => {
+                body["items"] = json!(items);
             }
             _ => {}
         }
@@ -545,6 +726,78 @@ mod tests {
             AuthError::InsufficientStorage.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+        assert_eq!(
+            AuthError::ClaimHeld {
+                holder_agent_id: "agent".to_owned(),
+                expires_at: "2026-01-01T00:02:00Z".to_owned(),
+            }
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(AuthError::LeaseSuperseded.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::LeaseExpired.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            AuthError::EffectUncertain {
+                effect_id: "effect".to_owned(),
+                effect_ref: "job-1".to_owned(),
+            }
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(AuthError::InvalidEffectState.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            AuthError::StalePreview {
+                reason: "revision_changed"
+            }
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            AuthError::ProposalClosed { reason: "expired" }.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(AuthError::HandoverRequired.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            AuthError::StaleRevisionItems {
+                items: vec!["work-1".to_owned()],
+            }
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            AuthError::ConfirmationRequired.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(AuthError::OperatorForbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(AuthError::DutyExists.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::SuccessorRevoked.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::CoordinatorVacant.status(), StatusCode::CONFLICT);
+        assert_eq!(AuthError::InvalidDutyName.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            AuthError::StalePreview { reason: "consumed" }.code(),
+            "stale_preview"
+        );
+        assert_eq!(
+            AuthError::ProposalClosed { reason: "expired" }.code(),
+            "proposal_closed"
+        );
+        assert_eq!(AuthError::HandoverRequired.code(), "handover_required");
+        assert_eq!(
+            AuthError::StaleRevisionItems {
+                items: vec!["work-1".to_owned()],
+            }
+            .code(),
+            "stale_revision"
+        );
+        assert_eq!(
+            AuthError::ConfirmationRequired.code(),
+            "confirmation_required"
+        );
+        assert_eq!(AuthError::OperatorForbidden.code(), "operator_forbidden");
+        assert_eq!(AuthError::DutyExists.code(), "duty_exists");
+        assert_eq!(AuthError::SuccessorRevoked.code(), "successor_revoked");
+        assert_eq!(AuthError::CoordinatorVacant.code(), "coordinator_vacant");
+        assert_eq!(AuthError::InvalidDutyName.code(), "invalid_name");
         assert!(AuthError::InsufficientStorage.retryable());
         assert!(AuthError::JwksUnavailable.retryable());
         assert!(!AuthError::InvalidToken.retryable());
@@ -629,6 +882,32 @@ mod tests {
             AuthError::InvalidAttachmentName,
             AuthError::AttachmentQuotaExceeded,
             AuthError::InsufficientStorage,
+            AuthError::ClaimHeld {
+                holder_agent_id: "agent".to_owned(),
+                expires_at: "2026-01-01T00:02:00Z".to_owned(),
+            },
+            AuthError::LeaseSuperseded,
+            AuthError::LeaseExpired,
+            AuthError::EffectUncertain {
+                effect_id: "effect".to_owned(),
+                effect_ref: "job-1".to_owned(),
+            },
+            AuthError::InvalidEffectState,
+            AuthError::StalePreview {
+                reason: "revision_changed",
+            },
+            AuthError::ProposalClosed { reason: "expired" },
+            AuthError::HandoverRequired,
+            AuthError::ConsentRequired,
+            AuthError::StaleRevisionItems {
+                items: vec!["work-1".to_owned()],
+            },
+            AuthError::ConfirmationRequired,
+            AuthError::OperatorForbidden,
+            AuthError::DutyExists,
+            AuthError::SuccessorRevoked,
+            AuthError::CoordinatorVacant,
+            AuthError::InvalidDutyName,
             AuthError::Internal,
         ] {
             let description = error.description();
