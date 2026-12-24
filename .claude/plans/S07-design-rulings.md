@@ -1,6 +1,6 @@
 # S07 design rulings (coordinator)
 
-Reviewed: `.claude/plans/F-039-design.md` to `F-043-design.md` (DeepSeek design pass), against `.claude/scratch/S07-design-brief.md`, docs/removal.md, docs/retention.md and all earlier rulings. The plans are approved with the rulings below. Where a ruling and a plan differ, the ruling wins, and the implementer updates the plan text in the same story.
+Reviewed: `.claude/plans/F-039-design.md` to `F-043-design.md` (DeepSeek design pass), against `.claude/scratch/S07-design-brief.md`, docs/removal.md, docs/retention.md and all earlier rulings. The plans are approved with the rulings below. Where a ruling and a plan differ, the ruling wins; plans are not edited, so read every plan together with these rulings.
 
 ## Migrations
 
