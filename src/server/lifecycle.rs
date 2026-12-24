@@ -146,6 +146,14 @@ pub struct LifecycleStatus {
     pub archived_generation: Option<i64>,
     pub coordinator: CoordinatorStatus,
     pub devices: Vec<Value>,
+    /// Devices whose last-seen time is before the archive time (F-043).
+    pub unconfirmed_devices: i64,
+    /// Invitations still pending at read time (F-043).
+    pub pending_invitations: i64,
+    /// The latest purge job summary, when one exists (F-043).
+    pub purge_job: Option<Value>,
+    /// The latest purge job's content-free residual report (F-043).
+    pub residual: Option<Value>,
     pub last_audit: Option<Value>,
 }
 
@@ -981,6 +989,15 @@ pub fn restore(
     Ok(outcome)
 }
 
+struct LatestPurgeJob {
+    job_id: String,
+    phase: String,
+    outcome: Option<String>,
+    error_class: Option<String>,
+    completed_at: Option<String>,
+    report_json: Option<String>,
+}
+
 /// One bounded control-plane read for a channel or organisation administrator.
 pub fn status(
     connection: &Connection,
@@ -1004,7 +1021,73 @@ pub fn status(
         .optional()
         .map_err(|_| AuthError::Internal)?
         .unwrap_or((None, 0));
-    let devices = devices_read(connection, &channel.channel_id)?;
+    let devices = devices_read(
+        connection,
+        &channel.channel_id,
+        phase.archived_at.as_deref(),
+    )?;
+    let unconfirmed_devices = devices
+        .iter()
+        .filter(|device| device.get("unconfirmed").and_then(Value::as_bool) == Some(true))
+        .count() as i64;
+    let pending_invitations: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM invitations
+             WHERE channel_id = ?1 AND state = 'pending'",
+            params![&channel.channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let latest_job: Option<LatestPurgeJob> = connection
+        .query_row(
+            "SELECT job_id, phase, outcome, error_class, completed_at, report_json
+                 FROM purge_jobs WHERE channel_id = ?1
+                 ORDER BY created_at DESC, job_id DESC LIMIT 1",
+            params![&channel.channel_id],
+            |row| {
+                Ok(LatestPurgeJob {
+                    job_id: row.get(0)?,
+                    phase: row.get(1)?,
+                    outcome: row.get(2)?,
+                    error_class: row.get(3)?,
+                    completed_at: row.get(4)?,
+                    report_json: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let (purge_job, residual) = match latest_job {
+        Some(job) => {
+            let report: Value = job
+                .report_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_else(|| json!({}));
+            let residual = json!({
+                "live_rows": report.get("live_rows").and_then(Value::as_i64).unwrap_or(0),
+                "staged_bytes": report.get("staged_bytes").and_then(Value::as_i64).unwrap_or(0),
+                "payload_files": report.get("payload_files").and_then(Value::as_i64).unwrap_or(0),
+                "open_file_handles": report.get("open_file_handles").and_then(Value::as_i64).unwrap_or(0),
+                "held_backups": report.get("held_backups").cloned().unwrap_or(Value::Null),
+                "sqlite_free_pages": report.get("sqlite_free_pages").and_then(Value::as_i64).unwrap_or(0),
+                "wal_bytes": report.get("wal_bytes").and_then(Value::as_i64).unwrap_or(0),
+                "snapshots": report.get("snapshots").and_then(Value::as_str).unwrap_or("unknown"),
+                "off_host_backups": report.get("off_host_backups").and_then(Value::as_str).unwrap_or("unknown"),
+            });
+            (
+                Some(json!({
+                    "job_id": job.job_id,
+                    "phase": job.phase,
+                    "outcome": job.outcome,
+                    "error_class": job.error_class,
+                    "completed_at": job.completed_at,
+                })),
+                Some(residual),
+            )
+        }
+        None => (None, None),
+    };
     let last_audit: Option<Value> = connection
         .query_row(
             "SELECT audit_id, action, preview_revision, generation, created_at
@@ -1037,6 +1120,10 @@ pub fn status(
             revision,
         },
         devices,
+        unconfirmed_devices,
+        pending_invitations,
+        purge_job,
+        residual,
         last_audit,
     })
 }
@@ -1083,7 +1170,11 @@ fn load_phase_read(
     }
 }
 
-fn devices_read(connection: &Connection, channel_id: &str) -> Result<Vec<Value>, AuthError> {
+fn devices_read(
+    connection: &Connection,
+    channel_id: &str,
+    archived_at: Option<&str>,
+) -> Result<Vec<Value>, AuthError> {
     let mut statement = connection
         .prepare(
             "SELECT DISTINCT d.device_id, d.last_seen_at
@@ -1100,7 +1191,12 @@ fn devices_read(connection: &Connection, channel_id: &str) -> Result<Vec<Value>,
         .map_err(|_| AuthError::Internal)?;
     rows.map(|row| {
         let (device_id, last_seen_at) = row.map_err(|_| AuthError::Internal)?;
-        Ok(json!({"device_id": device_id, "last_seen_at": last_seen_at}))
+        let unconfirmed = matches!(archived_at, Some(archived) if last_seen_at.as_str() < archived);
+        Ok(json!({
+            "device_id": device_id,
+            "last_seen_at": last_seen_at,
+            "unconfirmed": unconfirmed,
+        }))
     })
     .collect::<Result<Vec<_>, AuthError>>()
 }

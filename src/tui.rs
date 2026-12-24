@@ -82,6 +82,13 @@ pub struct ChannelView {
     pub oldest_age: Option<i64>,
     /// Spool bytes still kept for queued and staged uploads on this channel.
     pub spool_bytes: u64,
+    /// Quarantined rows kept for authorised disposition after a purge or
+    /// regression (F-042).
+    pub quarantined: usize,
+    /// A durable local detach marker (F-039).
+    pub detached: bool,
+    pub detached_at: Option<String>,
+    pub cache_cleared_at: Option<String>,
     pub held_drafts: Vec<HeldDraftView>,
     /// The bounded coordination block, `None` for a local channel.
     pub coordination: Option<CoordBlockView>,
@@ -456,6 +463,35 @@ pub enum OperatorAction {
         profile: String,
         target_agent_id: String,
     },
+    /// Read the channel lifecycle status (F-043).
+    LifecycleStatus {
+        channel: String,
+        profile: String,
+    },
+    /// Mint one archive, restore or purge preview ticket (F-043).
+    LifecyclePreview {
+        channel: String,
+        profile: String,
+        action: String,
+    },
+    /// Apply one lifecycle preview with the typed server phrase (F-043).
+    LifecycleAction {
+        channel: String,
+        profile: String,
+        action: String,
+        ticket: String,
+        confirm: String,
+    },
+    /// Read one purge job's durable status (F-043).
+    JobStatus {
+        profile: String,
+        job_id: String,
+    },
+    /// Detach one remote channel locally and persistently (F-039/F-043).
+    Detach {
+        channel: String,
+        profile: String,
+    },
 }
 
 impl OperatorAction {
@@ -475,6 +511,8 @@ impl OperatorAction {
                 | Self::Join { .. }
                 | Self::CoordinationGrant { .. }
                 | Self::ProposalRespond { .. }
+                | Self::LifecycleAction { .. }
+                | Self::Detach { .. }
         )
     }
 }
@@ -522,6 +560,8 @@ pub enum LiveView {
     Join,
     Departure,
     Detach,
+    /// The channel lifecycle screen opened with Y (F-043).
+    Lifecycle,
 }
 
 /// One bounded coordination read, parsed from the operator IPC response. IDs,
@@ -1042,10 +1082,456 @@ impl JoinPreviewView {
 pub struct DetachView {
     pub channel_id: String,
     pub channel: String,
+    pub profile: String,
     pub queued: usize,
     pub uncertain: usize,
     pub held: usize,
     pub spool_bytes: u64,
+}
+
+/// One last-seen device in a lifecycle read (F-043). `unconfirmed` means the
+/// device was last seen before the archive time; it never claims a live state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleDeviceView {
+    pub device_id: String,
+    pub last_seen_at: String,
+    pub unconfirmed: bool,
+}
+
+/// The content-free local pending block merged into a lifecycle read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LifecycleLocalView {
+    pub queued: usize,
+    pub uncertain: usize,
+    pub held: usize,
+    pub spool_bytes: u64,
+    pub barriers: Vec<String>,
+}
+
+impl LifecycleLocalView {
+    fn from_value(value: Option<&Value>) -> Self {
+        let Some(value) = value else {
+            return Self::default();
+        };
+        Self {
+            queued: value.get("queued").and_then(Value::as_u64).unwrap_or(0) as usize,
+            uncertain: value.get("uncertain").and_then(Value::as_u64).unwrap_or(0) as usize,
+            held: value.get("held").and_then(Value::as_u64).unwrap_or(0) as usize,
+            spool_bytes: value
+                .get("spool_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            barriers: value
+                .get("barriers")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(Value::as_str)
+                        .map(|reason| sanitize(reason, 32))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The server-known impact of a lifecycle preview (F-040/F-043). Counts,
+/// timestamps, state words and bounded IDs only; never a body, subject, path,
+/// invitation secret or token.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LifecycleImpactView {
+    pub participants: i64,
+    pub agents: i64,
+    pub messages: i64,
+    pub bytes: i64,
+    pub uploads_in_progress: i64,
+    pub active_claims: i64,
+    pub active_leases: i64,
+    pub pending_invitations: i64,
+    pub devices: Vec<LifecycleDeviceView>,
+    pub earliest_purge_at: Option<String>,
+    pub legal_hold: bool,
+    pub retention_until: Option<String>,
+    pub second_approver_required: bool,
+    pub backup_expiry: Option<String>,
+    pub backup_expiry_known: bool,
+    pub backup_in_progress: bool,
+    pub open_streams: i64,
+}
+
+impl LifecycleImpactView {
+    fn from_value(value: Option<&Value>) -> Self {
+        let Some(value) = value else {
+            return Self::default();
+        };
+        let devices = value
+            .get("devices")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        Some(LifecycleDeviceView {
+                            device_id: sanitize(row.get("device_id")?.as_str()?, 64),
+                            last_seen_at: sanitize(row.get("last_seen_at")?.as_str()?, 32),
+                            unconfirmed: row
+                                .get("unconfirmed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Self {
+            participants: int(value, "participants"),
+            agents: int(value, "agents"),
+            messages: int(value, "messages"),
+            bytes: int(value, "bytes"),
+            uploads_in_progress: int(value, "uploads_in_progress"),
+            active_claims: int(value, "active_claims"),
+            active_leases: int(value, "active_leases"),
+            pending_invitations: int(value, "pending_invitations"),
+            devices,
+            earliest_purge_at: value
+                .get("earliest_purge_at")
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 32)),
+            legal_hold: value
+                .get("legal_hold")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            retention_until: value
+                .get("retention_until")
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 32)),
+            second_approver_required: value
+                .get("second_approver_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            backup_expiry: value
+                .get("backup_expiry")
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 32)),
+            backup_expiry_known: value
+                .get("backup_expiry_known")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            backup_in_progress: value
+                .get("backup_in_progress")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            open_streams: int(value, "open_streams"),
+        }
+    }
+
+    pub fn unconfirmed(&self) -> usize {
+        self.devices
+            .iter()
+            .filter(|device| device.unconfirmed)
+            .count()
+    }
+}
+
+/// One minted preview ticket waiting for the typed phrase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecyclePreviewView {
+    pub action: String,
+    pub phase: String,
+    pub ticket_id: String,
+    pub phrase: String,
+    pub expires_at: String,
+    pub preview_revision: i64,
+    pub impact: LifecycleImpactView,
+    pub local: LifecycleLocalView,
+}
+
+impl LifecyclePreviewView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            action: sanitize(value.get("action")?.as_str()?, 16),
+            phase: sanitize(
+                value
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                16,
+            ),
+            ticket_id: sanitize(value.get("ticket_id")?.as_str()?, 64),
+            phrase: sanitize(value.get("phrase")?.as_str()?, 128),
+            expires_at: sanitize(
+                value
+                    .get("expires_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                32,
+            ),
+            preview_revision: value
+                .get("preview_revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            impact: LifecycleImpactView::from_value(value.get("impact")),
+            local: LifecycleLocalView::from_value(value.get("local")),
+        })
+    }
+}
+
+/// One latest purge job summary carried by `channel status` (F-043).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgeJobSummary {
+    pub job_id: String,
+    pub phase: String,
+    pub outcome: Option<String>,
+    pub error_class: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+/// The honest residual-retention report (F-041). Snapshots and off-host backups
+/// stay `unknown`; they are never claimed as erased.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResidualView {
+    pub live_rows: i64,
+    pub staged_bytes: i64,
+    pub payload_files: i64,
+    pub open_file_handles: i64,
+    pub held_backups: i64,
+    pub sqlite_free_pages: i64,
+    pub wal_bytes: i64,
+    pub snapshots: String,
+    pub off_host_backups: String,
+}
+
+impl ResidualView {
+    fn from_value(value: Option<&Value>) -> Self {
+        let Some(value) = value else {
+            return Self::default();
+        };
+        Self {
+            live_rows: int(value, "live_rows"),
+            staged_bytes: int(value, "staged_bytes"),
+            payload_files: int(value, "payload_files"),
+            open_file_handles: int(value, "open_file_handles"),
+            held_backups: value
+                .get("held_backups")
+                .and_then(|held| {
+                    held.get("count")
+                        .and_then(Value::as_i64)
+                        .or_else(|| held.as_i64())
+                })
+                .unwrap_or(0),
+            sqlite_free_pages: int(value, "sqlite_free_pages"),
+            wal_bytes: int(value, "wal_bytes"),
+            snapshots: sanitize(
+                value
+                    .get("snapshots")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                16,
+            ),
+            off_host_backups: sanitize(
+                value
+                    .get("off_host_backups")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                16,
+            ),
+        }
+    }
+}
+
+/// One `channel status` read (F-040/F-043). It shows the phase, generation,
+/// deadlines, coordinator, last-seen and unconfirmed devices, pending
+/// invitations, the latest purge job and residual retention.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleStatusView {
+    pub channel_id: String,
+    pub channel: String,
+    pub profile: String,
+    pub generation: i64,
+    pub phase: String,
+    pub archived_at: Option<String>,
+    pub restore_deadline: Option<String>,
+    pub preview_revision: i64,
+    pub archived_generation: Option<i64>,
+    pub coordinator_holder_id: Option<String>,
+    pub coordinator_revision: i64,
+    pub devices: Vec<LifecycleDeviceView>,
+    pub unconfirmed_devices: usize,
+    pub pending_invitations: i64,
+    pub local: LifecycleLocalView,
+    pub last_audit_action: Option<String>,
+    pub last_audit_at: Option<String>,
+    pub purge_job: Option<PurgeJobSummary>,
+    pub residual: Option<ResidualView>,
+    pub fetched_at: Instant,
+}
+
+impl LifecycleStatusView {
+    fn from_value(value: &Value) -> Option<Self> {
+        let devices = value
+            .get("devices")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        Some(LifecycleDeviceView {
+                            device_id: sanitize(row.get("device_id")?.as_str()?, 64),
+                            last_seen_at: sanitize(row.get("last_seen_at")?.as_str()?, 32),
+                            unconfirmed: row
+                                .get("unconfirmed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let unconfirmed_devices = value
+            .get("unconfirmed_devices")
+            .and_then(Value::as_u64)
+            .map(|count| count as usize)
+            .unwrap_or_else(|| devices.iter().filter(|device| device.unconfirmed).count());
+        let purge_job = value
+            .get("purge_job")
+            .filter(|job| !job.is_null())
+            .and_then(|job| {
+                Some(PurgeJobSummary {
+                    job_id: sanitize(job.get("job_id")?.as_str()?, 64),
+                    phase: sanitize(
+                        job.get("phase")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown"),
+                        16,
+                    ),
+                    outcome: job
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .map(|text| sanitize(text, 16)),
+                    error_class: job
+                        .get("error_class")
+                        .and_then(Value::as_str)
+                        .map(|text| sanitize(text, 32)),
+                    completed_at: job
+                        .get("completed_at")
+                        .and_then(Value::as_str)
+                        .map(|text| sanitize(text, 32)),
+                })
+            });
+        Some(Self {
+            channel_id: sanitize(value.get("channel_id")?.as_str()?, 64),
+            channel: sanitize(value.get("channel")?.as_str()?, 64),
+            profile: sanitize(
+                value.get("profile").and_then(Value::as_str).unwrap_or(""),
+                64,
+            ),
+            generation: value.get("generation").and_then(Value::as_i64).unwrap_or(0),
+            phase: sanitize(
+                value
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                16,
+            ),
+            archived_at: value
+                .get("archived_at")
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 32)),
+            restore_deadline: value
+                .get("restore_deadline")
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 32)),
+            preview_revision: value
+                .get("preview_revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            archived_generation: value.get("archived_generation").and_then(Value::as_i64),
+            coordinator_holder_id: value
+                .pointer("/coordinator/holder_agent_id")
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 64)),
+            coordinator_revision: value
+                .pointer("/coordinator/revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            devices,
+            unconfirmed_devices,
+            pending_invitations: int(value, "pending_invitations"),
+            local: LifecycleLocalView::from_value(value.get("local")),
+            last_audit_action: value
+                .pointer("/last_audit/action")
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 16)),
+            last_audit_at: value
+                .pointer("/last_audit/created_at")
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 32)),
+            purge_job,
+            residual: value
+                .get("residual")
+                .filter(|residual| !residual.is_null())
+                .map(|residual| ResidualView::from_value(Some(residual))),
+            fetched_at: Instant::now(),
+        })
+    }
+}
+
+/// One `job status` read (F-041/F-043): phase, checkpoint, counts and the honest
+/// residual report. It never carries a subject, body, path or token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobStatusView {
+    pub job_id: String,
+    pub phase: String,
+    pub waiting_on: Option<String>,
+    pub held_backups: i64,
+    pub open_streams: i64,
+    pub report: ResidualView,
+    pub outcome: Option<String>,
+    pub error_class: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+impl JobStatusView {
+    fn from_value(value: &Value) -> Option<Self> {
+        let checkpoint = value.get("checkpoint");
+        Some(Self {
+            job_id: sanitize(value.get("job_id")?.as_str()?, 64),
+            phase: sanitize(
+                value
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                16,
+            ),
+            waiting_on: checkpoint
+                .and_then(|checkpoint| checkpoint.get("waiting_on"))
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 16)),
+            held_backups: checkpoint
+                .and_then(|checkpoint| checkpoint.get("held_backups"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            open_streams: checkpoint
+                .and_then(|checkpoint| checkpoint.get("open_streams"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            report: ResidualView::from_value(value.get("report")),
+            outcome: value
+                .get("outcome")
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 16)),
+            error_class: value
+                .get("error_class")
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 32)),
+            completed_at: value
+                .get("completed_at")
+                .and_then(Value::as_str)
+                .map(|text| sanitize(text, 32)),
+        })
+    }
+}
+
+fn int(value: &Value, key: &str) -> i64 {
+    value.get(key).and_then(Value::as_i64).unwrap_or(0)
 }
 
 /// The keyboard-only form of a live coordination view. Untrusted text is
@@ -1080,6 +1566,12 @@ pub enum CoordFormKind {
     LeaveConfirm { proposal_id: Option<String> },
     /// L: the typed local detach confirmation.
     DetachConfirm,
+    /// Y: the typed server phrase for archive, restore or purge (F-043).
+    LifecycleConfirm {
+        action: String,
+        ticket_id: String,
+        phrase: String,
+    },
     /// J: the typed invitation confirmation after a preview.
     JoinConfirm,
 }
@@ -1101,14 +1593,15 @@ impl CoordForm {
     }
 
     /// The confirmation phrase a destructive step requires.
-    fn phrase(&self) -> Option<&'static str> {
-        match self.kind {
+    fn phrase(&self) -> Option<String> {
+        match &self.kind {
             CoordFormKind::Join => None,
             CoordFormKind::Grant => None,
-            CoordFormKind::TransferConfirm { .. } => Some("TRANSFER"),
-            CoordFormKind::LeaveConfirm { .. } => Some("LEAVE"),
-            CoordFormKind::DetachConfirm => Some("DETACH"),
-            CoordFormKind::JoinConfirm => Some("JOIN"),
+            CoordFormKind::TransferConfirm { .. } => Some("TRANSFER".to_owned()),
+            CoordFormKind::LeaveConfirm { .. } => Some("LEAVE".to_owned()),
+            CoordFormKind::DetachConfirm => Some("DETACH".to_owned()),
+            CoordFormKind::LifecycleConfirm { phrase, .. } => Some(phrase.clone()),
+            CoordFormKind::JoinConfirm => Some("JOIN".to_owned()),
         }
     }
 
@@ -1331,6 +1824,23 @@ impl ChannelView {
                 .and_then(|queue| queue.get("spool_bytes"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+            quarantined: value
+                .get("queue")
+                .and_then(|queue| queue.get("quarantined"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            detached: value
+                .get("detached")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            detached_at: value
+                .get("detached_at")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            cache_cleared_at: value
+                .get("cache_cleared_at")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             held_drafts: value
                 .get("held_drafts")
                 .and_then(Value::as_array)
@@ -1656,6 +2166,16 @@ pub struct LiveState {
     pub join_preview: Option<JoinPreviewView>,
     pub departure: Option<PreviewView>,
     pub detach: Option<DetachView>,
+    /// The channel lifecycle read opened with Y (F-043).
+    pub lifecycle: Option<LifecycleStatusView>,
+    pub lifecycle_preview: Option<LifecyclePreviewView>,
+    pub lifecycle_error: Option<String>,
+    pub lifecycle_loading: bool,
+    /// The latest purge job read, refreshed with R.
+    pub lifecycle_job: Option<JobStatusView>,
+    pub lifecycle_job_error: Option<String>,
+    /// The channel a lifecycle read and its confirmation are pinned to.
+    pub lifecycle_target: Option<(String, String, String)>,
     pub last_receipt: Option<ReceiptResultView>,
     pub coord_form: Option<CoordForm>,
     /// The selected row in a coordination list (eligible, proposal, item).
@@ -2142,6 +2662,105 @@ impl LiveState {
                 }
                 self.schedule_coordination_read();
             }
+            OperatorAction::LifecycleStatus { .. } => {
+                self.lifecycle_loading = false;
+                if outcome.ok {
+                    match outcome
+                        .data
+                        .as_ref()
+                        .and_then(LifecycleStatusView::from_value)
+                    {
+                        Some(status) => {
+                            self.lifecycle = Some(status);
+                            self.lifecycle_error = None;
+                            self.schedule_job_read();
+                        }
+                        None => {
+                            self.lifecycle = None;
+                            self.lifecycle_error =
+                                Some("The lifecycle read returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.lifecycle = None;
+                    self.lifecycle_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::LifecyclePreview { .. } => {
+                self.lifecycle_loading = false;
+                if outcome.ok {
+                    match outcome
+                        .data
+                        .as_ref()
+                        .and_then(LifecyclePreviewView::from_value)
+                    {
+                        Some(preview) => {
+                            self.lifecycle_preview = Some(preview.clone());
+                            self.open_lifecycle_confirm(preview);
+                        }
+                        None => {
+                            self.lifecycle_error =
+                                Some("The lifecycle preview returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.lifecycle_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::LifecycleAction { .. } => {
+                if outcome.ok {
+                    self.lifecycle_preview = None;
+                    if let Some(status) = self.lifecycle.as_mut() {
+                        if let Some(phase) = outcome.data.as_ref().and_then(|data| {
+                            data.get("state")
+                                .or_else(|| data.get("phase"))
+                                .and_then(Value::as_str)
+                        }) {
+                            status.phase = sanitize(phase, 16);
+                        }
+                        if let Some(generation) = outcome
+                            .data
+                            .as_ref()
+                            .and_then(|data| data.get("generation"))
+                            .and_then(Value::as_i64)
+                        {
+                            status.generation = generation;
+                        }
+                    }
+                    self.lifecycle_loading = true;
+                    self.pending_action = self.selected_remote().map(|(channel, profile)| {
+                        OperatorAction::LifecycleStatus { channel, profile }
+                    });
+                }
+            }
+            OperatorAction::JobStatus { .. } => {
+                self.lifecycle_job_error = None;
+                if outcome.ok {
+                    match outcome.data.as_ref().and_then(JobStatusView::from_value) {
+                        Some(job) => self.lifecycle_job = Some(job),
+                        None => {
+                            self.lifecycle_job_error =
+                                Some("The job read returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.lifecycle_job_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::Detach { .. } if outcome.ok => {
+                self.view = LiveView::Channels;
+                self.lifecycle = None;
+                self.lifecycle_preview = None;
+                self.lifecycle_job = None;
+                self.detach = None;
+                if let Some(channel_id) = outcome.channel_id.clone() {
+                    self.hidden_channels.insert(channel_id.clone());
+                    if self.selected_channel.as_deref() == Some(channel_id.as_str()) {
+                        self.selected_channel = None;
+                        self.selected_thread = None;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2217,6 +2836,65 @@ impl LiveState {
         None
     }
 
+    /// True when the lifecycle read is missing or older than 30 s. The server
+    /// refuses a superseded ticket and a restart leaves the screen unread, so a
+    /// stale read blocks mutations until the operator re-reads.
+    pub fn lifecycle_is_stale(&self) -> bool {
+        self.lifecycle
+            .as_ref()
+            .is_none_or(|status| status.fetched_at.elapsed() > COORDINATION_STALE_AFTER)
+    }
+
+    /// The mutation gate for a lifecycle action: the snapshot gate plus a fresh
+    /// lifecycle read. A stale read still allows reads and R.
+    pub fn lifecycle_mutation_block(&self) -> Option<&'static str> {
+        if let Some(reason) = self.mutation_block() {
+            return Some(reason);
+        }
+        if self.lifecycle_is_stale() {
+            return Some("Lifecycle is STALE · press R to re-read before changing.");
+        }
+        None
+    }
+
+    fn schedule_job_read(&mut self) {
+        let Some((_, _, profile)) = self.lifecycle_target.clone() else {
+            return;
+        };
+        let Some(job_id) = self
+            .lifecycle
+            .as_ref()
+            .and_then(|status| status.purge_job.as_ref())
+            .map(|job| job.job_id.clone())
+        else {
+            return;
+        };
+        self.pending_action = Some(OperatorAction::JobStatus { profile, job_id });
+    }
+
+    fn open_lifecycle_confirm(&mut self, preview: LifecyclePreviewView) {
+        let Some((channel_id, channel, profile)) = self.lifecycle_target.clone() else {
+            return;
+        };
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::LifecycleConfirm {
+                action: preview.action,
+                ticket_id: preview.ticket_id,
+                phrase: preview.phrase,
+            },
+            fields: vec![CoordField {
+                label: "Type the exact phrase",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id,
+            channel_name: channel,
+            profile,
+            error: String::new(),
+        });
+    }
+
     /// The selected channel and profile when it is a remote channel.
     fn selected_remote(&self) -> Option<(String, String)> {
         let channel = self.selected_channel()?;
@@ -2270,23 +2948,57 @@ impl LiveState {
                 KeyAction::Continue
             }
             LiveView::Detach => {
-                let Some(channel) = self.selected_channel() else {
+                let Some((channel, profile)) = self.selected_remote() else {
+                    self.set_action_notice(
+                        "Detach is available only on remote profile channels.",
+                        true,
+                        false,
+                    );
+                    return KeyAction::Continue;
+                };
+                let Some(selected) = self.selected_channel() else {
                     self.set_action_notice("Select a channel first.", true, false);
                     return KeyAction::Continue;
                 };
                 let detach = DetachView {
-                    channel_id: channel.id.clone(),
-                    channel: channel.name.clone(),
-                    queued: channel.queued,
-                    uncertain: channel.uncertain,
-                    held: channel.held,
-                    spool_bytes: channel.spool_bytes,
+                    channel_id: selected.id.clone(),
+                    channel,
+                    profile,
+                    queued: selected.queued,
+                    uncertain: selected.uncertain,
+                    held: selected.held,
+                    spool_bytes: selected.spool_bytes,
                 };
                 self.view = LiveView::Detach;
                 self.detach = Some(detach);
                 self.coord_form = None;
                 self.action_notice = None;
                 KeyAction::Continue
+            }
+            LiveView::Lifecycle => {
+                let Some((channel, profile)) = self.selected_remote() else {
+                    self.set_action_notice(
+                        "Lifecycle is available only on remote profile channels.",
+                        true,
+                        false,
+                    );
+                    return KeyAction::Continue;
+                };
+                let channel_id = self
+                    .selected_channel()
+                    .map(|selected| selected.id.clone())
+                    .unwrap_or_default();
+                self.view = LiveView::Lifecycle;
+                self.lifecycle = None;
+                self.lifecycle_preview = None;
+                self.lifecycle_error = None;
+                self.lifecycle_job = None;
+                self.lifecycle_job_error = None;
+                self.lifecycle_loading = true;
+                self.lifecycle_target = Some((channel_id, channel.clone(), profile.clone()));
+                self.coord_form = None;
+                self.action_notice = None;
+                KeyAction::Submit(OperatorAction::LifecycleStatus { channel, profile })
             }
             _ => {
                 let Some((channel, profile)) = self.selected_remote() else {
@@ -2334,6 +3046,10 @@ impl LiveState {
                 self.coord_form = None;
                 self.preview = None;
                 self.departure = None;
+                self.lifecycle = None;
+                self.lifecycle_preview = None;
+                self.lifecycle_job = None;
+                self.lifecycle_target = None;
                 self.clear_join();
                 self.set_action_notice("Closed · no changes", false, false);
                 KeyAction::Continue
@@ -2353,6 +3069,14 @@ impl LiveState {
                 if self.view == LiveView::Departure {
                     return self.preview_leave();
                 }
+                if self.view == LiveView::Lifecycle {
+                    let Some((channel, profile)) = self.selected_remote() else {
+                        return KeyAction::Continue;
+                    };
+                    self.lifecycle_loading = true;
+                    self.lifecycle_error = None;
+                    return KeyAction::Submit(OperatorAction::LifecycleStatus { channel, profile });
+                }
                 let Some((channel, profile)) = self.selected_remote() else {
                     return KeyAction::Continue;
                 };
@@ -2369,6 +3093,15 @@ impl LiveState {
                     self.transfer_target = (self.transfer_target + 1) % targets;
                 }
                 KeyAction::Continue
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') if self.view == LiveView::Lifecycle => {
+                self.preview_lifecycle("archive")
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') if self.view == LiveView::Lifecycle => {
+                self.preview_lifecycle("restore")
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') if self.view == LiveView::Lifecycle => {
+                self.preview_lifecycle("purge")
             }
             KeyCode::Enter => self.enter_view(),
             KeyCode::Char('a') | KeyCode::Char('A') if self.view == LiveView::Handover => {
@@ -2482,8 +3215,62 @@ impl LiveState {
             LiveView::Transfer => self.transfer_preview(),
             LiveView::Departure => self.preview_leave(),
             LiveView::Detach => self.open_detach_confirm(),
+            LiveView::Lifecycle => self.open_lifecycle_confirm_from_preview(),
             LiveView::Join | LiveView::Channels => KeyAction::Continue,
         }
+    }
+
+    fn preview_lifecycle(&mut self, action: &str) -> KeyAction {
+        if let Some(reason) = self.lifecycle_mutation_block() {
+            self.set_action_notice(reason, true, self.reconcile_required);
+            return KeyAction::Continue;
+        }
+        let Some(status) = self.lifecycle.as_ref() else {
+            self.set_action_notice("Read the lifecycle with R first.", true, false);
+            return KeyAction::Continue;
+        };
+        let phase = status.phase.as_str();
+        let allowed = match action {
+            "archive" => phase == "open",
+            "restore" | "purge" => phase == "archived",
+            _ => false,
+        };
+        if !allowed {
+            self.set_action_notice(
+                match action {
+                    "archive" => "Archive needs an open channel.",
+                    "restore" => "Restore needs an archived channel.",
+                    "purge" => "Purge needs an archived channel after its restore deadline.",
+                    _ => "That lifecycle action is not available.",
+                },
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        }
+        let Some((channel, profile)) = self.selected_remote() else {
+            return KeyAction::Continue;
+        };
+        self.lifecycle_loading = true;
+        self.lifecycle_error = None;
+        KeyAction::Submit(OperatorAction::LifecyclePreview {
+            channel,
+            profile,
+            action: action.to_owned(),
+        })
+    }
+
+    fn open_lifecycle_confirm_from_preview(&mut self) -> KeyAction {
+        let Some(preview) = self.lifecycle_preview.clone() else {
+            self.set_action_notice("Run a lifecycle preview first.", true, false);
+            return KeyAction::Continue;
+        };
+        if let Some(reason) = self.lifecycle_mutation_block() {
+            self.set_action_notice(reason, true, self.reconcile_required);
+            return KeyAction::Continue;
+        }
+        self.open_lifecycle_confirm(preview);
+        KeyAction::Continue
     }
 
     fn role_request(&mut self) -> KeyAction {
@@ -2785,7 +3572,7 @@ impl LiveState {
             focus: 0,
             channel_id: detach.channel_id.clone(),
             channel_name: detach.channel.clone(),
-            profile: String::new(),
+            profile: detach.profile.clone(),
             error: String::new(),
         });
         KeyAction::Continue
@@ -2832,7 +3619,7 @@ impl LiveState {
     fn submit_coord_form(&mut self, mut form: CoordForm) -> KeyAction {
         let phrase = form.phrase();
         if let Some(phrase) = phrase
-            && form.fields.last().map(|field| field.value.trim()) != Some(phrase)
+            && form.fields.last().map(|field| field.value.trim()) != Some(phrase.as_str())
         {
             form.error = format!("Type {phrase} exactly to confirm.");
             self.coord_form = Some(form);
@@ -2939,20 +3726,60 @@ impl LiveState {
                 })
             }
             CoordFormKind::DetachConfirm => {
-                let channel_id = form.channel_id.clone();
-                self.coord_form = None;
-                self.view = LiveView::Channels;
-                self.hidden_channels.insert(channel_id.clone());
-                if self.selected_channel.as_deref() == Some(channel_id.as_str()) {
-                    self.selected_channel = None;
-                    self.selected_thread = None;
+                if let Some(reason) = self.mutation_block() {
+                    form.error = reason.to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
                 }
-                self.set_action_notice(
-                    "Detached locally for this run · no server call, no journal write.",
-                    false,
-                    false,
-                );
-                KeyAction::Continue
+                let channel = form.channel_name.clone();
+                let profile = if form.profile.is_empty() {
+                    self.selected_channel()
+                        .and_then(|c| c.profile.clone())
+                        .unwrap_or_default()
+                } else {
+                    form.profile.clone()
+                };
+                if profile.is_empty() {
+                    form.error = "The channel has no profile.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                self.coord_form = None;
+                KeyAction::Submit(OperatorAction::Detach { channel, profile })
+            }
+            CoordFormKind::LifecycleConfirm {
+                action,
+                ticket_id,
+                phrase,
+            } => {
+                if let Some(reason) = self.lifecycle_mutation_block() {
+                    form.error = reason.to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                if form.fields.last().map(|field| field.value.trim()) != Some(phrase.as_str()) {
+                    form.error = format!("Type {phrase} exactly to confirm.");
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                let Some(preview) = self.lifecycle_preview.as_ref() else {
+                    form.error = "The preview expired; run the preview again.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                };
+                if &preview.ticket_id != ticket_id {
+                    form.error = "The preview changed; run the preview again.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                self.coord_form = None;
+                KeyAction::Submit(OperatorAction::LifecycleAction {
+                    channel: form.channel_name.clone(),
+                    profile: form.profile.clone(),
+                    action: action.clone(),
+                    ticket: ticket_id.clone(),
+                    confirm: phrase.clone(),
+                })
             }
         }
     }
@@ -3018,6 +3845,7 @@ impl LiveState {
             KeyCode::Char('j') | KeyCode::Char('J') => self.open_view(LiveView::Join),
             KeyCode::Char('v') | KeyCode::Char('V') => self.open_view(LiveView::Departure),
             KeyCode::Char('l') | KeyCode::Char('L') => self.open_view(LiveView::Detach),
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.open_view(LiveView::Lifecycle),
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => KeyAction::Quit,
             KeyCode::Char('r') | KeyCode::Char('R') => KeyAction::Refresh,
             KeyCode::Char('i') | KeyCode::Char('I') => {
@@ -3213,6 +4041,32 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
             profile,
             target_agent_id,
         } => service::coordination_grant_operator(profile, channel, target_agent_id),
+        OperatorAction::LifecycleStatus { channel, profile } => {
+            service::channel_status(profile, channel)
+        }
+        OperatorAction::LifecyclePreview {
+            channel,
+            profile,
+            action,
+        } => service::channel_lifecycle_preview(profile, channel, action),
+        OperatorAction::LifecycleAction {
+            channel,
+            profile,
+            action,
+            ticket,
+            confirm,
+        } => match action.as_str() {
+            "archive" => service::channel_archive(profile, channel, ticket, confirm),
+            "restore" => service::channel_restore(profile, channel, ticket, confirm),
+            "purge" => service::channel_purge(profile, channel, ticket, confirm),
+            _ => Err(service::ServiceError::PeerRejected),
+        },
+        OperatorAction::JobStatus { profile, job_id } => service::job_status(Some(profile), job_id),
+        OperatorAction::Detach { channel, profile } => {
+            // The terminal detach never settles pending work implicitly; the
+            // CLI exposes the explicit keep, discard and export flags.
+            service::channel_detach(profile, channel, false, false, None, false)
+        }
         OperatorAction::ProposalRespond {
             channel,
             profile,
@@ -3376,6 +4230,23 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
         OperatorAction::CoordinationGrant { .. } => "Coordinator role granted.".to_owned(),
         OperatorAction::ProposalRespond { action, .. } => {
             format!("Proposal {action} submitted.")
+        }
+        OperatorAction::LifecycleStatus { channel, .. } => {
+            format!("Lifecycle read for {channel}.")
+        }
+        OperatorAction::LifecyclePreview { action, .. } => {
+            format!("{action} preview ready · type the exact phrase to confirm.")
+        }
+        OperatorAction::LifecycleAction { action, .. } => {
+            if action == "purge" {
+                "Purge requested · the job progress is shown in Y.".to_owned()
+            } else {
+                format!("{action} committed.")
+            }
+        }
+        OperatorAction::JobStatus { job_id, .. } => format!("Job {job_id} read."),
+        OperatorAction::Detach { channel, .. } => {
+            format!("Detached {channel} locally · no server call.")
         }
     }
 }
@@ -3548,6 +4419,10 @@ mod tests {
             held: 0,
             oldest_age: None,
             spool_bytes: 0,
+            quarantined: 0,
+            detached: false,
+            detached_at: None,
+            cache_cleared_at: None,
             held_drafts: Vec::new(),
             coordination: None,
         }
@@ -4761,7 +5636,7 @@ mod tests {
     }
 
     #[test]
-    fn detach_requires_the_typed_phrase_and_hides_the_channel_for_the_run() {
+    fn detach_requires_the_typed_phrase_and_hides_the_channel_after_the_durable_detach() {
         let mut state = LiveState::default();
         state.apply(snapshot(vec![
             remote_channel(false),
@@ -4774,10 +5649,30 @@ mod tests {
         for character in "DETACH".chars() {
             state.handle_key(KeyCode::Char(character));
         }
-        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        match state.handle_key(KeyCode::Enter) {
+            KeyAction::Submit(OperatorAction::Detach { channel, profile }) => {
+                assert_eq!(channel, "remote");
+                assert_eq!(profile, "ops");
+            }
+            other => panic!("the typed detach must submit the durable detach: {other:?}"),
+        }
+        state.apply_action(
+            &OperatorAction::Detach {
+                channel: "remote".into(),
+                profile: "ops".into(),
+            },
+            ActionOutcome {
+                ok: true,
+                message: "Detached remote locally".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({"detached": true})),
+            },
+        );
         assert_eq!(state.view, LiveView::Channels);
         assert!(state.hidden_channels.contains("c1"));
         assert_eq!(state.selected_channel.as_deref(), None);
+        state.action_notice = None;
         let screen = text(&render(&state, 100, 30, true));
         assert!(screen.contains("other"), "{screen}");
         assert!(!screen.contains("remote"), "{screen}");
@@ -4901,5 +5796,332 @@ mod tests {
                 .contains("operator_forbidden")
         );
         assert!(!state.coord_loading);
+    }
+
+    fn lifecycle_status_value(phase: &str) -> Value {
+        serde_json::json!({
+            "channel_id": "c1",
+            "channel": "remote",
+            "profile": "ops",
+            "profile_id": "00000000-0000-4000-8000-0000000000a1",
+            "generation": 2,
+            "phase": phase,
+            "archived_at": "2026-01-01T00:00:00Z",
+            "restore_deadline": "2026-01-08T00:00:00Z",
+            "preview_revision": 1,
+            "archived_generation": 2,
+            "coordinator": {
+                "holder_agent_id": "00000000-0000-4000-8000-0000000000a2",
+                "revision": 2,
+            },
+            "devices": [
+                {"device_id": "00000000-0000-4000-8000-0000000000d1",
+                 "last_seen_at": "2025-12-31T00:00:00Z", "unconfirmed": true},
+                {"device_id": "00000000-0000-4000-8000-0000000000d2",
+                 "last_seen_at": "2026-01-02T00:00:00Z", "unconfirmed": false},
+            ],
+            "unconfirmed_devices": 1,
+            "pending_invitations": 1,
+            "local": {"queued": 2, "uncertain": 0, "held": 1,
+                      "spool_bytes": 4096, "barriers": ["stale_generation"]},
+            "last_audit": {"action": "archive", "created_at": "2026-01-01T00:00:00Z"},
+            "purge_job": {
+                "job_id": "00000000-0000-4000-8000-0000000000f1",
+                "phase": "draining",
+                "outcome": null,
+                "error_class": null,
+                "completed_at": null,
+            },
+            "residual": {
+                "live_rows": 0, "staged_bytes": 0, "payload_files": 0,
+                "open_file_handles": 0, "held_backups": {"count": 1},
+                "sqlite_free_pages": 12, "wal_bytes": 4096,
+                "snapshots": "unknown", "off_host_backups": "unknown",
+            },
+        })
+    }
+
+    fn lifecycle_preview_value(action: &str, phase: &str) -> Value {
+        serde_json::json!({
+            "channel_id": "c1",
+            "channel": "remote",
+            "profile": "ops",
+            "profile_id": "00000000-0000-4000-8000-0000000000a1",
+            "action": action,
+            "phase": phase,
+            "generation": 2,
+            "preview_revision": 2,
+            "ticket_id": "00000000-0000-4000-8000-0000000000t1",
+            "expires_at": "2026-01-01T00:05:00Z",
+            "phrase": format!("{} remote c1", action.to_ascii_uppercase()),
+            "impact": {
+                "participants": 2, "agents": 2, "messages": 4, "bytes": 1024,
+                "uploads_in_progress": 0, "active_claims": 0, "active_leases": 0,
+                "pending_invitations": 1,
+                "devices": [
+                    {"device_id": "00000000-0000-4000-8000-0000000000d1",
+                     "last_seen_at": "2025-12-31T00:00:00Z", "unconfirmed": true},
+                ],
+                "earliest_purge_at": "2026-01-08T00:00:00Z",
+                "legal_hold": false,
+                "retention_until": null,
+                "second_approver_required": false,
+                "backup_expiry": null,
+                "backup_expiry_known": false,
+                "backup_in_progress": false,
+                "open_streams": 0,
+            },
+            "local": {"queued": 0, "uncertain": 0, "held": 0,
+                      "spool_bytes": 0, "barriers": []},
+        })
+    }
+
+    fn lifecycle_outcome(ok: bool, data: Option<Value>) -> ActionOutcome {
+        ActionOutcome {
+            ok,
+            message: if ok {
+                "Lifecycle read".into()
+            } else {
+                "remote_unavailable · offline".into()
+            },
+            channel_id: Some("c1".into()),
+            uncertain: false,
+            data,
+        }
+    }
+
+    #[test]
+    fn y_opens_the_lifecycle_screen_and_a_o_p_only_preview() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        assert_eq!(
+            state.handle_key(KeyCode::Char('y')),
+            KeyAction::Submit(OperatorAction::LifecycleStatus {
+                channel: "remote".into(),
+                profile: "ops".into(),
+            })
+        );
+        assert_eq!(state.view, LiveView::Lifecycle);
+        state.apply_action(
+            &OperatorAction::LifecycleStatus {
+                channel: "remote".into(),
+                profile: "ops".into(),
+            },
+            lifecycle_outcome(true, Some(lifecycle_status_value("open"))),
+        );
+        let status = state.lifecycle.as_ref().expect("lifecycle read");
+        assert_eq!(status.phase, "open");
+        assert_eq!(status.unconfirmed_devices, 1);
+        assert_eq!(status.pending_invitations, 1);
+        assert_eq!(status.local.queued, 2);
+        assert!(matches!(
+            state.pending_action,
+            Some(OperatorAction::JobStatus { .. })
+        ));
+        state.pending_action = None;
+        let screen = text(&render(&state, 120, 40, true));
+        assert!(screen.contains("Y · LIFECYCLE"), "{screen}");
+        assert!(
+            screen.contains("STALE") || screen.contains("Fresh"),
+            "{screen}"
+        );
+        assert!(screen.contains("unconfirmed"), "{screen}");
+        assert!(screen.contains("snapshots unknown"), "{screen}");
+        assert!(screen.contains("off-host unknown"), "{screen}");
+
+        // A previews archive; it never submits the action itself.
+        match state.handle_key(KeyCode::Char('a')) {
+            KeyAction::Submit(OperatorAction::LifecyclePreview { action, .. }) => {
+                assert_eq!(action, "archive")
+            }
+            other => panic!("archive must preview first: {other:?}"),
+        }
+        state.apply_action(
+            &OperatorAction::LifecyclePreview {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                action: "archive".into(),
+            },
+            lifecycle_outcome(true, Some(lifecycle_preview_value("archive", "open"))),
+        );
+        let preview = state.lifecycle_preview.as_ref().expect("preview");
+        assert_eq!(preview.action, "archive");
+        assert!(state.coord_form.is_some());
+        let screen = text(&render(&state, 120, 40, true));
+        assert!(screen.contains("ARCHIVE remote c1"), "{screen}");
+        assert!(screen.contains("CONFIRM · ARCHIVE"), "{screen}");
+        assert!(screen.contains("Phrase"), "{screen}");
+    }
+
+    #[test]
+    fn a_stale_lifecycle_read_blocks_mutations_but_not_r() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::Lifecycle;
+        state.lifecycle_target = Some(("c1".into(), "remote".into(), "ops".into()));
+        state.apply_action(
+            &OperatorAction::LifecycleStatus {
+                channel: "remote".into(),
+                profile: "ops".into(),
+            },
+            lifecycle_outcome(true, Some(lifecycle_status_value("archived"))),
+        );
+        state.pending_action = None;
+        if let Some(status) = state.lifecycle.as_mut() {
+            status.fetched_at = Instant::now() - Duration::from_secs(31);
+        }
+        assert!(state.lifecycle_is_stale());
+        assert!(state.lifecycle_mutation_block().is_some());
+        assert_eq!(state.handle_key(KeyCode::Char('a')), KeyAction::Continue);
+        assert!(
+            state
+                .action_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("STALE")
+        );
+        assert!(state.lifecycle_preview.is_none());
+        // A read is still allowed and clears the stale gate.
+        assert_eq!(
+            state.handle_key(KeyCode::Char('r')),
+            KeyAction::Submit(OperatorAction::LifecycleStatus {
+                channel: "remote".into(),
+                profile: "ops".into(),
+            })
+        );
+        let screen = text(&render(&state, 120, 40, true));
+        assert!(screen.contains("STALE"), "{screen}");
+    }
+
+    #[test]
+    fn a_lifecycle_action_needs_the_exact_phrase_and_never_auto_fills() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::Lifecycle;
+        state.lifecycle_target = Some(("c1".into(), "remote".into(), "ops".into()));
+        state.apply_action(
+            &OperatorAction::LifecycleStatus {
+                channel: "remote".into(),
+                profile: "ops".into(),
+            },
+            lifecycle_outcome(true, Some(lifecycle_status_value("archived"))),
+        );
+        state.pending_action = None;
+        state.apply_action(
+            &OperatorAction::LifecyclePreview {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                action: "purge".into(),
+            },
+            lifecycle_outcome(true, Some(lifecycle_preview_value("purge", "archived"))),
+        );
+        // The form starts empty; Enter with an empty field is refused.
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        let form = state.coord_form.as_ref().expect("confirmation form");
+        assert_eq!(form.fields[0].value, "");
+        assert!(form.error.contains("Type PURGE remote c1"));
+        // A wrong phrase is refused.
+        for character in "PURGE remote nope".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .expect("form")
+                .error
+                .contains("exactly")
+        );
+        // The exact phrase submits the server action.
+        state.coord_form.as_mut().expect("form").fields[0].value = "PURGE remote c1".into();
+        match state.handle_key(KeyCode::Enter) {
+            KeyAction::Submit(OperatorAction::LifecycleAction {
+                action,
+                ticket,
+                confirm,
+                ..
+            }) => {
+                assert_eq!(action, "purge");
+                assert_eq!(ticket, "00000000-0000-4000-8000-0000000000t1");
+                assert_eq!(confirm, "PURGE remote c1");
+            }
+            other => panic!("the exact phrase must submit the action: {other:?}"),
+        }
+        state.apply_action(
+            &OperatorAction::LifecycleAction {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                action: "purge".into(),
+                ticket: "00000000-0000-4000-8000-0000000000t1".into(),
+                confirm: "PURGE remote c1".into(),
+            },
+            lifecycle_outcome(
+                true,
+                Some(serde_json::json!({
+                    "state": "purging",
+                    "job_id": "00000000-0000-4000-8000-0000000000f1",
+                    "generation": 3,
+                    "phase": "requested",
+                })),
+            ),
+        );
+        assert!(state.lifecycle_preview.is_none());
+        assert_eq!(
+            state.lifecycle.as_ref().map(|status| status.phase.as_str()),
+            Some("purging")
+        );
+        assert!(matches!(
+            state.pending_action,
+            Some(OperatorAction::LifecycleStatus { .. })
+        ));
+    }
+
+    #[test]
+    fn live_detach_is_persistent_and_demo_keys_are_no_ops() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        // The demo's archive, restore and advance keys do nothing in the live
+        // channel list; P remains pause, never purge. R is the live refresh.
+        for key in ['d', 'g', 'k', 'A'] {
+            assert_eq!(state.handle_key(KeyCode::Char(key)), KeyAction::Continue);
+        }
+        assert_eq!(state.handle_key(KeyCode::Char('r')), KeyAction::Refresh);
+        assert_eq!(
+            state.handle_key(KeyCode::Char('p')),
+            KeyAction::Submit(OperatorAction::Pause)
+        );
+        assert!(state.lifecycle.is_none());
+        assert!(state.lifecycle_preview.is_none());
+
+        assert_eq!(state.handle_key(KeyCode::Char('l')), KeyAction::Continue);
+        assert_eq!(state.view, LiveView::Detach);
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(state.coord_form.is_some());
+        for character in "DETACH".chars() {
+            state.handle_key(KeyCode::Char(character));
+        }
+        match state.handle_key(KeyCode::Enter) {
+            KeyAction::Submit(OperatorAction::Detach { channel, profile }) => {
+                assert_eq!(channel, "remote");
+                assert_eq!(profile, "ops");
+            }
+            other => panic!("the typed detach must submit the durable detach: {other:?}"),
+        }
+        state.apply_action(
+            &OperatorAction::Detach {
+                channel: "remote".into(),
+                profile: "ops".into(),
+            },
+            ActionOutcome {
+                ok: true,
+                message: "Detached remote locally".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({"detached": true})),
+            },
+        );
+        assert_eq!(state.view, LiveView::Channels);
+        assert!(state.hidden_channels.contains("c1"));
     }
 }

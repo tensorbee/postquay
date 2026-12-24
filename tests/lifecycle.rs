@@ -894,7 +894,6 @@ fn lifecycle_admin_commands_refuse_a_local_channel() {
             &ticket,
             "--confirm",
             "ARCHIVE cleanroom 00000000",
-            "--yes",
         ][..],
         &[
             "channel",
@@ -907,7 +906,6 @@ fn lifecycle_admin_commands_refuse_a_local_channel() {
             &ticket,
             "--confirm",
             "RESTORE cleanroom 00000000",
-            "--yes",
         ][..],
         &[
             "channel",
@@ -928,7 +926,8 @@ fn lifecycle_admin_commands_refuse_a_local_channel() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
 
-    // The typed phrase is still required before the local check.
+    // Without the typed phrase, a non-terminal run is refused before the
+    // daemon call; the phrase is never supplied automatically.
     let output = run(
         &base,
         &[
@@ -940,8 +939,6 @@ fn lifecycle_admin_commands_refuse_a_local_channel() {
             "cleanroom",
             "--ticket",
             &ticket,
-            "--confirm",
-            "ARCHIVE cleanroom 00000000",
         ],
     );
     let value = envelope(&output);

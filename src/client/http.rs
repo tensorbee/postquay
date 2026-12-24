@@ -640,6 +640,26 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Request one purge job (F-043 over the F-041 route).
+    fn lifecycle_purge(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Approve one purge ticket as a second administrator (F-043).
+    fn lifecycle_purge_approve(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     /// Read one purge job's durable status (F-041).
     fn job_status(
         &self,
@@ -1329,6 +1349,34 @@ impl RemoteApi for UreqRemoteApi {
         bearer_get(
             &format!("{origin}/v1/admin/channels/{channel_id}/lifecycle"),
             access_token,
+        )
+    }
+
+    fn lifecycle_purge(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/purge"),
+            access_token,
+            body,
+        )
+    }
+
+    fn lifecycle_purge_approve(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/purge/approve"),
+            access_token,
+            body,
         )
     }
 

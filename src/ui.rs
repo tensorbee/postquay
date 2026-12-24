@@ -179,12 +179,12 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
     } else if area.width >= 100 {
         (
             "  ↑↓ Channel   ←→ Thread   PgUp/PgDn Messages   Home/End   I Roster   R Refresh   Q Detach",
-            "  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume   C H T J V L",
+            "  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume   C H T J V L Y",
         )
     } else {
         (
             "  ↑↓ Ch   ←→ Th   PgUp/PgDn Msgs   Home/End   I Roster   R Refresh   Q Detach",
-            "  N New   B Bind   S Start   X Stop   P Pause   U Resume   C H T J V L",
+            "  N New   B Bind   S Start   X Stop   P Pause   U Resume   C H T J V L Y",
         )
     };
     let mut controls = vec![
@@ -367,6 +367,10 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
             "  Enter Confirm   Esc Close   Q Detach",
             "  Local only · no server call and no journal write",
         ),
+        crate::tui::LiveView::Lifecycle => (
+            "  A Archive   O Reopen   P Purge   Enter Confirm   R Re-read   Esc Close",
+            "  Every action needs the exact server phrase · no global purge shortcut",
+        ),
         crate::tui::LiveView::Channels => ("  ↑↓ Channel   ←→ Thread   R Refresh   Q Detach", ""),
     }
 }
@@ -379,6 +383,7 @@ fn live_view(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         crate::tui::LiveView::Join => view_join(f, state, area),
         crate::tui::LiveView::Departure => view_departure(f, state, area),
         crate::tui::LiveView::Detach => view_detach(f, state, area),
+        crate::tui::LiveView::Lifecycle => view_lifecycle(f, state, area),
         crate::tui::LiveView::Channels => {}
     }
 }
@@ -938,6 +943,291 @@ fn view_detach(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     );
 }
 
+fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        tag("Y · LIFECYCLE", MINT),
+        "   ".into(),
+        match &state.lifecycle {
+            Some(status) => format!("# {}", fit(&status.channel, 32)).fg(TEXT),
+            None => "no read yet".fg(MUTED),
+        },
+    ]));
+    if state.lifecycle_is_stale() {
+        lines.push(Line::from(
+            "STALE · press R to re-read before changing".fg(GOLD),
+        ));
+    } else if let Some(status) = &state.lifecycle {
+        lines.push(Line::from(
+            format!(
+                "Fresh · read {}s ago",
+                status.fetched_at.elapsed().as_secs()
+            )
+            .fg(MUTED),
+        ));
+    }
+    if state.lifecycle_loading {
+        lines.push(Line::from("Reading lifecycle…".fg(MUTED)));
+    }
+    if let Some(error) = &state.lifecycle_error {
+        lines.push(Line::from(format!("Read failed · {error}").fg(ROSE)));
+    }
+    match &state.lifecycle {
+        Some(status) => {
+            lines.push(Line::from(vec![
+                "Phase  ".fg(MUTED),
+                fit(&status.phase, 12).fg(TEXT),
+                "   Generation  ".fg(MUTED),
+                status.generation.to_string().fg(TEXT),
+                "   Preview rev  ".fg(MUTED),
+                status.preview_revision.to_string().fg(TEXT),
+            ]));
+            lines.push(Line::from(vec![
+                "Archived  ".fg(MUTED),
+                status
+                    .archived_at
+                    .clone()
+                    .unwrap_or_else(|| "—".to_owned())
+                    .fg(TEXT),
+                "   Restore deadline  ".fg(MUTED),
+                status
+                    .restore_deadline
+                    .clone()
+                    .unwrap_or_else(|| "—".to_owned())
+                    .fg(TEXT),
+            ]));
+            lines.push(Line::from(vec![
+                "Coordinator  ".fg(MUTED),
+                status
+                    .coordinator_holder_id
+                    .clone()
+                    .unwrap_or_else(|| "vacant".to_owned())
+                    .fg(if status.coordinator_holder_id.is_some() {
+                        TEXT
+                    } else {
+                        GOLD
+                    }),
+                "   Revision  ".fg(MUTED),
+                status.coordinator_revision.to_string().fg(TEXT),
+            ]));
+            lines.push(Line::from(vec![
+                "Devices  ".fg(MUTED),
+                status.devices.len().to_string().fg(TEXT),
+                "   Unconfirmed  ".fg(MUTED),
+                status
+                    .unconfirmed_devices
+                    .to_string()
+                    .fg(if status.unconfirmed_devices > 0 {
+                        GOLD
+                    } else {
+                        TEXT
+                    }),
+                "   Pending invitations  ".fg(MUTED),
+                status.pending_invitations.to_string().fg(TEXT),
+            ]));
+            for device in status.devices.iter().take(4) {
+                lines.push(Line::from(
+                    format!(
+                        "  {} · last seen {} · {}",
+                        fit(&device.device_id, 40),
+                        fit(&device.last_seen_at, 20),
+                        if device.unconfirmed {
+                            "unconfirmed"
+                        } else {
+                            "confirmed"
+                        }
+                    )
+                    .fg(if device.unconfirmed { GOLD } else { MUTED }),
+                ));
+            }
+            lines.push(Line::from(vec![
+                "Local  ".fg(MUTED),
+                format!(
+                    "{} queued · {} uncertain · {} held · spool {}",
+                    status.local.queued,
+                    status.local.uncertain,
+                    status.local.held,
+                    size_label(status.local.spool_bytes)
+                )
+                .fg(
+                    if status.local.queued + status.local.uncertain + status.local.held > 0 {
+                        GOLD
+                    } else {
+                        TEXT
+                    },
+                ),
+                if status.local.barriers.is_empty() {
+                    "   barrier —".to_owned().fg(MUTED)
+                } else {
+                    format!("   barrier {}", status.local.barriers.join(",")).fg(GOLD)
+                },
+            ]));
+            if let Some(audit) = &status.last_audit_action {
+                lines.push(Line::from(
+                    format!(
+                        "Last audit  {} · {}",
+                        fit(audit, 16),
+                        status
+                            .last_audit_at
+                            .clone()
+                            .unwrap_or_else(|| "—".to_owned())
+                    )
+                    .fg(MUTED),
+                ));
+            }
+            if let Some(job) = &status.purge_job {
+                lines.push(Line::from(vec![
+                    "Purge job  ".fg(MUTED),
+                    format!(
+                        "{} · {} · {}{}",
+                        fit(&job.job_id, 36),
+                        fit(&job.phase, 12),
+                        job.outcome.clone().unwrap_or_else(|| "—".to_owned()),
+                        job.error_class
+                            .as_ref()
+                            .map(|class| format!(" · {class}"))
+                            .unwrap_or_default()
+                    )
+                    .fg(TEXT),
+                ]));
+            }
+            if let Some(residual) = &status.residual {
+                lines.push(Line::from(
+                    format!(
+                        "Residual  live {} · staged {} B · files {} · sqlite free {} · WAL {} B · snapshots {} · off-host {}",
+                        residual.live_rows,
+                        residual.staged_bytes,
+                        residual.payload_files,
+                        residual.sqlite_free_pages,
+                        residual.wal_bytes,
+                        residual.snapshots,
+                        residual.off_host_backups
+                    )
+                    .fg(MUTED),
+                ));
+            }
+        }
+        None => lines.push(Line::from("No lifecycle read yet · R reads it.".fg(MUTED))),
+    }
+
+    if let Some(preview) = &state.lifecycle_preview {
+        lines.push(Line::from(vec![
+            "Preview  ".fg(MUTED),
+            format!(
+                "{} · ticket {} · expires {} · preview rev {}",
+                fit(&preview.action, 10),
+                fit(&preview.ticket_id, 36),
+                fit(&preview.expires_at, 20),
+                preview.preview_revision
+            )
+            .fg(TEXT),
+        ]));
+        lines.push(Line::from(vec![
+            "Phrase  ".fg(MUTED),
+            preview.phrase.clone().fg(MINT),
+        ]));
+        let impact = &preview.impact;
+        lines.push(Line::from(
+            format!(
+                "Impact  {} participants · {} agents · {} messages · {} B · {} uploads · {} claims · {} leases · {} invites",
+                impact.participants,
+                impact.agents,
+                impact.messages,
+                impact.bytes,
+                impact.uploads_in_progress,
+                impact.active_claims,
+                impact.active_leases,
+                impact.pending_invitations
+            )
+            .fg(MUTED),
+        ));
+        lines.push(Line::from(
+            format!(
+                "Devices  {} · unconfirmed {} · earliest purge {} · retention {} · legal hold {} · second approver {}",
+                impact.devices.len(),
+                impact.unconfirmed(),
+                impact
+                    .earliest_purge_at
+                    .clone()
+                    .unwrap_or_else(|| "—".to_owned()),
+                impact
+                    .retention_until
+                    .clone()
+                    .unwrap_or_else(|| "—".to_owned()),
+                if impact.legal_hold { "on" } else { "off" },
+                if impact.second_approver_required {
+                    "required"
+                } else {
+                    "off"
+                }
+            )
+            .fg(MUTED),
+        ));
+        lines.push(Line::from(
+            format!(
+                "Backup  {} · open streams {}",
+                if impact.backup_expiry_known {
+                    impact
+                        .backup_expiry
+                        .clone()
+                        .unwrap_or_else(|| "none".to_owned())
+                } else {
+                    "unknown".to_owned()
+                },
+                impact.open_streams
+            )
+            .fg(MUTED),
+        ));
+        lines.push(Line::from(
+            "Enter opens the phrase form · the phrase is never auto-filled.".fg(MUTED),
+        ));
+    }
+
+    if let Some(job) = &state.lifecycle_job {
+        lines.push(Line::from(vec![
+            "Job  ".fg(MUTED),
+            format!(
+                "{} · {} · waiting on {} · held backups {} · streams {}{}",
+                fit(&job.job_id, 36),
+                fit(&job.phase, 12),
+                job.waiting_on.clone().unwrap_or_else(|| "—".to_owned()),
+                job.held_backups,
+                job.open_streams,
+                job.error_class
+                    .as_ref()
+                    .map(|class| format!(" · {class}"))
+                    .unwrap_or_default()
+            )
+            .fg(TEXT),
+        ]));
+        let report = &job.report;
+        lines.push(Line::from(
+            format!(
+                "Report  live {} · staged {} B · payload {} · handles {} · backups {} · sqlite free {} · WAL {} B · snapshots {} · off-host {}",
+                report.live_rows,
+                report.staged_bytes,
+                report.payload_files,
+                report.open_file_handles,
+                report.held_backups,
+                report.sqlite_free_pages,
+                report.wal_bytes,
+                report.snapshots,
+                report.off_host_backups
+            )
+            .fg(MUTED),
+        ));
+    } else if let Some(error) = &state.lifecycle_job_error {
+        lines.push(Line::from(format!("Job read failed · {error}").fg(ROSE)));
+    }
+
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("Y · LIFECYCLE".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
     let width = area.width.clamp(1, 76);
     let desired_height = (form.fields.len() + 3 + usize::from(!form.error.is_empty())) as u16;
@@ -949,15 +1239,27 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
         height,
     );
     f.render_widget(Clear, popup);
-    let title = match form.kind {
+    let title = match &form.kind {
         crate::tui::CoordFormKind::Join => "JOIN · INVITATION",
         crate::tui::CoordFormKind::Grant => "GRANT · COORDINATOR",
         crate::tui::CoordFormKind::TransferConfirm { .. } => "CONFIRM · TRANSFER",
         crate::tui::CoordFormKind::LeaveConfirm { .. } => "CONFIRM · LEAVE",
         crate::tui::CoordFormKind::JoinConfirm => "CONFIRM · JOIN",
         crate::tui::CoordFormKind::DetachConfirm => "CONFIRM · DETACH",
+        crate::tui::CoordFormKind::LifecycleConfirm { action, .. } => match action.as_str() {
+            "archive" => "CONFIRM · ARCHIVE",
+            "restore" => "CONFIRM · RESTORE",
+            "purge" => "CONFIRM · PURGE",
+            _ => "CONFIRM · LIFECYCLE",
+        },
     };
     let mut lines = Vec::new();
+    if let crate::tui::CoordFormKind::LifecycleConfirm { phrase, .. } = &form.kind {
+        lines.push(Line::from(vec![
+            "Phrase  ".fg(MUTED),
+            phrase.clone().fg(MINT),
+        ]));
+    }
     for (index, field) in form.fields.iter().enumerate() {
         lines.push(form_field(
             field.label,
@@ -1086,9 +1388,24 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         if active {
             selected_row = rows.len();
         }
+        let lifecycle = if channel.detached {
+            "detached".to_owned()
+        } else {
+            match channel.observed.as_str() {
+                "archived" | "purged" => channel.observed.clone(),
+                _ => channel.desired.clone(),
+            }
+        };
         let mut line = Line::from(vec![
             tag(if active { "› " } else { "  " }, MINT),
             tag(fit(&channel.name, 20), if active { MINT } else { TEXT }),
+            format!("  {}", fit(&lifecycle, 10)).fg(
+                if matches!(lifecycle.as_str(), "archived" | "purged" | "detached") {
+                    ROSE
+                } else {
+                    MUTED
+                },
+            ),
         ]);
         if active {
             line = line.bg(ACTIVE);
@@ -1096,7 +1413,7 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         rows.push(line);
         rows.push(Line::from(
             format!(
-                "  {} · g{} · {}/{} binds · q{} u{} h{} · {}",
+                "  {} · g{} · {}/{} binds · q{} u{} h{} qn{} · {}",
                 fit(&channel.desired, 8),
                 channel.generation,
                 channel.bindings.len(),
@@ -1104,6 +1421,7 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 channel.queued,
                 channel.uncertain,
                 channel.held,
+                channel.quarantined,
                 channel
                     .oldest_age
                     .map(age_text)
@@ -1170,6 +1488,20 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
             format!("{}/{}", channel.bindings.len(), channel.binding_count).fg(TEXT),
             "   Observed  ".fg(MUTED),
             fit(&channel.observed, 10).fg(TEXT),
+            if channel.detached {
+                "   Detached  ".fg(MUTED)
+            } else {
+                "   ".fg(MUTED)
+            },
+            if channel.detached {
+                channel
+                    .detached_at
+                    .clone()
+                    .unwrap_or_else(|| "yes".to_owned())
+                    .fg(GOLD)
+            } else {
+                "".fg(MUTED)
+            },
         ]),
     ];
     lines.push(Line::from(vec![

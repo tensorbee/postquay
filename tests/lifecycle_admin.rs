@@ -470,7 +470,6 @@ mod acceptance {
                 &ticket,
                 "--confirm",
                 &phrase,
-                "--yes",
             ],
         );
         assert_eq!(archived["data"]["state"].as_str(), Some("archived"));
@@ -549,7 +548,6 @@ mod acceptance {
                 &ticket,
                 "--confirm",
                 &phrase,
-                "--yes",
             ],
         );
         assert_eq!(restored["data"]["state"].as_str(), Some("open"));

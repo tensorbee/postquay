@@ -20,8 +20,8 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 | F-040 | [plan](../../.claude/plans/F-040-design.md) | Archive, restore and generation fencing | M | done | - | F-026, F-037 |
 | F-041 | [plan](../../.claude/plans/F-041-design.md) | Resumable purge job | M | done | - | F-030, F-040 |
 | F-042 | [plan](../../.claude/plans/F-042-design.md) | Deletion records and backup reconciliation | M | done | - | F-032, F-041 |
-| F-043 | [plan](../../.claude/plans/F-043-design.md) | Lifecycle CLI and terminal | S | pending | - | F-039, F-042 |
+| F-043 | [plan](../../.claude/plans/F-043-design.md) | Lifecycle CLI and terminal | S | done | - | F-039, F-042 |
 
-Ready to start: F-043
+Ready to start: none
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

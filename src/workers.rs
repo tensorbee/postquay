@@ -271,6 +271,12 @@ pub enum WorkerRequest {
         body: Value,
         operation_id: String,
     },
+    /// Approve one purge ticket as a second administrator (F-043).
+    PurgeApprove {
+        channel_id: String,
+        body: Value,
+        operation_id: String,
+    },
     /// Read one channel's lifecycle status (F-040).
     LifecycleStatus {
         channel_id: String,
@@ -639,8 +645,10 @@ pub enum WorkerOutcome {
     AccountLeft(Value),
     /// One lifecycle preview ticket (F-040).
     LifecyclePreview(Value),
-    /// One committed archive or restore (F-040).
+    /// One committed archive, restore or purge request (F-040, F-043).
     LifecycleAction(Value),
+    /// One approved purge ticket (F-043).
+    PurgeApproved(Value),
     /// One lifecycle status read (F-040).
     LifecycleStatus(Value),
     /// One purge job status read (F-041).
@@ -701,6 +709,16 @@ pub enum WorkerOutcome {
     Panicked,
 }
 
+/// The content-free details a lifecycle refusal carries (F-043). The server
+/// sends only a state word, an expiry timestamp or a phase; never a body,
+/// subject, path or token.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ErrorDetails {
+    pub reason: Option<String>,
+    pub earliest_purge_at: Option<String>,
+    pub phase: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerFailure {
     /// A transport failure; retryable.
@@ -713,6 +731,8 @@ pub enum WorkerFailure {
     MissingSecret,
     /// A server error code, mapped by the service to the documented exit code.
     Remote(String),
+    /// A server error code with content-free lifecycle details (F-043).
+    RemoteDetailed { code: String, details: ErrorDetails },
     /// The server response could not be parsed.
     InvalidResponse,
     /// The invitation belongs to another organisation than the profile.
@@ -778,9 +798,10 @@ fn status_for(failure: &WorkerFailure) -> WorkerStatus {
         WorkerFailure::Uncertain => WorkerStatus::Offline {
             error: "remote_unavailable".to_owned(),
         },
-        WorkerFailure::Remote(_) | WorkerFailure::InvalidResponse | WorkerFailure::OrgMismatch => {
-            WorkerStatus::Connected
-        }
+        WorkerFailure::Remote(_)
+        | WorkerFailure::RemoteDetailed { .. }
+        | WorkerFailure::InvalidResponse
+        | WorkerFailure::OrgMismatch => WorkerStatus::Connected,
     }
 }
 
@@ -1319,9 +1340,10 @@ fn stream_error(failure: WorkerFailure) -> ws::StreamError {
         WorkerFailure::GrantRevoked => {
             ws::StreamError::auth(ClientError::InvalidToken, "grant_revoked")
         }
-        WorkerFailure::Remote(_) | WorkerFailure::OrgMismatch | WorkerFailure::Uncertain => {
-            ws::StreamError::transport(ClientError::ServiceUnavailable)
-        }
+        WorkerFailure::Remote(_)
+        | WorkerFailure::RemoteDetailed { .. }
+        | WorkerFailure::OrgMismatch
+        | WorkerFailure::Uncertain => ws::StreamError::transport(ClientError::ServiceUnavailable),
     }
 }
 
@@ -1942,11 +1964,26 @@ fn run_job(
             match action.as_str() {
                 "archive" => remote.lifecycle_archive(&identity.origin, token, &channel_id, &body),
                 "restore" => remote.lifecycle_restore(&identity.origin, token, &channel_id, &body),
+                "purge" => remote.lifecycle_purge(&identity.origin, token, &channel_id, &body),
                 _ => Err(ClientError::ServiceUnavailable),
             }
         }) {
             Ok(body) => WorkerReport {
                 outcome: WorkerOutcome::LifecycleAction(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::PurgeApprove {
+            channel_id,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            remote.lifecycle_purge_approve(&identity.origin, token, &channel_id, &body)
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::PurgeApproved(body),
                 status: WorkerStatus::Connected,
                 last_sync: Some(now_text()),
             },
@@ -2405,9 +2442,8 @@ where
 }
 
 fn remote_failure(response: &HttpResponse) -> WorkerFailure {
-    let code = response
-        .body
-        .get("error")
+    let error = response.body.get("error");
+    let code = error
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str)
         .unwrap_or_default();
@@ -2415,7 +2451,29 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
         "" => WorkerFailure::InvalidResponse,
         "device_revoked" | "grant_revoked" | "refresh_reuse" => WorkerFailure::GrantRevoked,
         "invalid_token" | "token_expired" => WorkerFailure::ReauthRequired,
-        other => WorkerFailure::Remote(other.to_owned()),
+        other => {
+            let field = |key: &str| {
+                response
+                    .body
+                    .get(key)
+                    .or_else(|| error.and_then(|error| error.get(key)))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            let details = ErrorDetails {
+                reason: field("reason"),
+                earliest_purge_at: field("earliest_purge_at"),
+                phase: field("phase"),
+            };
+            if details == ErrorDetails::default() {
+                WorkerFailure::Remote(other.to_owned())
+            } else {
+                WorkerFailure::RemoteDetailed {
+                    code: other.to_owned(),
+                    details,
+                }
+            }
+        }
     }
 }
 
@@ -3818,7 +3876,17 @@ pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool
         {
             Some(("membership_revoked", false))
         }
+        WorkerFailure::RemoteDetailed { code, .. }
+            if matches!(code.as_str(), "membership_revoked" | "not_found") =>
+        {
+            Some(("membership_revoked", false))
+        }
         WorkerFailure::Remote(code)
+            if matches!(code.as_str(), "stale_generation" | "channel_not_open") =>
+        {
+            Some(("stale_generation", false))
+        }
+        WorkerFailure::RemoteDetailed { code, .. }
             if matches!(code.as_str(), "stale_generation" | "channel_not_open") =>
         {
             Some(("stale_generation", false))
@@ -3830,7 +3898,13 @@ pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool
 /// A `channel_not_open` refusal proves the channel is archived (F-040). The
 /// caller records the observed phase so the rest of the queue is held locally.
 pub(crate) fn archived_refusal(failure: &WorkerFailure) -> bool {
-    matches!(failure, WorkerFailure::Remote(code) if code == "channel_not_open")
+    matches!(
+        failure,
+        WorkerFailure::Remote(code) if code == "channel_not_open"
+    ) || matches!(
+        failure,
+        WorkerFailure::RemoteDetailed { code, .. } if code == "channel_not_open"
+    )
 }
 
 fn status_rank(status: &WorkerStatus) -> u8 {
@@ -4067,6 +4141,7 @@ fn failure_code(failure: &WorkerFailure) -> String {
         WorkerFailure::Locked => "credential_store_unavailable".to_owned(),
         WorkerFailure::MissingSecret => "credential_not_found".to_owned(),
         WorkerFailure::Remote(code) => code.clone(),
+        WorkerFailure::RemoteDetailed { code, .. } => code.clone(),
         WorkerFailure::InvalidResponse => "invalid_response".to_owned(),
         WorkerFailure::OrgMismatch => "profile_org_mismatch".to_owned(),
         WorkerFailure::Uncertain => "uncertain_outcome".to_owned(),

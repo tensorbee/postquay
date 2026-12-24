@@ -1130,6 +1130,78 @@ pub fn channel_status(profile: &str, channel: &str) -> Result<Value, ServiceErro
     request_with("channel_status", Value::Object(fields), false)
 }
 
+/// Detach one remote channel locally (F-039/F-043). It is a local command: no
+/// worker request or server call is submitted, and the reply is the journal
+/// result.
+pub fn channel_detach(
+    profile: &str,
+    channel: &str,
+    keep_held: bool,
+    discard_pending: bool,
+    export: Option<&str>,
+    remove_cache: bool,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("keep_held".into(), json!(keep_held));
+    fields.insert("discard_pending".into(), json!(discard_pending));
+    fields.insert("remove_cache".into(), json!(remove_cache));
+    if let Some(export) = export {
+        fields.insert("export".into(), json!(export));
+    }
+    request_with("channel_detach", Value::Object(fields), false)
+}
+
+/// Re-bind one detached remote channel locally (F-039/F-043). It leaves the
+/// channel stopped and never contacts the server.
+pub fn channel_reattach(
+    profile: &str,
+    channel: &str,
+    root: Option<&str>,
+    agent: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    if let Some(root) = root {
+        fields.insert("root".into(), json!(root));
+    }
+    if let Some(agent) = agent {
+        fields.insert("agent".into(), json!(agent));
+    }
+    request_with("channel_reattach", Value::Object(fields), false)
+}
+
+/// Request one purge job with the preview ticket and exact phrase (F-043). The
+/// daemon generates the operation ID so a lost response can be settled.
+pub fn channel_purge(
+    profile: &str,
+    channel: &str,
+    ticket: &str,
+    confirm: &str,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("ticket".into(), json!(ticket));
+    fields.insert("confirm".into(), json!(confirm));
+    request_with("channel_purge", Value::Object(fields), false)
+}
+
+/// Approve one purge ticket as a second distinct human administrator (F-043).
+pub fn channel_purge_approve(
+    profile: &str,
+    channel: &str,
+    ticket: &str,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("ticket".into(), json!(ticket));
+    request_with("channel_purge_approve", Value::Object(fields), false)
+}
+
 pub fn job_status(profile: Option<&str>, job_id: &str) -> Result<Value, ServiceError> {
     let mut fields = Map::new();
     if let Some(profile) = profile {
@@ -1760,6 +1832,8 @@ fn client_read_timeout(command: &str) -> Duration {
         | "channel_lifecycle_preview"
         | "channel_archive"
         | "channel_restore"
+        | "channel_purge"
+        | "channel_purge_approve"
         | "channel_status"
         | "job_status"
         | "channel_list"
@@ -2116,6 +2190,14 @@ enum DeferredKind {
         channel_id: String,
         channel: String,
         action: String,
+        operation_id: String,
+    },
+    /// One purge ticket approval by a second administrator (F-043).
+    PurgeApprove {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
         operation_id: String,
     },
     /// One lifecycle status read (F-040).
@@ -2758,6 +2840,7 @@ impl PendingHydration {
                     WorkerFailure::GrantRevoked => ErrorBody::grant_revoked(),
                     WorkerFailure::Locked => credential_store_unavailable(),
                     WorkerFailure::Remote(code) => ErrorBody::invite_error(code),
+                    WorkerFailure::RemoteDetailed { code, .. } => ErrorBody::invite_error(code),
                     WorkerFailure::InvalidResponse => invalid_remote_response(),
                     WorkerFailure::OrgMismatch => ErrorBody::profile_org_mismatch(),
                     WorkerFailure::Uncertain => ErrorBody::uncertain_outcome(),
@@ -6039,6 +6122,12 @@ fn remote_command(
         "channel_restore" => Some(channel_lifecycle_action_command(
             value, request_id, journal, profiles, workers, "restore",
         )),
+        "channel_purge" => Some(channel_lifecycle_action_command(
+            value, request_id, journal, profiles, workers, "purge",
+        )),
+        "channel_purge_approve" => Some(channel_purge_approve_command(
+            value, request_id, journal, profiles, workers,
+        )),
         "channel_status" => Some(channel_status_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -6435,6 +6524,9 @@ fn resolve_lifecycle_channel(
     if resolved.remote_channel_id.is_none() {
         return Err(ErrorBody::unsupported_lifecycle());
     }
+    if bindings::channel_purged(connection, &resolved.channel_id)? {
+        return Err(ErrorBody::channel_purged());
+    }
     Ok(resolved)
 }
 
@@ -6810,6 +6902,73 @@ fn channel_lifecycle_action_command(
                 channel_id: resolved.channel_id,
                 channel: resolved.name,
                 action: action.to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Approve one purge ticket as a second distinct human administrator (F-043).
+/// The requester and approver paths stay separate commands.
+fn channel_purge_approve_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "ticket",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let ticket = field(value, "ticket")?;
+        let resolved = resolve_lifecycle_channel(journal.connection(), channel, profile)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_lifecycle)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let body = json!({
+            "operation_id": operation_id,
+            "ticket_id": ticket,
+        });
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::PurgeApprove {
+                    channel_id: remote_channel_id,
+                    body,
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::PurgeApprove {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
                 operation_id,
             },
             replies: vec![PendingReply {
@@ -9237,6 +9396,9 @@ enum RemoteFailureClass {
     Command,
     /// A background or list reconciliation: report `remote_unavailable`.
     Reconcile,
+    /// A lifecycle read or mutation: an unreachable origin is the documented
+    /// retryable `remote_unavailable` (exit 4, F-043).
+    Lifecycle,
 }
 
 fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> ErrorBody {
@@ -9247,7 +9409,9 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
                 true,
                 "The remote service is unreachable; retry when it is available.",
             ),
-            RemoteFailureClass::Reconcile => ErrorBody::remote_unavailable(),
+            RemoteFailureClass::Reconcile | RemoteFailureClass::Lifecycle => {
+                ErrorBody::remote_unavailable()
+            }
         },
         WorkerFailure::ReauthRequired | WorkerFailure::MissingSecret => {
             ErrorBody::reauth_required()
@@ -9255,6 +9419,19 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
         WorkerFailure::GrantRevoked => ErrorBody::grant_revoked(),
         WorkerFailure::Locked => credential_store_unavailable(),
         WorkerFailure::Remote(code) => ErrorBody::invite_error(code),
+        WorkerFailure::RemoteDetailed { code, details } => {
+            let mut map = serde_json::Map::new();
+            if let Some(reason) = &details.reason {
+                map.insert("reason".into(), json!(reason));
+            }
+            if let Some(earliest) = &details.earliest_purge_at {
+                map.insert("earliest_purge_at".into(), json!(earliest));
+            }
+            if let Some(phase) = &details.phase {
+                map.insert("phase".into(), json!(phase));
+            }
+            ErrorBody::invite_error(code).with_details(Value::Object(map))
+        }
         WorkerFailure::InvalidResponse => invalid_remote_response(),
         WorkerFailure::OrgMismatch => ErrorBody::profile_org_mismatch(),
         WorkerFailure::Uncertain => ErrorBody::uncertain_outcome(),
@@ -10670,7 +10847,7 @@ fn resolve_deferred(
                 }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
-                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
                 ),
                 WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
@@ -10733,6 +10910,17 @@ fn resolve_deferred(
                         {
                             return failure(request_id, error);
                         }
+                    } else if action == "purge" {
+                        // A purge request freezes the channel like an archive
+                        // until the tombstone proves removal (F-042/F-043).
+                        if let Err(error) = bindings::set_observed_lifecycle(
+                            journal.connection_mut(),
+                            &channel_id,
+                            "archived",
+                            generation,
+                        ) {
+                            return failure(request_id, error);
+                        }
                     }
                     success(request_id, body)
                 }
@@ -10742,7 +10930,48 @@ fn resolve_deferred(
                 ),
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
-                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::PurgeApprove {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::PurgeApproved(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
                 ),
                 WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
@@ -10785,7 +11014,7 @@ fn resolve_deferred(
                 }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
-                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
                 ),
                 WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
@@ -10818,7 +11047,7 @@ fn resolve_deferred(
                 }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
-                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
                 ),
                 WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
@@ -19018,10 +19247,13 @@ mod tests {
                 "channel_create_remote",
                 "channel_join_preview",
                 "channel_join",
+                "channel_account_leave",
                 "channel_list",
                 "channel_lifecycle_preview",
                 "channel_archive",
                 "channel_restore",
+                "channel_purge",
+                "channel_purge_approve",
                 "channel_status",
                 "job_status",
                 "profile_logout",
@@ -21875,6 +22107,8 @@ mod tests {
             "channel_detach",
             "channel_reattach",
             "channel_account_leave",
+            "channel_purge",
+            "channel_purge_approve",
         ] {
             let response = harness.dispatch(&json!({
                 "version": PROTOCOL_VERSION,
@@ -21887,6 +22121,147 @@ mod tests {
             assert_eq!(
                 response.error.as_ref().map(|error| error.code),
                 Some("operator_forbidden"),
+                "{command}: {response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn purge_commands_refuse_a_local_channel_without_writing() {
+        let mut harness = Harness::new();
+        let profile_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO profiles
+                 (profile_id, name, origin, account_id, device_id, desired_state,
+                  observed_state, created_at, updated_at)
+                 VALUES (?1, 'eng', 'https://comms.example.test', 'account-synthetic',
+                         '00000000-0000-4000-8000-0000000000d1', 'signed_in', 'connected',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&profile_id],
+            )
+            .expect("profile");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, created_at, updated_at)
+                 VALUES (?1, 1, 'local', 'running', 'running', 0,
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&channel_id],
+            )
+            .expect("local channel");
+        for (command, extra) in [
+            (
+                "channel_purge",
+                json!({"ticket": Uuid::new_v4().to_string(),
+                       "confirm": "PURGE local 00000000"}),
+            ),
+            (
+                "channel_purge_approve",
+                json!({"ticket": Uuid::new_v4().to_string()}),
+            ),
+        ] {
+            let mut body = json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": command,
+                "profile": "eng",
+                "channel": "local",
+            });
+            if let (Some(target), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            let response = harness.dispatch(&body);
+            assert_eq!(
+                response.error.as_ref().map(|error| error.code),
+                Some("unsupported"),
+                "{command}: {response:?}"
+            );
+        }
+        let outbox: i64 = harness
+            .journal
+            .connection()
+            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+            .expect("outbox count");
+        assert_eq!(outbox, 0, "a refused purge writes no queue row");
+    }
+
+    #[test]
+    fn a_purged_channel_is_refused_locally_before_any_remote_call() {
+        let mut harness = Harness::new();
+        let profile_id = Uuid::new_v4().to_string();
+        crate::profiles::upsert_signed_in(
+            harness.journal.connection_mut(),
+            &NewProfile {
+                profile_id: &profile_id,
+                name: "eng",
+                origin: "https://comms.example.test",
+                organisation_id: Some("org-synthetic"),
+                organisation_name: Some("Synthetic"),
+                subject: Some("subject-synthetic"),
+                account_id: "account-synthetic",
+                device_id: "00000000-0000-4000-8000-0000000000d1",
+                credential_ref: "synthetic",
+                now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
+            },
+        )
+        .expect("profile");
+        let channel_id = bindings::adopt_remote_channel(
+            harness.journal.connection_mut(),
+            &profile_id,
+            "00000000-0000-4000-8000-0000000000c1",
+            "remote",
+            1,
+            1,
+            Some(("00000000-0000-4000-8000-0000000000a2", "alpha")),
+        )
+        .expect("remote channel");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE channels SET observed_state = 'purged', desired_state = 'stopped'
+                 WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+            )
+            .expect("purged");
+        for (command, extra) in [
+            ("channel_status", json!({})),
+            ("channel_lifecycle_preview", json!({"action": "archive"})),
+            (
+                "channel_purge",
+                json!({"ticket": Uuid::new_v4().to_string(),
+                       "confirm": "PURGE remote 00000000"}),
+            ),
+            (
+                "channel_purge_approve",
+                json!({"ticket": Uuid::new_v4().to_string()}),
+            ),
+        ] {
+            let mut body = json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": command,
+                "profile": "eng",
+                "channel": "remote",
+            });
+            if let (Some(target), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            let response = harness.dispatch(&body);
+            assert_eq!(
+                response.error.as_ref().map(|error| error.code),
+                Some("channel_purged"),
                 "{command}: {response:?}"
             );
         }
