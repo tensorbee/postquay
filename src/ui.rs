@@ -156,7 +156,9 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
     f.render_widget(Paragraph::new(status_line(state)), status);
 
     let body = body.inner(Margin::new(1, 0));
-    if state.snapshot.is_none() {
+    if state.view != crate::tui::LiveView::Channels {
+        live_view(f, state, body);
+    } else if state.snapshot.is_none() {
         f.render_widget(
             Paragraph::new(offline_lines(state))
                 .block(card("WAITING".into(), GOLD))
@@ -172,15 +174,17 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
         live_detail(f, state, right);
     }
 
-    let (navigation, actions) = if area.width >= 100 {
+    let (navigation, actions) = if state.view != crate::tui::LiveView::Channels {
+        view_keys(state, area.width >= 100)
+    } else if area.width >= 100 {
         (
             "  ↑↓ Channel   ←→ Thread   PgUp/PgDn Messages   Home/End   I Roster   R Refresh   Q Detach",
-            "  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume",
+            "  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume   C H T J V L",
         )
     } else {
         (
             "  ↑↓ Ch   ←→ Th   PgUp/PgDn Msgs   Home/End   I Roster   R Refresh   Q Detach",
-            "  N New   B Bind   S Start   X Stop   P Pause   U Resume",
+            "  N New   B Bind   S Start   X Stop   P Pause   U Resume   C H T J V L",
         )
     };
     let mut controls = vec![
@@ -208,6 +212,9 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
     }
     if let Some(form) = &state.form {
         draw_form(f, form, area);
+    }
+    if let Some(form) = &state.coord_form {
+        draw_coord_form(f, form, area);
     }
     if !color {
         reset_cells(f);
@@ -333,6 +340,643 @@ fn form_field(label: &str, value: &str, active: bool) -> Line<'static> {
     Line::from(spans)
 }
 
+fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'static str) {
+    let _ = wide;
+    match state.view {
+        crate::tui::LiveView::Coordinator => (
+            "  ↑↓ Member   E Request   X Release   G Grant   R Re-read   Esc Close   Q Detach",
+            "  Read-only policy · request/release/grant follow a fresh read",
+        ),
+        crate::tui::LiveView::Handover => (
+            "  ↑↓ Proposal   A Accept   D Decline   C Cancel   I Receipt   R Re-read   Esc Close",
+            "  Receipts and uncertain effects are read-only · no acknowledgement here",
+        ),
+        crate::tui::LiveView::Transfer => (
+            "  ↑↓ Item   Space Select   T Target   Enter Preview   R Re-read   Esc Close",
+            "  Exact items, revisions and approvals are shown before TRANSFER",
+        ),
+        crate::tui::LiveView::Join => (
+            "  Tab Field   Enter Preview   Esc Close   Q Detach",
+            "  The invitation is masked and never rendered",
+        ),
+        crate::tui::LiveView::Departure => (
+            "  ↑↓ Successor   Enter Preview   R Re-read   Esc Close   Q Detach",
+            "  LEAVE confirms · the role moves only to an accepted successor",
+        ),
+        crate::tui::LiveView::Detach => (
+            "  Enter Confirm   Esc Close   Q Detach",
+            "  Local only · no server call and no journal write",
+        ),
+        crate::tui::LiveView::Channels => ("  ↑↓ Channel   ←→ Thread   R Refresh   Q Detach", ""),
+    }
+}
+
+fn live_view(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    match state.view {
+        crate::tui::LiveView::Coordinator => view_coordinator(f, state, area),
+        crate::tui::LiveView::Handover => view_handover(f, state, area),
+        crate::tui::LiveView::Transfer => view_transfer(f, state, area),
+        crate::tui::LiveView::Join => view_join(f, state, area),
+        crate::tui::LiveView::Departure => view_departure(f, state, area),
+        crate::tui::LiveView::Detach => view_detach(f, state, area),
+        crate::tui::LiveView::Channels => {}
+    }
+}
+
+fn view_staleness(state: &crate::tui::LiveState, lines: &mut Vec<Line<'static>>) {
+    if state.coord_is_stale() {
+        lines.push(Line::from(
+            "STALE · re-read with R before changing".fg(GOLD),
+        ));
+    } else if let Some(coord) = &state.coord {
+        lines.push(Line::from(
+            format!("Fresh · read {}s ago", coord.fetched_at.elapsed().as_secs()).fg(MUTED),
+        ));
+    }
+}
+
+fn view_header(state: &crate::tui::LiveState, lines: &mut Vec<Line<'static>>) -> bool {
+    if state.coord_loading {
+        lines.push(Line::from("Reading coordination…".fg(MUTED)));
+    }
+    if let Some(error) = &state.coord_error {
+        lines.push(Line::from(format!("Read failed · {error}").fg(ROSE)));
+        return false;
+    }
+    match &state.coord {
+        Some(coord) => {
+            lines.push(Line::from(vec![
+                "Channel  ".fg(MUTED),
+                fit(&coord.channel, 32).fg(TEXT),
+                "   Holder  ".fg(MUTED),
+                fit(&coord.holder_label(), 64).fg(if coord.holder_agent_id.is_some() {
+                    TEXT
+                } else {
+                    GOLD
+                }),
+            ]));
+            lines.push(Line::from(vec![
+                "Revision  ".fg(MUTED),
+                coord.revision.to_string().fg(TEXT),
+                "   Lease  ".fg(MUTED),
+                coord
+                    .lease_fencing
+                    .map(|fencing| {
+                        format!(
+                            "fencing {fencing} · expires {}",
+                            coord
+                                .lease_expires_at
+                                .clone()
+                                .unwrap_or_else(|| "—".to_owned())
+                        )
+                    })
+                    .unwrap_or_else(|| "none".to_owned())
+                    .fg(TEXT),
+                "   Self-request  ".fg(MUTED),
+                if coord.self_request == 1 {
+                    "allowed".fg(MINT)
+                } else {
+                    "grant required".fg(GOLD)
+                },
+            ]));
+            true
+        }
+        None => {
+            lines.push(Line::from("No coordination read yet.".fg(MUTED)));
+            false
+        }
+    }
+}
+
+fn view_coordinator(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines = Vec::new();
+    let loaded = view_header(state, &mut lines);
+    if loaded {
+        let coord = state.coord.as_ref().expect("checked");
+        let mut permissions = Vec::new();
+        if coord.can_request {
+            permissions.push("request");
+        }
+        if coord.can_release {
+            permissions.push("release");
+        }
+        if coord.can_grant {
+            permissions.push("grant");
+        }
+        lines.push(Line::from(vec![
+            "Actions  ".fg(MUTED),
+            if permissions.is_empty() {
+                "none for this agent".fg(GOLD)
+            } else {
+                permissions.join(" · ").fg(MINT)
+            },
+        ]));
+        lines.push(Line::from("Eligible members".fg(MUTED)));
+        for (index, member) in coord.eligible.iter().take(12).enumerate() {
+            let active = index == state.selection;
+            let status_color = match member.session_status.as_str() {
+                "active" => MINT,
+                "stale" | "unknown" => GOLD,
+                _ => ROSE,
+            };
+            let mut line = Line::from(vec![
+                tag(if active { "› " } else { "  " }, MINT),
+                tag(
+                    fit(&member.agent_name, 24),
+                    if active { MINT } else { TEXT },
+                ),
+                format!("  {}  ", member.agent_id).fg(MUTED),
+                member.session_status.clone().fg(status_color),
+                if coord.is_self(&member.agent_id) {
+                    "  (you)".fg(SKY)
+                } else {
+                    "".fg(MUTED)
+                },
+            ]);
+            if active {
+                line = line.bg(ACTIVE);
+            }
+            lines.push(line);
+        }
+        if coord.eligible.len() > 12 {
+            lines.push(Line::from(
+                format!("  +{} more eligible members", coord.eligible.len() - 12).fg(MUTED),
+            ));
+        }
+        view_staleness(state, &mut lines);
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("C · COORDINATOR".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines = Vec::new();
+    let loaded = view_header(state, &mut lines);
+    if loaded {
+        let coord = state.coord.as_ref().expect("checked");
+        lines.push(Line::from("Pending proposals".fg(MUTED)));
+        if coord.proposals.is_empty() {
+            lines.push(Line::from("  none".fg(MUTED)));
+        }
+        for (index, proposal) in coord.proposals.iter().take(6).enumerate() {
+            let active = index == state.selection;
+            let mut spans = vec![
+                tag(if active { "› " } else { "  " }, MINT),
+                tag(fit(&proposal.action, 12), if active { MINT } else { TEXT }),
+                format!(
+                    "  {} items · state {} · approvals {} · expires {}",
+                    proposal.item_count,
+                    fit(&proposal.state, 12),
+                    if proposal.approved.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        proposal.approved.join("/")
+                    },
+                    fit(&proposal.expires_at, 24)
+                )
+                .fg(MUTED),
+            ];
+            if proposal.reconcile_required {
+                spans.push("  reconcile".fg(GOLD));
+            }
+            let mut line = Line::from(spans);
+            if active {
+                line = line.bg(ACTIVE);
+            }
+            lines.push(line);
+        }
+        lines.push(Line::from("Notice receipts".fg(MUTED)));
+        if coord.receipts.is_empty() {
+            lines.push(Line::from("  none".fg(MUTED)));
+        }
+        for receipt in coord.receipts.iter().take(6) {
+            lines.push(Line::from(vec![
+                "  ".fg(MUTED),
+                tag(fit(&receipt.notice, 16), SKY),
+                format!("  revision {}  ", receipt.revision).fg(TEXT),
+                format!(
+                    "delivered {}  acknowledged {}",
+                    receipt.delivered_at.as_deref().unwrap_or("—"),
+                    receipt.acknowledged_at.as_deref().unwrap_or("—")
+                )
+                .fg(MUTED),
+            ]));
+        }
+        if let Some(receipt) = &state.last_receipt {
+            lines.push(Line::from(vec![
+                "Last transition  ".fg(MUTED),
+                format!(
+                    "{} · {} · state {} · revision {}",
+                    receipt.operation_id,
+                    fit(&receipt.kind, 16),
+                    receipt.state.as_deref().unwrap_or("committed"),
+                    receipt
+                        .revision
+                        .map(|revision| revision.to_string())
+                        .unwrap_or_else(|| "—".to_owned())
+                )
+                .fg(TEXT),
+            ]));
+        } else if let Some((operation_id, kind)) = state
+            .coordination_block()
+            .and_then(|block| block.last_transition.clone())
+        {
+            lines.push(Line::from(vec![
+                "Last transition  ".fg(MUTED),
+                format!("{operation_id} · {kind} · press I to read the receipt").fg(MUTED),
+            ]));
+        }
+        lines.push(Line::from(
+            "Outstanding uncertain effects (read-only)".fg(MUTED),
+        ));
+        if coord.uncertain_effects.is_empty() {
+            lines.push(Line::from("  none".fg(MUTED)));
+        }
+        for effect in coord.uncertain_effects.iter().take(8) {
+            lines.push(Line::from(vec![
+                "  ".fg(MUTED),
+                tag(fit(&effect.phase, 16), GOLD),
+                format!("  effect {}  work {}", effect.effect_id, effect.work_id).fg(MUTED),
+            ]));
+        }
+        view_staleness(state, &mut lines);
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("H · HANDOVER".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines = Vec::new();
+    let loaded = view_header(state, &mut lines);
+    if loaded {
+        let coord = state.coord.as_ref().expect("checked");
+        lines.push(Line::from("Select items to transfer".fg(MUTED)));
+        let mut index = 0usize;
+        for assignment in coord.assignments.iter().take(8) {
+            let selected = state.transfer_selection.contains(&assignment.work_id);
+            let active = index == state.selection;
+            let mut line = Line::from(vec![
+                tag(if active { "› " } else { "  " }, MINT),
+                tag(
+                    if selected { "[x] " } else { "[ ] " },
+                    if selected { MINT } else { MUTED },
+                ),
+                tag(
+                    fit(&assignment.work_id, 36),
+                    if active { MINT } else { TEXT },
+                ),
+                format!(
+                    "  rev {}  holder {}",
+                    assignment.revision,
+                    assignment
+                        .holder_agent_id
+                        .as_deref()
+                        .map(|holder| fit(holder, 36))
+                        .unwrap_or_else(|| "vacant".to_owned())
+                )
+                .fg(MUTED),
+                if assignment.reconcile_required {
+                    "  reconcile".fg(GOLD)
+                } else {
+                    "".fg(MUTED)
+                },
+            ]);
+            if active {
+                line = line.bg(ACTIVE);
+            }
+            lines.push(line);
+            index += 1;
+        }
+        for duty in coord.duties.iter().take(8) {
+            let selected = state.transfer_selection.contains(&duty.duty_id);
+            let active = index == state.selection;
+            let mut line = Line::from(vec![
+                tag(if active { "› " } else { "  " }, MINT),
+                tag(
+                    if selected { "[x] " } else { "[ ] " },
+                    if selected { MINT } else { MUTED },
+                ),
+                tag(
+                    format!("duty {}", fit(&duty.name, 24)),
+                    if active { MINT } else { TEXT },
+                ),
+                format!("  {}  rev {}", duty.duty_id, duty.revision).fg(MUTED),
+            ]);
+            if active {
+                line = line.bg(ACTIVE);
+            }
+            lines.push(line);
+            index += 1;
+        }
+        let role_selected = state.transfer_selection.contains("coordinator");
+        let active = index == state.selection;
+        let mut line = Line::from(vec![
+            tag(if active { "› " } else { "  " }, MINT),
+            tag(
+                if role_selected { "[x] " } else { "[ ] " },
+                if role_selected { MINT } else { MUTED },
+            ),
+            "coordinator role".fg(if active { MINT } else { TEXT }),
+        ]);
+        if active {
+            line = line.bg(ACTIVE);
+        }
+        lines.push(line);
+        let targets = state.transfer_targets();
+        if let Some(target) = targets.get(state.transfer_target) {
+            lines.push(Line::from(vec![
+                "Target  ".fg(MUTED),
+                format!("@{} ({})", fit(&target.agent_name, 24), target.agent_id).fg(TEXT),
+                format!(
+                    "   {} of {} · T cycles",
+                    state.transfer_target + 1,
+                    targets.len()
+                )
+                .fg(MUTED),
+            ]));
+        } else {
+            lines.push(Line::from(
+                "No other eligible member for a transfer.".fg(GOLD),
+            ));
+        }
+        if let Some(preview) = &state.preview {
+            lines.push(Line::from(vec![
+                "Preview  ".fg(MUTED),
+                format!(
+                    "{} · {} · expires {}",
+                    fit(&preview.action, 12),
+                    preview.preview_id,
+                    fit(&preview.expires_at, 24)
+                )
+                .fg(TEXT),
+            ]));
+            for item in preview.items.iter().take(8) {
+                lines.push(Line::from(vec![
+                    "  ".fg(MUTED),
+                    format!(
+                        "{} {} · rev {} · holder {}",
+                        fit(&item.kind, 12),
+                        item.id,
+                        item.revision,
+                        item.current_holder_agent_id.as_deref().unwrap_or("vacant")
+                    )
+                    .fg(MUTED),
+                ]));
+            }
+            if !preview.unassigned.is_empty() {
+                lines.push(Line::from(
+                    format!("Will be unassigned: {}", preview.unassigned.join(", ")).fg(GOLD),
+                ));
+            }
+            if let Some(disposition) = &preview.coordinator_disposition {
+                lines.push(Line::from(
+                    format!("Coordinator disposition: {disposition}").fg(TEXT),
+                ));
+            }
+            for warning in &preview.warnings {
+                lines.push(Line::from(format!("Warning · {warning}").fg(GOLD)));
+            }
+            lines.push(Line::from(
+                "Enter opened the confirmation · type TRANSFER there".fg(MUTED),
+            ));
+        }
+        view_staleness(state, &mut lines);
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("T · TRANSFER".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn view_join(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines = Vec::new();
+    if let Some(preview) = &state.join_preview {
+        lines.push(Line::from(vec![
+            "Origin  ".fg(MUTED),
+            fit(&preview.origin, 96).fg(TEXT),
+        ]));
+        lines.push(Line::from(vec![
+            "Organisation  ".fg(MUTED),
+            fit(&preview.organisation, 48).fg(TEXT),
+            "   Channel  ".fg(MUTED),
+            fit(&preview.channel, 48).fg(TEXT),
+        ]));
+        lines.push(Line::from(vec![
+            "Offered agent  ".fg(MUTED),
+            fit(&preview.offered_agent, 32).fg(TEXT),
+            "   Inviter  ".fg(MUTED),
+            fit(&preview.inviter, 64).fg(TEXT),
+        ]));
+        lines.push(Line::from(vec![
+            "History  ".fg(MUTED),
+            fit(&preview.history, 16).fg(TEXT),
+            "   Expires  ".fg(MUTED),
+            fit(&preview.expires_at, 24).fg(TEXT),
+        ]));
+        lines.push(Line::from(
+            "Enter opened the confirmation · type JOIN there".fg(MUTED),
+        ));
+    } else if let Some(error) = &state.coord_error {
+        lines.push(Line::from(format!("Preview failed · {error}").fg(ROSE)));
+    } else {
+        lines.push(Line::from(
+            "Paste an invitation · it stays masked and is never logged.".fg(MUTED),
+        ));
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("J · JOIN".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines = Vec::new();
+    let loaded = view_header(state, &mut lines);
+    if let Some(preview) = &state.departure {
+        lines.push(Line::from(vec![
+            "Preview  ".fg(MUTED),
+            format!(
+                "{} · expires {}",
+                preview.preview_id,
+                fit(&preview.expires_at, 24)
+            )
+            .fg(TEXT),
+        ]));
+        lines.push(Line::from(vec![
+            "Responsibilities  ".fg(MUTED),
+            format!("{} items", preview.items.len()).fg(TEXT),
+            "   Will be unassigned  ".fg(MUTED),
+            preview
+                .unassigned
+                .len()
+                .to_string()
+                .fg(if preview.unassigned.is_empty() {
+                    TEXT
+                } else {
+                    GOLD
+                }),
+        ]));
+        for item in preview.items.iter().take(8) {
+            lines.push(Line::from(vec![
+                "  ".fg(MUTED),
+                format!(
+                    "{} {} · rev {}",
+                    fit(&item.kind, 12),
+                    item.id,
+                    item.revision
+                )
+                .fg(MUTED),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            "Coordinator  ".fg(MUTED),
+            preview
+                .coordinator_disposition
+                .clone()
+                .unwrap_or_else(|| "vacant".to_owned())
+                .fg(
+                    if preview.coordinator_disposition.as_deref() == Some("transfer") {
+                        MINT
+                    } else {
+                        GOLD
+                    },
+                ),
+            "   Successor  ".fg(MUTED),
+            preview
+                .successor_agent_id
+                .clone()
+                .unwrap_or_else(|| "none".to_owned())
+                .fg(TEXT),
+        ]));
+        for warning in &preview.warnings {
+            lines.push(Line::from(format!("Warning · {warning}").fg(GOLD)));
+        }
+        if state.coord_form.is_some() {
+            lines.push(Line::from(
+                "Type LEAVE in the confirmation · the role moves only to an accepted successor"
+                    .fg(MUTED),
+            ));
+        }
+    } else if loaded && let Some(coord) = &state.coord {
+        lines.push(Line::from("Choose a successor".fg(MUTED)));
+        for (index, member) in coord.eligible.iter().take(12).enumerate() {
+            if coord.is_self(&member.agent_id) {
+                continue;
+            }
+            let active = index == state.selection;
+            let mut line = Line::from(vec![
+                tag(if active { "› " } else { "  " }, MINT),
+                tag(
+                    fit(&member.agent_name, 24),
+                    if active { MINT } else { TEXT },
+                ),
+                format!("  {}  ", member.agent_id).fg(MUTED),
+                member.session_status.clone().fg(MUTED),
+            ]);
+            if active {
+                line = line.bg(ACTIVE);
+            }
+            lines.push(line);
+        }
+        lines.push(Line::from(
+            "Enter previews the departure · R re-reads".fg(MUTED),
+        ));
+    }
+    view_staleness(state, &mut lines);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("V · DEPARTURE".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn view_detach(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines = Vec::new();
+    match &state.detach {
+        Some(detach) => {
+            lines.push(Line::from(vec![
+                "Channel  ".fg(MUTED),
+                format!("# {}", fit(&detach.channel, 32)).fg(TEXT),
+                format!("   {}", detach.channel_id).fg(MUTED),
+            ]));
+            lines.push(Line::from(vec![
+                "Local state  ".fg(MUTED),
+                format!(
+                    "{} queued · {} uncertain · {} held · {} spool bytes",
+                    detach.queued, detach.uncertain, detach.held, detach.spool_bytes
+                )
+                .fg(if detach.queued + detach.uncertain + detach.held > 0 {
+                    GOLD
+                } else {
+                    TEXT
+                }),
+            ]));
+            lines.push(Line::from(
+                "Type DETACH in the confirmation · no server call and no journal write.".fg(MUTED),
+            ));
+        }
+        None => lines.push(Line::from("Select a channel first.".fg(MUTED))),
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("L · DETACH".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
+    let width = area.width.clamp(1, 76);
+    let desired_height = (form.fields.len() + 3 + usize::from(!form.error.is_empty())) as u16;
+    let height = desired_height.min(area.height).max(1);
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, popup);
+    let title = match form.kind {
+        crate::tui::CoordFormKind::Join => "JOIN · INVITATION",
+        crate::tui::CoordFormKind::Grant => "GRANT · COORDINATOR",
+        crate::tui::CoordFormKind::TransferConfirm { .. } => "CONFIRM · TRANSFER",
+        crate::tui::CoordFormKind::LeaveConfirm { .. } => "CONFIRM · LEAVE",
+        crate::tui::CoordFormKind::JoinConfirm => "CONFIRM · JOIN",
+        crate::tui::CoordFormKind::DetachConfirm => "CONFIRM · DETACH",
+    };
+    let mut lines = Vec::new();
+    for (index, field) in form.fields.iter().enumerate() {
+        lines.push(form_field(
+            field.label,
+            &form.display(index),
+            index == form.focus,
+        ));
+    }
+    if !form.error.is_empty() {
+        lines.push(Line::from(form.error.clone().fg(ROSE)));
+    }
+    lines.push(Line::from("Tab next · Enter submit · Esc cancel".fg(MUTED)));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card(title.into(), MINT))
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
 fn compact_status(state: &crate::tui::LiveState) -> Line<'static> {
     if state.connected && state.overflow_reason.is_some() {
         Line::from(tag("● Partial", GOLD))
@@ -414,22 +1058,22 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         return;
     };
     let visible = (area.height.saturating_sub(2) / 2).max(1) as usize;
+    let shown: Vec<&crate::tui::ChannelView> = snapshot
+        .channels
+        .iter()
+        .filter(|channel| !state.hidden_channels.contains(&channel.id))
+        .collect();
     let selected = state
         .selected_channel
         .as_ref()
-        .and_then(|id| {
-            snapshot
-                .channels
-                .iter()
-                .position(|channel| &channel.id == id)
-        })
+        .and_then(|id| shown.iter().position(|channel| &channel.id == id))
         .unwrap_or(0);
     // Group channels under a local or profile header while selection stays
     // bound to `channel_id`.
     let mut rows: Vec<Line<'static>> = Vec::new();
     let mut selected_row = 0usize;
     let mut previous: Option<Option<String>> = None;
-    for channel in &snapshot.channels {
+    for channel in &shown {
         if previous.as_ref() != Some(&channel.profile) {
             let header = match &channel.profile {
                 Some(name) => format!("PROFILE  {name} · {}", channel.connection),
@@ -470,17 +1114,17 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     }
     let first = selected_row.saturating_sub(visible.saturating_sub(1));
     let window: Vec<Line<'static>> = rows.into_iter().skip(first).take(visible).collect();
-    let title = if snapshot.channels.is_empty() {
+    let title = if shown.is_empty() {
         "CHANNELS  0/0".to_owned()
-    } else if snapshot.channel_count > snapshot.channels.len() {
+    } else if snapshot.channel_count > shown.len() {
         format!(
             "CHANNELS  {}/{} of {}",
             selected + 1,
-            snapshot.channels.len(),
+            shown.len(),
             snapshot.channel_count
         )
     } else {
-        format!("CHANNELS  {}/{}", selected + 1, snapshot.channels.len())
+        format!("CHANNELS  {}/{}", selected + 1, shown.len())
     };
     f.render_widget(Paragraph::new(window).block(card(title, MUTED)), area);
 }

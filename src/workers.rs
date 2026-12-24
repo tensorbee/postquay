@@ -156,6 +156,12 @@ pub enum WorkerRequest {
         channel_id: String,
         operation_id: String,
     },
+    /// Read one account-keyed transfer or leave receipt for the operator
+    /// terminal (F-038). Unlike `FetchOperation`, it accepts a mutation receipt
+    /// that carries a kind and a result instead of a message ID.
+    FetchReceipt {
+        operation_id: String,
+    },
     /// Grant one execution lease (F-033).
     Claim {
         channel_id: String,
@@ -596,10 +602,13 @@ pub enum WorkerOutcome {
     TransitionPreview(Value),
     /// One applied transfer preview (F-035).
     TransitionApplied(Value),
+    /// One transfer or leave receipt read by the operator terminal (F-038).
+    Receipt(Value),
     /// One created duty (F-035).
     DutyCreated(Value),
     /// One applied operator override (F-035).
     CoordinatorOverridden(Value),
+    /// One committed server upload referenced by a publish (F-029).
     UploadReserved {
         upload_id: String,
         offset: u64,
@@ -1488,6 +1497,16 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::FetchReceipt { operation_id } => {
+            match fetch_receipt(cache, identity, store, remote, &operation_id) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::Receipt(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::Claim {
             channel_id,
             agent_id,
@@ -2645,6 +2664,51 @@ fn transition_apply(
     remote_body(cache, identity, store, remote, |token| {
         remote.transition_apply(&identity.origin, token, channel_id, &body)
     })
+}
+
+/// One account-keyed transfer or leave receipt for the operator terminal
+/// (F-038). It returns the server's bounded receipt body (IDs, kind, a state
+/// word and timestamps) and never a body, reason or reference.
+fn fetch_receipt(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    operation_id: &str,
+) -> Result<Value, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_operation(&identity.origin, token, operation_id)
+    })?;
+    match response.status {
+        200 => {
+            let body = response.body;
+            let object = body
+                .as_object()
+                .ok_or(WorkerFailure::InvalidResponse)?
+                .clone();
+            // Keep only the documented receipt fields; never echo an unknown
+            // server field into the terminal.
+            let mut receipt = serde_json::Map::new();
+            for key in [
+                "operation_id",
+                "channel_id",
+                "message_id",
+                "seq",
+                "kind",
+                "result",
+                "created_at",
+            ] {
+                if let Some(value) = object.get(key)
+                    && !value.is_null()
+                {
+                    receipt.insert(key.to_owned(), value.clone());
+                }
+            }
+            Ok(Value::Object(receipt))
+        }
+        404 => Err(WorkerFailure::Remote("not_found".to_owned())),
+        _ => Err(remote_failure(&response)),
+    }
 }
 
 /// Find this profile's agent in a remote channel roster. The account ID comes
@@ -4960,6 +5024,52 @@ mod tests {
             assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
             assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
             assert_eq!(remote.refreshes.load(Ordering::SeqCst), refreshes);
+        }
+    }
+
+    #[test]
+    fn an_operator_receipt_keeps_only_documented_fields() {
+        fn full_receipt() -> Result<HttpResponse, ClientError> {
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: serde_json::json!({
+                    "operation_id": "00000000-0000-4000-8000-0000000000f1",
+                    "channel_id": "00000000-0000-4000-8000-0000000000c1",
+                    "message_id": "00000000-0000-4000-8000-0000000000e1",
+                    "seq": 7,
+                    "kind": "transfer",
+                    "result": "committed",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "body": "synthetic body",
+                    "reason": "operator override",
+                    "effect_ref": "opaque",
+                    "access_token": "pqa_SYNTHETIC",
+                }),
+            })
+        }
+
+        let remote = ScriptedRemote {
+            fetch: Some(full_receipt),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, _sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let receipt = fetch_receipt(
+            &mut cache,
+            &identity(),
+            &store,
+            &remote,
+            "00000000-0000-4000-8000-0000000000f1",
+        )
+        .expect("receipt");
+        assert_eq!(receipt["kind"], "transfer");
+        assert_eq!(receipt["result"], "committed");
+        for key in ["body", "reason", "effect_ref", "access_token"] {
+            assert!(receipt.get(key).is_none(), "{key} leaked: {receipt}");
         }
     }
 

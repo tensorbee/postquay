@@ -703,7 +703,9 @@ fn stale_reconnect_narrow_resize_and_no_color() {
         "narrow layout did not render the resize hint: {:?}",
         view.text()
     );
-    view.send(b"nblind\tinfra\r");
+    // N and B are blocked while the layout is too small; neither opens a form
+    // and neither writes a channel or binding.
+    view.send(b"nb");
     sleep(Duration::from_millis(250));
     assert_eq!(
         snapshot(&home)["data"]["channel_count"].as_u64(),
@@ -711,6 +713,7 @@ fn stale_reconnect_narrow_resize_and_no_color() {
         "a blind mutation ran while the layout was too small"
     );
     assert!(!view.text().contains("NEW CHANNEL"), "{}", view.text());
+    assert!(!view.text().contains("BIND WORKSPACE"), "{}", view.text());
 
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
@@ -1340,6 +1343,177 @@ fn operator_form_cancellation_and_failures_show_service_results() {
             .unwrap()
             .len(),
         0
+    );
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+#[test]
+fn live_v_and_l_keys_follow_the_demo_meanings_and_demo_keys_do_nothing() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+
+    let mut view = Pty::spawn(&home, 100, 30, false);
+    assert!(
+        view.wait_text("cleanroom", Duration::from_secs(5)),
+        "live view did not start: {:?}",
+        view.text()
+    );
+
+    // The demo's acknowledgement and time controls do nothing in live mode.
+    let before = snapshot(&home)["data"].clone();
+    view.send(b"ACKg");
+    sleep(Duration::from_millis(400));
+    assert_eq!(
+        snapshot(&home)["data"],
+        before,
+        "a demo key changed live state"
+    );
+
+    // Live V on a local channel is refused; it never opens a departure view.
+    view.send(b"v");
+    assert!(
+        view.wait_text(
+            "Coordination is available only on remote",
+            Duration::from_secs(3)
+        ),
+        "live V was not refused: {:?}",
+        view.text()
+    );
+    assert!(!view.text().contains("V · DEPARTURE"), "{}", view.text());
+
+    // Live L opens the local-only detach preview.
+    view.send(b"l");
+    assert!(
+        view.wait_text("L · DETACH", Duration::from_secs(3)),
+        "live L did not open detach: {:?}",
+        view.text()
+    );
+    assert!(view.wait_text("Type DETACH", Duration::from_secs(3)));
+    view.send(b"\x1b");
+    assert!(
+        view.wait_text("cleanroom", Duration::from_secs(3)),
+        "Esc did not return to the channel list: {:?}",
+        view.text()
+    );
+
+    // The typed confirmation is required before the channel is hidden.
+    view.send(b"l");
+    assert!(view.wait_text("L · DETACH", Duration::from_secs(3)));
+    view.send(b"\r");
+    assert!(
+        view.wait_text("CONFIRM · DETACH", Duration::from_secs(3)),
+        "detach did not ask for a typed confirmation: {:?}",
+        view.text()
+    );
+    view.send(b"DETAC\r");
+    sleep(Duration::from_millis(250));
+    assert!(
+        view.text().contains("CONFIRM · DETACH"),
+        "a wrong phrase closed the confirmation"
+    );
+    view.send(b"\x08H\r");
+    assert!(
+        view.wait_text("Detached locally", Duration::from_secs(3)),
+        "a correct phrase did not detach: {:?}",
+        view.text()
+    );
+    assert!(
+        !view.text().contains("cleanroom"),
+        "the detached channel is still listed: {:?}",
+        view.text()
+    );
+
+    // Detach is local only: the journal and the daemon snapshot still hold it.
+    let after = snapshot(&home);
+    assert_eq!(
+        after["data"]["channel_count"].as_u64(),
+        Some(1),
+        "local detach removed the channel from the daemon"
+    );
+    assert!(
+        after["data"]["channels"]
+            .as_array()
+            .expect("channels")
+            .iter()
+            .any(|channel| channel["name"].as_str() == Some("cleanroom")),
+        "{after}"
+    );
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn operator_coordination_commands_refuse_a_session_and_keep_the_journal_read_only() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+
+    let before = snapshot(&home)["data"].clone();
+    for command in [
+        "coordination",
+        "transition_preview",
+        "transition",
+        "coordination_grant",
+    ] {
+        let response = raw_request(
+            &home,
+            json!({
+                "version": 1,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": command,
+                "session": "not-a-capability",
+                "profile": "eng",
+                "channel": "cleanroom",
+            }),
+        );
+        assert_eq!(
+            response["error"]["code"].as_str(),
+            Some("operator_forbidden"),
+            "{command}: {response}"
+        );
+        assert_eq!(response["error"]["retryable"].as_bool(), Some(false));
+    }
+    let after = snapshot(&home)["data"].clone();
+    assert_eq!(before, after, "a refused coordination command wrote state");
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn live_coordination_views_keep_no_color_and_narrow_resize() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+
+    let mut view = Pty::spawn(&home, 100, 30, true);
+    assert!(view.wait_text("cleanroom", Duration::from_secs(5)));
+    view.send(b"l");
+    assert!(view.wait_text("L · DETACH", Duration::from_secs(3)));
+    assert!(
+        !view.raw().contains("\u{1b}[38;2") && !view.raw().contains("\u{1b}[48;2"),
+        "NO_COLOR emitted truecolor in a coordination view: {:?}",
+        view.raw()
+    );
+
+    view.resize(40, 12);
+    assert!(
+        view.wait_text("Resize", Duration::from_secs(3)),
+        "narrow live view did not render the resize hint: {:?}",
+        view.text()
     );
 
     view.send(b"q");

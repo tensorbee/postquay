@@ -2375,7 +2375,9 @@ Postquay 0.1.0
 
 Usage:
   postquay demo                 Open the offline sandbox preview.
-  postquay tui                  Open the live local operator view and controls.
+  postquay tui                  Open the live local operator view and controls;
+                                C H T J V L open coordination, handover,
+                                transfer, join, departure and detach.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
