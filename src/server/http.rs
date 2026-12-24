@@ -71,6 +71,7 @@ pub enum Handler {
     ChannelRoster,
     ChannelEvents,
     ChannelSnapshot,
+    ChannelTombstone,
     ChannelJoin,
     CreateInvitation,
     ListChannelInvitations,
@@ -106,6 +107,14 @@ pub enum Handler {
     TransitionApply,
     DutyCreate,
     CoordinatorOverride,
+    AccountLeave,
+    LifecyclePreview,
+    LifecycleArchive,
+    LifecycleRestore,
+    LifecycleStatus,
+    PurgeApprove,
+    PurgeRequest,
+    JobStatus,
 }
 
 #[derive(Debug, Clone)]
@@ -238,6 +247,12 @@ pub const ROUTES: &[RouteSpec] = &[
         path: "/v1/channels/{channel_id}/snapshot",
         auth: AuthClass::Tenant,
         handler: Handler::ChannelSnapshot,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/tombstone",
+        auth: AuthClass::Tenant,
+        handler: Handler::ChannelTombstone,
     },
     RouteSpec {
         method: Method::POST,
@@ -409,6 +424,54 @@ pub const ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: Method::POST,
+        path: "/v1/channels/{channel_id}/account-leave",
+        auth: AuthClass::Tenant,
+        handler: Handler::AccountLeave,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/channels/{channel_id}/preview",
+        auth: AuthClass::Tenant,
+        handler: Handler::LifecyclePreview,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/channels/{channel_id}/archive",
+        auth: AuthClass::Tenant,
+        handler: Handler::LifecycleArchive,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/channels/{channel_id}/restore",
+        auth: AuthClass::Tenant,
+        handler: Handler::LifecycleRestore,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/admin/channels/{channel_id}/lifecycle",
+        auth: AuthClass::Tenant,
+        handler: Handler::LifecycleStatus,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/channels/{channel_id}/purge/approve",
+        auth: AuthClass::Tenant,
+        handler: Handler::PurgeApprove,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/channels/{channel_id}/purge",
+        auth: AuthClass::Tenant,
+        handler: Handler::PurgeRequest,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/admin/jobs/{job_id}",
+        auth: AuthClass::Tenant,
+        handler: Handler::JobStatus,
+    },
+    RouteSpec {
+        method: Method::POST,
         path: "/v1/channels/{channel_id}/duties",
         auth: AuthClass::Tenant,
         handler: Handler::DutyCreate,
@@ -533,6 +596,7 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::GET, Handler::ChannelRoster) => get(routes::channels::roster),
         (Method::GET, Handler::ChannelEvents) => get(routes::channels::events),
         (Method::GET, Handler::ChannelSnapshot) => get(routes::channels::snapshot),
+        (Method::GET, Handler::ChannelTombstone) => get(routes::channels::tombstone),
         (Method::POST, Handler::ChannelJoin) => post(routes::channels::join),
         (Method::POST, Handler::CreateInvitation) => post(routes::invitations::create_invitation),
         (Method::GET, Handler::ListChannelInvitations) => {
@@ -566,6 +630,14 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::CoordinatorOverride) => {
             post(routes::transitions::override_proposal)
         }
+        (Method::POST, Handler::AccountLeave) => post(routes::channels::account_leave),
+        (Method::POST, Handler::LifecyclePreview) => post(routes::lifecycle::preview),
+        (Method::POST, Handler::LifecycleArchive) => post(routes::lifecycle::archive),
+        (Method::POST, Handler::LifecycleRestore) => post(routes::lifecycle::restore),
+        (Method::GET, Handler::LifecycleStatus) => get(routes::lifecycle::status),
+        (Method::POST, Handler::PurgeApprove) => post(routes::lifecycle::purge_approve),
+        (Method::POST, Handler::PurgeRequest) => post(routes::lifecycle::purge),
+        (Method::GET, Handler::JobStatus) => get(routes::lifecycle::job_status),
         (Method::POST, Handler::CreateUpload) => post(routes::uploads::create_upload),
         (Method::PATCH, Handler::UploadChunk) => patch(routes::uploads::upload_chunk),
         (Method::GET, Handler::UploadStatus) => get(routes::uploads::upload_status),
@@ -1137,6 +1209,7 @@ mod tests {
             .replace("{message_id}", "00000000-0000-4000-8000-000000000006")
             .replace("{lease_id}", "00000000-0000-4000-8000-000000000007")
             .replace("{effect_id}", "00000000-0000-4000-8000-000000000008")
+            .replace("{job_id}", "00000000-0000-4000-8000-000000000009")
             .replace("{attachment_index}", "1")
     }
 
@@ -1150,7 +1223,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 55);
+        assert_eq!(ROUTES.len(), 64);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1169,6 +1242,7 @@ mod tests {
                 | "/v1/channels/{channel_id}/roster"
                 | "/v1/channels/{channel_id}/events"
                 | "/v1/channels/{channel_id}/snapshot"
+                | "/v1/channels/{channel_id}/tombstone"
                 | "/v1/channels/{channel_id}/join"
                 | "/v1/channels/{channel_id}/invitations"
                 | "/v1/join-preview"
@@ -1196,6 +1270,14 @@ mod tests {
                 | "/v1/channels/{channel_id}/transitions/preview"
                 | "/v1/channels/{channel_id}/transitions"
                 | "/v1/channels/{channel_id}/transitions/override"
+                | "/v1/channels/{channel_id}/account-leave"
+                | "/v1/admin/channels/{channel_id}/preview"
+                | "/v1/admin/channels/{channel_id}/archive"
+                | "/v1/admin/channels/{channel_id}/restore"
+                | "/v1/admin/channels/{channel_id}/purge/approve"
+                | "/v1/admin/channels/{channel_id}/purge"
+                | "/v1/admin/jobs/{job_id}"
+                | "/v1/admin/channels/{channel_id}/lifecycle"
                 | "/v1/channels/{channel_id}/duties"
                 | "/v1/channels/{channel_id}/uploads"
                 | "/v1/uploads/{upload_id}"

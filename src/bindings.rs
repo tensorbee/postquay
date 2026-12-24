@@ -6,9 +6,13 @@
 //! root; there is no ambient directory fallback.
 
 use crate::domain::ErrorBody;
+use crate::file_io::FilePool;
 use crate::profiles::{self, ProfileRuntime};
+use crate::spool::Spool;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -87,6 +91,10 @@ pub struct ChannelRef {
     pub profile_id: Option<String>,
     pub profile: Option<String>,
     pub remote_channel_id: Option<String>,
+    /// F-039: the durable local detach marker; `None` while attached.
+    pub detached_at: Option<String>,
+    /// F-039: the last explicit local cache removal.
+    pub cache_cleared_at: Option<String>,
 }
 
 /// Resolve exactly one channel by name and optional profile. Without a profile
@@ -97,7 +105,9 @@ pub fn resolve_channel(
     name: &str,
     profile: Option<&str>,
 ) -> Result<ChannelRef, ErrorBody> {
-    if !valid_name(name) {
+    // A lookup may name a local purged-channel tombstone (for status, export and
+    // inspection); creation still requires a valid short name.
+    if !crate::names::is_valid_lookup_name(name) {
         return Err(invalid_name());
     }
     let rows = match profile {
@@ -108,7 +118,8 @@ pub fn resolve_channel(
             let mut statement = connection
                 .prepare(
                     "SELECT c.channel_id, c.name, c.generation, c.desired_state,
-                            c.observed_state, c.profile_id, p.name, c.remote_channel_id
+                            c.observed_state, c.profile_id, p.name, c.remote_channel_id,
+                            c.detached_at, c.cache_cleared_at
                      FROM channels c
                      JOIN profiles p ON p.profile_id = c.profile_id
                      WHERE c.name = ?1 AND p.name = ?2
@@ -125,7 +136,8 @@ pub fn resolve_channel(
             let mut statement = connection
                 .prepare(
                     "SELECT c.channel_id, c.name, c.generation, c.desired_state,
-                            c.observed_state, c.profile_id, p.name, c.remote_channel_id
+                            c.observed_state, c.profile_id, p.name, c.remote_channel_id,
+                            c.detached_at, c.cache_cleared_at
                      FROM channels c
                      LEFT JOIN profiles p ON p.profile_id = c.profile_id
                      WHERE c.name = ?1
@@ -156,6 +168,8 @@ fn channel_ref_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRef> {
         profile_id: row.get(5)?,
         profile: row.get(6)?,
         remote_channel_id: row.get(7)?,
+        detached_at: row.get(8)?,
+        cache_cleared_at: row.get(9)?,
     })
 }
 
@@ -166,10 +180,21 @@ pub fn set_channel_state(
     desired: &str,
 ) -> Result<Value, ErrorBody> {
     let resolved = resolve_channel(connection, channel, profile)?;
+    if desired == "running" && resolved.detached_at.is_some() {
+        return Err(ErrorBody::channel_detached());
+    }
+    if desired == "running" && channel_purged(connection, &resolved.channel_id)? {
+        // A confirmed purge is irreversible on this device: the channel can
+        // never be restarted or reattached (S7-R7).
+        return Err(ErrorBody::channel_purged());
+    }
     connection
         .execute(
             "UPDATE channels
-             SET desired_state = ?1, observed_state = ?1,
+             SET desired_state = ?1,
+                 observed_state = CASE
+                     WHEN detached_at IS NOT NULL AND ?1 = 'stopped'
+                     THEN 'detached' ELSE ?1 END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE channel_id = ?2",
             params![desired, &resolved.channel_id],
@@ -184,7 +209,625 @@ pub fn set_channel_state(
         "profile": resolved.profile,
         "profile_id": resolved.profile_id,
         "remote_channel_id": resolved.remote_channel_id,
+        "detached_at": resolved.detached_at,
+        "cache_cleared_at": resolved.cache_cleared_at,
     }))
+}
+
+/// Resolve a channel for detach/reattach. A local channel has no profile, so a
+/// profile-scoped lookup does not find it; recognise it by name and fail closed
+/// with `unsupported` instead of `unknown_channel` (F-039).
+fn resolve_lifecycle_channel(
+    connection: &Connection,
+    channel: &str,
+    profile: &str,
+) -> Result<ChannelRef, ErrorBody> {
+    match resolve_channel(connection, channel, Some(profile)) {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if error.code == "unknown_channel" => {
+            if let Ok(local) = resolve_channel(connection, channel, None)
+                && local.profile_id.is_none()
+            {
+                return Err(ErrorBody::unsupported_detach());
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// One local detach request (F-039). No server call is ever made.
+#[derive(Debug, Clone, Default)]
+pub struct DetachOptions {
+    pub keep_held: bool,
+    pub discard_pending: bool,
+    pub export: Option<PathBuf>,
+    pub remove_cache: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PendingCounts {
+    queued: i64,
+    uncertain: i64,
+    held: i64,
+    quarantined: i64,
+}
+
+impl PendingCounts {
+    fn total(self) -> i64 {
+        self.queued + self.uncertain + self.held + self.quarantined
+    }
+
+    fn json(self) -> Value {
+        json!({
+            "queued": self.queued,
+            "uncertain": self.uncertain,
+            "held": self.held,
+            "quarantined": self.quarantined,
+        })
+    }
+}
+
+fn pending_counts(connection: &Connection, channel_id: &str) -> Result<PendingCounts, ErrorBody> {
+    let mut counts = connection
+        .query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM outbox
+                 WHERE channel_id = ?1 AND state = 'queued'),
+               (SELECT COUNT(*) FROM outbox
+                 WHERE channel_id = ?1 AND state = 'uncertain'),
+               (SELECT COUNT(*) FROM held_drafts WHERE channel_id = ?1)",
+            params![channel_id],
+            |row| {
+                Ok(PendingCounts {
+                    queued: row.get(0)?,
+                    uncertain: row.get(1)?,
+                    held: row.get(2)?,
+                    quarantined: 0,
+                })
+            },
+        )
+        .map_err(|_| journal_error())?;
+    counts.quarantined = crate::sync_quarantine::count(connection, channel_id)?;
+    Ok(counts)
+}
+
+/// Detach one remote channel locally. One short `BEGIN IMMEDIATE` transaction
+/// settles pending work, deletes every binding and marks the channel detached;
+/// no worker request and no network call are made. Cache row deletion shares
+/// the transaction; file deletion runs afterwards on the file pool.
+#[allow(clippy::too_many_arguments)]
+pub fn detach(
+    connection: &mut Connection,
+    state_dir: &Path,
+    files: &FilePool,
+    spool: &Spool,
+    channel: &str,
+    profile: &str,
+    options: &DetachOptions,
+) -> Result<Value, ErrorBody> {
+    // `--keep-held` and `--discard-pending` are exclusive choices. Refuse the
+    // combination before resolving the channel or touching the journal so a
+    // contradictory request can never discard work it was told to keep
+    // (docs/removal.md step 1).
+    if options.keep_held && options.discard_pending {
+        return Err(ErrorBody::invalid_request());
+    }
+    let resolved = resolve_lifecycle_channel(connection, channel, profile)?;
+    if resolved.profile_id.is_none() || resolved.remote_channel_id.is_none() {
+        return Err(ErrorBody::unsupported_detach());
+    }
+    if resolved.detached_at.is_some() {
+        return Err(ErrorBody::channel_detached());
+    }
+    let pending = pending_counts(connection, &resolved.channel_id)?;
+    if pending.total() > 0
+        && !options.keep_held
+        && !options.discard_pending
+        && options.export.is_none()
+    {
+        return Err(ErrorBody::pending_work(pending.json()));
+    }
+    // A purged channel's history may be removed only after its quarantine is
+    // settled; otherwise the operator still has unsent material to inspect.
+    if options.remove_cache && pending.quarantined > 0 {
+        return Err(ErrorBody::pending_work(pending.json()));
+    }
+    // Export copies are written before the transaction and never settle the
+    // rows by themselves; export alone still refuses below.
+    let exported = match &options.export {
+        Some(directory) => export_pending(connection, &resolved.channel_id, directory)?,
+        None => 0,
+    };
+
+    let mut spool_ids = Vec::new();
+    let mut cache_files = Vec::new();
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| journal_error())?;
+    let detached: Option<Option<String>> = transaction
+        .query_row(
+            "SELECT detached_at FROM channels WHERE channel_id = ?1",
+            params![&resolved.channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    if detached.flatten().is_some() {
+        return Err(ErrorBody::channel_detached());
+    }
+    let pending = pending_counts(&transaction, &resolved.channel_id)?;
+    if pending.total() > 0 && !options.keep_held && !options.discard_pending {
+        return Err(ErrorBody::pending_work(pending.json()));
+    }
+    if options.keep_held {
+        crate::messages::hold_channel_in_transaction(
+            &transaction,
+            &resolved.channel_id,
+            "channel_detached",
+        )?;
+    }
+    if options.discard_pending {
+        spool_ids = discard_pending_rows(&transaction, &resolved.channel_id)?;
+    }
+    let cache_cleared = if options.remove_cache {
+        let after = pending_counts(&transaction, &resolved.channel_id)?;
+        if after.total() > 0 {
+            return Err(ErrorBody::pending_work(after.json()));
+        }
+        let rows =
+            crate::attachments::clear_channel_cache_rows(&transaction, &resolved.channel_id)?;
+        cache_files = rows.cache_files;
+        spool_ids.extend(rows.spool_ids);
+        true
+    } else {
+        false
+    };
+    transaction
+        .execute(
+            "DELETE FROM bindings WHERE channel_id = ?1",
+            params![&resolved.channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE channels
+             SET desired_state = 'stopped',
+                 observed_state = CASE WHEN observed_state = 'purged'
+                     THEN 'purged' ELSE 'detached' END,
+                 detached_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 cache_cleared_at = CASE WHEN ?1 = 1
+                     THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     ELSE cache_cleared_at END,
+                 -- A revoked server membership is durable and cannot be
+                 -- rediscovered offline, so keep it across a detach.
+                 last_error = CASE WHEN last_error = 'membership_revoked'
+                     THEN last_error ELSE NULL END,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?2",
+            params![cache_cleared as i64, &resolved.channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())?;
+
+    // Files are removed only after the rows commit, so a failed transaction
+    // never leaves a row pointing at a deleted file (S5-R3).
+    let mut removed = HashSet::new();
+    for spool_id in spool_ids {
+        for path in [spool.file_path(&spool_id), spool.temp_path(&spool_id)] {
+            if removed.insert(path.clone()) {
+                files.remove(&path);
+            }
+        }
+    }
+    for path in cache_files {
+        if removed.insert(path.clone()) {
+            files.remove(&path);
+        }
+    }
+    for path in crate::attachments::channel_cache_files(state_dir, &resolved.channel_id) {
+        if removed.insert(path.clone()) {
+            files.remove(&path);
+        }
+    }
+
+    let (detached_at, cache_cleared_at): (Option<String>, Option<String>) = connection
+        .query_row(
+            "SELECT detached_at, cache_cleared_at FROM channels WHERE channel_id = ?1",
+            params![&resolved.channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| journal_error())?;
+    Ok(json!({
+        "channel_id": resolved.channel_id,
+        "channel": resolved.name,
+        "profile": resolved.profile,
+        "profile_id": resolved.profile_id,
+        "remote_channel_id": resolved.remote_channel_id,
+        "generation": resolved.generation,
+        "detached": true,
+        "detached_at": detached_at,
+        "cache_cleared": cache_cleared,
+        "cache_cleared_at": cache_cleared_at,
+        "queued": pending.queued,
+        "uncertain": pending.uncertain,
+        "held": pending.held,
+        "exported": exported,
+    }))
+}
+
+/// Delete every pending outbox row and held draft for one channel in the
+/// caller's transaction, plus their upload progress and spool rows. Returns the
+/// spool IDs whose files must be removed after the commit.
+fn discard_pending_rows(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+) -> Result<Vec<String>, ErrorBody> {
+    let spool_ids: Vec<String> = {
+        let mut statement = transaction
+            .prepare("SELECT spool_id FROM spool_files WHERE channel_id = ?1 ORDER BY spool_id")
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map(params![channel_id], |row| row.get::<_, String>(0))
+            .map_err(|_| journal_error())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| journal_error())?
+    };
+    for statement in [
+        "DELETE FROM outbox WHERE channel_id = ?1 AND state IN ('queued','uncertain')",
+        "DELETE FROM held_drafts WHERE channel_id = ?1",
+        "DELETE FROM upload_progress WHERE channel_id = ?1",
+        "DELETE FROM spool_files WHERE channel_id = ?1",
+    ] {
+        transaction
+            .execute(statement, params![channel_id])
+            .map_err(|_| journal_error())?;
+    }
+    Ok(spool_ids)
+}
+
+/// Write one 0600 JSON file per pending row to an explicit owner-only
+/// destination. The payload keeps only the send fields, the operation and the
+/// staged manifest; no credential, token or invitation secret is ever present.
+fn export_pending(
+    connection: &Connection,
+    channel_id: &str,
+    directory: &Path,
+) -> Result<usize, ErrorBody> {
+    std::fs::create_dir_all(directory).map_err(|_| ErrorBody::export_failed())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| ErrorBody::export_failed())?;
+        let mode = std::fs::metadata(directory)
+            .map_err(|_| ErrorBody::export_failed())?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(ErrorBody::export_failed());
+        }
+    }
+    let mut rows: Vec<(String, String, Option<String>, String)> = Vec::new();
+    {
+        let mut statement = connection
+            .prepare(
+                "SELECT operation_id, message_id, staged_files, payload FROM outbox
+                 WHERE channel_id = ?1 AND state IN ('queued','uncertain')
+                 ORDER BY created_at, operation_id",
+            )
+            .map_err(|_| journal_error())?;
+        let iter = statement
+            .query_map(params![channel_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                ))
+            })
+            .map_err(|_| journal_error())?;
+        rows.extend(
+            iter.map(|row| row.map_err(|_| journal_error()))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    {
+        let mut statement = connection
+            .prepare(
+                "SELECT operation_id, message_id, payload FROM held_drafts
+                 WHERE channel_id = ?1
+                 ORDER BY held_at, operation_id",
+            )
+            .map_err(|_| journal_error())?;
+        let iter = statement
+            .query_map(params![channel_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    None,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| journal_error())?;
+        rows.extend(
+            iter.map(|row| row.map_err(|_| journal_error()))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    for (operation_id, message_id, staged_files, payload) in &rows {
+        let mut object = serde_json::from_str::<Value>(payload)
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        object.insert("operation_id".into(), json!(operation_id));
+        object.insert("message_id".into(), json!(message_id));
+        let manifest = staged_files
+            .clone()
+            .or_else(|| object.get("staged_files").map(Value::to_string))
+            .unwrap_or_else(|| "[]".to_owned());
+        object.insert(
+            "staged_files".into(),
+            serde_json::from_str::<Value>(&manifest).unwrap_or_else(|_| json!([])),
+        );
+        let path = directory.join(format!("{operation_id}.json"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|_| ErrorBody::export_failed())?;
+        let text = Value::Object(object).to_string();
+        file.write_all(text.as_bytes())
+            .map_err(|_| ErrorBody::export_failed())?;
+    }
+    Ok(rows.len())
+}
+
+/// Reattach a detached remote channel to its existing `remote_self` membership.
+/// It only restores the local binding and clears the marker; the channel stays
+/// stopped until the operator runs `channel start`.
+pub fn reattach(
+    connection: &mut Connection,
+    channel: &str,
+    profile: &str,
+    root: Option<&str>,
+    agent: Option<&str>,
+) -> Result<Value, ErrorBody> {
+    let resolved = resolve_lifecycle_channel(connection, channel, profile)?;
+    if resolved.profile_id.is_none() || resolved.remote_channel_id.is_none() {
+        return Err(ErrorBody::unsupported_detach());
+    }
+    if channel_purged(connection, &resolved.channel_id)? {
+        return Err(ErrorBody::channel_purged());
+    }
+    if resolved.detached_at.is_none() {
+        return Err(ErrorBody::channel_not_detached());
+    }
+    // A revoked server membership cannot be restored by a local reattach. The
+    // marker is kept across detach because it cannot be rediscovered offline.
+    let revoked: i64 = connection
+        .query_row(
+            "SELECT observed_state = 'membership_revoked'
+                    OR COALESCE(last_error, '') = 'membership_revoked'
+             FROM channels WHERE channel_id = ?1",
+            params![&resolved.channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if revoked != 0 {
+        return Err(ErrorBody::membership_revoked());
+    }
+    let root = root.ok_or_else(invalid_path)?;
+    let canonical = canonical_dir(root)?;
+    let root = canonical.to_str().ok_or_else(invalid_path)?.to_owned();
+    let remote_agent_name: Option<String> = connection
+        .query_row(
+            "SELECT remote_agent_name FROM channels WHERE channel_id = ?1",
+            params![&resolved.channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    let agent_name = match agent {
+        Some(agent) => agent.to_owned(),
+        None => remote_agent_name.ok_or_else(membership_revoked)?,
+    };
+    if !valid_name(&agent_name) {
+        return Err(invalid_name());
+    }
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| journal_error())?;
+    let agent_id: Option<String> = transaction
+        .query_row(
+            "SELECT agent_id FROM memberships
+             WHERE channel_id = ?1 AND display_name = ?2 AND origin = 'remote_self'",
+            params![&resolved.channel_id, &agent_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let agent_id = agent_id.ok_or_else(membership_revoked)?;
+    let existing: Option<String> = transaction
+        .query_row(
+            "SELECT binding_id FROM bindings
+             WHERE channel_id = ?1 AND agent_id = ?2 AND canonical_root = ?3",
+            params![&resolved.channel_id, &agent_id, &root],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let binding_id = match existing {
+        Some(binding_id) => binding_id,
+        None => {
+            let binding_id = Uuid::new_v4().to_string();
+            transaction
+                .execute(
+                    "INSERT INTO bindings
+                     (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                    params![&binding_id, &resolved.channel_id, &agent_id, &root],
+                )
+                .map_err(|_| journal_error())?;
+            binding_id
+        }
+    };
+    transaction
+        .execute(
+            "UPDATE channels
+             SET detached_at = NULL, desired_state = 'stopped',
+                 observed_state = 'stopped', last_error = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1",
+            params![&resolved.channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(json!({
+        "reattached": true,
+        "binding_id": binding_id,
+        "channel_id": resolved.channel_id,
+        "channel": resolved.name,
+        "profile": resolved.profile,
+        "profile_id": resolved.profile_id,
+        "remote_channel_id": resolved.remote_channel_id,
+        "generation": resolved.generation,
+        "agent_id": agent_id,
+        "agent": agent_name,
+        "root": root,
+        "detached_at": Value::Null,
+    }))
+}
+
+/// Whether a channel was confirmed purged on this device (F-042). The marker is
+/// durable: a purge can never be undone locally.
+pub(crate) fn channel_purged(connection: &Connection, channel_id: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT observed_state = 'purged'
+                    OR COALESCE(last_error, '') = 'channel_purged'
+             FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .map_err(|_| journal_error())
+}
+
+/// Apply a confirmed purge to one local channel (S7-R7). One transaction stops
+/// the channel, deletes every binding, marks it `purged`, suppresses its
+/// notifications by leaving it stopped, and moves every queued, uncertain and
+/// held row into `sync_quarantine` with `channel_purged`. Local history, spool
+/// files and `upload_progress` stay readable until the operator removes them.
+pub fn apply_purged(
+    connection: &mut Connection,
+    channel_id: &str,
+    generation: i64,
+) -> Result<Value, ErrorBody> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| journal_error())?;
+    let row: Option<(String, Option<String>)> = transaction
+        .query_row(
+            "SELECT name, profile_id FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let Some((name, profile_id)) = row else {
+        return Err(unknown_channel());
+    };
+    let report = crate::sync_quarantine::quarantine_purged(&transaction, channel_id)?;
+    transaction
+        .execute(
+            "DELETE FROM bindings WHERE channel_id = ?1",
+            params![channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    // Free the display name for a new remote channel with a fresh ID. The
+    // tombstone name carries a `~`, so it can never be created as a channel and
+    // the scoped name index stays unique; the local history remains readable
+    // under it (S7-R7).
+    let purged_name = if crate::names::is_purged_local_name(&name) {
+        name
+    } else {
+        purged_name(&transaction, &name, channel_id, profile_id.as_deref())?
+    };
+    transaction
+        .execute(
+            "UPDATE channels
+             SET name = ?3,
+                 desired_state = 'stopped', observed_state = 'purged',
+                 last_error = 'channel_purged',
+                 generation = MAX(generation, ?2),
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1",
+            params![channel_id, generation, purged_name],
+        )
+        .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE sync_cursors
+             SET state = 'idle', snapshot_head = NULL, snapshot_generation = NULL,
+                 last_error = 'channel_purged',
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1",
+            params![channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(json!({
+        "channel_id": channel_id,
+        "observed_state": "purged",
+        "quarantined": report.total(),
+        "queued": report.queued,
+        "uncertain": report.uncertain,
+        "held": report.held,
+    }))
+}
+
+/// Record an observed archive or restore on one bound channel (F-040).
+///
+/// The server is the authority: `observed_state` becomes `archived` after an
+/// archive and `stopped` after a restore. Both keep the binding but stop the
+/// channel so no queued work replays against the old generation; the caller
+/// holds older queued rows separately. A local channel never reaches here.
+pub fn set_observed_lifecycle(
+    connection: &mut Connection,
+    channel_id: &str,
+    observed_state: &str,
+    generation: i64,
+) -> Result<(), ErrorBody> {
+    if !matches!(observed_state, "archived" | "stopped") {
+        return Err(ErrorBody::new(
+            "invalid_request",
+            false,
+            "The observed lifecycle state is not archived or stopped.",
+        ));
+    }
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| journal_error())?;
+    let updated = transaction
+        .execute(
+            "UPDATE channels
+             SET desired_state = 'stopped', observed_state = ?2,
+                 generation = MAX(generation, ?3), last_error = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1",
+            params![channel_id, observed_state, generation],
+        )
+        .map_err(|_| journal_error())?;
+    if updated != 1 {
+        return Err(unknown_channel());
+    }
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
 }
 
 pub fn bind_path(
@@ -394,6 +1037,20 @@ pub fn validate_session_context(
     if row.generation != grant.generation {
         return Err(stale_generation());
     }
+    // The profile connection label is not the channel phase; read the channel's
+    // own observed state. A client that observed the channel archived refuses
+    // the write with the server's code before the stopped-channel refusal.
+    let channel_observed: Option<String> = connection
+        .query_row(
+            "SELECT observed_state FROM channels WHERE channel_id = ?1",
+            params![&row.channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    if channel_observed.as_deref() == Some("archived") {
+        return Err(ErrorBody::channel_not_open());
+    }
     if row.desired != "running" {
         return Err(channel_stopped());
     }
@@ -504,6 +1161,34 @@ fn canonical_dir(path: &str) -> Result<PathBuf, ErrorBody> {
 
 fn valid_name(name: &str) -> bool {
     crate::names::is_valid_short_name(name)
+}
+
+/// The local tombstone name for a purged channel. The eight-character suffix is
+/// checked against the scoped name index; if it is already taken (an extremely
+/// unlikely UUID prefix collision), the full local channel ID is used instead.
+fn purged_name(
+    transaction: &rusqlite::Transaction<'_>,
+    name: &str,
+    channel_id: &str,
+    profile_id: Option<&str>,
+) -> Result<String, ErrorBody> {
+    let candidate = crate::names::purged_local_name(name, channel_id);
+    let taken: bool = transaction
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM channels
+                 WHERE COALESCE(profile_id, 'local') = COALESCE(?1, 'local')
+                   AND name = ?2 AND channel_id <> ?3
+             )",
+            params![profile_id, &candidate, channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if taken {
+        Ok(crate::names::purged_local_name_full(name, channel_id))
+    } else {
+        Ok(candidate)
+    }
 }
 
 /// Insert the local provisioning row before the remote create request. The
@@ -753,6 +1438,11 @@ pub fn adopt_remote_channel(
     visible_from_seq: i64,
     agent: Option<(&str, &str)>,
 ) -> Result<String, ErrorBody> {
+    // A remote channel name is a valid short name on the server; never let it
+    // match a local purged-channel tombstone name.
+    if !valid_name(name) {
+        return Err(invalid_name());
+    }
     // A known channel with no new agent needs no write; reconciliation calls
     // this for every listed channel.
     if agent.is_none()
@@ -830,7 +1520,8 @@ pub fn channel_list(connection: &Connection, runtime: &ProfileRuntime) -> Result
                     (SELECT COUNT(*) FROM bindings b
                      WHERE b.channel_id = c.channel_id),
                     COALESCE((SELECT MIN(m.visible_from_seq) FROM memberships m
-                              WHERE m.channel_id = c.channel_id), 1)
+                              WHERE m.channel_id = c.channel_id), 1),
+                    c.detached_at, c.cache_cleared_at
              FROM channels c
              LEFT JOIN profiles p ON p.profile_id = c.profile_id
              ORDER BY (c.profile_id IS NOT NULL), COALESCE(p.name, ''),
@@ -851,6 +1542,8 @@ pub fn channel_list(connection: &Connection, runtime: &ProfileRuntime) -> Result
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, i64>(9)?,
                 row.get::<_, i64>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
             ))
         })
         .map_err(|_| journal_error())?;
@@ -868,6 +1561,8 @@ pub fn channel_list(connection: &Connection, runtime: &ProfileRuntime) -> Result
             profile_observed,
             binding_count,
             visible_from_seq,
+            detached_at,
+            cache_cleared_at,
         ) = row.map_err(|_| journal_error())?;
         let connection_label = match &profile_id {
             None => "local",
@@ -890,6 +1585,8 @@ pub fn channel_list(connection: &Connection, runtime: &ProfileRuntime) -> Result
             "connection": connection_label,
             "binding_count": binding_count,
             "visible_from_seq": visible_from_seq,
+            "detached_at": detached_at,
+            "cache_cleared_at": cache_cleared_at,
         }));
     }
     let profiles =
@@ -1009,6 +1706,21 @@ pub fn channel_profile(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
+        .map_err(|_| journal_error())
+}
+
+/// True when the local channel carries a detach marker (F-039). A detached
+/// channel accepts no server result: its bindings are gone and its cache may
+/// have been cleared. The check is safe to run inside a writer transaction.
+pub fn channel_detached(connection: &Connection, channel_id: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT detached_at IS NOT NULL FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(|value| value.unwrap_or(false))
         .map_err(|_| journal_error())
 }
 

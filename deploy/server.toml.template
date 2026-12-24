@@ -28,6 +28,15 @@ jwks_cache_seconds = 300
 clock_skew_seconds = 60
 allow_loopback_issuer = false
 
+# Lifecycle policy. The restore window is at least seven days. A global legal
+# hold refuses every purge; retention_seconds adds a floor after archive (0 is
+# off); second_approver requires a different administrator to approve a purge.
+[lifecycle]
+restore_window_seconds = 604800
+legal_hold = false
+retention_seconds = 0
+second_approver = false
+
 # One block per operator-pinned organisation. Duplicate or invalid UUIDs and
 # blank names are refused before the server binds. The commented example shows
 # the shape; provision.sh appends a real block from its arguments.

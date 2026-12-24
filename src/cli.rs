@@ -61,6 +61,68 @@ enum ChannelCommand {
         successor: Option<String>,
         yes: bool,
     },
+    AccountLeave {
+        profile: String,
+        channel: String,
+        transfer_admin_to: Option<String>,
+        yes: bool,
+    },
+    /// Detach one remote channel locally (F-039/F-043).
+    Detach {
+        profile: String,
+        channel: String,
+        keep_held: bool,
+        discard_pending: bool,
+        export: Option<String>,
+        remove_cache: bool,
+        yes: bool,
+    },
+    /// Re-bind one detached remote channel locally (F-039/F-043).
+    Reattach {
+        profile: String,
+        channel: String,
+        root: Option<String>,
+        agent: Option<String>,
+        yes: bool,
+    },
+    /// Mint one archive or restore preview ticket (F-040).
+    Preview {
+        profile: String,
+        channel: String,
+        action: String,
+    },
+    /// Archive one channel with the preview ticket and typed phrase (F-040).
+    Archive {
+        profile: String,
+        channel: String,
+        ticket: String,
+        confirm: Option<String>,
+    },
+    /// Restore one archived channel (F-040).
+    Restore {
+        profile: String,
+        channel: String,
+        ticket: String,
+        confirm: Option<String>,
+    },
+    /// Request one purge job after the restore deadline (F-043).
+    Purge {
+        profile: String,
+        channel: String,
+        ticket: String,
+        confirm: Option<String>,
+    },
+    /// Approve one purge ticket as a second administrator (F-043).
+    PurgeApprove {
+        profile: String,
+        channel: String,
+        ticket: String,
+    },
+    /// Read one channel's lifecycle status (F-040).
+    Status {
+        profile: String,
+        channel: String,
+    },
     ListAll,
     Start {
         name: String,
@@ -82,6 +144,20 @@ enum BackupCommand {
         config: String,
         set: String,
         decrypt_with: Option<String>,
+        deletions: Option<String>,
+        no_independent_deletions: bool,
+    },
+    Deletions {
+        config: String,
+        out: String,
+    },
+}
+
+enum JobCommand {
+    /// Read one purge job's durable status (F-041).
+    Status {
+        profile: Option<String>,
+        job_id: String,
     },
 }
 
@@ -130,6 +206,7 @@ enum Route {
     },
     Channel(ChannelCommand),
     Backup(BackupCommand),
+    Job(JobCommand),
     Bind {
         path: String,
         channel: String,
@@ -268,6 +345,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
         Route::Channel(command) => channel_command(command),
         Route::Backup(command) => backup_command(command),
+        Route::Job(command) => job_command(command),
         Route::Bind {
             path,
             channel,
@@ -348,6 +426,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "profile"
                         | "queue"
                         | "backup"
+                        | "job"
                         | "coordination"
                 ) =>
         {
@@ -360,6 +439,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "serve" => route_serve(rest),
         [first, rest @ ..] if first == "channel" => route_channel(rest),
         [first, rest @ ..] if first == "backup" => route_backup(rest),
+        [first, rest @ ..] if first == "job" => route_job(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
         [first, rest @ ..] if first == "roster" => route_roster(rest),
         [first, rest @ ..] if first == "sync" => route_sync(rest),
@@ -783,6 +863,167 @@ fn route_channel(args: &[String]) -> Route {
             }
             _ => Route::Failure(ErrorBody::unsupported()),
         },
+        "account-leave" => match parse_command_args(
+            &args[1..],
+            &["profile", "channel", "transfer-admin-to"],
+            &["yes", "json"],
+        ) {
+            Ok((positionals, mut values, switches)) if positionals.is_empty() => {
+                let (Some(profile), Some(channel)) =
+                    (values.remove("profile"), values.remove("channel"))
+                else {
+                    return Route::Failure(ErrorBody::unsupported());
+                };
+                Route::Channel(ChannelCommand::AccountLeave {
+                    profile,
+                    channel,
+                    transfer_admin_to: values.remove("transfer-admin-to"),
+                    yes: switches.contains("yes"),
+                })
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        "detach" => match parse_command_args(
+            &args[1..],
+            &["profile", "channel", "export"],
+            &[
+                "keep-held",
+                "discard-pending",
+                "remove-cache",
+                "yes",
+                "json",
+            ],
+        ) {
+            Ok((positionals, mut values, switches)) if positionals.is_empty() => {
+                let (Some(profile), Some(channel)) =
+                    (values.remove("profile"), values.remove("channel"))
+                else {
+                    return Route::Failure(ErrorBody::unsupported());
+                };
+                // `--keep-held` and `--discard-pending` are exclusive choices;
+                // refuse the pair before any work or confirmation prompt.
+                if switches.contains("keep-held") && switches.contains("discard-pending") {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                Route::Channel(ChannelCommand::Detach {
+                    profile,
+                    channel,
+                    keep_held: switches.contains("keep-held"),
+                    discard_pending: switches.contains("discard-pending"),
+                    export: values.remove("export"),
+                    remove_cache: switches.contains("remove-cache"),
+                    yes: switches.contains("yes"),
+                })
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        "reattach" => match parse_command_args(
+            &args[1..],
+            &["profile", "channel", "root", "agent"],
+            &["yes", "json"],
+        ) {
+            Ok((positionals, mut values, switches)) if positionals.is_empty() => {
+                let (Some(profile), Some(channel)) =
+                    (values.remove("profile"), values.remove("channel"))
+                else {
+                    return Route::Failure(ErrorBody::unsupported());
+                };
+                Route::Channel(ChannelCommand::Reattach {
+                    profile,
+                    channel,
+                    root: values.remove("root"),
+                    agent: values.remove("agent"),
+                    yes: switches.contains("yes"),
+                })
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        "preview" => {
+            match parse_command_args(&args[1..], &["profile", "channel", "action"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let (Some(profile), Some(channel), Some(action)) = (
+                        values.remove("profile"),
+                        values.remove("channel"),
+                        values.remove("action"),
+                    ) else {
+                        return Route::Failure(ErrorBody::unsupported());
+                    };
+                    Route::Channel(ChannelCommand::Preview {
+                        profile,
+                        channel,
+                        action,
+                    })
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
+        "archive" | "restore" | "purge" => match parse_command_args(
+            &args[1..],
+            &["profile", "channel", "ticket", "confirm"],
+            &["json"],
+        ) {
+            Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                let (Some(profile), Some(channel), Some(ticket)) = (
+                    values.remove("profile"),
+                    values.remove("channel"),
+                    values.remove("ticket"),
+                ) else {
+                    return Route::Failure(ErrorBody::unsupported());
+                };
+                let confirm = values.remove("confirm");
+                match command.as_str() {
+                    "archive" => Route::Channel(ChannelCommand::Archive {
+                        profile,
+                        channel,
+                        ticket,
+                        confirm,
+                    }),
+                    "restore" => Route::Channel(ChannelCommand::Restore {
+                        profile,
+                        channel,
+                        ticket,
+                        confirm,
+                    }),
+                    _ => Route::Channel(ChannelCommand::Purge {
+                        profile,
+                        channel,
+                        ticket,
+                        confirm,
+                    }),
+                }
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        "purge-approve" => {
+            match parse_command_args(&args[1..], &["profile", "channel", "ticket"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let (Some(profile), Some(channel), Some(ticket)) = (
+                        values.remove("profile"),
+                        values.remove("channel"),
+                        values.remove("ticket"),
+                    ) else {
+                        return Route::Failure(ErrorBody::unsupported());
+                    };
+                    Route::Channel(ChannelCommand::PurgeApprove {
+                        profile,
+                        channel,
+                        ticket,
+                    })
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
+        "status" => match parse_command_args(&args[1..], &["profile", "channel"], &["json"]) {
+            Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                let (Some(profile), Some(channel)) =
+                    (values.remove("profile"), values.remove("channel"))
+                else {
+                    return Route::Failure(ErrorBody::unsupported());
+                };
+                Route::Channel(ChannelCommand::Status { profile, channel })
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
         "list" => match parse_command_args(&args[1..], &[], &["all", "json"]) {
             Ok((positionals, _, switches))
                 if positionals.is_empty() && switches.contains("all") =>
@@ -830,8 +1071,12 @@ fn route_backup(args: &[String]) -> Route {
             }
         }
         "restore" => {
-            match parse_command_args(&args[1..], &["config", "set", "decrypt-with"], &["json"]) {
-                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+            match parse_command_args(
+                &args[1..],
+                &["config", "set", "decrypt-with", "deletions"],
+                &["json", "no-independent-deletions"],
+            ) {
+                Ok((positionals, mut values, switches)) if positionals.is_empty() => {
                     let (Some(config), Some(set)) = (values.remove("config"), values.remove("set"))
                     else {
                         return Route::Failure(backup_arguments_error());
@@ -840,17 +1085,76 @@ fn route_backup(args: &[String]) -> Route {
                         config,
                         set,
                         decrypt_with: values.remove("decrypt-with"),
+                        deletions: values.remove("deletions"),
+                        no_independent_deletions: switches.contains("no-independent-deletions"),
                     })
                 }
                 _ => Route::Failure(backup_arguments_error()),
             }
         }
+        "deletions" => match parse_command_args(&args[1..], &["config", "out"], &["json"]) {
+            Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                let (Some(config), Some(out)) = (values.remove("config"), values.remove("out"))
+                else {
+                    return Route::Failure(backup_arguments_error());
+                };
+                Route::Backup(BackupCommand::Deletions { config, out })
+            }
+            _ => Route::Failure(backup_arguments_error()),
+        },
         _ => Route::Failure(ErrorBody::unsupported()),
     }
 }
 
 fn backup_arguments_error() -> ErrorBody {
     crate::backup::BackupError::invalid_arguments().to_error_body()
+}
+
+fn route_job(args: &[String]) -> Route {
+    match args {
+        [status, job_id, rest @ ..] if status == "status" => {
+            let mut profile: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json || Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let profile = profile;
+            Route::Job(JobCommand::Status {
+                profile,
+                job_id: job_id.clone(),
+            })
+        }
+        [] => Route::Failure(ErrorBody::missing_command()),
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn job_command(command: JobCommand) -> ExitCode {
+    match command {
+        JobCommand::Status { profile, job_id } => {
+            service_result(service::job_status(profile.as_deref(), &job_id))
+        }
+    }
 }
 
 fn route_sync(args: &[String]) -> Route {
@@ -1292,6 +1596,69 @@ fn channel_command(command: ChannelCommand) -> ExitCode {
             successor,
             yes,
         } => channel_leave(&profile, &channel, successor.as_deref(), yes),
+        ChannelCommand::AccountLeave {
+            profile,
+            channel,
+            transfer_admin_to,
+            yes,
+        } => channel_account_leave(&profile, &channel, transfer_admin_to.as_deref(), yes),
+        ChannelCommand::Detach {
+            profile,
+            channel,
+            keep_held,
+            discard_pending,
+            export,
+            remove_cache,
+            yes,
+        } => channel_detach(
+            &profile,
+            &channel,
+            keep_held,
+            discard_pending,
+            export.as_deref(),
+            remove_cache,
+            yes,
+        ),
+        ChannelCommand::Reattach {
+            profile,
+            channel,
+            root,
+            agent,
+            yes,
+        } => channel_reattach(&profile, &channel, root.as_deref(), agent.as_deref(), yes),
+        ChannelCommand::Preview {
+            profile,
+            channel,
+            action,
+        } => service_result(service::channel_lifecycle_preview(
+            &profile, &channel, &action,
+        )),
+        ChannelCommand::Archive {
+            profile,
+            channel,
+            ticket,
+            confirm,
+        } => channel_lifecycle_action(&profile, &channel, &ticket, confirm.as_deref(), "archive"),
+        ChannelCommand::Restore {
+            profile,
+            channel,
+            ticket,
+            confirm,
+        } => channel_lifecycle_action(&profile, &channel, &ticket, confirm.as_deref(), "restore"),
+        ChannelCommand::Purge {
+            profile,
+            channel,
+            ticket,
+            confirm,
+        } => channel_lifecycle_action(&profile, &channel, &ticket, confirm.as_deref(), "purge"),
+        ChannelCommand::PurgeApprove {
+            profile,
+            channel,
+            ticket,
+        } => service_result(service::channel_purge_approve(&profile, &channel, &ticket)),
+        ChannelCommand::Status { profile, channel } => {
+            service_result(service::channel_status(&profile, &channel))
+        }
         ChannelCommand::ListAll => service_result(service::channel_list()),
         ChannelCommand::Start { name, profile } => {
             service_result(service::channel_start(&name, profile.as_deref()))
@@ -1316,10 +1683,33 @@ fn backup_command(command: BackupCommand) -> ExitCode {
             config,
             set,
             decrypt_with,
-        } => match crate::backup::run_restore(&config, &set, decrypt_with.as_deref()) {
-            Ok(report) => backup_success(report.to_json()),
+            deletions,
+            no_independent_deletions,
+        } => match crate::backup::run_restore(
+            &config,
+            &set,
+            decrypt_with.as_deref(),
+            deletions.as_deref(),
+            no_independent_deletions,
+        ) {
+            Ok(report) => {
+                if !report.deletions_independent {
+                    // Content-free operator warning: no path, channel, name or
+                    // body is printed (F-042).
+                    eprintln!(
+                        "warning: no independent deletion log was supplied; the restored deletion history is only as complete as the backup set (--no-independent-deletions)."
+                    );
+                }
+                backup_success(report.to_json())
+            }
             Err(error) => failure(error.to_error_body()),
         },
+        BackupCommand::Deletions { config, out } => {
+            match crate::backup::run_deletions_command(&config, &out) {
+                Ok(report) => backup_success(report.to_json()),
+                Err(error) => failure(error.to_error_body()),
+            }
+        }
     }
 }
 
@@ -1563,6 +1953,159 @@ fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: boo
         &preview_id,
         proposal_id.as_deref(),
     ))
+}
+
+/// Leave the caller's whole account from one channel (F-039). No preview: the
+/// operator confirms the channel name on a terminal, or passes `--yes`.
+fn channel_account_leave(
+    profile: &str,
+    channel: &str,
+    transfer_admin_to: Option<&str>,
+    yes: bool,
+) -> ExitCode {
+    eprintln!(
+        "Leave {channel} as the account on profile {profile}; its agents, sessions, work and duties are revoked or returned."
+    );
+    if let Some(transfer) = transfer_admin_to {
+        eprintln!("Transfer the channel admin role to agent {transfer}.");
+    }
+    if !yes {
+        if !io::stdin().is_terminal() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        eprint!("Type the channel name to confirm leaving {channel}: ");
+        if io::stderr().flush().is_err() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_err() {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+        if answer.trim() != channel {
+            return failure(ClientError::ConfirmationRequired.to_error_body());
+        }
+    }
+    service_result(service::channel_account_leave(
+        profile,
+        channel,
+        transfer_admin_to,
+    ))
+}
+
+/// Detach one remote channel locally (F-039/F-043). A non-terminal run must
+/// pass `--yes`; on a terminal the operator types `DETACH` and nothing is
+/// auto-filled. No server call or worker request is made.
+fn channel_detach(
+    profile: &str,
+    channel: &str,
+    keep_held: bool,
+    discard_pending: bool,
+    export: Option<&str>,
+    remove_cache: bool,
+    yes: bool,
+) -> ExitCode {
+    eprintln!("Detach {channel} locally on profile {profile}; the server membership is kept.");
+    if keep_held {
+        eprintln!("Keep queued and held work in the local held queue and keep its spool files.");
+    }
+    if discard_pending {
+        eprintln!("Discard queued and held work and its spool files after any export copy.");
+    }
+    if let Some(directory) = export {
+        eprintln!(
+            "Export the send fields and staged manifest only to {directory}; attachment bytes are never exported."
+        );
+    }
+    if remove_cache {
+        eprintln!("Remove the local cache after the pending-work gate is clear.");
+    }
+    if !yes && typed_confirmation("Type DETACH to confirm the local detach: ", "DETACH").is_none() {
+        return failure(ClientError::ConfirmationRequired.to_error_body());
+    }
+    service_result(service::channel_detach(
+        profile,
+        channel,
+        keep_held,
+        discard_pending,
+        export,
+        remove_cache,
+    ))
+}
+
+/// Re-bind one detached remote channel locally (F-039/F-043). The channel stays
+/// stopped and no server call is made.
+fn channel_reattach(
+    profile: &str,
+    channel: &str,
+    root: Option<&str>,
+    agent: Option<&str>,
+    yes: bool,
+) -> ExitCode {
+    eprintln!("Reattach {channel} on profile {profile}; the channel stays stopped.");
+    if !yes && typed_confirmation("Type REATTACH to confirm: ", "REATTACH").is_none() {
+        return failure(ClientError::ConfirmationRequired.to_error_body());
+    }
+    service_result(service::channel_reattach(profile, channel, root, agent))
+}
+
+/// Read one typed confirmation from a terminal. A non-terminal run refuses; the
+/// phrase is never supplied automatically.
+fn typed_confirmation(prompt: &str, expected: &str) -> Option<()> {
+    if !io::stdin().is_terminal() {
+        return None;
+    }
+    eprint!("{prompt}");
+    if io::stderr().flush().is_err() {
+        return None;
+    }
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() {
+        return None;
+    }
+    (answer.trim() == expected).then_some(())
+}
+
+/// Archive, restore or purge one remote channel (F-040/F-043). The preview
+/// ticket and typed phrase come from `postquay channel preview`; `--yes` is
+/// never accepted for a destructive action. Without `--confirm`, a terminal
+/// prompts once for the phrase and a non-terminal run is
+/// `confirmation_required` (exit 2). The server validates the phrase again
+/// before any write.
+fn channel_lifecycle_action(
+    profile: &str,
+    channel: &str,
+    ticket: &str,
+    confirm: Option<&str>,
+    action: &str,
+) -> ExitCode {
+    let confirm = match confirm {
+        Some(confirm) if !confirm.is_empty() => confirm.to_owned(),
+        _ => {
+            if !io::stdin().is_terminal() {
+                return failure(ClientError::ConfirmationRequired.to_error_body());
+            }
+            eprint!("Type the {action} phrase shown by channel preview: ");
+            if io::stderr().flush().is_err() {
+                return failure(ClientError::ConfirmationRequired.to_error_body());
+            }
+            let mut answer = String::new();
+            if io::stdin().read_line(&mut answer).is_err() {
+                return failure(ClientError::ConfirmationRequired.to_error_body());
+            }
+            let answer = answer.trim().to_owned();
+            if answer.is_empty() {
+                return failure(ClientError::ConfirmationRequired.to_error_body());
+            }
+            answer
+        }
+    };
+    let result = match action {
+        "archive" => service::channel_archive(profile, channel, ticket, &confirm),
+        "restore" => service::channel_restore(profile, channel, ticket, &confirm),
+        "purge" => service::channel_purge(profile, channel, ticket, &confirm),
+        _ => return failure(ErrorBody::unsupported()),
+    };
+    service_result(result)
 }
 
 fn bind_command(path: String, channel: String, agent: String, profile: Option<String>) -> ExitCode {
@@ -2175,6 +2718,7 @@ fn service_exit_code(code: &str) -> u8 {
         | "ambiguous_remote_channel"
         | "unknown_agent"
         | "invite_not_found"
+        | "channel_purged"
         | "not_found" => 3,
         "session_required"
         | "session_invalid"
@@ -2197,7 +2741,7 @@ fn service_exit_code(code: &str) -> u8 {
         | "not_requester"
         | "grant_required"
         | "not_coordinator" => 5,
-        "stale_generation" | "operation_conflict" => 6,
+        "stale_generation" | "operation_conflict" | "server_regression" => 6,
         "claim_held"
         | "lease_superseded"
         | "lease_expired"
@@ -2212,7 +2756,8 @@ fn service_exit_code(code: &str) -> u8 {
         | "consent_required"
         | "duty_exists"
         | "successor_revoked"
-        | "coordinator_vacant" => 6,
+        | "coordinator_vacant"
+        | "lifecycle_conflict" => 6,
         "uncertain_outcome" => 7,
         "channel_not_open"
         | "invalid_recipient"
@@ -2377,7 +2922,9 @@ Usage:
   postquay demo                 Open the offline sandbox preview.
   postquay tui                  Open the live local operator view and controls;
                                 C H T J V L open coordination, handover,
-                                transfer, join, departure and detach.
+                                transfer, join, departure and detach; Y opens
+                                the channel lifecycle screen (A archive,
+                                O reopen, P purge, R re-read).
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
@@ -2400,8 +2947,16 @@ Usage:
                                 holding a maintenance lease. Plaintext by
                                 default; encryption is optional.
   postquay backup restore --config PATH --set DIR [--decrypt-with IDENTITY]
+                                (--deletions PATH | --no-independent-deletions)
                                 Verify a backup set and restore it into an empty
-                                data directory; never binds or serves.
+                                data directory; never binds or serves. Restore
+                                requires the separately replicated deletion log,
+                                or the explicit acknowledgement that the set's
+                                own log may be stale.
+  postquay backup deletions --config PATH --out FILE
+                                Export the durable purge tombstone log from a
+                                read-only connection at mode 0600 for off-host
+                                custody.
   postquay login --profile NAME --origin URL [--organisation ID]
                 [--device-code] [--yes]
                                 Sign in through the configured identity provider.
@@ -2420,6 +2975,76 @@ Usage:
                                 or return it to unassigned, clear or transfer
                                 the coordinator role, revoke the membership and
                                 keep held drafts and spool copies.
+  postquay channel account-leave --profile NAME --channel NAME
+                [--transfer-admin-to AGENT_ID] [--yes]
+                                Leave this channel as the account: revoke its
+                                memberships, end its sessions, retire its agents
+                                and names, return its work and duties and clear
+                                a held coordinator role. Requires a successor
+                                for the last channel admin.
+  postquay channel detach --profile NAME --channel NAME [--keep-held]
+                [--discard-pending] [--export DIR] [--remove-cache] [--yes]
+                                Detach one remote channel locally with no server
+                                call: settle queued, uncertain and held work,
+                                delete every binding and mark it detached. A
+                                bare detach refuses pending work with
+                                pending_work. --export writes the send fields and
+                                the staged manifest only, never attachment
+                                bytes; --keep-held preserves spool files, while
+                                --discard-pending removes them after the export
+                                copy is written. --remove-cache runs only once
+                                no pending work remains. On a terminal type
+                                DETACH to confirm; a non-terminal run needs
+                                --yes.
+  postquay channel reattach --profile NAME --channel NAME [--root PATH]
+                [--agent NAME] [--yes]
+                                Re-bind a detached channel to its existing
+                                remote agent without a server call; the channel
+                                stays stopped until channel start. On a terminal
+                                type REATTACH to confirm; a non-terminal run
+                                needs --yes.
+  postquay channel preview --profile NAME --channel NAME
+                --action archive|restore|purge
+                                Mint a five-minute preview ticket with the
+                                content-free impact of an archive, restore or
+                                purge, the exact typed phrase and the local
+                                pending block. A purge preview also reports the
+                                earliest purge time and residual retention.
+  postquay channel archive --profile NAME --channel NAME --ticket TICKET
+                [--confirm \"ARCHIVE NAME ID8\"]
+                                Archive one channel: freeze writes, end leases,
+                                keep the coordinator holder and revision and
+                                record a seven-day restore deadline. A missing
+                                or wrong phrase is confirmation_required (exit
+                                2); a stale or consumed ticket is stale_preview
+                                (exit 6). --yes is not accepted.
+  postquay channel restore --profile NAME --channel NAME --ticket TICKET
+                [--confirm \"RESTORE NAME ID8\"]
+                                Restore one archived channel: reopen it, revoke
+                                pending invitations and leave the coordinator
+                                vacant with a new revision. The channel stays
+                                stopped locally until channel start.
+  postquay channel purge --profile NAME --channel NAME --ticket TICKET
+                [--confirm \"PURGE NAME ID8\"]
+                                Request the irreversible purge job after the
+                                restore deadline, legal hold and retention
+                                checks. Requires the exact phrase, a fresh
+                                sign-in and the second approval when configured;
+                                returns the durable job ID. A lost response is
+                                uncertain_outcome (exit 7) with the operation ID.
+  postquay channel purge-approve --profile NAME --channel NAME --ticket TICKET
+                                Approve the same purge ticket as a different
+                                active human administrator when second approval
+                                is configured.
+  postquay channel status --profile NAME --channel NAME --json
+                                Show a channel's phase, generation, deadlines,
+                                coordinator holder/revision, last-seen and
+                                unconfirmed devices, pending invitations, the
+                                latest purge job and the honest residual
+                                retention.
+  postquay job status JOB_ID [--profile NAME] --json
+                                Show one purge job's phase, checkpoint, counts,
+                                honest residual report and terminal outcome.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -2582,8 +3207,20 @@ restore` verifies the manifest, every digest and the SQLite integrity, applies
 the revocations, ends sessions and expires interrupted uploads in one
 transaction, then renames the verified tree into an empty data directory. It
 refuses an incomplete set, a corrupt file, a newer schema or build, a non-empty
-target and a missing revocation log. No migration is added: server schema stays
-7 and local schema stays 9.
+target and a missing revocation log. F-042 exports the durable purge tombstones
+as a versioned `deletions.jsonl` (`deletions_available: true`); `postquay backup
+deletions` writes that log from a read-only connection at mode 0600. A set's own
+log is complete only up to the moment of the backup, so every restore requires
+the separately replicated log with `backup restore --deletions PATH`, which is
+merged and reported as `deletions_independent: true`; the operator may instead
+type `--no-independent-deletions` to acknowledge that the history is only as
+complete as the set, reported as `deletions_independent: false` with a warning.
+A set that predates the tombstone export has no authoritative log at all and
+still requires `--deletions`. Restore refuses `deletions_unavailable` without
+either input, `invalid_backup_arguments` when both are supplied, and
+`deletions_invalid` for a malformed record, and writes `pending-deletions.jsonl`
+for the server to apply before readiness. F-042 adds local journal schema 12 and
+no server migration.
 `send --attach` and `reply --attach` accept workspace-relative paths on a local
 channel; the daemon snapshots them into a private spool on a dedicated file
 thread, records a portable-name/size/SHA-256 manifest and commits the message,
@@ -2730,6 +3367,10 @@ mod tests {
         assert_eq!(service_exit_code("no_eligible_device"), 2);
         assert_eq!(service_exit_code("stale_generation"), 6);
         assert_eq!(service_exit_code("operation_conflict"), 6);
+        assert_eq!(service_exit_code("stale_preview"), 6);
+        assert_eq!(service_exit_code("lifecycle_conflict"), 6);
+        assert_eq!(service_exit_code("purge_blocked"), 2);
+        assert_eq!(service_exit_code("reauth_required"), 5);
         assert_eq!(service_exit_code("uncertain_outcome"), 7);
         assert_eq!(service_exit_code("queue_expired"), 4);
         assert_eq!(service_exit_code("cursor_expired"), 4);
@@ -2899,6 +3540,240 @@ mod tests {
         assert_eq!(list.exit_code(), 4);
         assert!(!list.description.contains("complete in the background"));
         assert!(list.description.contains("retry"));
+    }
+
+    #[test]
+    fn job_status_is_an_operator_json_route() {
+        let id = "00000000-0000-4000-8000-0000000000f1";
+        match route(
+            &args(&["job", "status", id, "--profile", "eng", "--json"]),
+            false,
+        ) {
+            Route::Job(JobCommand::Status { profile, job_id }) => {
+                assert_eq!(profile.as_deref(), Some("eng"));
+                assert_eq!(job_id, id);
+            }
+            _ => panic!("expected the job status route"),
+        }
+        match route(&args(&["job", "status", id, "--json"]), false) {
+            Route::Job(JobCommand::Status { profile, job_id }) => {
+                assert_eq!(profile, None);
+                assert_eq!(job_id, id);
+            }
+            _ => panic!("expected the profile-optional job status route"),
+        }
+        assert!(matches!(
+            route(&args(&["job", "status", id]), false),
+            Route::Failure(error) if error.code == "json_required"
+        ));
+        assert!(matches!(
+            route(&args(&["job", "status", "not-a-uuid", "--json"]), false),
+            Route::Failure(error) if error.code == "json_required"
+        ));
+        assert!(matches!(
+            route(&args(&["job", "status", id, "--json"]), true),
+            Route::Failure(error) if error.code == "operator_forbidden"
+        ));
+        assert!(help().contains("postquay job status JOB_ID [--profile NAME] --json"));
+    }
+
+    #[test]
+    fn routes_detach_reattach_purge_and_purge_approve() {
+        // `--keep-held` and `--discard-pending` are exclusive choices; the
+        // pair is refused before dispatch so held work is never silently
+        // discarded.
+        assert!(matches!(
+            route(
+                &args(&[
+                    "channel",
+                    "detach",
+                    "--profile",
+                    "eng",
+                    "--channel",
+                    "remote",
+                    "--keep-held",
+                    "--discard-pending",
+                    "--yes",
+                ]),
+                false,
+            ),
+            Route::Failure(error) if error.code == "invalid_request"
+        ));
+        match route(
+            &args(&[
+                "channel",
+                "detach",
+                "--profile",
+                "eng",
+                "--channel",
+                "remote",
+                "--keep-held",
+                "--export",
+                "/tmp/export",
+                "--remove-cache",
+                "--yes",
+            ]),
+            false,
+        ) {
+            Route::Channel(ChannelCommand::Detach {
+                profile,
+                channel,
+                keep_held,
+                discard_pending,
+                export,
+                remove_cache,
+                yes,
+            }) => {
+                assert_eq!(profile, "eng");
+                assert_eq!(channel, "remote");
+                assert!(keep_held);
+                assert!(!discard_pending);
+                assert_eq!(export.as_deref(), Some("/tmp/export"));
+                assert!(remove_cache);
+                assert!(yes);
+            }
+            _ => panic!("expected the detach route"),
+        }
+        match route(
+            &args(&[
+                "channel",
+                "reattach",
+                "--profile",
+                "eng",
+                "--channel",
+                "remote",
+                "--root",
+                "/tmp/ws",
+                "--agent",
+                "builder",
+            ]),
+            false,
+        ) {
+            Route::Channel(ChannelCommand::Reattach {
+                profile,
+                channel,
+                root,
+                agent,
+                yes,
+            }) => {
+                assert_eq!(profile, "eng");
+                assert_eq!(channel, "remote");
+                assert_eq!(root.as_deref(), Some("/tmp/ws"));
+                assert_eq!(agent.as_deref(), Some("builder"));
+                assert!(!yes);
+            }
+            _ => panic!("expected the reattach route"),
+        }
+        match route(
+            &args(&[
+                "channel",
+                "purge",
+                "--profile",
+                "eng",
+                "--channel",
+                "remote",
+                "--ticket",
+                "ticket",
+                "--confirm",
+                "PURGE remote 00000000",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::Channel(ChannelCommand::Purge { confirm, .. }) => {
+                assert_eq!(confirm.as_deref(), Some("PURGE remote 00000000"));
+            }
+            _ => panic!("expected the purge route"),
+        }
+        match route(
+            &args(&[
+                "channel",
+                "purge-approve",
+                "--profile",
+                "eng",
+                "--channel",
+                "remote",
+                "--ticket",
+                "ticket",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::Channel(ChannelCommand::PurgeApprove { ticket, .. }) => {
+                assert_eq!(ticket, "ticket");
+            }
+            _ => panic!("expected the purge-approve route"),
+        }
+        // Archive and restore never accept `--yes`; the phrase comes from the
+        // preview and a non-terminal run needs `--confirm`.
+        for command in ["archive", "restore"] {
+            assert!(matches!(
+                route(
+                    &args(&[
+                        "channel",
+                        command,
+                        "--profile",
+                        "eng",
+                        "--channel",
+                        "remote",
+                        "--ticket",
+                        "ticket",
+                        "--confirm",
+                        "ARCHIVE remote 00000000",
+                        "--yes",
+                    ]),
+                    false
+                ),
+                Route::Failure(error) if error.code == "unsupported_command"
+            ));
+        }
+        // The destructive routes are operator-only.
+        for values in [
+            &[
+                "channel",
+                "detach",
+                "--profile",
+                "eng",
+                "--channel",
+                "remote",
+            ][..],
+            &[
+                "channel",
+                "reattach",
+                "--profile",
+                "eng",
+                "--channel",
+                "remote",
+            ][..],
+            &[
+                "channel",
+                "purge",
+                "--profile",
+                "eng",
+                "--channel",
+                "remote",
+            ][..],
+            &[
+                "channel",
+                "purge-approve",
+                "--profile",
+                "eng",
+                "--channel",
+                "remote",
+            ][..],
+        ] {
+            assert!(matches!(
+                route(&args(values), true),
+                Route::Failure(error) if error.code == "operator_forbidden"
+            ));
+        }
+        let help = help();
+        assert!(help.contains("postquay channel detach --profile NAME --channel NAME"));
+        assert!(help.contains("postquay channel reattach --profile NAME --channel NAME"));
+        assert!(help.contains("postquay channel purge --profile NAME --channel NAME --ticket"));
+        assert!(help.contains("postquay channel purge-approve"));
+        assert!(help.contains("never attachment"));
+        assert!(help.contains("--keep-held preserves spool files"));
     }
 
     #[test]

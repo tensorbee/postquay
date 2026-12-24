@@ -19,6 +19,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -97,6 +98,85 @@ pub async fn channel_detail(
     .await;
     match result {
         Ok(Ok(channel)) => Json(access_json(&channel)).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+/// The durable proof of a purge (F-042, S7-R6). The caller must be an active
+/// member of the pinned organisation. A live channel is answered only to an
+/// active channel member; another organisation, a revoked membership, a caller
+/// without a channel membership or an unknown channel is the uniform 404. A
+/// purged channel's tombstone is organisation-scoped, because the purge deleted
+/// the memberships that would prove past access. A 404 alone never proves a
+/// purge: only this tombstone does.
+pub async fn tombstone(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+) -> Response {
+    if uuid::Uuid::parse_str(&channel_id).is_err() {
+        return AuthError::NotFound.into_response();
+    }
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let database = runtime.database.clone();
+    let org_id = context.org.org_id.clone();
+    let account_id = context.account_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        // A tombstone proves a purge to any active organisation member: the
+        // purge removed the channel and its memberships, so membership cannot
+        // prove past access (S7-R6).
+        let tombstone = connection
+            .query_row(
+                "SELECT generation, purged_at, outcome
+                 FROM channel_tombstones
+                 WHERE channel_id = ?1 AND org_id = ?2",
+                rusqlite::params![channel_id, org_id],
+                |row| {
+                    Ok(json!({
+                        "channel_id": channel_id,
+                        "generation": row.get::<_, i64>(0)?,
+                        "purged_at": row.get::<_, String>(1)?,
+                        "outcome": row.get::<_, String>(2)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|_| AuthError::Internal)?;
+        if tombstone.is_some() {
+            return Ok(tombstone);
+        }
+        // A live channel is private to its active members, like every other
+        // channel route. A non-member gets the same uniform 404 as another
+        // organisation, so this route cannot reveal the channel (S7-R6).
+        connection
+            .query_row(
+                "SELECT c.generation
+                 FROM channels c
+                 JOIN channel_memberships m ON m.channel_id = c.channel_id
+                 WHERE c.channel_id = ?1 AND c.org_id = ?2 AND m.account_id = ?3
+                   AND m.state = 'active'",
+                rusqlite::params![channel_id, org_id, account_id],
+                |row| {
+                    Ok(json!({
+                        "channel_id": channel_id,
+                        "generation": row.get::<_, i64>(0)?,
+                        "purged_at": Value::Null,
+                        "outcome": "present",
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|_| AuthError::Internal)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(value))) => Json(value).into_response(),
+        Ok(Ok(None)) => AuthError::NotFound.into_response(),
         Ok(Err(error)) => error.into_response(),
         Err(_) => AuthError::Internal.into_response(),
     }
@@ -238,6 +318,7 @@ pub async fn snapshot(
                 .collect::<Vec<_>>();
             Json(json!({
                 "channel_id": page.channel_id,
+                "phase": page.phase,
                 "generation": page.generation,
                 "snapshot_head": page.snapshot_head,
                 "visible_from_seq": page.visible_from_seq,
@@ -299,6 +380,9 @@ pub fn access_json(channel: &ChannelAccess) -> Value {
         "history_policy": channel.history_policy.as_str(),
         "visible_from_seq": channel.visible_from_seq,
         "state": channel.state.as_str(),
+        "phase": channel.phase,
+        "archived_at": channel.archived_at,
+        "restore_deadline": channel.restore_deadline,
     })
 }
 
@@ -457,6 +541,69 @@ fn parse_after_seq(query: &HashMap<String, String>) -> Result<i64, AuthError> {
     }
 }
 
+fn parse_account_leave(
+    value: &Value,
+    channel_id: String,
+) -> Result<crate::server::account_leave::AccountLeaveInput, AuthError> {
+    let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
+    if object.contains_key("session_id") {
+        return Err(AuthError::OperatorForbidden);
+    }
+    if object.contains_key("account_id") || object.contains_key("agent_id") {
+        return Err(AuthError::InvalidPayload);
+    }
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "operation_id" | "transfer_admin_to_agent_id"))
+    {
+        return Err(AuthError::InvalidPayload);
+    }
+    let operation_id = object
+        .get("operation_id")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?
+        .to_owned();
+    let transfer_admin_to_agent_id = match object.get("transfer_admin_to_agent_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
+    Ok(crate::server::account_leave::AccountLeaveInput {
+        channel_id,
+        operation_id,
+        transfer_admin_to_agent_id,
+    })
+}
+
+/// `POST /v1/channels/{channel_id}/account-leave`.
+pub async fn account_leave(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let value = match payload {
+        Ok(Json(value)) => value,
+        Err(_) => return AuthError::InvalidPayload.into_response(),
+    };
+    let input = match parse_account_leave(&value, channel_id) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let receiver = match runtime.writer.try_account_leave(context, input) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +626,52 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn account_leave_refuses_a_session_and_caller_identity_fields() {
+        let channel = "00000000-0000-4000-8000-0000000000c1".to_owned();
+        assert_eq!(
+            parse_account_leave(
+                &json!({"operation_id": "00000000-0000-4000-8000-0000000000f1", "session_id": "s"}),
+                channel.clone(),
+            )
+            .unwrap_err(),
+            AuthError::OperatorForbidden
+        );
+        for body in [
+            json!({"operation_id": "00000000-0000-4000-8000-0000000000f1", "account_id": "forged"}),
+            json!({"operation_id": "00000000-0000-4000-8000-0000000000f1", "agent_id": "forged"}),
+            json!({"operation_id": "00000000-0000-4000-8000-0000000000f1", "name": "forged"}),
+            json!({"transfer_admin_to_agent_id": "00000000-0000-4000-8000-0000000000a2"}),
+            json!({"operation_id": "op", "transfer_admin_to_agent_id": 7}),
+        ] {
+            assert!(
+                matches!(
+                    parse_account_leave(&body, channel.clone()).unwrap_err(),
+                    AuthError::InvalidPayload
+                ),
+                "{body}"
+            );
+        }
+        let input = parse_account_leave(
+            &json!({
+                "operation_id": "00000000-0000-4000-8000-0000000000f1",
+                "transfer_admin_to_agent_id": "00000000-0000-4000-8000-0000000000a2",
+            }),
+            channel.clone(),
+        )
+        .expect("valid");
+        assert_eq!(
+            input.transfer_admin_to_agent_id.as_deref(),
+            Some("00000000-0000-4000-8000-0000000000a2")
+        );
+        let input = parse_account_leave(
+            &json!({"operation_id": "00000000-0000-4000-8000-0000000000f1"}),
+            channel,
+        )
+        .expect("valid");
+        assert_eq!(input.transfer_admin_to_agent_id, None);
     }
 
     #[test]

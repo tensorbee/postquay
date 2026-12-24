@@ -1387,54 +1387,25 @@ fn live_v_and_l_keys_follow_the_demo_meanings_and_demo_keys_do_nothing() {
     );
     assert!(!view.text().contains("V · DEPARTURE"), "{}", view.text());
 
-    // Live L opens the local-only detach preview.
+    // Live L on a local channel is refused: persistent detach is a remote
+    // profile action (F-039/F-043) and never hides a local channel.
     view.send(b"l");
     assert!(
-        view.wait_text("L · DETACH", Duration::from_secs(3)),
-        "live L did not open detach: {:?}",
+        view.wait_text("Detach is available only on remote", Duration::from_secs(3)),
+        "live L was not refused: {:?}",
         view.text()
     );
-    assert!(view.wait_text("Type DETACH", Duration::from_secs(3)));
-    view.send(b"\x1b");
+    assert!(!view.text().contains("L · DETACH"), "{}", view.text());
     assert!(
         view.wait_text("cleanroom", Duration::from_secs(3)),
-        "Esc did not return to the channel list: {:?}",
+        "the local channel disappeared: {:?}",
         view.text()
     );
-
-    // The typed confirmation is required before the channel is hidden.
-    view.send(b"l");
-    assert!(view.wait_text("L · DETACH", Duration::from_secs(3)));
-    view.send(b"\r");
-    assert!(
-        view.wait_text("CONFIRM · DETACH", Duration::from_secs(3)),
-        "detach did not ask for a typed confirmation: {:?}",
-        view.text()
-    );
-    view.send(b"DETAC\r");
-    sleep(Duration::from_millis(250));
-    assert!(
-        view.text().contains("CONFIRM · DETACH"),
-        "a wrong phrase closed the confirmation"
-    );
-    view.send(b"\x08H\r");
-    assert!(
-        view.wait_text("Detached locally", Duration::from_secs(3)),
-        "a correct phrase did not detach: {:?}",
-        view.text()
-    );
-    assert!(
-        !view.text().contains("cleanroom"),
-        "the detached channel is still listed: {:?}",
-        view.text()
-    );
-
-    // Detach is local only: the journal and the daemon snapshot still hold it.
     let after = snapshot(&home);
     assert_eq!(
         after["data"]["channel_count"].as_u64(),
         Some(1),
-        "local detach removed the channel from the daemon"
+        "a refused local detach removed the channel"
     );
     assert!(
         after["data"]["channels"]
@@ -1501,11 +1472,9 @@ fn live_coordination_views_keep_no_color_and_narrow_resize() {
 
     let mut view = Pty::spawn(&home, 100, 30, true);
     assert!(view.wait_text("cleanroom", Duration::from_secs(5)));
-    view.send(b"l");
-    assert!(view.wait_text("L · DETACH", Duration::from_secs(3)));
     assert!(
         !view.raw().contains("\u{1b}[38;2") && !view.raw().contains("\u{1b}[48;2"),
-        "NO_COLOR emitted truecolor in a coordination view: {:?}",
+        "NO_COLOR emitted truecolor in the live view: {:?}",
         view.raw()
     );
 

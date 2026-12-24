@@ -1,27 +1,26 @@
-# Current Sprint, S06
+# Current Sprint, S07
 
-Branch: `sprint/s06`
+Branch: `sprint/s07`
 
-## S06, Safe work and role handover
+## S07, Channel lifecycle and remote removal
 
-Milestone: Coordination
+Milestone: Operations
 
-Goal: Coordinate a team without tying task ownership to one coding session.
+Goal: Make local detach, reversible archive and irreversible purge distinct and recoverable.
 
-Exit: Transfer a task and coordinator role atomically. A delayed stand-down cannot revoke the replacement.
+Exit: Archive with a laptop offline, restore once, then purge a test channel and prove the laptop cannot recreate it.
 
-Design: [docs/coordination.md](../coordination.md)
+Design: [docs/removal.md](../removal.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-033 | [plan](../../.claude/plans/F-033-design.md) | Exclusive work claims | M | done | - | F-027 |
-| F-034 | [plan](../../.claude/plans/F-034-design.md) | Optional channel coordinator | M | done | - | F-021, F-033 |
-| F-035 | [plan](../../.claude/plans/F-035-design.md) | Transfer proposals and consent | M | done | - | F-033, F-034 |
-| F-036 | [plan](../../.claude/plans/F-036-design.md) | Transfer work and selected duties together | M | done | - | F-035 |
-| F-037 | [plan](../../.claude/plans/F-037-design.md) | Leave, revoke and hand over | S | done | - | F-036 |
-| F-038 | [plan](../../.claude/plans/F-038-design.md) | Live coordination terminal | S | done | - | F-037 |
+| F-039 | [plan](../../.claude/plans/F-039-design.md) | Local detach and membership management | S | done | - | F-022, F-037 |
+| F-040 | [plan](../../.claude/plans/F-040-design.md) | Archive, restore and generation fencing | M | done | - | F-026, F-037 |
+| F-041 | [plan](../../.claude/plans/F-041-design.md) | Resumable purge job | M | done | - | F-030, F-040 |
+| F-042 | [plan](../../.claude/plans/F-042-design.md) | Deletion records and backup reconciliation | M | done | - | F-032, F-041 |
+| F-043 | [plan](../../.claude/plans/F-043-design.md) | Lifecycle CLI and terminal | S | done | - | F-039, F-042 |
 
 Ready to start: none
 

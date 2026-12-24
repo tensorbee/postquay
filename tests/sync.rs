@@ -194,10 +194,29 @@ fn sync_status_and_repair_preserve_receipts_across_a_restart() {
     let home = home();
     let database = home.join("journal.sqlite");
 
-    // Create schema 6, then seed the synthetic remote channel while stopped.
+    // Create the current local journal, then seed the synthetic remote channel
+    // while stopped. F-042 owns local migration 12; none of the server lifecycle
+    // tables appear locally.
     let guard = start(&home);
     wait_ready(&home);
     stop(&home, guard);
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open journal");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("journal version");
+        assert_eq!(version, 12, "F-042 owns local migration 12");
+        for table in ["channel_lifecycle", "lifecycle_tickets", "lifecycle_audit"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("table lookup");
+            assert!(!exists, "{table} is server-only");
+        }
+    }
     seed(&database);
 
     let guard = start(&home);

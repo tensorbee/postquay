@@ -20,6 +20,32 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECONDS: u64 = 10;
 pub const DEFAULT_LOG_LEVEL: &str = "info";
 pub const MAX_SHUTDOWN_TIMEOUT_SECONDS: u64 = 300;
+/// The minimum restore window is seven days (S7-R4). Values below it are
+/// refused so an operator cannot shorten the documented window by mistake.
+pub const MIN_RESTORE_WINDOW_SECONDS: u64 = 604_800;
+pub const DEFAULT_RESTORE_WINDOW_SECONDS: u64 = MIN_RESTORE_WINDOW_SECONDS;
+
+/// `[lifecycle]` settings. All policies default to off, so purge is refused
+/// only by the phase, deadline and confirmation rules unless an operator opts
+/// in. A global legal hold refuses purge for every channel in S07.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleConfig {
+    pub restore_window_seconds: u64,
+    pub legal_hold: bool,
+    pub retention_seconds: u64,
+    pub second_approver: bool,
+}
+
+impl Default for LifecycleConfig {
+    fn default() -> Self {
+        Self {
+            restore_window_seconds: DEFAULT_RESTORE_WINDOW_SECONDS,
+            legal_hold: false,
+            retention_seconds: 0,
+            second_approver: false,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -75,6 +101,8 @@ pub struct ValidatedConfig {
     pub shutdown_timeout: Duration,
     pub log_level: tracing::Level,
     pub auth: AuthConfig,
+    /// `[lifecycle]` restore window, legal hold, retention and second approver.
+    pub lifecycle: LifecycleConfig,
     /// Public origin used in invitation links (F-021). Validated when present.
     pub public_origin: Option<String>,
     /// Operator-pinned organisations and their bootstrap administrators.
@@ -86,6 +114,8 @@ pub struct ValidatedConfig {
 struct Config {
     server: ServerSection,
     auth: AuthSection,
+    #[serde(default)]
+    lifecycle: LifecycleSection,
     #[serde(default)]
     public_origin: Option<String>,
     #[serde(default)]
@@ -172,6 +202,34 @@ fn default_clock_skew() -> u64 {
     DEFAULT_CLOCK_SKEW_SECONDS
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LifecycleSection {
+    #[serde(default = "default_restore_window")]
+    restore_window_seconds: u64,
+    #[serde(default)]
+    legal_hold: bool,
+    #[serde(default)]
+    retention_seconds: u64,
+    #[serde(default)]
+    second_approver: bool,
+}
+
+impl Default for LifecycleSection {
+    fn default() -> Self {
+        Self {
+            restore_window_seconds: DEFAULT_RESTORE_WINDOW_SECONDS,
+            legal_hold: false,
+            retention_seconds: 0,
+            second_approver: false,
+        }
+    }
+}
+
+fn default_restore_window() -> u64 {
+    DEFAULT_RESTORE_WINDOW_SECONDS
+}
+
 pub fn load(path: &Path) -> Result<ValidatedConfig, ConfigError> {
     let contents = std::fs::read_to_string(path).map_err(|_| ConfigError::Unreadable)?;
     parse(&contents)
@@ -234,6 +292,18 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
         config.auth.allow_loopback_issuer,
     )?;
 
+    if config.lifecycle.restore_window_seconds < MIN_RESTORE_WINDOW_SECONDS {
+        return Err(ConfigError::Invalid(
+            "lifecycle.restore_window_seconds must be at least 604800 (seven days).",
+        ));
+    }
+    let lifecycle = LifecycleConfig {
+        restore_window_seconds: config.lifecycle.restore_window_seconds,
+        legal_hold: config.lifecycle.legal_hold,
+        retention_seconds: config.lifecycle.retention_seconds,
+        second_approver: config.lifecycle.second_approver,
+    };
+
     let public_origin = match config.public_origin.as_deref() {
         None => None,
         Some(origin) => Some(crate::client::validate_origin(origin).map_err(|_| {
@@ -290,6 +360,7 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
         shutdown_timeout: Duration::from_secs(server.shutdown_timeout_seconds),
         log_level,
         auth,
+        lifecycle,
         public_origin,
         organisations,
     })
@@ -336,6 +407,38 @@ mod tests {
         assert_eq!(config.auth.clock_skew, Duration::from_secs(60));
         assert_eq!(config.public_origin, None);
         assert!(config.organisations.is_empty());
+        assert_eq!(config.lifecycle, LifecycleConfig::default());
+        assert_eq!(config.lifecycle.restore_window_seconds, 604_800);
+        assert!(!config.lifecycle.legal_hold);
+        assert_eq!(config.lifecycle.retention_seconds, 0);
+        assert!(!config.lifecycle.second_approver);
+    }
+
+    #[test]
+    fn accepts_a_lifecycle_section_and_refuses_a_short_restore_window() {
+        let text = format!(
+            "[server]\ndata_dir = \"/tmp/x\"\n{}\n[lifecycle]\nrestore_window_seconds = 1209600\nlegal_hold = true\nretention_seconds = 2592000\nsecond_approver = true\n",
+            auth_section("")
+        );
+        let config = parse(&text).expect("valid");
+        assert_eq!(config.lifecycle.restore_window_seconds, 1_209_600);
+        assert!(config.lifecycle.legal_hold);
+        assert_eq!(config.lifecycle.retention_seconds, 2_592_000);
+        assert!(config.lifecycle.second_approver);
+
+        let text = format!(
+            "[server]\ndata_dir = \"/tmp/x\"\n{}\n[lifecycle]\nrestore_window_seconds = 604799\n",
+            auth_section("")
+        );
+        let error = parse(&text).expect_err("refused");
+        assert_eq!(error.code(), "invalid_config");
+
+        let text = format!(
+            "[server]\ndata_dir = \"/tmp/x\"\n{}\n[lifecycle]\nsecret = \"inline\"\n",
+            auth_section("")
+        );
+        let error = parse(&text).expect_err("refused");
+        assert_eq!(error.code(), "invalid_config");
     }
 
     fn with_organisations(entries: &str) -> String {
@@ -540,6 +643,7 @@ mod tests {
             Some("https://comms.example.test")
         );
         assert!(config.organisations.is_empty());
+        assert_eq!(config.lifecycle, LifecycleConfig::default());
     }
 
     #[test]

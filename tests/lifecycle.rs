@@ -857,3 +857,98 @@ fn stop_is_idempotent_and_records_manual_stop_offline() {
 
     cleanup(&base);
 }
+
+#[test]
+fn lifecycle_admin_commands_refuse_a_local_channel() {
+    let base = private_base();
+    let mut child = start(&base, &["service", "start"]);
+    wait_ready(&base);
+    assert!(
+        run(
+            &base,
+            &["channel", "create", "cleanroom", "--agent", "infra"]
+        )
+        .status
+        .success()
+    );
+    let ticket = Uuid::new_v4().to_string();
+    for args in [
+        &[
+            "channel",
+            "preview",
+            "--profile",
+            "eng",
+            "--channel",
+            "cleanroom",
+            "--action",
+            "archive",
+        ][..],
+        &[
+            "channel",
+            "archive",
+            "--profile",
+            "eng",
+            "--channel",
+            "cleanroom",
+            "--ticket",
+            &ticket,
+            "--confirm",
+            "ARCHIVE cleanroom 00000000",
+        ][..],
+        &[
+            "channel",
+            "restore",
+            "--profile",
+            "eng",
+            "--channel",
+            "cleanroom",
+            "--ticket",
+            &ticket,
+            "--confirm",
+            "RESTORE cleanroom 00000000",
+        ][..],
+        &[
+            "channel",
+            "status",
+            "--profile",
+            "eng",
+            "--channel",
+            "cleanroom",
+        ][..],
+    ] {
+        let output = run(&base, args);
+        let value = envelope(&output);
+        assert_eq!(
+            value["error"]["code"].as_str(),
+            Some("unsupported"),
+            "{args:?}: {value}"
+        );
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+
+    // Without the typed phrase, a non-terminal run is refused before the
+    // daemon call; the phrase is never supplied automatically.
+    let output = run(
+        &base,
+        &[
+            "channel",
+            "archive",
+            "--profile",
+            "eng",
+            "--channel",
+            "cleanroom",
+            "--ticket",
+            &ticket,
+        ],
+    );
+    let value = envelope(&output);
+    assert_eq!(
+        value["error"]["code"].as_str(),
+        Some("confirmation_required")
+    );
+    assert_eq!(output.status.code(), Some(2));
+
+    assert!(run(&base, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+    cleanup(&base);
+}

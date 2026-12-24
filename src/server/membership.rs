@@ -183,6 +183,10 @@ pub struct ChannelAccess {
     pub history_policy: HistoryPolicy,
     pub visible_from_seq: i64,
     pub state: ChannelState,
+    /// F-040 lifecycle phase: open, archived or purging.
+    pub phase: String,
+    pub archived_at: Option<String>,
+    pub restore_deadline: Option<String>,
 }
 
 /// The result of creating a channel, joining or redeeming an invitation.
@@ -327,10 +331,23 @@ pub(crate) struct ChannelRow {
     pub(crate) head_seq: i64,
     pub(crate) generation: i64,
     pub(crate) state: ChannelState,
+    /// The lifecycle phase (`open` or `archived`), read through
+    /// `channel_lifecycle` with the channel state as fallback (F-040).
+    pub(crate) phase: String,
 }
 
 /// Column tuple selected by `resolve_channel`.
-type ChannelRowValues = (String, String, String, String, String, i64, i64, String);
+type ChannelRowValues = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    String,
+);
 /// Column tuple selected by `load_channel_access`.
 type AccessRowValues = (
     String,
@@ -342,6 +359,9 @@ type AccessRowValues = (
     String,
     i64,
     String,
+    String,
+    Option<String>,
+    Option<String>,
 );
 
 pub(crate) struct MembershipRow {
@@ -476,6 +496,14 @@ pub fn create_channel(
                 AuthError::Internal
             }
         })?;
+    transaction
+        .execute(
+            "INSERT INTO channel_lifecycle
+             (channel_id, phase, preview_revision, updated_at, updated_by_account_id)
+             VALUES (?1, 'open', 0, ?2, ?3)",
+            params![channel_id, now_text, context.account_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
 
     let agent_id = insert_agent(
         &transaction,
@@ -551,6 +579,9 @@ pub fn create_channel(
             history_policy: input.history_policy,
             visible_from_seq: 1,
             state: ChannelState::Open,
+            phase: "open".to_owned(),
+            archived_at: None,
+            restore_deadline: None,
         },
         agent_id,
         agent_name: input.agent_name.clone(),
@@ -987,6 +1018,9 @@ pub fn redeem(
             history_policy: channel.history_policy,
             visible_from_seq,
             state: channel.state,
+            phase: "open".to_owned(),
+            archived_at: None,
+            restore_deadline: None,
         },
         agent_id,
         agent_name: target.reserved_agent_name,
@@ -1112,6 +1146,9 @@ pub fn join_channel(
             history_policy: channel.history_policy,
             visible_from_seq,
             state: channel.state,
+            phase: "open".to_owned(),
+            archived_at: None,
+            restore_deadline: None,
         },
         agent_id,
         agent_name: input.agent_name.clone(),
@@ -1127,9 +1164,11 @@ pub fn list_channels(
     let mut statement = connection
         .prepare(
             "SELECT c.channel_id, c.name, c.display_name, c.generation, m.role,
-                    c.visibility, c.history_policy, m.visible_from_seq, c.state
+                    c.visibility, c.history_policy, m.visible_from_seq, c.state,
+                    COALESCE(l.phase, c.state), l.archived_at, l.restore_deadline
              FROM channel_memberships m
              JOIN channels c ON c.channel_id = m.channel_id
+             LEFT JOIN channel_lifecycle l ON l.channel_id = c.channel_id
              WHERE c.org_id = ?1 AND m.account_id = ?2 AND m.state = 'active'
              ORDER BY c.name, c.channel_id",
         )
@@ -1146,6 +1185,9 @@ pub fn list_channels(
                 row.get::<_, String>(6)?,
                 row.get::<_, i64>(7)?,
                 row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
             ))
         })
         .map_err(|_| AuthError::Internal)?
@@ -1323,16 +1365,39 @@ pub(crate) fn require_active_member(
     }
 }
 
+/// Resolve a channel for a data route. A channel in the `purging` phase is
+/// refused `channel_not_open` before any content or membership lookup, so no
+/// data route can serve or mutate while the purge job runs (F-041). Admin
+/// lifecycle and job routes use `resolve_channel_any` so they can still report
+/// the phase and the conflict.
 pub(crate) fn resolve_channel(
+    connection: &Connection,
+    org_id: &str,
+    channel_id: &str,
+) -> Result<Option<ChannelRow>, AuthError> {
+    let channel = resolve_channel_any(connection, org_id, channel_id)?;
+    if let Some(channel) = &channel
+        && channel.phase == "purging"
+    {
+        return Err(AuthError::ChannelNotOpen);
+    }
+    Ok(channel)
+}
+
+/// Resolve a channel without refusing the `purging` phase. Admin lifecycle and
+/// job routes use this to answer `lifecycle_conflict` or a job status.
+pub(crate) fn resolve_channel_any(
     connection: &Connection,
     org_id: &str,
     channel_id: &str,
 ) -> Result<Option<ChannelRow>, AuthError> {
     let row: Option<ChannelRowValues> = connection
         .query_row(
-            "SELECT channel_id, name, display_name, visibility, history_policy,
-                    head_seq, generation, state
-             FROM channels WHERE channel_id = ?1 AND org_id = ?2",
+            "SELECT c.channel_id, c.name, c.display_name, c.visibility, c.history_policy,
+                    c.head_seq, c.generation, c.state, COALESCE(l.phase, c.state)
+             FROM channels c
+             LEFT JOIN channel_lifecycle l ON l.channel_id = c.channel_id
+             WHERE c.channel_id = ?1 AND c.org_id = ?2",
             params![channel_id, org_id],
             |row| {
                 Ok((
@@ -1344,6 +1409,7 @@ pub(crate) fn resolve_channel(
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
                 ))
             },
         )
@@ -1358,6 +1424,7 @@ pub(crate) fn resolve_channel(
         head_seq,
         generation,
         state,
+        phase,
     )) = row
     else {
         return Ok(None);
@@ -1371,6 +1438,7 @@ pub(crate) fn resolve_channel(
         head_seq,
         generation,
         state: ChannelState::parse(&state).ok_or(AuthError::Internal)?,
+        phase,
     }))
 }
 
@@ -1409,9 +1477,11 @@ fn load_channel_access(
     let row: Option<AccessRowValues> = connection
         .query_row(
             "SELECT c.channel_id, c.name, c.display_name, c.generation, m.role,
-                    c.visibility, c.history_policy, m.visible_from_seq, c.state
+                    c.visibility, c.history_policy, m.visible_from_seq, c.state,
+                    COALESCE(l.phase, c.state), l.archived_at, l.restore_deadline
              FROM channels c
              JOIN channel_memberships m ON m.channel_id = c.channel_id
+             LEFT JOIN channel_lifecycle l ON l.channel_id = c.channel_id
              WHERE c.channel_id = ?1 AND m.account_id = ?2 AND m.state = 'active'",
             params![channel_id, account_id],
             |row| {
@@ -1425,6 +1495,9 @@ fn load_channel_access(
                     row.get(6)?,
                     row.get(7)?,
                     row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
                 ))
             },
         )
@@ -1445,6 +1518,9 @@ fn channel_access_from_row(row: AccessRowValues) -> Option<ChannelAccess> {
         history_policy: HistoryPolicy::parse(&row.6)?,
         visible_from_seq: row.7,
         state: ChannelState::parse(&row.8)?,
+        phase: row.9,
+        archived_at: row.10,
+        restore_deadline: row.11,
     })
 }
 
@@ -3074,6 +3150,7 @@ mod tests {
             WRITER_QUEUE_CAPACITY,
             Arc::new(AtomicBool::new(false)),
             Arc::new(FixedClock::at(1_000)),
+            crate::server::config::LifecycleConfig::default(),
             None,
         )
         .expect("writer");
@@ -3215,6 +3292,7 @@ mod tests {
             WRITER_QUEUE_CAPACITY,
             Arc::new(AtomicBool::new(false)),
             Arc::new(FixedClock::at(1_000)),
+            crate::server::config::LifecycleConfig::default(),
             None,
         )
         .expect("writer");

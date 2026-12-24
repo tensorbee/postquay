@@ -185,6 +185,7 @@ pub fn exchange(
         input.now,
         input.access_ttl,
         input.refresh_ttl,
+        &now_text,
     )?;
 
     transaction.commit().map_err(|_| AuthError::Internal)?;
@@ -209,7 +210,7 @@ pub fn refresh(
     let row = transaction
         .query_row(
             "SELECT r.grant_id, r.device_id, r.account_id, r.org_id, r.consumed_at,
-                    r.revoked_at, r.expires_at, a.username, a.issuer, a.subject,
+                    r.revoked_at, r.expires_at, r.authenticated_at, a.username, a.issuer, a.subject,
                     d.hostname_label, d.revoked_at, o.name, g.state,
                     g.revoked_by_account_id, m.role, m.kind, m.state
              FROM refresh_credentials r
@@ -231,17 +232,18 @@ pub fn refresh(
                     consumed_at: row.get(4)?,
                     revoked_at: row.get(5)?,
                     expires_at: row.get(6)?,
-                    username: row.get(7)?,
-                    issuer: row.get(8)?,
-                    subject: row.get(9)?,
-                    hostname_label: row.get(10)?,
-                    device_revoked_at: row.get(11)?,
-                    org_name: row.get(12)?,
-                    grant_state: row.get(13)?,
-                    grant_revoked_by: row.get(14)?,
-                    membership_role: row.get(15)?,
-                    membership_kind: row.get(16)?,
-                    membership_state: row.get(17)?,
+                    authenticated_at: row.get(7)?,
+                    username: row.get(8)?,
+                    issuer: row.get(9)?,
+                    subject: row.get(10)?,
+                    hostname_label: row.get(11)?,
+                    device_revoked_at: row.get(12)?,
+                    org_name: row.get(13)?,
+                    grant_state: row.get(14)?,
+                    grant_revoked_by: row.get(15)?,
+                    membership_role: row.get(16)?,
+                    membership_kind: row.get(17)?,
+                    membership_state: row.get(18)?,
                 })
             },
         )
@@ -333,6 +335,7 @@ pub fn refresh(
         now,
         access_ttl,
         refresh_ttl,
+        &row.authenticated_at,
     )?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(credentials)
@@ -566,6 +569,7 @@ fn issue_credentials(
     now: SystemTime,
     access_ttl: Duration,
     refresh_ttl: Duration,
+    authenticated_at: &str,
 ) -> Result<IssuedCredentials, AuthError> {
     let now_text = rfc3339_utc(now);
     let access_expires_at = rfc3339_utc(now + access_ttl);
@@ -577,8 +581,9 @@ fn issue_credentials(
     transaction
         .execute(
             "INSERT INTO refresh_credentials
-             (grant_id, device_id, account_id, org_id, refresh_hash, issued_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (grant_id, device_id, account_id, org_id, refresh_hash, issued_at, expires_at,
+              authenticated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 grant_id,
                 device_id,
@@ -586,7 +591,8 @@ fn issue_credentials(
                 org.org_id,
                 refresh_hash.as_slice(),
                 now_text,
-                refresh_expires_at
+                refresh_expires_at,
+                authenticated_at
             ],
         )
         .map_err(|_| AuthError::Internal)?;
@@ -686,6 +692,7 @@ struct RefreshRow {
     consumed_at: Option<String>,
     revoked_at: Option<String>,
     expires_at: String,
+    authenticated_at: String,
     username: Option<String>,
     issuer: String,
     subject: String,

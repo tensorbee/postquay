@@ -324,7 +324,7 @@ pub fn snapshot(
                     COALESCE((SELECT MIN(m.visible_from_seq) FROM memberships m
                               WHERE m.channel_id = c.channel_id), 1),
                     COALESCE(s.state, 'idle'), COALESCE(s.last_seq, 0),
-                    s.snapshot_head, s.last_error
+                    s.snapshot_head, s.last_error, c.detached_at, c.cache_cleared_at
              FROM channels c
              LEFT JOIN profiles p ON p.profile_id = c.profile_id
              LEFT JOIN sync_cursors s ON s.channel_id = c.channel_id
@@ -353,6 +353,8 @@ pub fn snapshot(
                 row.get::<_, i64>(13)?,
                 row.get::<_, Option<i64>>(14)?,
                 row.get::<_, Option<String>>(15)?,
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, Option<String>>(17)?,
             ))
         })
         .map_err(|_| journal_error())?;
@@ -384,6 +386,8 @@ pub fn snapshot(
         last_seq,
         snapshot_head,
         last_error,
+        detached_at,
+        cache_cleared_at,
     ) in channel_rows
     {
         let connection_label = match &profile_id {
@@ -450,6 +454,9 @@ pub fn snapshot(
             "last_seq": last_seq,
             "snapshot_head": snapshot_head,
             "last_error": last_error,
+            "detached": detached_at.is_some(),
+            "detached_at": detached_at,
+            "cache_cleared_at": cache_cleared_at,
         }));
     }
 
@@ -475,10 +482,16 @@ pub fn snapshot(
 /// SQLite's clock so the snapshot never races a send; only identifiers and
 /// timestamps are returned, never a body, subject or replay payload.
 fn queue_summary(connection: &Connection, channel_id: &str) -> Result<Value, ErrorBody> {
-    let (queued, uncertain, held, oldest_age, spool_bytes): (i64, i64, i64, Option<i64>, i64) =
-        connection
-            .query_row(
-                "SELECT
+    let (queued, uncertain, held, oldest_age, spool_bytes, quarantined): (
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        i64,
+        i64,
+    ) = connection
+        .query_row(
+            "SELECT
                (SELECT COUNT(*) FROM outbox
                  WHERE channel_id = ?1 AND state = 'queued'),
                (SELECT COUNT(*) FROM outbox
@@ -496,25 +509,29 @@ fn queue_summary(connection: &Connection, channel_id: &str) -> Result<Value, Err
                         SELECT held_at AS ts FROM held_drafts
                          WHERE channel_id = ?1)),
                (SELECT COALESCE(SUM(size_bytes), 0) FROM spool_files
-                 WHERE channel_id = ?1 AND state IN ('pending','staged'))",
-                params![channel_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .map_err(|_| journal_error())?;
+                 WHERE channel_id = ?1 AND state IN ('pending','staged')),
+               (SELECT COUNT(*) FROM sync_quarantine
+                 WHERE channel_id = ?1)",
+            params![channel_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .map_err(|_| journal_error())?;
     Ok(json!({
         "queued": queued,
         "uncertain": uncertain,
         "held": held,
         "oldest_age": oldest_age,
         "spool_bytes": spool_bytes,
+        "quarantined": quarantined,
     }))
 }
 
@@ -559,6 +576,12 @@ pub fn leave_local(connection: &Connection, channel_id: &str) -> Result<Value, E
         "spool_bytes": spool_bytes,
         "barriers": barriers,
     }))
+}
+
+/// The content-free pending-work block used by F-039 detach and F-040
+/// lifecycle preview/status: counts, spool bytes and the barrier reason only.
+pub fn local_pending(connection: &Connection, channel_id: &str) -> Result<Value, ErrorBody> {
+    leave_local(connection, channel_id)
 }
 
 /// The held drafts for one channel: reason and full IDs, bounded per channel.

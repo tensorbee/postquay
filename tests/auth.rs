@@ -79,7 +79,7 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr) {
     let readiness: Value = serde_json::from_str(line.trim())
         .unwrap_or_else(|error| panic!("invalid readiness line {line:?}: {error}"));
     assert_eq!(readiness["ready"].as_bool(), Some(true));
-    assert_eq!(readiness["schema_version"].as_u64(), Some(10));
+    assert_eq!(readiness["schema_version"].as_u64(), Some(12));
     let address: SocketAddr = readiness["listen"]
         .as_str()
         .expect("listen string")
@@ -156,7 +156,12 @@ impl Server {
 
     /// Stop the running child and start a new one on the same data directory,
     /// proving credentials persist in SQLite across a server restart.
-    fn restart(mut self) -> Server {
+    fn restart(self) -> Server {
+        self.restart_with(|_| {})
+    }
+
+    /// Stop, let the caller edit the stopped database (S7-R11), and restart.
+    fn restart_with(mut self, edit: impl FnOnce(&Path)) -> Server {
         #[cfg(unix)]
         unsafe {
             libc::kill(self.child.id() as i32, libc::SIGTERM);
@@ -179,6 +184,7 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+        edit(&self.database());
         // Drop the old stderr pipe; the restart check asserts credentials.
         self.stderr = None;
         let config = self.directory.path().join("server.toml");
@@ -341,6 +347,99 @@ fn exchange_issues_credentials_and_session_reads_them() {
         session.get("grant_id").is_none(),
         "no credential id is exposed"
     );
+
+    let _ = server.stop_gracefully();
+}
+
+#[test]
+fn authenticated_at_is_set_at_exchange_and_copied_on_refresh() {
+    let issuer = TestIssuer::start();
+    let server = start_server(issuer.issuer(), true, 900);
+    let token = issuer.browser_token("subject-1", "nonce-1");
+    let issued = exchange_ok(&server, &token, "nonce-1");
+    let refresh_secret = issued["refresh_secret"].as_str().unwrap().to_owned();
+
+    // The exchange records the sign-in time, equal to the grant issue time.
+    let (issued_at, authenticated_at): (String, String) =
+        rusqlite::Connection::open(server.database())
+            .expect("database")
+            .query_row(
+                "SELECT issued_at, authenticated_at FROM refresh_credentials
+         WHERE consumed_at IS NULL AND revoked_at IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("credential row");
+    assert!(
+        !authenticated_at.is_empty(),
+        "exchange sets authenticated_at"
+    );
+    assert_eq!(
+        authenticated_at, issued_at,
+        "the sign-in time is the exchange time"
+    );
+
+    // Rotation copies the sign-in time; it never counts as a fresh sign-in.
+    let fixed = "2026-01-01T00:00:00.000Z";
+    let server = server.restart_with(|database| {
+        let connection = rusqlite::Connection::open(database).expect("database");
+        let updated = connection
+            .execute(
+                "UPDATE refresh_credentials SET authenticated_at = ?1
+                 WHERE consumed_at IS NULL AND revoked_at IS NULL",
+                rusqlite::params![fixed],
+            )
+            .expect("edit authenticated_at");
+        assert_eq!(updated, 1);
+    });
+    let (status, rotated) = post(
+        server.address,
+        "/v1/auth/refresh",
+        &json!({"refresh_secret": refresh_secret}),
+    );
+    assert_eq!(status, 200, "{rotated}");
+    let rotated_at: String = rusqlite::Connection::open(server.database())
+        .expect("database")
+        .query_row(
+            "SELECT authenticated_at FROM refresh_credentials
+             WHERE consumed_at IS NULL AND revoked_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .expect("rotated row");
+    assert_eq!(
+        rotated_at, fixed,
+        "refresh copies the exchange time instead of recording now"
+    );
+
+    // A credential that predates schema 011 reads '' and keeps it on rotation.
+    let server = server.restart_with(|database| {
+        let connection = rusqlite::Connection::open(database).expect("database");
+        connection
+            .execute(
+                "UPDATE refresh_credentials SET authenticated_at = ''
+                 WHERE consumed_at IS NULL AND revoked_at IS NULL",
+                [],
+            )
+            .expect("blank authenticated_at");
+    });
+    let new_refresh = rotated["refresh_secret"].as_str().unwrap().to_owned();
+    let (status, rotated_again) = post(
+        server.address,
+        "/v1/auth/refresh",
+        &json!({"refresh_secret": new_refresh}),
+    );
+    assert_eq!(status, 200, "{rotated_again}");
+    let blank: String = rusqlite::Connection::open(server.database())
+        .expect("database")
+        .query_row(
+            "SELECT authenticated_at FROM refresh_credentials
+             WHERE consumed_at IS NULL AND revoked_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .expect("blank row");
+    assert_eq!(blank, "", "an old credential must sign in again");
 
     let _ = server.stop_gracefully();
 }

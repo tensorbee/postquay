@@ -489,6 +489,16 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Read one channel's purge tombstone (F-042). A 404 is the uniform answer
+    /// for a revoked membership, another organisation or a missing channel.
+    fn fetch_tombstone(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn claim_message(
         &self,
         _origin: &str,
@@ -576,6 +586,86 @@ pub trait RemoteApi: Send + Sync {
         _access_token: &str,
         _channel_id: &str,
         _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Leave the caller's account from one channel (F-039). The account and
+    /// device come from the token; the body carries only the operation ID and
+    /// an optional admin transfer target.
+    fn account_leave(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Mint one lifecycle preview ticket (F-040).
+    fn lifecycle_preview(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Archive one channel (F-040).
+    fn lifecycle_archive(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Restore one archived channel (F-040).
+    fn lifecycle_restore(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Read one channel's lifecycle status (F-040).
+    fn lifecycle_status(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Request one purge job (F-043 over the F-041 route).
+    fn lifecycle_purge(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Approve one purge ticket as a second administrator (F-043).
+    fn lifecycle_purge_approve(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Read one purge job's durable status (F-041).
+    fn job_status(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _job_id: &str,
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
@@ -1052,6 +1142,18 @@ impl RemoteApi for UreqRemoteApi {
         )
     }
 
+    fn fetch_tombstone(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/channels/{channel_id}/tombstone"),
+            access_token,
+        )
+    }
+
     fn claim_message(
         &self,
         origin: &str,
@@ -1180,6 +1282,111 @@ impl RemoteApi for UreqRemoteApi {
             access_token,
             body,
         )
+    }
+
+    fn account_leave(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/channels/{channel_id}/account-leave"),
+            access_token,
+            body,
+        )
+    }
+
+    fn lifecycle_preview(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/preview"),
+            access_token,
+            body,
+        )
+    }
+
+    fn lifecycle_archive(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/archive"),
+            access_token,
+            body,
+        )
+    }
+
+    fn lifecycle_restore(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/restore"),
+            access_token,
+            body,
+        )
+    }
+
+    fn lifecycle_status(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/admin/channels/{channel_id}/lifecycle"),
+            access_token,
+        )
+    }
+
+    fn lifecycle_purge(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/purge"),
+            access_token,
+            body,
+        )
+    }
+
+    fn lifecycle_purge_approve(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/purge/approve"),
+            access_token,
+            body,
+        )
+    }
+
+    fn job_status(
+        &self,
+        origin: &str,
+        access_token: &str,
+        job_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(&format!("{origin}/v1/admin/jobs/{job_id}"), access_token)
     }
 
     fn duty_create(

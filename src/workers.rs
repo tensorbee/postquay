@@ -18,7 +18,7 @@ use crate::client::ws::{self, StreamClient, StreamState, StreamTransport};
 use crate::client::{self, ClientError};
 use crate::profiles::{ProfileRow, RuntimeProfile};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -253,6 +253,38 @@ pub enum WorkerRequest {
         body: Value,
         operation_id: String,
     },
+    /// Leave the caller's whole account from one channel (F-039).
+    AccountLeave {
+        channel_id: String,
+        body: Value,
+        operation_id: String,
+    },
+    /// Mint one lifecycle preview ticket (F-040).
+    LifecyclePreview {
+        channel_id: String,
+        action: String,
+    },
+    /// Archive or restore one channel (F-040).
+    LifecycleAction {
+        channel_id: String,
+        action: String,
+        body: Value,
+        operation_id: String,
+    },
+    /// Approve one purge ticket as a second administrator (F-043).
+    PurgeApprove {
+        channel_id: String,
+        body: Value,
+        operation_id: String,
+    },
+    /// Read one channel's lifecycle status (F-040).
+    LifecycleStatus {
+        channel_id: String,
+    },
+    /// Read one purge job's durable status (F-041).
+    JobStatus {
+        job_id: String,
+    },
     /// Create one named duty (F-035).
     DutyCreate {
         channel_id: String,
@@ -326,6 +358,10 @@ pub enum WorkerRequest {
         snapshot_head: Option<i64>,
         after_seq: i64,
         generation: Option<i64>,
+    },
+    /// Read one channel's purge tombstone before any queue replay (F-042).
+    FetchTombstone {
+        channel_id: String,
     },
     /// Open (or retry) the profile's hint socket. The worker keeps reconnecting
     /// itself after the first request, so the service sends this once.
@@ -440,6 +476,9 @@ pub enum QueueOutcome {
         operation_id: String,
         channel_id: String,
         reason: String,
+        /// The server answered `channel_not_open`, so the channel is archived
+        /// and its remaining queue must be held locally (F-040).
+        archived: bool,
     },
     /// A documented rejection that is not one of the four barrier reasons.
     Failed { operation_id: String, code: String },
@@ -602,6 +641,24 @@ pub enum WorkerOutcome {
     TransitionPreview(Value),
     /// One applied transfer preview (F-035).
     TransitionApplied(Value),
+    /// One committed account leave (F-039).
+    AccountLeft(Value),
+    /// One lifecycle preview ticket (F-040).
+    LifecyclePreview(Value),
+    /// One committed archive, restore or purge request (F-040, F-043).
+    LifecycleAction(Value),
+    /// One approved purge ticket (F-043).
+    PurgeApproved(Value),
+    /// One lifecycle status read (F-040).
+    LifecycleStatus(Value),
+    /// One purge job status read (F-041).
+    JobStatus(Value),
+    /// One tombstone probe result (F-042). The page status distinguishes a
+    /// confirmed tombstone (200), a uniform 404 and an inconclusive answer.
+    Tombstone {
+        channel_id: String,
+        page: RemotePage,
+    },
     /// One transfer or leave receipt read by the operator terminal (F-038).
     Receipt(Value),
     /// One created duty (F-035).
@@ -652,6 +709,16 @@ pub enum WorkerOutcome {
     Panicked,
 }
 
+/// The content-free details a lifecycle refusal carries (F-043). The server
+/// sends only a state word, an expiry timestamp or a phase; never a body,
+/// subject, path or token.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ErrorDetails {
+    pub reason: Option<String>,
+    pub earliest_purge_at: Option<String>,
+    pub phase: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerFailure {
     /// A transport failure; retryable.
@@ -664,6 +731,8 @@ pub enum WorkerFailure {
     MissingSecret,
     /// A server error code, mapped by the service to the documented exit code.
     Remote(String),
+    /// A server error code with content-free lifecycle details (F-043).
+    RemoteDetailed { code: String, details: ErrorDetails },
     /// The server response could not be parsed.
     InvalidResponse,
     /// The invitation belongs to another organisation than the profile.
@@ -729,9 +798,10 @@ fn status_for(failure: &WorkerFailure) -> WorkerStatus {
         WorkerFailure::Uncertain => WorkerStatus::Offline {
             error: "remote_unavailable".to_owned(),
         },
-        WorkerFailure::Remote(_) | WorkerFailure::InvalidResponse | WorkerFailure::OrgMismatch => {
-            WorkerStatus::Connected
-        }
+        WorkerFailure::Remote(_)
+        | WorkerFailure::RemoteDetailed { .. }
+        | WorkerFailure::InvalidResponse
+        | WorkerFailure::OrgMismatch => WorkerStatus::Connected,
     }
 }
 
@@ -1270,9 +1340,10 @@ fn stream_error(failure: WorkerFailure) -> ws::StreamError {
         WorkerFailure::GrantRevoked => {
             ws::StreamError::auth(ClientError::InvalidToken, "grant_revoked")
         }
-        WorkerFailure::Remote(_) | WorkerFailure::OrgMismatch | WorkerFailure::Uncertain => {
-            ws::StreamError::transport(ClientError::ServiceUnavailable)
-        }
+        WorkerFailure::Remote(_)
+        | WorkerFailure::RemoteDetailed { .. }
+        | WorkerFailure::OrgMismatch
+        | WorkerFailure::Uncertain => ws::StreamError::transport(ClientError::ServiceUnavailable),
     }
 }
 
@@ -1851,6 +1922,97 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::AccountLeave {
+            channel_id,
+            body,
+            operation_id,
+        } => match account_leave(
+            cache,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            body,
+            &operation_id,
+        ) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::AccountLeft(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::LifecyclePreview { channel_id, action } => {
+            let body = serde_json::json!({"action": action});
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.lifecycle_preview(&identity.origin, token, &channel_id, &body)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::LifecyclePreview(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::LifecycleAction {
+            channel_id,
+            action,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            match action.as_str() {
+                "archive" => remote.lifecycle_archive(&identity.origin, token, &channel_id, &body),
+                "restore" => remote.lifecycle_restore(&identity.origin, token, &channel_id, &body),
+                "purge" => remote.lifecycle_purge(&identity.origin, token, &channel_id, &body),
+                _ => Err(ClientError::ServiceUnavailable),
+            }
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::LifecycleAction(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::PurgeApprove {
+            channel_id,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            remote.lifecycle_purge_approve(&identity.origin, token, &channel_id, &body)
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::PurgeApproved(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::LifecycleStatus { channel_id } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.lifecycle_status(&identity.origin, token, &channel_id)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::LifecycleStatus(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::JobStatus { job_id } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.job_status(&identity.origin, token, &job_id)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::JobStatus(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::DutyCreate { channel_id, body } => {
             match remote_body(cache, identity, store, remote, |token| {
                 remote.duty_create(&identity.origin, token, &channel_id, &body)
@@ -2086,6 +2248,16 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::FetchTombstone { channel_id } => {
+            match fetch_tombstone(cache, identity, store, remote, &channel_id) {
+                Ok(page) => WorkerReport {
+                    outcome: WorkerOutcome::Tombstone { channel_id, page },
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         // `OpenStream` is handled by the worker loop, which owns the socket.
         WorkerRequest::OpenStream => WorkerReport {
             outcome: WorkerOutcome::SessionActive,
@@ -2155,6 +2327,26 @@ fn fetch_snapshot(
         }),
         _ => Err(remote_failure(&response)),
     }
+}
+
+/// Probe one channel's purge tombstone. Every status is returned to the service
+/// so only a 200 tombstone proves a purge; 404, 401, 403, 5xx, a timeout and a
+/// transport failure never do (S7-R6).
+fn fetch_tombstone(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+) -> Result<RemotePage, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_tombstone(&identity.origin, token, channel_id)
+    })?;
+    Ok(RemotePage {
+        status: response.status,
+        body: response.body.to_string(),
+        retry_after: response.retry_after,
+    })
 }
 
 fn now_text() -> String {
@@ -2250,9 +2442,8 @@ where
 }
 
 fn remote_failure(response: &HttpResponse) -> WorkerFailure {
-    let code = response
-        .body
-        .get("error")
+    let error = response.body.get("error");
+    let code = error
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str)
         .unwrap_or_default();
@@ -2260,7 +2451,29 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
         "" => WorkerFailure::InvalidResponse,
         "device_revoked" | "grant_revoked" | "refresh_reuse" => WorkerFailure::GrantRevoked,
         "invalid_token" | "token_expired" => WorkerFailure::ReauthRequired,
-        other => WorkerFailure::Remote(other.to_owned()),
+        other => {
+            let field = |key: &str| {
+                response
+                    .body
+                    .get(key)
+                    .or_else(|| error.and_then(|error| error.get(key)))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            let details = ErrorDetails {
+                reason: field("reason"),
+                earliest_purge_at: field("earliest_purge_at"),
+                phase: field("phase"),
+            };
+            if details == ErrorDetails::default() {
+                WorkerFailure::Remote(other.to_owned())
+            } else {
+                WorkerFailure::RemoteDetailed {
+                    code: other.to_owned(),
+                    details,
+                }
+            }
+        }
     }
 }
 
@@ -2720,6 +2933,24 @@ fn transition_apply(
     body["operation_id"] = serde_json::json!(operation_id);
     mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
         remote.transition_apply(&identity.origin, token, channel_id, &body)
+    })
+}
+
+/// Leave the caller's whole account from one channel (F-039). The body carries
+/// the operation ID and an optional admin transfer target; the server derives
+/// the account and device from the access token. A lost response is settled
+/// through the same operation ID.
+fn account_leave(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    body: Value,
+    operation_id: &str,
+) -> Result<Value, WorkerFailure> {
+    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
+        remote.account_leave(&identity.origin, token, channel_id, &body)
     })
 }
 
@@ -3633,7 +3864,10 @@ fn claim_lease(
 }
 
 /// The S4-R3 refusal mapping: which documented server answer holds a row and
-/// whether the refusal applies to the whole profile or one channel.
+/// whether the refusal applies to the whole profile or one channel. A
+/// `channel_not_open` refusal is a channel-scoped hold with `stale_generation`
+/// as the local reason, because archive always advances the generation and local
+/// schema 11 has no archive reason (F-040).
 pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool)> {
     match failure {
         WorkerFailure::GrantRevoked => Some(("grant_revoked", true)),
@@ -3642,11 +3876,35 @@ pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool
         {
             Some(("membership_revoked", false))
         }
-        WorkerFailure::Remote(code) if code == "stale_generation" => {
+        WorkerFailure::RemoteDetailed { code, .. }
+            if matches!(code.as_str(), "membership_revoked" | "not_found") =>
+        {
+            Some(("membership_revoked", false))
+        }
+        WorkerFailure::Remote(code)
+            if matches!(code.as_str(), "stale_generation" | "channel_not_open") =>
+        {
+            Some(("stale_generation", false))
+        }
+        WorkerFailure::RemoteDetailed { code, .. }
+            if matches!(code.as_str(), "stale_generation" | "channel_not_open") =>
+        {
             Some(("stale_generation", false))
         }
         _ => None,
     }
+}
+
+/// A `channel_not_open` refusal proves the channel is archived (F-040). The
+/// caller records the observed phase so the rest of the queue is held locally.
+pub(crate) fn archived_refusal(failure: &WorkerFailure) -> bool {
+    matches!(
+        failure,
+        WorkerFailure::Remote(code) if code == "channel_not_open"
+    ) || matches!(
+        failure,
+        WorkerFailure::RemoteDetailed { code, .. } if code == "channel_not_open"
+    )
 }
 
 fn status_rank(status: &WorkerStatus) -> u8 {
@@ -3683,6 +3941,9 @@ fn queue_reconcile(
     let mut status = WorkerStatus::Connected;
     let mut blocked_all: Option<&'static str> = None;
     let mut blocked_channels: HashMap<String, &'static str> = HashMap::new();
+    // Channels the server answered `channel_not_open` for (F-040). The service
+    // records the archive phase so the rest of the queue is held locally.
+    let mut archived_channels: HashSet<String> = HashSet::new();
 
     for entry in entries {
         let channel_id = entry.channel_id.clone();
@@ -3693,6 +3954,7 @@ fn queue_reconcile(
                     operation_id,
                     channel_id,
                     reason: reason.to_owned(),
+                    archived: false,
                 }
             } else {
                 QueueOutcome::Retry { operation_id }
@@ -3702,6 +3964,7 @@ fn queue_reconcile(
         if let Some(reason) = blocked_channels.get(&channel_id).copied() {
             outcomes.push(if entry.allow_queue {
                 QueueOutcome::Held {
+                    archived: archived_channels.contains(&channel_id),
                     operation_id,
                     channel_id,
                     reason: reason.to_owned(),
@@ -3747,15 +4010,20 @@ fn queue_reconcile(
                     Err(failure) => {
                         merge_status(&mut status, &failure);
                         if let Some((reason, wide)) = held_reason(&failure) {
+                            let archived = archived_refusal(&failure);
                             if wide {
                                 blocked_all = Some(reason);
                             } else {
                                 blocked_channels.insert(channel_id.clone(), reason);
+                                if archived {
+                                    archived_channels.insert(channel_id.clone());
+                                }
                             }
                             outcomes.push(QueueOutcome::Held {
                                 operation_id,
                                 channel_id,
                                 reason: reason.to_owned(),
+                                archived,
                             });
                         } else {
                             outcomes.push(QueueOutcome::Retry { operation_id });
@@ -3786,15 +4054,20 @@ fn queue_reconcile(
                     PublishAttempt::Refused(failure) => {
                         merge_status(&mut status, &failure);
                         if let Some((reason, wide)) = held_reason(&failure) {
+                            let archived = archived_refusal(&failure);
                             if wide {
                                 blocked_all = Some(reason);
                             } else {
                                 blocked_channels.insert(channel_id.clone(), reason);
+                                if archived {
+                                    archived_channels.insert(channel_id.clone());
+                                }
                             }
                             outcomes.push(QueueOutcome::Held {
                                 operation_id,
                                 channel_id,
                                 reason: reason.to_owned(),
+                                archived,
                             });
                         } else if let WorkerFailure::Remote(code) = &failure {
                             outcomes.push(QueueOutcome::Failed {
@@ -3813,15 +4086,20 @@ fn queue_reconcile(
             Err(failure) => {
                 merge_status(&mut status, &failure);
                 if let Some((reason, wide)) = held_reason(&failure) {
+                    let archived = archived_refusal(&failure);
                     if wide {
                         blocked_all = Some(reason);
                     } else {
                         blocked_channels.insert(channel_id.clone(), reason);
+                        if archived {
+                            archived_channels.insert(channel_id.clone());
+                        }
                     }
                     outcomes.push(QueueOutcome::Held {
                         operation_id,
                         channel_id,
                         reason: reason.to_owned(),
+                        archived,
                     });
                 } else if let WorkerFailure::Remote(code) = &failure {
                     outcomes.push(QueueOutcome::Failed {
@@ -3863,6 +4141,7 @@ fn failure_code(failure: &WorkerFailure) -> String {
         WorkerFailure::Locked => "credential_store_unavailable".to_owned(),
         WorkerFailure::MissingSecret => "credential_not_found".to_owned(),
         WorkerFailure::Remote(code) => code.clone(),
+        WorkerFailure::RemoteDetailed { code, .. } => code.clone(),
         WorkerFailure::InvalidResponse => "invalid_response".to_owned(),
         WorkerFailure::OrgMismatch => "profile_org_mismatch".to_owned(),
         WorkerFailure::Uncertain => "uncertain_outcome".to_owned(),
@@ -5892,11 +6171,13 @@ mod tests {
                         operation_id: first.to_owned(),
                         channel_id: channel.clone(),
                         reason: reason.to_owned(),
+                        archived: false,
                     },
                     QueueOutcome::Held {
                         operation_id: second.to_owned(),
                         channel_id: expected_second_channel,
                         reason: reason.to_owned(),
+                        archived: false,
                     },
                 ],
                 "{reason}"
@@ -5908,6 +6189,90 @@ mod tests {
             );
             assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn a_channel_not_open_refusal_holds_the_channel_queue_as_stale_generation() {
+        // An offline device reconnects after the channel was archived. The
+        // receipt lookup finds nothing and the server refuses the session and
+        // the publish with `channel_not_open`. Both rows must end held, never
+        // failed, and the second row must be held locally without another
+        // request once the channel is known archived (F-040).
+        assert_eq!(
+            held_reason(&WorkerFailure::Remote("channel_not_open".to_owned())),
+            Some(("stale_generation", false))
+        );
+        assert!(archived_refusal(&WorkerFailure::Remote(
+            "channel_not_open".to_owned()
+        )));
+        assert!(!archived_refusal(&WorkerFailure::Remote(
+            "stale_generation".to_owned()
+        )));
+
+        let channel = publish_request().channel_id;
+        let remote = ScriptedRemote {
+            fetch: Some(lookup_missing),
+            session: scripted_session(),
+            publish: Some(|_| Ok(refused_response(409, "channel_not_open"))),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store synthetic secret");
+        let first = "00000000-0000-4000-8000-0000000000f1";
+        let second = "00000000-0000-4000-8000-0000000000f2";
+        let entries = vec![
+            QueueReconcileEntry {
+                channel_id: channel.clone(),
+                operation_id: first.to_owned(),
+                allow_queue: true,
+                replay: Some(replay_request(first)),
+            },
+            QueueReconcileEntry {
+                channel_id: channel.clone(),
+                operation_id: second.to_owned(),
+                allow_queue: true,
+                replay: Some(replay_request(second)),
+            },
+        ];
+        let (outcomes, status) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &entries,
+        );
+        assert_eq!(
+            outcomes,
+            vec![
+                QueueOutcome::Held {
+                    operation_id: first.to_owned(),
+                    channel_id: channel.clone(),
+                    reason: "stale_generation".to_owned(),
+                    archived: true,
+                },
+                QueueOutcome::Held {
+                    operation_id: second.to_owned(),
+                    channel_id: channel.clone(),
+                    reason: "stale_generation".to_owned(),
+                    archived: true,
+                },
+            ]
+        );
+        assert_eq!(
+            remote.publishes.load(Ordering::SeqCst),
+            1,
+            "the refused row is never retried"
+        );
+        assert_eq!(
+            remote.fetches.load(Ordering::SeqCst),
+            1,
+            "the second row is held by the channel block without another lookup"
+        );
+        assert_eq!(status, WorkerStatus::Connected);
     }
 
     #[test]

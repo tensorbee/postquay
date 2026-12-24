@@ -1004,9 +1004,9 @@ mod acceptance {
         view_a.send(b"\r");
         expect(&view_a, "CONFIRM · DETACH", "A detach dialog");
         view_a.send(b"DETACH\r");
-        expect(&view_a, "Detached locally", "A detach");
+        expect(&view_a, "Detached remote locally", "A detach");
         assert!(
-            !view_a.text().contains("remote"),
+            !view_a.text().contains("› remote"),
             "the detached channel is still listed:\n{}",
             view_a.text()
         );

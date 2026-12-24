@@ -49,9 +49,28 @@ pub const SET_MAINTENANCE_DIR: &str = "maintenance";
 pub const REVOCATIONS_FILE: &str = "revocations.jsonl";
 pub const AUDIT_FILE: &str = "audit.jsonl";
 pub const DELETIONS_FILE: &str = "deletions.jsonl";
+/// The restored deletion records the server applies at startup before serving.
+pub const PENDING_DELETIONS_FILE: &str = "pending-deletions.jsonl";
+/// The applied deletion records, kept beside the journal as proof of what the
+/// server reconciled before readiness.
+pub const APPLIED_DELETIONS_FILE: &str = "deletions-applied.jsonl";
 pub const CHECKSUMS_FILE: &str = "checksums.sha256";
 /// The suffix the external encryption tool writes next to every stored file.
 pub const CIPHERTEXT_SUFFIX: &str = ".age";
+
+/// Where a restore takes its deletion records from (F-042). A set's own
+/// `deletions.jsonl` is complete only up to the moment of the backup, so a
+/// restore of a pre-purge set must merge the separately replicated log; the
+/// operator may instead acknowledge the unverified history explicitly.
+#[derive(Debug, Clone, Copy)]
+pub enum DeletionSource<'a> {
+    /// `--deletions PATH`: the independently replicated log is merged over the
+    /// set's log and reported as `deletions_independent:true`.
+    Independent(&'a Path),
+    /// `--no-independent-deletions`: the operator explicitly accepts a history
+    /// that is only as complete as the backup set. Reported and warned about.
+    AcceptedUnverified,
+}
 pub const ENCRYPTION_NONE: &str = "none";
 pub const MAX_RECIPIENT: usize = 512;
 pub const MAX_IDENTITY: usize = 1024;
@@ -114,6 +133,66 @@ pub struct AuditEntry {
     pub created_at: String,
 }
 
+/// One content-free deletion record (F-042, S7-R2). A `channel_purge` proves
+/// the channel's content was removed. It carries IDs, a generation and
+/// timestamps only: no body, subject, name, path, token or member identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeletionRecord {
+    ChannelPurge {
+        channel_id: String,
+        org_id: String,
+        generation: i64,
+        #[serde(default)]
+        archived_at: Option<String>,
+        purge_requested_at: String,
+        purged_at: String,
+        outcome: String,
+        audit_ref: String,
+    },
+}
+
+impl DeletionRecord {
+    fn channel_id(&self) -> &str {
+        match self {
+            Self::ChannelPurge { channel_id, .. } => channel_id,
+        }
+    }
+
+    /// Structural validation. A record that fails is `deletions_invalid`; the
+    /// restore never guesses at a missing field.
+    fn validate(&self) -> Result<(), BackupError> {
+        match self {
+            Self::ChannelPurge {
+                channel_id,
+                org_id,
+                generation,
+                purge_requested_at,
+                purged_at,
+                outcome,
+                audit_ref,
+                ..
+            } => {
+                if uuid::Uuid::parse_str(channel_id).is_err()
+                    || uuid::Uuid::parse_str(org_id).is_err()
+                    || *generation < 1
+                    || purge_requested_at.is_empty()
+                    || purged_at.is_empty()
+                    || outcome != "removed"
+                    || uuid::Uuid::parse_str(audit_ref).is_err()
+                {
+                    return Err(BackupError::new(
+                        "deletions_invalid",
+                        false,
+                        "A deletion record is malformed.",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Manifest {
     format_version: i64,
@@ -131,6 +210,10 @@ struct Manifest {
     /// accepted and reported as "not available".
     #[serde(default)]
     deletions_available: bool,
+    /// The number of durable tombstone records exported with the set. Defaults
+    /// to zero for a pre-S07 manifest that predates the field.
+    #[serde(default)]
+    deletions_count: usize,
     blobs: Vec<BlobEntry>,
 }
 
@@ -254,6 +337,30 @@ impl BackupError {
             "invalid_backup_arguments",
             false,
             "backup requires --config, and create requires --output or restore requires --set.",
+        )
+    }
+
+    pub fn deletions_unavailable() -> Self {
+        Self::new(
+            "deletions_unavailable",
+            false,
+            "The backup set's deletion history is not verified; supply the separately replicated log with --deletions, or acknowledge the unverified history explicitly with --no-independent-deletions.",
+        )
+    }
+
+    pub fn conflicting_deletion_arguments() -> Self {
+        Self::new(
+            "invalid_backup_arguments",
+            false,
+            "Restore accepts either --deletions PATH or --no-independent-deletions, not both.",
+        )
+    }
+
+    pub fn deletions_invalid() -> Self {
+        Self::new(
+            "deletions_invalid",
+            false,
+            "A deletion record is malformed or the restored tree cannot be reconciled before serving.",
         )
     }
 
@@ -609,8 +716,15 @@ pub struct RestoreReport {
     pub revocations: usize,
     pub deletions: usize,
     pub deletions_available: bool,
+    /// True when an independent deletion log was merged. False when the operator
+    /// typed `--no-independent-deletions`, so the restored history is only as
+    /// complete as the backup set (F-042).
+    pub deletions_independent: bool,
+    /// The merged deletion records written to `pending-deletions.jsonl` for the
+    /// server to apply before readiness (F-042).
+    pub deletions_pending: usize,
     /// The restored per-channel sequence heads, IDs only. A device whose cursor
-    /// is above a head is ahead of the restored server until F-042.
+    /// is above a head is ahead of the restored server.
     pub channel_heads: Vec<ChannelHead>,
     pub recovery_ms: u64,
 }
@@ -625,6 +739,8 @@ impl RestoreReport {
             "revocations": self.revocations,
             "deletions": self.deletions,
             "deletions_available": self.deletions_available,
+            "deletions_independent": self.deletions_independent,
+            "deletions_pending": self.deletions_pending,
             "channel_heads": self.channel_heads,
             "recovery_ms": self.recovery_ms,
         })
@@ -805,7 +921,11 @@ fn create_set(
 
     let revocations_text = versioned_log(&snapshot.revocations)?;
     let audit_text = versioned_log(&snapshot.audit)?;
-    let deletions_text = format!("{}\n", json!({"version": LOG_VERSION}));
+    // A schema-12 set always writes the versioned tombstone log. An empty log
+    // is authoritative only when the schema has `channel_tombstones`; an older
+    // set marks the history unavailable and restore requires an independent
+    // log (S7-R2 decision 20).
+    let deletions_text = versioned_log(&snapshot.deletions)?;
     let revocations_sha256 = write_log(set_dir, REVOCATIONS_FILE, &revocations_text)?;
     let audit_sha256 = write_log(set_dir, AUDIT_FILE, &audit_text)?;
     let deletions_sha256 = write_log(set_dir, DELETIONS_FILE, &deletions_text)?;
@@ -854,7 +974,8 @@ fn create_set(
         audit_sha256,
         deletions_sha256,
         encryption,
-        deletions_available: false,
+        deletions_available: snapshot.deletions_available,
+        deletions_count: snapshot.deletions.len(),
         blobs: snapshot.blobs,
     };
     let manifest_text =
@@ -871,6 +992,7 @@ pub fn restore(
     config_path: &Path,
     set_dir: &Path,
     decrypt_with: Option<&str>,
+    deletions: Option<DeletionSource<'_>>,
     decryptor: &dyn Decryptor,
     clock: &dyn Clock,
 ) -> Result<RestoreReport, BackupError> {
@@ -912,6 +1034,7 @@ pub fn restore(
         set_dir,
         &manifest,
         &stored,
+        deletions,
         identity.as_deref(),
         decryptor,
         clock,
@@ -942,11 +1065,13 @@ pub fn restore(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn restore_into(
     temporary: &Path,
     set_dir: &Path,
     manifest: &Manifest,
     stored: &[String],
+    deletions_source: Option<DeletionSource<'_>>,
     identity: Option<&str>,
     decryptor: &dyn Decryptor,
     clock: &dyn Clock,
@@ -1004,7 +1129,31 @@ fn restore_into(
 
     let revocations = read_revocations(&temporary.join(REVOCATIONS_FILE))?;
     read_audit(&temporary.join(AUDIT_FILE))?;
-    let deletions = read_deletions(&temporary.join(DELETIONS_FILE))?;
+    // The set's own log is complete only up to the moment of the backup, so it
+    // is never proof of the live deletion history: a restore of a pre-purge set
+    // would otherwise resurrect purged content (S7-R2 decision 19). The operator
+    // supplies the separately replicated log, or types the explicit override.
+    let mut deletions = read_deletions(&temporary.join(DELETIONS_FILE))?;
+    let deletions_independent = match deletions_source {
+        Some(DeletionSource::Independent(path)) => {
+            let independent = read_independent_deletions(path)?;
+            merge_deletions(&mut deletions, independent);
+            true
+        }
+        Some(DeletionSource::AcceptedUnverified) => {
+            // The override only covers a set whose own log is authoritative for
+            // the snapshot. A set that predates the tombstone export has no log
+            // at all, so an explicit acknowledgement cannot verify it.
+            if !manifest.deletions_available {
+                return Err(BackupError::deletions_unavailable());
+            }
+            false
+        }
+        None => return Err(BackupError::deletions_unavailable()),
+    };
+    for record in &deletions {
+        record.validate()?;
+    }
 
     let database = temporary.join(SET_DATABASE_FILE);
     let mut connection = Connection::open(&database)
@@ -1118,6 +1267,17 @@ fn restore_into(
     drop(connection);
     remove_sidecars(&database);
 
+    // Deletion records are applied by the server at startup, before it serves
+    // any read or accepts a write. The pending log is written into the restored
+    // tree so the server finds it after the rename (S7-R2 decision 19).
+    let pending = versioned_log(&deletions).map_err(|_| BackupError::restore_failed())?;
+    write_file(
+        &temporary.join(PENDING_DELETIONS_FILE),
+        pending.as_bytes(),
+        false,
+    )
+    .map_err(|_| BackupError::restore_failed())?;
+
     // An interrupted upload's stage is never restored, and stale leases never
     // survive into the served tree.
     server_fs::prepare_state_dir(&temporary.join(SET_STAGE_DIR))
@@ -1136,8 +1296,10 @@ fn restore_into(
         application_version: manifest.application_version.clone(),
         counts: manifest.counts,
         revocations: applied,
-        deletions,
-        deletions_available: manifest.deletions_available,
+        deletions: deletions.len(),
+        deletions_available: manifest.deletions_available || deletions_independent,
+        deletions_independent,
+        deletions_pending: deletions.len(),
         channel_heads,
         recovery_ms: 0,
     })
@@ -1258,6 +1420,10 @@ struct Snapshot {
     blobs: Vec<BlobEntry>,
     revocations: Vec<Revocation>,
     audit: Vec<AuditEntry>,
+    deletions: Vec<DeletionRecord>,
+    /// True only when the backed-up schema carries `channel_tombstones`, so an
+    /// empty log is authoritative (no purge) rather than unknown history.
+    deletions_available: bool,
 }
 
 /// Read the backed-up copy read-only: integrity, application ID, schema,
@@ -1394,12 +1560,21 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, BackupError> {
             .map_err(|_| BackupError::source_corrupt())?;
     }
 
+    let deletions_available = table_exists(&connection, "channel_tombstones");
+    let deletions = if deletions_available {
+        read_tombstones(&connection)?
+    } else {
+        Vec::new()
+    };
+
     Ok(Snapshot {
         schema_version,
         counts,
         blobs,
         revocations,
         audit,
+        deletions,
+        deletions_available,
     })
 }
 
@@ -1486,9 +1661,140 @@ fn read_audit(path: &Path) -> Result<Vec<AuditEntry>, BackupError> {
     Ok(records)
 }
 
-fn read_deletions(path: &Path) -> Result<usize, BackupError> {
-    let (_, records) = read_versioned_lines::<Value>(path)?;
-    Ok(records.len())
+/// Merge an independent deletion log over the set's log. A record for the same
+/// channel replaces the set's copy; records only in the independent log are
+/// appended. The independent log is the fresher proof after a purge that landed
+/// after the backup snapshot was taken.
+fn merge_deletions(records: &mut Vec<DeletionRecord>, independent: Vec<DeletionRecord>) {
+    for record in independent {
+        let channel_id = record.channel_id().to_owned();
+        if let Some(existing) = records
+            .iter_mut()
+            .find(|existing| existing.channel_id() == channel_id)
+        {
+            *existing = record;
+        } else {
+            records.push(record);
+        }
+    }
+}
+
+/// Read and validate one versioned deletion log for the startup reconciler.
+pub fn load_deletion_records(path: &Path) -> Result<Vec<DeletionRecord>, BackupError> {
+    read_deletions(path)
+}
+
+fn read_deletions(path: &Path) -> Result<Vec<DeletionRecord>, BackupError> {
+    let (_, records) = read_versioned_lines::<DeletionRecord>(path)?;
+    for record in &records {
+        record.validate()?;
+    }
+    Ok(records)
+}
+
+/// Parse an operator-supplied independent deletion log. Unlike the set's own
+/// digest-verified log, a malformed independent log is `deletions_invalid`, not
+/// a corrupt backup set.
+fn read_independent_deletions(path: &Path) -> Result<Vec<DeletionRecord>, BackupError> {
+    let text = std::fs::read_to_string(path).map_err(|_| BackupError::deletions_invalid())?;
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let header = lines.next().ok_or_else(BackupError::deletions_invalid)?;
+    let version: i64 = serde_json::from_str::<Value>(header)
+        .ok()
+        .and_then(|value| value.get("version").and_then(Value::as_i64))
+        .ok_or_else(BackupError::deletions_invalid)?;
+    if version != LOG_VERSION {
+        return Err(BackupError::deletions_invalid());
+    }
+    let mut records = Vec::new();
+    for line in lines {
+        let record: DeletionRecord =
+            serde_json::from_str(line).map_err(|_| BackupError::deletions_invalid())?;
+        record.validate()?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+/// Read every tombstone from a server database read-only, oldest first.
+fn read_tombstones(connection: &Connection) -> Result<Vec<DeletionRecord>, BackupError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT channel_id, org_id, generation, archived_at,
+                    purge_requested_at, purged_at, outcome, audit_ref
+             FROM channel_tombstones ORDER BY purged_at, channel_id",
+        )
+        .map_err(|_| BackupError::source_corrupt())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(DeletionRecord::ChannelPurge {
+                channel_id: row.get(0)?,
+                org_id: row.get(1)?,
+                generation: row.get(2)?,
+                archived_at: row.get(3)?,
+                purge_requested_at: row.get(4)?,
+                purged_at: row.get(5)?,
+                outcome: row.get(6)?,
+                audit_ref: row.get(7)?,
+            })
+        })
+        .map_err(|_| BackupError::source_corrupt())?;
+    let records = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| BackupError::source_corrupt())?;
+    for record in &records {
+        record
+            .validate()
+            .map_err(|_| BackupError::source_corrupt())?;
+    }
+    Ok(records)
+}
+
+/// One exported tombstone log for `postquay backup deletions` (S7-R10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletionsReport {
+    pub out: PathBuf,
+    pub deletions: usize,
+}
+
+impl DeletionsReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "out": self.out.display().to_string(),
+            "deletions": self.deletions,
+        })
+    }
+}
+
+/// Export the live server's tombstone log to one operator-chosen file, mode
+/// 0600. The runbook says to copy it off-host after every purge (S7-R10). It
+/// reads through a read-only connection and never touches the writer.
+pub fn run_deletions(config_path: &Path, out: &Path) -> Result<DeletionsReport, BackupError> {
+    restrict_umask();
+    let config = config::load(config_path).map_err(config_error)?;
+    let database = config.data_dir.join(server_fs::DATABASE_FILE);
+    match server_fs::inspect_database(&database) {
+        Ok(server_fs::DatabaseInspection::Present { .. }) => {}
+        Ok(_) => return Err(BackupError::source_unavailable()),
+        Err(_) => return Err(BackupError::source_unavailable()),
+    }
+    let connection = db::open_reader(&database).map_err(|_| BackupError::source_unavailable())?;
+    if !table_exists(&connection, "channel_tombstones") {
+        return Err(BackupError::deletions_unavailable());
+    }
+    let deletions = read_tombstones(&connection)?;
+    let text = versioned_log(&deletions)?;
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|_| BackupError::write_failed())?;
+    }
+    write_atomic(out, text.as_bytes())?;
+    secure_file(out).map_err(|_| BackupError::write_failed())?;
+    Ok(DeletionsReport {
+        out: out.to_path_buf(),
+        deletions: deletions.len(),
+    })
 }
 
 fn read_manifest(set_dir: &Path) -> Result<Manifest, BackupError> {
@@ -1984,19 +2290,36 @@ pub fn run_create(
     )
 }
 
-/// Run `backup restore` from the CLI with the production external tool.
+/// Run `backup restore` from the CLI with the production external tool. Either
+/// `--deletions PATH` or the explicit `--no-independent-deletions` is required;
+/// supplying both is contradictory (F-042).
 pub fn run_restore(
     config: &str,
     set: &str,
     decrypt_with: Option<&str>,
+    deletions: Option<&str>,
+    no_independent_deletions: bool,
 ) -> Result<RestoreReport, BackupError> {
+    let source = match (deletions, no_independent_deletions) {
+        (Some(_), true) => return Err(BackupError::conflicting_deletion_arguments()),
+        (Some(path), false) => Some(DeletionSource::Independent(Path::new(path))),
+        (None, true) => Some(DeletionSource::AcceptedUnverified),
+        (None, false) => None,
+    };
     restore(
         Path::new(config),
         Path::new(set),
         decrypt_with,
+        source,
         &AgeTool::new(),
         &crate::server::SystemClock,
     )
+}
+
+/// Run `backup deletions` from the CLI. It exports the live server's tombstone
+/// log to one operator-chosen file, mode 0600 (S7-R10).
+pub fn run_deletions_command(config: &str, out: &str) -> Result<DeletionsReport, BackupError> {
+    run_deletions(Path::new(config), Path::new(out))
 }
 
 #[cfg(test)]
@@ -2395,7 +2718,7 @@ mod tests {
         assert_eq!(manifest.schema_version, migrate::SCHEMA_VERSION);
         assert_eq!(manifest.application_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(manifest.encryption, ENCRYPTION_NONE);
-        assert!(!manifest.deletions_available);
+        assert!(manifest.deletions_available, "schema 12 carries tombstones");
         assert_eq!(manifest.blobs.len(), 1);
         assert_eq!(manifest.blobs[0].sha256, fixture.blob_sha);
         assert_eq!(
@@ -2562,12 +2885,20 @@ mod tests {
         let restored_dir = fixture.root.path().join("restored-data");
         let config = restored_config(fixture.root.path(), &restored_dir);
         let clock = FixedClock::at(NOW as u64);
-        let report = restore(&config, &set, None, &NoopTool, &clock).unwrap();
+        let report = restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::AcceptedUnverified),
+            &NoopTool,
+            &clock,
+        )
+        .unwrap();
         assert_eq!(report.restored_to, restored_dir);
         assert_eq!(report.schema_version, migrate::SCHEMA_VERSION);
         assert_eq!(report.revocations, 2);
         assert_eq!(report.deletions, 0);
-        assert!(!report.deletions_available);
+        assert!(report.deletions_available);
         assert_eq!(
             report.channel_heads,
             vec![ChannelHead {
@@ -2688,8 +3019,15 @@ mod tests {
         std::fs::create_dir(&restored_dir).unwrap();
         std::fs::write(restored_dir.join("keep.txt"), b"keep").unwrap();
         let config = restored_config(fixture.root.path(), &restored_dir);
-        let error =
-            restore(&config, &set, None, &NoopTool, &FixedClock::at(NOW as u64)).unwrap_err();
+        let error = restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::AcceptedUnverified),
+            &NoopTool,
+            &FixedClock::at(NOW as u64),
+        )
+        .unwrap_err();
         assert_eq!(error.code, "backup_target_not_empty");
         assert_eq!(
             std::fs::read(restored_dir.join("keep.txt")).unwrap(),
@@ -2714,8 +3052,15 @@ mod tests {
 
             let restored_dir = fixture.root.path().join("restored-data");
             let config = restored_config(fixture.root.path(), &restored_dir);
-            let error =
-                restore(&config, &set, None, &NoopTool, &FixedClock::at(NOW as u64)).unwrap_err();
+            let error = restore(
+                &config,
+                &set,
+                None,
+                Some(DeletionSource::AcceptedUnverified),
+                &NoopTool,
+                &FixedClock::at(NOW as u64),
+            )
+            .unwrap_err();
             assert_eq!(error.code, "backup_set_corrupt", "{corrupt}");
             assert!(!restored_dir.exists(), "a failed restore leaves no target");
         }
@@ -2734,9 +3079,16 @@ mod tests {
         let restored_dir = fixture.root.path().join("restored-data");
         let config = restored_config(fixture.root.path(), &restored_dir);
         assert_eq!(
-            restore(&config, &set, None, &NoopTool, &FixedClock::at(NOW as u64))
-                .unwrap_err()
-                .code,
+            restore(
+                &config,
+                &set,
+                None,
+                Some(DeletionSource::AcceptedUnverified),
+                &NoopTool,
+                &FixedClock::at(NOW as u64)
+            )
+            .unwrap_err()
+            .code,
             "backup_set_incomplete"
         );
         assert!(!restored_dir.exists());
@@ -2745,17 +3097,31 @@ mod tests {
         manifest.schema_version = migrate::SCHEMA_VERSION + 1;
         std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
         assert_eq!(
-            restore(&config, &set, None, &NoopTool, &FixedClock::at(NOW as u64))
-                .unwrap_err()
-                .code,
+            restore(
+                &config,
+                &set,
+                None,
+                Some(DeletionSource::AcceptedUnverified),
+                &NoopTool,
+                &FixedClock::at(NOW as u64)
+            )
+            .unwrap_err()
+            .code,
             "backup_schema_newer"
         );
 
         std::fs::remove_file(&manifest_path).unwrap();
         assert_eq!(
-            restore(&config, &set, None, &NoopTool, &FixedClock::at(NOW as u64))
-                .unwrap_err()
-                .code,
+            restore(
+                &config,
+                &set,
+                None,
+                Some(DeletionSource::AcceptedUnverified),
+                &NoopTool,
+                &FixedClock::at(NOW as u64)
+            )
+            .unwrap_err()
+            .code,
             "backup_set_incomplete"
         );
     }
@@ -2769,17 +3135,31 @@ mod tests {
         let restored_dir = fixture.root.path().join("restored-data");
         let config = restored_config(fixture.root.path(), &restored_dir);
         assert_eq!(
-            restore(&config, &set, None, &NoopTool, &FixedClock::at(NOW as u64))
-                .unwrap_err()
-                .code,
+            restore(
+                &config,
+                &set,
+                None,
+                Some(DeletionSource::AcceptedUnverified),
+                &NoopTool,
+                &FixedClock::at(NOW as u64)
+            )
+            .unwrap_err()
+            .code,
             "backup_set_corrupt"
         );
 
         std::fs::remove_file(&log).unwrap();
         assert_eq!(
-            restore(&config, &set, None, &NoopTool, &FixedClock::at(NOW as u64))
-                .unwrap_err()
-                .code,
+            restore(
+                &config,
+                &set,
+                None,
+                Some(DeletionSource::AcceptedUnverified),
+                &NoopTool,
+                &FixedClock::at(NOW as u64)
+            )
+            .unwrap_err()
+            .code,
             "backup_set_corrupt"
         );
         assert!(!restored_dir.exists());
@@ -2848,6 +3228,7 @@ mod tests {
                 &config,
                 &encrypted.set,
                 None,
+                Some(DeletionSource::AcceptedUnverified),
                 &FakeTool,
                 &FixedClock::at(NOW as u64)
             )
@@ -2859,6 +3240,7 @@ mod tests {
             &config,
             &encrypted.set,
             Some("/tmp/synthetic-identity.txt"),
+            Some(DeletionSource::AcceptedUnverified),
             &FakeTool,
             &FixedClock::at(NOW as u64),
         )
@@ -3027,5 +3409,207 @@ mod tests {
         assert!(is_sha256(&"a".repeat(64)));
         assert!(!is_sha256(&"A".repeat(64)));
         assert!(!is_sha256("abc"));
+    }
+
+    fn tombstone_for(fixture: &Fixture) -> DeletionRecord {
+        DeletionRecord::ChannelPurge {
+            channel_id: fixture.channel_id.clone(),
+            org_id: fixture.org_id.clone(),
+            generation: 1,
+            archived_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            purge_requested_at: "2026-01-01T00:00:00Z".to_owned(),
+            purged_at: "2026-01-01T00:00:00Z".to_owned(),
+            outcome: "removed".to_owned(),
+            audit_ref: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    #[test]
+    fn backup_deletions_exports_a_versioned_tombstone_log_at_mode_0600() {
+        let fixture = fixture();
+        let connection = Connection::open(fixture.data_dir.join(server_fs::DATABASE_FILE)).unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_tombstones
+                 (channel_id, org_id, generation, archived_at, purge_requested_at,
+                  purged_at, outcome, audit_ref)
+                 VALUES (?1, ?2, 1, NULL, ?3, ?3, 'removed', ?4)",
+                params![
+                    fixture.channel_id,
+                    fixture.org_id,
+                    "2026-01-01T00:00:00Z",
+                    uuid::Uuid::new_v4().to_string()
+                ],
+            )
+            .unwrap();
+        drop(connection);
+        let out = fixture.root.path().join("deletions.jsonl");
+        let report = run_deletions(&fixture.config, &out).expect("export");
+        assert_eq!(report.deletions, 1);
+        let text = std::fs::read_to_string(&out).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("{\"version\":1}"));
+        let record: DeletionRecord = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(record.channel_id(), fixture.channel_id);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the deletion log is private");
+        }
+        assert!(!text.contains("Synthetic"), "no channel name");
+        assert!(!text.contains("synthetic status"), "no content");
+    }
+
+    #[test]
+    fn restore_merges_an_independent_deletion_log_and_writes_pending_records() {
+        let fixture = fixture();
+        let (_, set, _) = create_set(&fixture);
+        let independent = fixture.root.path().join("independent-deletions.jsonl");
+        let record = tombstone_for(&fixture);
+        let body = format!(
+            "{{\"version\":1}}\n{}\n",
+            serde_json::to_string(&record).unwrap()
+        );
+        std::fs::write(&independent, body).unwrap();
+        let restored_dir = fixture.root.path().join("restored-data");
+        let config = restored_config(fixture.root.path(), &restored_dir);
+        let report = restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::Independent(&independent)),
+            &NoopTool,
+            &FixedClock::at(NOW as u64),
+        )
+        .expect("restore");
+        assert_eq!(report.deletions, 1);
+        assert!(report.deletions_available);
+        assert!(report.deletions_independent);
+        let pending = restored_dir.join(PENDING_DELETIONS_FILE);
+        assert!(
+            pending.is_file(),
+            "the restored tree carries pending deletions"
+        );
+        let pending_text = std::fs::read_to_string(&pending).unwrap();
+        assert!(pending_text.contains(&fixture.channel_id));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&pending).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(!restored_dir.join(APPLIED_DELETIONS_FILE).exists());
+    }
+
+    #[test]
+    fn restore_refuses_a_pre_s07_set_even_with_the_explicit_override() {
+        // A set whose schema predates the tombstone export has no authoritative
+        // log at all: the explicit acknowledgement cannot make it verified, so
+        // only an independent log is accepted (S7-R2 decision 19).
+        let fixture = fixture();
+        let (_, set, _) = create_set(&fixture);
+        let manifest_path = set.join(MANIFEST_FILE);
+        let mut manifest: Manifest =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest.deletions_available = false;
+        std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+        let restored_dir = fixture.root.path().join("restored-data");
+        let config = restored_config(fixture.root.path(), &restored_dir);
+        let error = restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::AcceptedUnverified),
+            &NoopTool,
+            &FixedClock::at(NOW as u64),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "deletions_unavailable");
+        assert!(!restored_dir.exists(), "a refused restore leaves no target");
+    }
+
+    #[test]
+    fn restore_refuses_a_malformed_independent_deletion_record() {
+        let fixture = fixture();
+        let (_, set, _) = create_set(&fixture);
+        let independent = fixture.root.path().join("independent-deletions.jsonl");
+        std::fs::write(
+            &independent,
+            "{\"version\":1}\n{\"kind\":\"channel_purge\",\"channel_id\":\"nope\"}\n",
+        )
+        .unwrap();
+        let restored_dir = fixture.root.path().join("restored-data");
+        let config = restored_config(fixture.root.path(), &restored_dir);
+        let error = restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::Independent(&independent)),
+            &NoopTool,
+            &FixedClock::at(NOW as u64),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "deletions_invalid");
+        assert!(!restored_dir.exists());
+    }
+
+    #[test]
+    fn restore_requires_a_deletion_source_for_a_post_s07_set() {
+        let fixture = fixture();
+        let (_, set, _) = create_set(&fixture);
+        let restored_dir = fixture.root.path().join("restored-data");
+        let config = restored_config(fixture.root.path(), &restored_dir);
+        let error = restore(
+            &config,
+            &set,
+            None,
+            None,
+            &NoopTool,
+            &FixedClock::at(NOW as u64),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "deletions_unavailable");
+        assert_eq!(error.to_error_body().exit_code(), 2);
+        assert!(!restored_dir.exists(), "a refused restore leaves no target");
+    }
+
+    #[test]
+    fn the_explicit_override_never_claims_an_independent_deletion_log() {
+        let fixture = fixture();
+        let (_, set, _) = create_set(&fixture);
+        let restored_dir = fixture.root.path().join("restored-data");
+        let config = restored_config(fixture.root.path(), &restored_dir);
+        let report = restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::AcceptedUnverified),
+            &NoopTool,
+            &FixedClock::at(NOW as u64),
+        )
+        .expect("the explicit override restores");
+        assert_eq!(report.deletions, 0);
+        assert!(report.deletions_available);
+        assert!(!report.deletions_independent);
+        assert_eq!(
+            report.to_json()["deletions_independent"].as_bool(),
+            Some(false)
+        );
+        assert!(restored_dir.join(PENDING_DELETIONS_FILE).is_file());
+    }
+
+    #[test]
+    fn contradictory_deletion_flags_are_refused_before_reading_the_set() {
+        let error = run_restore(
+            "/nonexistent/config.toml",
+            "/nonexistent/set",
+            None,
+            Some("independent-deletions.jsonl"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_backup_arguments");
+        assert_eq!(error.to_error_body().exit_code(), 2);
     }
 }

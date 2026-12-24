@@ -42,3 +42,8 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S06 · [F-036 Transfer work and selected duties together](as-built/S06/F-036.md) · 2026-12-23
 - S06 · [F-037 Leave, revoke and hand over](as-built/S06/F-037.md) · 2026-12-23
 - S06 · [F-038 Live coordination terminal](as-built/S06/F-038.md) · 2026-12-24
+- S07 · [F-039 Local detach and membership management](as-built/S07/F-039.md) · 2026-12-24
+- S07 · [F-040 Archive, restore and generation fencing](as-built/S07/F-040.md) · 2026-12-24
+- S07 · [F-041 Resumable purge job](as-built/S07/F-041.md) · 2026-12-24
+- S07 · [F-042 Deletion records and backup reconciliation](as-built/S07/F-042.md) · 2026-12-24
+- S07 · [F-043 Lifecycle CLI and terminal](as-built/S07/F-043.md) · 2026-12-24

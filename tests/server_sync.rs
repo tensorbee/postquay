@@ -186,6 +186,7 @@ fn events_page_is_exclusive_and_snapshot_pins_the_head() {
     assert_eq!(status, 200, "{snapshot}");
     let head = snapshot["snapshot_head"].as_i64().expect("snapshot head");
     assert_eq!(head, last);
+    assert_eq!(snapshot["phase"].as_str(), Some("open"));
     assert_eq!(snapshot["messages"].as_array().unwrap().len(), 3);
     let next = snapshot["next_after_seq"].as_i64().expect("snapshot next");
     assert_eq!(snapshot["has_more"].as_bool(), Some(false));

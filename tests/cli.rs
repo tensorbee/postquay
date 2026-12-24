@@ -69,6 +69,11 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("--check-config"));
     assert!(help.contains("postquay backup create --config PATH --output DIR"));
     assert!(help.contains("postquay backup restore --config PATH --set DIR"));
+    assert!(help.contains("postquay backup deletions --config PATH --out FILE"));
+    assert!(help.contains("--deletions PATH"));
+    assert!(help.contains("--no-independent-deletions"));
+    assert!(help.contains("postquay channel account-leave"));
+    assert!(help.contains("--transfer-admin-to AGENT_ID"));
     assert!(help.contains("--encrypt-to RECIPIENT"));
     assert!(help.contains("--decrypt-with IDENTITY"));
     assert!(help.contains("session_required"));
@@ -243,6 +248,62 @@ fn assert_session_required(output: &Output, operation: &str) {
         "{operation}"
     );
     assert_uuid(&value);
+}
+
+#[test]
+fn channel_account_leave_requires_a_terminal_confirmation_or_yes() {
+    let output = postquay(&[
+        "channel",
+        "account-leave",
+        "--profile",
+        "ops",
+        "--channel",
+        "pilot",
+        "--json",
+    ]);
+    let value = envelope(&output);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        value["error"]["code"].as_str(),
+        Some("confirmation_required")
+    );
+    assert!(output.stderr.is_empty() || String::from_utf8_lossy(&output.stderr).contains("Leave"));
+    assert_uuid(&value);
+}
+
+#[test]
+fn detach_refuses_keep_held_with_discard_pending_before_any_work() {
+    // The two switches are exclusive choices. The route refuses the pair as
+    // `invalid_request` (exit 2) before dispatch, so no journal or spool work
+    // can run and no confirmation prompt is reached.
+    let home = std::env::temp_dir().join(format!("pq-cli-detach-{}", Uuid::new_v4()));
+    let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args([
+            "channel",
+            "detach",
+            "--profile",
+            "eng",
+            "--channel",
+            "remote",
+            "--keep-held",
+            "--discard-pending",
+            "--json",
+        ])
+        .env("POSTQUAY_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run the postquay binary");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let value = envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("invalid_request"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+    assert_uuid(&value);
+    assert!(
+        !home.join("journal.sqlite").exists(),
+        "the refused detach creates no journal"
+    );
 }
 
 #[test]

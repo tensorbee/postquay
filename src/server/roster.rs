@@ -9,7 +9,7 @@
 
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
-use crate::server::membership::{self, ChannelState};
+use crate::server::membership;
 use crate::server::sessions::{self, SessionStatus, device_suffix, display_label};
 use rusqlite::{Connection, params};
 use std::time::SystemTime;
@@ -71,9 +71,8 @@ pub fn roster(
     }
     let channel = membership::resolve_channel(connection, &context.org.org_id, channel_id)?
         .ok_or(AuthError::NotFound)?;
-    if channel.state != ChannelState::Open {
-        return Err(AuthError::NotFound);
-    }
+    // F-040: an archived channel stays readable by authorised members, so the
+    // frozen roster remains visible; the phase gates writes, not reads.
     membership::require_channel_member_read(connection, context, &channel.channel_id)?;
 
     let mut statement = connection

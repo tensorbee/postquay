@@ -2739,7 +2739,10 @@ fn no_migration_and_no_checkpoint_table_are_added() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 10, "F-036 adds no server migration");
+    assert_eq!(
+        version, 12,
+        "F-041 owns server schema 012; F-036 adds no table"
+    );
     let checkpoint: i64 = connection
         .query_row(
             "SELECT count(*) FROM sqlite_master

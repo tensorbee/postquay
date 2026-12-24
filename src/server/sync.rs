@@ -49,6 +49,10 @@ pub struct EventsPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotPage {
     pub channel_id: String,
+    /// The channel's lifecycle phase (`open` or `archived`) at the pinned head.
+    /// A device that rebuilds from a snapshot learns the archive without having
+    /// seen the event (F-040).
+    pub phase: String,
     pub generation: i64,
     pub snapshot_head: i64,
     pub visible_from_seq: i64,
@@ -381,6 +385,7 @@ pub fn snapshot_page(
     };
     let page = SnapshotPage {
         channel_id: channel_id.to_owned(),
+        phase: channel.phase,
         generation: channel.generation,
         snapshot_head: head,
         visible_from_seq: membership.visible_from_seq,
@@ -592,6 +597,25 @@ mod tests {
         .unwrap();
         assert_eq!(later.snapshot_head, head);
         assert!(later.messages.is_empty() || later.next_after_seq >= first.next_after_seq);
+    }
+
+    #[test]
+    fn a_snapshot_reports_the_channel_lifecycle_phase() {
+        // A device that rebuilds from a snapshot must learn the archived phase
+        // without having seen the event (F-040).
+        let mut connection = migrated_connection();
+        let context = fixture_context(&connection);
+        let (channel_id, _) = channel(&mut connection, &context, HistoryPolicy::Full);
+        let page = snapshot_page(&connection, &context, &channel_id, None, 0, None, 1).unwrap();
+        assert_eq!(page.phase, "open");
+        connection
+            .execute(
+                "UPDATE channel_lifecycle SET phase = 'archived' WHERE channel_id = ?1",
+                params![channel_id],
+            )
+            .unwrap();
+        let page = snapshot_page(&connection, &context, &channel_id, None, 0, None, 1).unwrap();
+        assert_eq!(page.phase, "archived");
     }
 
     fn insert_message_event(

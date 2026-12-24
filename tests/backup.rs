@@ -415,6 +415,23 @@ fn backup_restore(config: &Path, set: &Path, extra: &[&str]) -> Output {
     postquay(&args, None)
 }
 
+fn backup_deletions(config: &Path, out: &Path) -> Output {
+    let config = config.display().to_string();
+    let out = out.display().to_string();
+    postquay(
+        &[
+            "backup",
+            "deletions",
+            "--config",
+            config.as_str(),
+            "--out",
+            out.as_str(),
+            "--json",
+        ],
+        None,
+    )
+}
+
 fn created_set(output: &Output) -> PathBuf {
     let envelope = envelope(output);
     assert_eq!(envelope["ok"].as_bool(), Some(true), "{envelope}");
@@ -463,10 +480,10 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
             .expect("manifest");
     assert_eq!(manifest["format_version"].as_i64(), Some(1));
     assert_eq!(manifest["complete"].as_bool(), Some(true));
-    assert_eq!(manifest["schema_version"].as_i64(), Some(10));
+    assert_eq!(manifest["schema_version"].as_i64(), Some(12));
     assert_eq!(manifest["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(manifest["encryption"].as_str(), Some("none"));
-    assert_eq!(manifest["deletions_available"].as_bool(), Some(false));
+    assert_eq!(manifest["deletions_available"].as_bool(), Some(true));
     assert_eq!(manifest["counts"]["channels"].as_i64(), Some(1));
     assert_eq!(manifest["counts"]["messages"].as_i64(), Some(1));
     assert_eq!(manifest["counts"]["attachments"].as_i64(), Some(1));
@@ -530,9 +547,23 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
         .collect();
     assert_eq!(live_entries.len(), after_entries.len());
 
-    // Restore into a fresh data directory (a simulated replacement host).
+    // Restore into a fresh data directory (a simulated replacement host) with
+    // the separately replicated deletion log the runbook requires.
     let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
-    let restored = backup_restore(&restored_config, &set, &[]);
+    let log_dir = private_tempdir();
+    let independent = log_dir.path().join("deletions.jsonl");
+    let exported = backup_deletions(&pilot.config, &independent);
+    assert_eq!(
+        exported.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&exported.stdout)
+    );
+    let restored = backup_restore(
+        &restored_config,
+        &set,
+        &["--deletions", independent.to_str().expect("path")],
+    );
     assert_eq!(
         restored.status.code(),
         Some(0),
@@ -540,11 +571,12 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
         String::from_utf8_lossy(&restored.stdout)
     );
     let report = restored_report(&restored);
-    assert_eq!(report["schema_version"].as_i64(), Some(10));
+    assert_eq!(report["schema_version"].as_i64(), Some(12));
     assert_eq!(report["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(report["revocations"].as_u64(), Some(2));
     assert_eq!(report["deletions"].as_u64(), Some(0));
-    assert_eq!(report["deletions_available"].as_bool(), Some(false));
+    assert_eq!(report["deletions_available"].as_bool(), Some(true));
+    assert_eq!(report["deletions_independent"].as_bool(), Some(true));
     assert!(report["recovery_ms"].as_u64().is_some());
     let heads = report["channel_heads"]
         .as_array()
@@ -755,7 +787,23 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
         let connection = rusqlite::Connection::open(&database).expect("open the set database");
         connection
             .execute_batch(
-                "DROP TABLE message_attachments;
+                "DROP TRIGGER events_immutable_delete;
+                 CREATE TRIGGER events_immutable_delete
+                 BEFORE DELETE ON events
+                 BEGIN
+                     SELECT RAISE(ABORT, 'events are immutable');
+                 END;
+                 DROP TRIGGER messages_immutable_delete;
+                 CREATE TRIGGER messages_immutable_delete
+                 BEFORE DELETE ON messages
+                 BEGIN
+                     SELECT RAISE(ABORT, 'messages are immutable');
+                 END;
+                 DROP TABLE purge_inventory;
+                 DROP TABLE purge_approvals;
+                 DROP TABLE purge_jobs;
+                 DROP TABLE channel_tombstones;
+                 DROP TABLE message_attachments;
                  DROP TABLE uploads;
                  DROP TABLE blobs;
                  DROP TABLE override_audit;
@@ -764,6 +812,9 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
                  DROP TABLE transfer_proposals;
                  DROP TABLE transition_previews;
                  DROP TABLE named_duties;
+                 DROP TABLE lifecycle_audit;
+                 DROP TABLE lifecycle_tickets;
+                 DROP TABLE channel_lifecycle;
                  DROP TABLE notice_receipts;
                  DROP TABLE coordinator_leases;
                  DROP TABLE channel_coordinators;
@@ -772,6 +823,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
                  DROP TABLE claim_fencing_counters;
                  DROP TABLE claims;
                  DROP TABLE work_assignments;
+                 ALTER TABLE refresh_credentials DROP COLUMN authenticated_at;
                  PRAGMA user_version = 6;",
             )
             .expect("rewrite the set as schema 6");
@@ -782,6 +834,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     )
     .expect("manifest");
     manifest["schema_version"] = json!(6);
+    manifest["deletions_available"] = json!(false);
     manifest["counts"]["attachments"] = json!(0);
     manifest["counts"]["blobs"] = json!(0);
     manifest["blobs"] = json!([]);
@@ -803,7 +856,16 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     std::fs::write(set.join("checksums.sha256"), checksums).expect("write checksums");
 
     let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
-    let restored = backup_restore(&restored_config, &set, &[]);
+    // A set that predates the tombstone export carries no authoritative log, so
+    // the operator supplies a version-only independent log.
+    let log_dir = private_tempdir();
+    let independent = log_dir.path().join("deletions.jsonl");
+    std::fs::write(&independent, "{\"version\":1}\n").expect("version-only log");
+    let restored = backup_restore(
+        &restored_config,
+        &set,
+        &["--deletions", independent.to_str().expect("path")],
+    );
     assert_eq!(
         restored.status.code(),
         Some(0),
@@ -812,6 +874,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     );
     let report = restored_report(&restored);
     assert_eq!(report["schema_version"].as_i64(), Some(6));
+    assert_eq!(report["deletions_independent"].as_bool(), Some(true));
 
     // `serve` migrates the older set forward on start.
     let restored_server = TestServer::start(&restored_config, _replacement_dir);
@@ -819,7 +882,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     let restored_database = restored_data.join("server.sqlite3");
     assert_eq!(
         row_count(&restored_database, "PRAGMA user_version"),
-        10,
+        12,
         "serve migrates the restored set forward"
     );
     assert_eq!(
@@ -896,9 +959,16 @@ fn the_default_set_is_plaintext_and_a_requested_encryptor_fails_closed() {
     assert_eq!(manifest["encryption"].as_str(), Some("none"));
     assert!(set.join("server.sqlite3").is_file());
     let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    let overridden = backup_restore(&restored_config, &set, &["--no-independent-deletions"]);
     assert_eq!(
-        backup_restore(&restored_config, &set, &[]).status.code(),
-        Some(0)
+        overridden.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&overridden.stdout)
+    );
+    assert_eq!(
+        restored_report(&overridden)["deletions_independent"].as_bool(),
+        Some(false)
     );
     assert!(restored_data.join("server.sqlite3").is_file());
 
@@ -1012,6 +1082,7 @@ fi
             set_path.as_str(),
             "--decrypt-with",
             identity.to_str().expect("identity path"),
+            "--no-independent-deletions",
             "--json",
         ],
         Some(&tool_path),
@@ -1024,7 +1095,7 @@ fi
     );
     assert_eq!(
         restored_report(&restored)["schema_version"].as_i64(),
-        Some(10)
+        Some(12)
     );
     let restored_server = TestServer::start(&restored_config, _replacement_dir);
     wait_until_ready(restored_server.address);
@@ -1037,5 +1108,225 @@ fi
     );
     assert_eq!(status, 200);
     assert_eq!(bytes, pilot.bytes);
+    let _ = delete(pilot.server.address, "/v1/session", Some(&pilot.session_id));
+}
+/// F-042: a restore with an independent deletion log removes the purged channel
+/// before the server serves a read, records the tombstone, and renames the
+/// pending log to the applied log. Nothing of the channel survives.
+#[test]
+fn restore_applies_a_deletion_record_before_serving() {
+    let pilot = pilot();
+    let output_dir = private_tempdir();
+    let set = created_set(&backup_create(&pilot.config, output_dir.path(), &[]));
+
+    let log_dir = private_tempdir();
+    let independent = log_dir.path().join("independent-deletions.jsonl");
+    let record = json!({
+        "kind": "channel_purge",
+        "channel_id": pilot.channel_id,
+        "org_id": ORG,
+        "generation": 1,
+        "archived_at": null,
+        "purge_requested_at": "2026-01-01T00:00:00Z",
+        "purged_at": "2026-01-01T00:00:00Z",
+        "outcome": "removed",
+        "audit_ref": uuid::Uuid::new_v4().to_string(),
+    });
+    std::fs::write(&independent, format!("{{\"version\":1}}\n{}\n", record))
+        .expect("independent log");
+
+    let (replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    let restored = backup_restore(
+        &restored_config,
+        &set,
+        &["--deletions", independent.to_str().expect("path")],
+    );
+    assert_eq!(
+        restored.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&restored.stdout)
+    );
+    let report = restored_report(&restored);
+    assert_eq!(report["deletions"].as_u64(), Some(1));
+    assert_eq!(report["deletions_available"].as_bool(), Some(true));
+    let pending = restored_data.join("pending-deletions.jsonl");
+    assert!(pending.is_file(), "restore writes pending deletion records");
+
+    let restored_server = TestServer::start(&restored_config, replacement_dir);
+    wait_until_ready(restored_server.address);
+    let database = restored_data.join("server.sqlite3");
+    let connection = rusqlite::Connection::open(&database).expect("open restored database");
+    let channel_rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM channels WHERE channel_id = ?1",
+            [pilot.channel_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("channel rows");
+    assert_eq!(
+        channel_rows, 0,
+        "the purged channel row is gone before serving"
+    );
+    let message_rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
+            [pilot.channel_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("message rows");
+    assert_eq!(message_rows, 0);
+    let tombstones: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM channel_tombstones WHERE channel_id = ?1",
+            [pilot.channel_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("tombstones");
+    assert_eq!(tombstones, 1);
+    drop(connection);
+    assert!(
+        !restored_data.join("pending-deletions.jsonl").exists(),
+        "the pending log is renamed after application"
+    );
+    assert!(
+        restored_data.join("deletions-applied.jsonl").is_file(),
+        "the applied log is kept"
+    );
+    assert!(
+        !restored_data.join("files").join(&pilot.channel_id).exists(),
+        "the purged channel's files are gone"
+    );
+
+    // The channel list no longer exposes the purged channel, and the tombstone
+    // route proves the purge to the active organisation member.
+    let (status, channels) = get(
+        restored_server.address,
+        "/v1/channels",
+        Some(&pilot.admin_token),
+    );
+    assert_eq!(status, 200, "{channels}");
+    assert!(
+        !channels["channels"]
+            .as_array()
+            .expect("channels")
+            .iter()
+            .any(|channel| channel["channel_id"].as_str() == Some(pilot.channel_id.as_str())),
+        "the purged channel is not served: {channels}"
+    );
+    let (status, tombstone) = get(
+        restored_server.address,
+        &format!("/v1/channels/{}/tombstone", pilot.channel_id),
+        Some(&pilot.admin_token),
+    );
+    assert_eq!(status, 200, "{tombstone}");
+    assert_eq!(tombstone["outcome"].as_str(), Some("removed"));
+}
+
+/// F-042 finding: a restore never treats the set's own deletion log as proof of
+/// the live history. Every restore requires the independently replicated log, or
+/// the operator's explicit `--no-independent-deletions` acknowledgement, which is
+/// reported and warned about. Supplying both is contradictory.
+#[test]
+fn restore_requires_an_independent_deletion_log_or_an_explicit_override() {
+    let pilot = pilot();
+    let output_dir = private_tempdir();
+    let set = created_set(&backup_create(&pilot.config, output_dir.path(), &[]));
+
+    // The separately replicated log: version-only because nothing was purged.
+    let log_dir = private_tempdir();
+    let independent = log_dir.path().join("deletions.jsonl");
+    let exported = backup_deletions(&pilot.config, &independent);
+    assert_eq!(
+        exported.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&exported.stdout)
+    );
+    assert_eq!(restored_report(&exported)["deletions"].as_u64(), Some(0));
+
+    // With neither flag the restore refuses and leaves no serveable directory.
+    let (_refused_dir, refused_config, refused_data) = replacement_host(&pilot.issuer);
+    let refused = backup_restore(&refused_config, &set, &[]);
+    assert_eq!(
+        refused.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    assert_eq!(
+        envelope(&refused)["error"]["code"].as_str(),
+        Some("deletions_unavailable")
+    );
+    assert!(
+        !refused_data.exists(),
+        "a refused restore leaves no serveable directory"
+    );
+
+    // The documented path: the independent log is merged and reported.
+    let (_independent_dir, independent_config, independent_data) = replacement_host(&pilot.issuer);
+    let restored = backup_restore(
+        &independent_config,
+        &set,
+        &["--deletions", independent.to_str().expect("path")],
+    );
+    assert_eq!(
+        restored.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&restored.stdout)
+    );
+    let report = restored_report(&restored);
+    assert_eq!(report["deletions"].as_u64(), Some(0));
+    assert_eq!(report["deletions_available"].as_bool(), Some(true));
+    assert_eq!(report["deletions_independent"].as_bool(), Some(true));
+    assert_eq!(report["deletions_pending"].as_u64(), Some(0));
+    assert!(independent_data.join("server.sqlite3").is_file());
+    assert!(
+        !String::from_utf8_lossy(&restored.stderr).contains("no independent deletion log"),
+        "the documented path carries no unverified-history warning"
+    );
+
+    // The explicit override restores, reports `deletions_independent:false` and
+    // warns without naming a path, channel or content.
+    let (_override_dir, override_config, override_data) = replacement_host(&pilot.issuer);
+    let overridden = backup_restore(&override_config, &set, &["--no-independent-deletions"]);
+    assert_eq!(
+        overridden.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&overridden.stdout)
+    );
+    let report = restored_report(&overridden);
+    assert_eq!(report["deletions_independent"].as_bool(), Some(false));
+    assert_eq!(report["deletions_available"].as_bool(), Some(true));
+    let warning = String::from_utf8_lossy(&overridden.stderr);
+    assert!(
+        warning.contains("no independent deletion log"),
+        "the override warns the operator: {warning}"
+    );
+    for secret in [pilot.channel_id.as_str(), "Synthetic", BODY] {
+        assert!(!warning.contains(secret), "the warning carries no {secret}");
+    }
+    assert!(override_data.join("server.sqlite3").is_file());
+
+    // Both flags are contradictory and refused before anything is written.
+    let (_both_dir, both_config, both_data) = replacement_host(&pilot.issuer);
+    let both = backup_restore(
+        &both_config,
+        &set,
+        &[
+            "--deletions",
+            independent.to_str().expect("path"),
+            "--no-independent-deletions",
+        ],
+    );
+    assert_eq!(both.status.code(), Some(2));
+    assert_eq!(
+        envelope(&both)["error"]["code"].as_str(),
+        Some("invalid_backup_arguments")
+    );
+    assert!(!both_data.exists());
+
     let _ = delete(pilot.server.address, "/v1/session", Some(&pilot.session_id));
 }

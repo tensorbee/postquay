@@ -44,3 +44,8 @@ Generated from done stories and completion records.
 | F-036 | Transfer work and selected duties together | S06 | M | not measured | 2026-12-23 |
 | F-037 | Leave, revoke and hand over | S06 | S | not measured | 2026-12-23 |
 | F-038 | Live coordination terminal | S06 | S | not measured | 2026-12-24 |
+| F-039 | Local detach and membership management | S07 | S | not measured | 2026-12-24 |
+| F-040 | Archive, restore and generation fencing | S07 | M | not measured | 2026-12-24 |
+| F-041 | Resumable purge job | S07 | M | not measured | 2026-12-24 |
+| F-042 | Deletion records and backup reconciliation | S07 | M | not measured | 2026-12-24 |
+| F-043 | Lifecycle CLI and terminal | S07 | S | not measured | 2026-12-24 |
