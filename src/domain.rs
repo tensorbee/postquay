@@ -131,6 +131,12 @@ impl ErrorBody {
         )
     }
 
+    /// A request that combines mutually exclusive switches or otherwise cannot
+    /// be interpreted (F-039 detach gate).
+    pub fn invalid_request() -> Self {
+        Self::new("invalid_request", false, "The request is invalid.")
+    }
+
     pub fn input_too_large() -> Self {
         Self::new(
             "input_too_large",

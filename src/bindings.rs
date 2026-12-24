@@ -105,7 +105,9 @@ pub fn resolve_channel(
     name: &str,
     profile: Option<&str>,
 ) -> Result<ChannelRef, ErrorBody> {
-    if !valid_name(name) {
+    // A lookup may name a local purged-channel tombstone (for status, export and
+    // inspection); creation still requires a valid short name.
+    if !crate::names::is_valid_lookup_name(name) {
         return Err(invalid_name());
     }
     let rows = match profile {
@@ -304,6 +306,13 @@ pub fn detach(
     profile: &str,
     options: &DetachOptions,
 ) -> Result<Value, ErrorBody> {
+    // `--keep-held` and `--discard-pending` are exclusive choices. Refuse the
+    // combination before resolving the channel or touching the journal so a
+    // contradictory request can never discard work it was told to keep
+    // (docs/removal.md step 1).
+    if options.keep_held && options.discard_pending {
+        return Err(ErrorBody::invalid_request());
+    }
     let resolved = resolve_lifecycle_channel(connection, channel, profile)?;
     if resolved.profile_id.is_none() || resolved.remote_channel_id.is_none() {
         return Err(ErrorBody::unsupported_detach());
@@ -722,16 +731,17 @@ pub fn apply_purged(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| journal_error())?;
-    let exists: bool = transaction
+    let row: Option<(String, Option<String>)> = transaction
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
+            "SELECT name, profile_id FROM channels WHERE channel_id = ?1",
             params![channel_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .optional()
         .map_err(|_| journal_error())?;
-    if !exists {
+    let Some((name, profile_id)) = row else {
         return Err(unknown_channel());
-    }
+    };
     let report = crate::sync_quarantine::quarantine_purged(&transaction, channel_id)?;
     transaction
         .execute(
@@ -739,15 +749,25 @@ pub fn apply_purged(
             params![channel_id],
         )
         .map_err(|_| journal_error())?;
+    // Free the display name for a new remote channel with a fresh ID. The
+    // tombstone name carries a `~`, so it can never be created as a channel and
+    // the scoped name index stays unique; the local history remains readable
+    // under it (S7-R7).
+    let purged_name = if crate::names::is_purged_local_name(&name) {
+        name
+    } else {
+        purged_name(&transaction, &name, channel_id, profile_id.as_deref())?
+    };
     transaction
         .execute(
             "UPDATE channels
-             SET desired_state = 'stopped', observed_state = 'purged',
+             SET name = ?3,
+                 desired_state = 'stopped', observed_state = 'purged',
                  last_error = 'channel_purged',
                  generation = MAX(generation, ?2),
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1",
-            params![channel_id, generation],
+            params![channel_id, generation, purged_name],
         )
         .map_err(|_| journal_error())?;
     transaction
@@ -1143,6 +1163,34 @@ fn valid_name(name: &str) -> bool {
     crate::names::is_valid_short_name(name)
 }
 
+/// The local tombstone name for a purged channel. The eight-character suffix is
+/// checked against the scoped name index; if it is already taken (an extremely
+/// unlikely UUID prefix collision), the full local channel ID is used instead.
+fn purged_name(
+    transaction: &rusqlite::Transaction<'_>,
+    name: &str,
+    channel_id: &str,
+    profile_id: Option<&str>,
+) -> Result<String, ErrorBody> {
+    let candidate = crate::names::purged_local_name(name, channel_id);
+    let taken: bool = transaction
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM channels
+                 WHERE COALESCE(profile_id, 'local') = COALESCE(?1, 'local')
+                   AND name = ?2 AND channel_id <> ?3
+             )",
+            params![profile_id, &candidate, channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if taken {
+        Ok(crate::names::purged_local_name_full(name, channel_id))
+    } else {
+        Ok(candidate)
+    }
+}
+
 /// Insert the local provisioning row before the remote create request. The
 /// operation ID is persisted first so a retry after a lost response replays the
 /// same server operation. A retry for the same name and profile reuses the
@@ -1390,6 +1438,11 @@ pub fn adopt_remote_channel(
     visible_from_seq: i64,
     agent: Option<(&str, &str)>,
 ) -> Result<String, ErrorBody> {
+    // A remote channel name is a valid short name on the server; never let it
+    // match a local purged-channel tombstone name.
+    if !valid_name(name) {
+        return Err(invalid_name());
+    }
     // A known channel with no new agent needs no write; reconciliation calls
     // this for every listed channel.
     if agent.is_none()

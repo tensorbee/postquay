@@ -999,6 +999,10 @@ struct LatestPurgeJob {
 }
 
 /// One bounded control-plane read for a channel or organisation administrator.
+/// The recorded purge requester and any recorded second approver keep the
+/// content-free read while the channel is `purging` (their channel memberships
+/// are revoked by the job) and after the channel row is deleted, provided they
+/// remain active organisation members. Everyone else keeps the uniform 404.
 pub fn status(
     connection: &Connection,
     context: &AuthContext,
@@ -1007,10 +1011,23 @@ pub fn status(
     if Uuid::parse_str(channel_id).is_err() {
         return Err(AuthError::NotFound);
     }
-    let channel = resolve_channel_any(connection, &context.org.org_id, channel_id)?
-        .ok_or(AuthError::NotFound)?;
-    require_channel_admin_read(connection, context, &channel.channel_id)?;
+    let Some(channel) = resolve_channel_any(connection, &context.org.org_id, channel_id)? else {
+        // The purge job deletes the channel row together with its lifecycle
+        // row; the durable job and tombstone remain. Only a recorded purge
+        // operator may read the terminal status.
+        return purged_status(connection, context, channel_id);
+    };
     let phase = load_phase_read(connection, &channel.channel_id, channel.state)?;
+    let recorded_operator = phase.phase == "purging"
+        && crate::server::purge::is_purge_operator_for_channel(
+            connection,
+            &context.org.org_id,
+            &channel.channel_id,
+            &context.account_id,
+        )?;
+    if !recorded_operator {
+        require_channel_admin_read(connection, context, &channel.channel_id)?;
+    }
     let (holder, revision): (Option<String>, i64) = connection
         .query_row(
             "SELECT holder_agent_id, revision FROM channel_coordinators
@@ -1124,6 +1141,145 @@ pub fn status(
         pending_invitations,
         purge_job,
         residual,
+        last_audit,
+    })
+}
+
+/// The terminal, content-free status of a channel whose row the purge job
+/// deleted. Only the recorded requester or second approver (while an active
+/// organisation member) may read it; every other caller is the uniform 404.
+fn purged_status(
+    connection: &Connection,
+    context: &AuthContext,
+    channel_id: &str,
+) -> Result<LifecycleStatus, AuthError> {
+    type PurgedJobRow = (
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    );
+    let row: Option<PurgedJobRow> = connection
+        .query_row(
+            "SELECT job_id, org_id, actor_account_id, second_approver_account_id,
+                    generation, phase, outcome, error_class, completed_at, report_json
+             FROM purge_jobs WHERE channel_id = ?1 AND org_id = ?2
+             ORDER BY created_at DESC, job_id DESC LIMIT 1",
+            params![channel_id, &context.org.org_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some((
+        job_id,
+        org_id,
+        actor_account_id,
+        second_approver,
+        generation,
+        phase,
+        outcome,
+        error_class,
+        completed_at,
+        report_json,
+    )) = row
+    else {
+        return Err(AuthError::NotFound);
+    };
+    let recorded = context.account_id == actor_account_id
+        || second_approver.as_deref() == Some(context.account_id.as_str());
+    if !recorded
+        || !crate::server::purge::active_org_member(connection, &org_id, &context.account_id)?
+    {
+        return Err(AuthError::NotFound);
+    }
+    let report: Value = serde_json::from_str(&report_json).unwrap_or_else(|_| json!({}));
+    let residual = json!({
+        "live_rows": report.get("live_rows").and_then(Value::as_i64).unwrap_or(0),
+        "staged_bytes": report.get("staged_bytes").and_then(Value::as_i64).unwrap_or(0),
+        "payload_files": report.get("payload_files").and_then(Value::as_i64).unwrap_or(0),
+        "open_file_handles": report.get("open_file_handles").and_then(Value::as_i64).unwrap_or(0),
+        "held_backups": report.get("held_backups").cloned().unwrap_or(Value::Null),
+        "sqlite_free_pages": report.get("sqlite_free_pages").and_then(Value::as_i64).unwrap_or(0),
+        "wal_bytes": report.get("wal_bytes").and_then(Value::as_i64).unwrap_or(0),
+        "snapshots": report.get("snapshots").and_then(Value::as_str).unwrap_or("unknown"),
+        "off_host_backups": report.get("off_host_backups").and_then(Value::as_str).unwrap_or("unknown"),
+    });
+    let archived_at: Option<Option<String>> = connection
+        .query_row(
+            "SELECT archived_at FROM channel_tombstones WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let last_audit: Option<Value> = connection
+        .query_row(
+            "SELECT audit_id, action, preview_revision, generation, created_at
+             FROM lifecycle_audit WHERE channel_id = ?1
+             ORDER BY created_at DESC, audit_id DESC LIMIT 1",
+            params![channel_id],
+            |row| {
+                Ok(json!({
+                    "audit_id": row.get::<_, String>(0)?,
+                    "action": row.get::<_, String>(1)?,
+                    "preview_revision": row.get::<_, i64>(2)?,
+                    "generation": row.get::<_, i64>(3)?,
+                    "created_at": row.get::<_, String>(4)?,
+                }))
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let terminal_phase = if outcome.as_deref() == Some("removed") {
+        // `purged` is a display-only terminal phase: S7-R9 keeps it out of the
+        // `channel_lifecycle` CHECK and the tombstone is the durable record.
+        "purged".to_owned()
+    } else {
+        phase.clone()
+    };
+    Ok(LifecycleStatus {
+        channel_id: channel_id.to_owned(),
+        channel: String::new(),
+        generation,
+        phase: terminal_phase,
+        archived_at: archived_at.flatten(),
+        restore_deadline: None,
+        preview_revision: 0,
+        archived_generation: None,
+        coordinator: CoordinatorStatus {
+            holder_agent_id: None,
+            revision: 0,
+        },
+        devices: Vec::new(),
+        unconfirmed_devices: 0,
+        pending_invitations: 0,
+        purge_job: Some(json!({
+            "job_id": job_id,
+            "phase": phase,
+            "outcome": outcome,
+            "error_class": error_class,
+            "completed_at": completed_at,
+        })),
+        residual: Some(residual),
         last_audit,
     })
 }

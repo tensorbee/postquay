@@ -138,6 +138,7 @@ type JobStatusValues = (
     String,
     String,
     String,
+    String,
     i64,
     String,
     String,
@@ -291,6 +292,51 @@ fn is_active_human_admin(
         .optional()
         .map_err(|_| AuthError::Internal)?;
     Ok(membership.as_deref() == Some("admin"))
+}
+
+/// True when the account still holds an active membership in the organisation.
+pub(crate) fn active_org_member(
+    connection: &Connection,
+    org_id: &str,
+    account_id: &str,
+) -> Result<bool, AuthError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM org_memberships
+                 WHERE org_id = ?1 AND account_id = ?2 AND state = 'active'
+             )",
+            params![org_id, account_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)
+}
+
+/// The recorded requester or second approver of a purge job for this channel,
+/// while that account is still an active organisation member. The purge job
+/// revokes every channel membership, so this is the only control-plane read
+/// that survives the `revoking` phase (F-041 fix pass).
+pub(crate) fn is_purge_operator_for_channel(
+    connection: &Connection,
+    org_id: &str,
+    channel_id: &str,
+    account_id: &str,
+) -> Result<bool, AuthError> {
+    let recorded: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM purge_jobs
+                 WHERE channel_id = ?1 AND org_id = ?2
+                   AND (actor_account_id = ?3 OR second_approver_account_id = ?3)
+             )",
+            params![channel_id, org_id, account_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if !recorded {
+        return Ok(false);
+    }
+    active_org_member(connection, org_id, account_id)
 }
 
 fn validate_approve(input: &PurgeApproveInput) -> Result<(), AuthError> {
@@ -630,9 +676,9 @@ pub fn job_status(
     }
     let row: Option<JobStatusValues> = connection
         .query_row(
-            "SELECT job_id, channel_id, org_id, generation, phase, checkpoint_json,
-                    second_approver_account_id, completed_at, outcome, created_at,
-                    updated_at, error_class, report_json
+            "SELECT job_id, channel_id, org_id, actor_account_id, generation, phase,
+                    checkpoint_json, second_approver_account_id, completed_at, outcome,
+                    created_at, updated_at, error_class, report_json
              FROM purge_jobs WHERE job_id = ?1",
             params![job_id],
             |row| {
@@ -650,6 +696,7 @@ pub fn job_status(
                     row.get(10)?,
                     row.get(11)?,
                     row.get(12)?,
+                    row.get(13)?,
                 ))
             },
         )
@@ -659,6 +706,7 @@ pub fn job_status(
         job_id,
         channel_id,
         org_id,
+        actor_account_id,
         generation,
         phase,
         checkpoint_json,
@@ -676,6 +724,13 @@ pub fn job_status(
     if org_id != context.org.org_id {
         return Err(AuthError::NotFound);
     }
+    // The recorded requester and any recorded second approver keep this
+    // content-free read while they remain active organisation members, even
+    // after `revoking` revoked every channel membership. Everyone else keeps
+    // the uniform 404.
+    let recorded_operator = (context.account_id == actor_account_id
+        || second_approver.as_deref() == Some(context.account_id.as_str()))
+        && active_org_member(connection, &org_id, &context.account_id)?;
     let channel_exists: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
@@ -683,20 +738,24 @@ pub fn job_status(
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)?;
-    if channel_exists {
-        let channel = resolve_channel_any(connection, &context.org.org_id, &channel_id)?
-            .ok_or(AuthError::NotFound)?;
-        let membership = channel_membership(connection, &channel.channel_id, &context.account_id)?;
-        let allowed = context.org.role.is_admin()
-            || matches!(
+    let allowed = if channel_exists {
+        if context.org.role.is_admin() || recorded_operator {
+            true
+        } else {
+            let channel = resolve_channel_any(connection, &context.org.org_id, &channel_id)?
+                .ok_or(AuthError::NotFound)?;
+            let membership =
+                channel_membership(connection, &channel.channel_id, &context.account_id)?;
+            matches!(
                 membership,
                 Some(ref membership)
                     if membership.state == "active" && membership.role == ChannelRole::Admin
-            );
-        if !allowed {
-            return Err(AuthError::NotFound);
+            )
         }
-    } else if !context.org.role.is_admin() {
+    } else {
+        context.org.role.is_admin() || recorded_operator
+    };
+    if !allowed {
         return Err(AuthError::NotFound);
     }
     let counts: Value = inventory_counts(connection, &job_id)?;
@@ -741,7 +800,10 @@ fn inventory_counts(connection: &Connection, job_id: &str) -> Result<Value, Auth
     Ok(Value::Object(object))
 }
 
-/// FK-safe deletion order. Every table carries `channel_id`.
+/// FK-safe deletion order. Every table carries `channel_id`. `revoke_all`
+/// nulls the three nullable cross-references of the F-035 override cycle before
+/// this order runs, so `override_audit`, `transition_previews` and
+/// `transfer_proposals` no longer reference one another.
 const DELETE_TABLES: &[&str] = &[
     "notice_receipts",
     "message_receipts",
@@ -819,6 +881,30 @@ fn revoke_all(
          WHERE channel_id = ?1",
         true,
     )?;
+    // F-035 creates a three-table FK cycle for an applied override:
+    // `transfer_proposals.override_id -> override_audit`,
+    // `override_audit.proposal_id -> transfer_proposals` and
+    // `transition_previews.proposal_id -> transfer_proposals`. Nulling the
+    // three nullable cross-references before the delete loop breaks the cycle
+    // so every table can be deleted in FK-safe batches. Schema 010 and 012 add
+    // no update trigger on these tables (only events, messages, blobs and
+    // attachments are immutable), so the UPDATE is permitted while the
+    // channel is `purging` and in the F-042 reconcile path.
+    let override_links = update(
+        "UPDATE transfer_proposals SET override_id = NULL
+         WHERE channel_id = ?1 AND override_id IS NOT NULL",
+        false,
+    )?;
+    let audit_links = update(
+        "UPDATE override_audit SET proposal_id = NULL
+         WHERE channel_id = ?1 AND proposal_id IS NOT NULL",
+        false,
+    )?;
+    let preview_links = update(
+        "UPDATE transition_previews SET proposal_id = NULL
+         WHERE channel_id = ?1 AND proposal_id IS NOT NULL",
+        false,
+    )?;
     let proposals = update(
         "UPDATE transfer_proposals SET state = 'cancelled', resolved_at = ?2
          WHERE channel_id = ?1 AND state IN ('pending', 'approved')",
@@ -861,6 +947,9 @@ fn revoke_all(
         "names": names,
         "claims": claims,
         "previews": previews,
+        "override_links": override_links,
+        "audit_links": audit_links,
+        "preview_links": preview_links,
         "proposals": proposals,
         "duties": duties,
         "leases": leases,

@@ -547,6 +547,9 @@ mod acceptance {
         });
         stop(&laptop, laptop_guard);
 
+        // The laptop's own local row for the old channel; its history must
+        // stay readable under the renamed row after the purge.
+        let (laptop_old_channel_id, _, _) = channel_row(&laptop);
         // A stale queued send that was never published before the laptop
         // stopped.
         let stale_body = "laptop stale replay must never publish";
@@ -612,8 +615,10 @@ mod acceptance {
         );
         assert_eq!(completed["data"]["report"]["live_rows"].as_i64(), Some(0));
 
-        // The purged channel is refused on the desk before any resurrection.
-        let status = run(
+        // The purged channel's recorded requester keeps the content-free
+        // `channel status` read; the terminal phase is `purged` and no
+        // lifecycle action can resurrect it.
+        let status = ok(
             &desk,
             &[
                 "channel",
@@ -625,13 +630,10 @@ mod acceptance {
                 "--json",
             ],
         );
-        assert_eq!(status.status.code(), Some(3));
-        let status = envelope(&status);
-        assert!(
-            matches!(
-                status["error"]["code"].as_str(),
-                Some("not_found") | Some("channel_purged")
-            ),
+        assert_eq!(status["data"]["phase"].as_str(), Some("purged"), "{status}");
+        assert_eq!(
+            status["data"]["purge_job"]["outcome"].as_str(),
+            Some("removed"),
             "{status}"
         );
 
@@ -761,6 +763,63 @@ mod acceptance {
             "a reused name gets a new ID: {reused}"
         );
 
+        // The desk creates a fresh `pilot` on the live server after the purge.
+        // It gets a new immutable ID; the returning laptop adopts it once its
+        // own purged row has freed the display name.
+        let fresh_token = issuer.browser_token("synthetic-subject", "nonce-fresh");
+        let (status, exchanged_fresh) = post(
+            server.address,
+            "/v1/auth/exchange",
+            &json!({
+                "id_token": fresh_token,
+                "flow": "browser",
+                "nonce": "nonce-fresh",
+                "organisation_id": ORG,
+                "device": {
+                    "hostname_label": "synthetic-exit-fresh",
+                    "platform": "linux"
+                },
+            }),
+            None,
+        );
+        assert_eq!(status, 200, "{exchanged_fresh}");
+        let fresh_access = exchanged_fresh["access_token"]
+            .as_str()
+            .expect("fresh access token")
+            .to_owned();
+        let (status, fresh_channel) = post(
+            server.address,
+            "/v1/channels",
+            &json!({"name": "pilot", "agent": "infra"}),
+            Some(&fresh_access),
+        );
+        assert_eq!(status, 201, "{fresh_channel}");
+        let new_channel_id = fresh_channel["channel_id"]
+            .as_str()
+            .expect("new channel id")
+            .to_owned();
+        let new_agent_id = fresh_channel["agent_id"]
+            .as_str()
+            .expect("new agent id")
+            .to_owned();
+        assert_ne!(
+            new_channel_id, old_channel_id,
+            "a reused name gets a fresh ID: {fresh_channel}"
+        );
+        // Reconciliation finds the profile's own agent from an open session, so
+        // open one for `infra` before the laptop returns.
+        let (status, fresh_session) = post(
+            server.address,
+            "/v1/sessions",
+            &json!({
+                "channel_id": new_channel_id,
+                "agent_id": new_agent_id,
+                "tool_label": "postquay",
+            }),
+            Some(&fresh_access),
+        );
+        assert_eq!(status, 201, "{fresh_session}");
+
         // The returning laptop replays its stale send and cursor. The purge
         // probe quarantines the stale row and marks the channel purged; nothing
         // is published and the channel cannot resurrect.
@@ -771,8 +830,8 @@ mod acceptance {
             || {
                 let observed: String = open(&laptop)
                     .query_row(
-                        "SELECT observed_state FROM channels WHERE name = 'pilot'",
-                        [],
+                        "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                        rusqlite::params![&laptop_old_channel_id],
                         |row| row.get(0),
                     )
                     .unwrap_or_default();
@@ -801,12 +860,194 @@ mod acceptance {
         assert_eq!(outbox, 0, "the stale send is never left queued or accepted");
         let observed: String = open(&laptop)
             .query_row(
-                "SELECT observed_state FROM channels WHERE name = 'pilot'",
-                [],
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&laptop_old_channel_id],
                 |row| row.get(0),
             )
             .expect("observed state");
         assert_eq!(observed, "purged");
+
+        // The purge renamed the laptop's old row and freed `pilot`; its history
+        // stays readable under the deterministic tombstone name.
+        let renamed: String = open(&laptop)
+            .query_row(
+                "SELECT name FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&laptop_old_channel_id],
+                |row| row.get(0),
+            )
+            .expect("renamed purged row");
+        assert!(renamed.starts_with("pilot~purged-"), "{renamed}");
+        assert_ne!(renamed, "pilot");
+        let old_history: i64 = open(&laptop)
+            .query_row(
+                "SELECT COUNT(*) FROM messages
+                 WHERE channel_id = ?1 AND body = ?2",
+                rusqlite::params![&laptop_old_channel_id, purged_body],
+                |row| row.get(0),
+            )
+            .expect("old history");
+        assert_eq!(
+            old_history, 1,
+            "the old history stays readable under the renamed row"
+        );
+
+        // The returning laptop adopts the new `pilot` with its fresh remote ID.
+        ok(&laptop, &["channel", "list", "--all"]);
+        wait_until(Duration::from_secs(30), "the new pilot is adopted", || {
+            let count: i64 = open(&laptop)
+                .query_row(
+                    "SELECT COUNT(*) FROM channels
+                     WHERE name = 'pilot' AND remote_channel_id = ?1",
+                    rusqlite::params![&new_channel_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            count == 1
+        });
+        let new_local_channel_id: String = open(&laptop)
+            .query_row(
+                "SELECT channel_id FROM channels
+                 WHERE name = 'pilot' AND remote_channel_id = ?1",
+                rusqlite::params![&new_channel_id],
+                |row| row.get(0),
+            )
+            .expect("adopted channel");
+        assert_ne!(new_local_channel_id, laptop_old_channel_id);
+        let bound = run(
+            &laptop,
+            &[
+                "bind",
+                workspace.path().to_str().expect("workspace"),
+                "--channel",
+                "pilot",
+                "--agent",
+                "infra",
+            ],
+        );
+        let bound = envelope(&bound);
+        assert!(bound["ok"].as_bool() == Some(true), "{bound}");
+        assert_eq!(
+            bound["data"]["remote_channel_id"].as_str(),
+            Some(new_channel_id.as_str()),
+            "the laptop binds the new channel ID: {bound}"
+        );
+        ok(&laptop, &["channel", "start", "pilot", "--profile", "eng"]);
+        let new_history: i64 = open(&laptop)
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
+                rusqlite::params![&new_local_channel_id],
+                |row| row.get(0),
+            )
+            .expect("new history");
+        assert_eq!(
+            new_history, 0,
+            "nothing of the old channel appears in the new one"
+        );
+
+        // The renamed row is still found by name for status and inspection, and
+        // it can never be started.
+        let status = run(
+            &laptop,
+            &[
+                "channel",
+                "status",
+                "--profile",
+                "eng",
+                "--channel",
+                &renamed,
+                "--json",
+            ],
+        );
+        assert_eq!(status.status.code(), Some(3), "the purged row is refused");
+        assert_eq!(
+            envelope(&status)["error"]["code"].as_str(),
+            Some("channel_purged")
+        );
+        let start_old = run(
+            &laptop,
+            &["channel", "start", &renamed, "--profile", "eng", "--json"],
+        );
+        assert_eq!(start_old.status.code(), Some(3));
+        assert_eq!(
+            envelope(&start_old)["error"]["code"].as_str(),
+            Some("channel_purged")
+        );
+        let queue = ok(
+            &laptop,
+            &[
+                "queue",
+                "list",
+                "--channel",
+                &renamed,
+                "--profile",
+                "eng",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            queue["data"]["quarantined_count"].as_u64(),
+            Some(1),
+            "the quarantined row is inspectable under the renamed name: {queue}"
+        );
+        let status = ok(
+            &laptop,
+            &[
+                "channel",
+                "status",
+                "--profile",
+                "eng",
+                "--channel",
+                "pilot",
+                "--json",
+            ],
+        );
+        assert_eq!(status["data"]["phase"].as_str(), Some("open"), "{status}");
+        let new_queue = ok(
+            &laptop,
+            &[
+                "queue",
+                "list",
+                "--channel",
+                "pilot",
+                "--profile",
+                "eng",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            new_queue["data"]["quarantined_count"].as_u64(),
+            Some(0),
+            "the new channel has nothing of the old one: {new_queue}"
+        );
+        // Export by the renamed name resolves the same purged row; the export
+        // copy is empty because the old pending work is quarantined.
+        let export_dir = private_tempdir();
+        let detached = ok(
+            &laptop,
+            &[
+                "channel",
+                "detach",
+                "--profile",
+                "eng",
+                "--channel",
+                &renamed,
+                "--keep-held",
+                "--export",
+                export_dir.path().to_str().expect("export directory"),
+                "--yes",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            detached["data"]["channel"].as_str(),
+            Some(renamed.as_str()),
+            "export resolves the renamed purged row: {detached}"
+        );
+        assert_eq!(
+            detached["data"]["exported"].as_u64(),
+            Some(0),
+            "the old pending work is quarantined, not exported: {detached}"
+        );
 
         // The live server has no stale content and no old channel.
         let live = rusqlite::Connection::open(server.database()).expect("live database");
@@ -828,28 +1069,6 @@ mod acceptance {
         assert_eq!(
             old_rows, 0,
             "the laptop cannot resurrect the purged channel"
-        );
-
-        let status = run(
-            &laptop,
-            &[
-                "channel",
-                "status",
-                "--profile",
-                "eng",
-                "--channel",
-                "pilot",
-                "--json",
-            ],
-        );
-        assert_eq!(status.status.code(), Some(3), "the laptop is refused");
-        let status = envelope(&status);
-        assert!(
-            matches!(
-                status["error"]["code"].as_str(),
-                Some("not_found") | Some("channel_purged") | Some("membership_revoked")
-            ),
-            "{status}"
         );
 
         stop(&laptop, laptop_guard);

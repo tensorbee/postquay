@@ -4557,9 +4557,9 @@ fn dispatch_async(
                     value,
                     &["version", "request_id", "command", "channel", "profile"],
                 )?;
-                let channel = optional_text(value, "channel", 32)?;
+                let channel = optional_text(value, "channel", crate::names::MAX_LOOKUP_NAME)?;
                 if let Some(channel) = &channel
-                    && !crate::names::is_valid_short_name(channel)
+                    && !crate::names::is_valid_lookup_name(channel)
                 {
                     return Err(invalid_name());
                 }
@@ -4923,6 +4923,12 @@ fn dispatch_async(
                     export: optional_text(value, "export", 4096)?.map(PathBuf::from),
                     remove_cache: optional_switch(value, "remove_cache")?,
                 };
+                // `--keep-held` and `--discard-pending` are exclusive choices.
+                // Refuse the pair before resolving the channel, capturing the
+                // session target or touching the journal.
+                if options.keep_held && options.discard_pending {
+                    return Err(ErrorBody::invalid_request());
+                }
                 // The detach transaction deletes the binding rows and, with
                 // `--remove-cache`, the local claim rows. Capture the remote
                 // session target and active leases first so the best-effort
@@ -5046,7 +5052,7 @@ fn dispatch_async(
                     &["version", "request_id", "command", "profile", "channel"],
                 )?;
                 let profile = optional_text(value, "profile", 32)?;
-                let channel = optional_text(value, "channel", 32)?;
+                let channel = optional_text(value, "channel", crate::names::MAX_LOOKUP_NAME)?;
                 bindings::roster(journal.connection(), profile.as_deref(), channel.as_deref())
             })();
             (command_result(request_id, result), false)
@@ -5058,7 +5064,7 @@ fn dispatch_async(
                     &["version", "request_id", "command", "profile", "channel"],
                 )?;
                 let profile = optional_text(value, "profile", 32)?;
-                let channel = optional_text(value, "channel", 32)?;
+                let channel = optional_text(value, "channel", crate::names::MAX_LOOKUP_NAME)?;
                 sync::status(
                     journal.connection(),
                     profile.as_deref(),
@@ -21493,6 +21499,68 @@ mod tests {
     }
 
     #[test]
+    fn channel_detach_refuses_keep_held_with_discard_pending_before_any_work() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let _capability = harness.remote_capability(workspace.path());
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels WHERE name = 'remote'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("remote channel id");
+        let bindings_before: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM bindings WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .expect("bindings");
+        let request = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "channel_detach",
+            "channel": "remote",
+            "profile": "engineering",
+            "keep_held": true,
+            "discard_pending": true,
+        });
+        let envelope = harness.dispatch(&request);
+        let error = envelope.error.expect("the pair is refused");
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(
+            harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM bindings WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("bindings after"),
+            bindings_before,
+            "the refused detach leaves every binding in place"
+        );
+        let (detached_at, desired): (Option<String>, String) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT detached_at, desired_state FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("channel row");
+        assert!(detached_at.is_none(), "the channel is not marked detached");
+        assert_eq!(desired, "running", "the refused detach changes no state");
+    }
+
+    #[test]
     fn operator_coordination_is_forbidden_for_an_agent_session() {
         let mut harness = Harness::new();
         for command in [
@@ -21649,10 +21717,22 @@ mod tests {
             )
             .expect("bindings");
         assert_eq!(bindings, 0, "the purge deletes every binding");
+        // The purge frees the display name by renaming the row to a tombstone
+        // name that is not a valid new channel name.
+        let renamed: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT name FROM channels WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("renamed row");
+        assert!(renamed.starts_with("remote~purged-"), "{renamed}");
         // The marker is durable: the channel can never restart or reattach.
         let error = bindings::set_channel_state(
             harness.journal.connection(),
-            "remote",
+            &renamed,
             Some("engineering"),
             "running",
         )
@@ -21663,6 +21743,201 @@ mod tests {
         assert!(!harness.sync_runtime.purge_checked(&channel_id));
         assert!(!harness.sync_runtime.purge_held(&channel_id));
         assert!(!harness.sync_runtime.purge_due.contains(&channel_id));
+    }
+
+    #[test]
+    fn a_purged_channel_frees_its_name_for_a_new_remote_channel() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let _capability = harness.remote_capability(workspace.path());
+        let (profile_id, old_channel_id): (String, String) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT c.profile_id, c.channel_id FROM channels c
+                 WHERE c.name = 'remote'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("remote channel");
+        let agent_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1 LIMIT 1",
+                rusqlite::params![&old_channel_id],
+                |row| row.get(0),
+            )
+            .expect("agent");
+        // Local history and one queued row that the purge must quarantine.
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, sender_agent_id, kind,
+                  subject, body, created_at)
+                 VALUES (?1, ?2, ?2, ?3, 'status', 'kept', 'kept history',
+                         '2026-01-01T00:00:00Z')",
+                rusqlite::params![&old_channel_id, Uuid::new_v4().to_string(), &agent_id],
+            )
+            .expect("message");
+        let operation_id = Uuid::new_v4().to_string();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'queued',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![
+                    &old_channel_id,
+                    &agent_id,
+                    &operation_id,
+                    Uuid::new_v4().to_string()
+                ],
+            )
+            .expect("queued row");
+        let device_id = "00000000-0000-4000-8000-0000000000d1";
+        let removed = crate::workers::RemotePage {
+            status: 200,
+            body: json!({
+                "channel_id": old_channel_id,
+                "generation": 2,
+                "purged_at": "2026-01-01T00:00:00Z",
+                "outcome": "removed"
+            })
+            .to_string(),
+            retry_after: None,
+        };
+        assert_eq!(
+            apply_tombstone(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &old_channel_id,
+                device_id,
+                &removed,
+            )
+            .expect("removed"),
+            "purged"
+        );
+        let (old_name, observed): (String, String) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT name, observed_state FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&old_channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("purged row");
+        assert_ne!(
+            old_name, "remote",
+            "the purged row must free its display name"
+        );
+        assert!(old_name.starts_with("remote~purged-"), "{old_name}");
+        assert_eq!(observed, "purged");
+        let kept: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM messages
+                 WHERE channel_id = ?1 AND body = 'kept history'",
+                rusqlite::params![&old_channel_id],
+                |row| row.get(0),
+            )
+            .expect("history");
+        assert_eq!(
+            kept, 1,
+            "local history stays readable under the renamed row"
+        );
+
+        // A new remote channel reusing the name is adopted with a fresh ID.
+        let new_remote_id = Uuid::new_v4().to_string();
+        let new_agent_id = Uuid::new_v4().to_string();
+        let new_channel_id = bindings::adopt_remote_channel(
+            harness.journal.connection_mut(),
+            &profile_id,
+            &new_remote_id,
+            "remote",
+            1,
+            1,
+            Some((&new_agent_id, "alpha")),
+        )
+        .expect("a purged row must not block the same-name adopt");
+        assert_ne!(new_channel_id, old_channel_id);
+        let resolved_new =
+            bindings::resolve_channel(harness.journal.connection(), "remote", Some("engineering"))
+                .expect("the freed name resolves the new channel");
+        assert_eq!(resolved_new.channel_id, new_channel_id);
+        let resolved_old =
+            bindings::resolve_channel(harness.journal.connection(), &old_name, Some("engineering"))
+                .expect("the renamed purged row stays findable by name");
+        assert_eq!(resolved_old.channel_id, old_channel_id);
+        assert_eq!(resolved_old.observed, "purged");
+        let new_messages: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
+                rusqlite::params![&new_channel_id],
+                |row| row.get(0),
+            )
+            .expect("new history");
+        assert_eq!(
+            new_messages, 0,
+            "nothing from the old channel enters the new one"
+        );
+
+        // Inspection by the renamed name finds the quarantined row.
+        let response = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "queue_list",
+            "channel": old_name,
+            "profile": "engineering",
+        }));
+        assert!(response.error.is_none(), "{response:?}");
+        let quarantined = response.data.as_ref().expect("data")["quarantined"]
+            .as_array()
+            .expect("quarantined rows");
+        assert_eq!(quarantined.len(), 1, "{response:?}");
+        assert_eq!(quarantined[0]["reason"].as_str(), Some("channel_purged"));
+
+        // A tombstone name longer than the old 32-character bound is still a
+        // lookup name, never a valid new channel name.
+        let long_name = "abcdefghijklmnopqrstuvwxyz123456";
+        let long_channel_id = bindings::adopt_remote_channel(
+            harness.journal.connection_mut(),
+            &profile_id,
+            &Uuid::new_v4().to_string(),
+            long_name,
+            1,
+            1,
+            None,
+        )
+        .expect("long channel");
+        bindings::apply_purged(harness.journal.connection_mut(), &long_channel_id, 2)
+            .expect("purge the long channel");
+        let long_purged: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT name FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&long_channel_id],
+                |row| row.get(0),
+            )
+            .expect("long purged name");
+        assert_eq!(long_purged.len(), 48);
+        let response = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "queue_list",
+            "channel": long_purged,
+            "profile": "engineering",
+        }));
+        assert!(response.error.is_none(), "{response:?}");
     }
 
     #[test]

@@ -900,6 +900,11 @@ fn route_channel(args: &[String]) -> Route {
                 else {
                     return Route::Failure(ErrorBody::unsupported());
                 };
+                // `--keep-held` and `--discard-pending` are exclusive choices;
+                // refuse the pair before any work or confirmation prompt.
+                if switches.contains("keep-held") && switches.contains("discard-pending") {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
                 Route::Channel(ChannelCommand::Detach {
                     profile,
                     channel,
@@ -3574,6 +3579,26 @@ mod tests {
 
     #[test]
     fn routes_detach_reattach_purge_and_purge_approve() {
+        // `--keep-held` and `--discard-pending` are exclusive choices; the
+        // pair is refused before dispatch so held work is never silently
+        // discarded.
+        assert!(matches!(
+            route(
+                &args(&[
+                    "channel",
+                    "detach",
+                    "--profile",
+                    "eng",
+                    "--channel",
+                    "remote",
+                    "--keep-held",
+                    "--discard-pending",
+                    "--yes",
+                ]),
+                false,
+            ),
+            Route::Failure(error) if error.code == "invalid_request"
+        ));
         match route(
             &args(&[
                 "channel",
@@ -3583,7 +3608,6 @@ mod tests {
                 "--channel",
                 "remote",
                 "--keep-held",
-                "--discard-pending",
                 "--export",
                 "/tmp/export",
                 "--remove-cache",
@@ -3603,7 +3627,7 @@ mod tests {
                 assert_eq!(profile, "eng");
                 assert_eq!(channel, "remote");
                 assert!(keep_held);
-                assert!(discard_pending);
+                assert!(!discard_pending);
                 assert_eq!(export.as_deref(), Some("/tmp/export"));
                 assert!(remove_cache);
                 assert!(yes);

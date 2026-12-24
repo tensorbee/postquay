@@ -11,7 +11,7 @@ mod support;
 use serde_json::{Value, json};
 use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, patch, post, private_tempdir, wait_until_ready,
 };
 
 const ORG: &str = "88888888-8888-4888-8888-888888888888";
@@ -693,6 +693,117 @@ fn the_last_channel_admin_needs_a_transfer_and_promotes_it() {
     );
     assert_eq!(status, 409, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("successor_revoked"));
+}
+
+fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) -> TestServer {
+    let (_, _, directory) = server.stop_keep_directory();
+    {
+        let connection =
+            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("database");
+        edit(&connection);
+    }
+    let config = directory.path().join("server.toml");
+    let restarted = TestServer::start(&config, directory);
+    wait_until_ready(restarted.address);
+    restarted
+}
+
+#[test]
+fn a_disabled_org_member_does_not_satisfy_the_last_admin_guard() {
+    let world = world();
+    let member_agent = world.member_agent.clone();
+    let member_account = world.member_account.clone();
+    let admin_token = world.admin_token.clone();
+    let channel_id = world.channel_id.clone();
+
+    // Promote the member to a second channel admin, then disable the member's
+    // organisation membership. The channel membership stays active, which is
+    // exactly the state the old guard counted as another administrator.
+    let fixture_channel = channel_id.clone();
+    let fixture_agent = member_agent.clone();
+    let server = restart_with(world.server, move |connection| {
+        connection
+            .execute(
+                "UPDATE channel_memberships SET role = 'admin'
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                rusqlite::params![&fixture_channel, &fixture_agent],
+            )
+            .expect("promote the member");
+    });
+    let (status, disabled) = patch(
+        server.address,
+        &format!("/v1/admin/members/{member_account}"),
+        &json!({"state": "disabled"}),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 200, "{disabled}");
+    assert_eq!(disabled["state"].as_str(), Some("disabled"));
+
+    // The admin is the last usable human channel admin; the disabled member's
+    // active channel admin row must not satisfy the guard.
+    let (status, refused) = account_leave(
+        &server,
+        &admin_token,
+        &channel_id,
+        &leave_body(&uuid::Uuid::new_v4().to_string(), None),
+    );
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("last_admin"));
+    assert_eq!(
+        membership_state(&server, &channel_id, &world.admin_agent),
+        "active",
+        "the refused leave writes nothing"
+    );
+    assert_eq!(event_count(&server, "account_left", &channel_id), 0);
+}
+
+#[test]
+fn a_disabled_org_member_is_not_a_valid_transfer_target() {
+    let world = world();
+    let member_agent = world.member_agent.clone();
+    let member_account = world.member_account.clone();
+    let admin_token = world.admin_token.clone();
+    let channel_id = world.channel_id.clone();
+
+    let fixture_channel = channel_id.clone();
+    let fixture_agent = member_agent.clone();
+    let server = restart_with(world.server, move |connection| {
+        connection
+            .execute(
+                "UPDATE channel_memberships SET role = 'admin'
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                rusqlite::params![&fixture_channel, &fixture_agent],
+            )
+            .expect("promote the member");
+    });
+    let (status, disabled) = patch(
+        server.address,
+        &format!("/v1/admin/members/{member_account}"),
+        &json!({"state": "disabled"}),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 200, "{disabled}");
+
+    // Naming the disabled member as successor must not promote it.
+    let (status, refused) = account_leave(
+        &server,
+        &admin_token,
+        &channel_id,
+        &leave_body(&uuid::Uuid::new_v4().to_string(), Some(&member_agent)),
+    );
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("successor_revoked"));
+    assert_eq!(
+        membership_role(&server, &channel_id, &member_agent),
+        "admin",
+        "the fixture role is unchanged"
+    );
+    assert_eq!(
+        membership_state(&server, &channel_id, &world.admin_agent),
+        "active",
+        "the refused leave writes nothing"
+    );
+    assert_eq!(event_count(&server, "account_left", &channel_id), 0);
 }
 
 #[test]

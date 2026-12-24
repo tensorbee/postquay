@@ -135,16 +135,28 @@ pub fn account_leave(
 
     let mut admin_transferred = None;
     if let Some(target) = &input.transfer_admin_to_agent_id {
+        // The transfer target must be another active channel membership whose
+        // account is an active human member of the channel's organisation. A
+        // disabled organisation member keeps an active channel membership but
+        // cannot receive the admin role (F-039 fix pass).
         let eligible: bool = transaction
             .query_row(
                 "SELECT EXISTS(
                      SELECT 1 FROM channel_memberships m
                      JOIN channel_agents a ON a.agent_id = m.agent_id
                         AND a.state = 'active'
+                     JOIN org_memberships o ON o.account_id = m.account_id
+                        AND o.org_id = ?4 AND o.state = 'active'
+                        AND o.kind = 'human'
                      WHERE m.channel_id = ?1 AND m.agent_id = ?2
                        AND m.state = 'active' AND m.account_id <> ?3
                  )",
-                params![&channel.channel_id, target, &context.account_id],
+                params![
+                    &channel.channel_id,
+                    target,
+                    &context.account_id,
+                    &context.org.org_id
+                ],
                 |row| row.get(0),
             )
             .map_err(|_| AuthError::Internal)?;
@@ -153,14 +165,25 @@ pub fn account_leave(
         }
     }
     if account_is_admin {
+        // Another channel admin counts only while that account is an active
+        // human organisation member. A disabled membership leaves the channel
+        // with no usable human administrator, so the guard must not be
+        // satisfied by it.
         let other_admin: bool = transaction
             .query_row(
                 "SELECT EXISTS(
-                     SELECT 1 FROM channel_memberships
-                     WHERE channel_id = ?1 AND state = 'active' AND role = 'admin'
-                       AND account_id <> ?2
+                     SELECT 1 FROM channel_memberships m
+                     JOIN org_memberships o ON o.account_id = m.account_id
+                        AND o.org_id = ?3 AND o.state = 'active'
+                        AND o.kind = 'human'
+                     WHERE m.channel_id = ?1 AND m.state = 'active'
+                       AND m.role = 'admin' AND m.account_id <> ?2
                  )",
-                params![&channel.channel_id, &context.account_id],
+                params![
+                    &channel.channel_id,
+                    &context.account_id,
+                    &context.org.org_id
+                ],
                 |row| row.get(0),
             )
             .map_err(|_| AuthError::Internal)?;

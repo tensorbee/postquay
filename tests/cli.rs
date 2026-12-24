@@ -272,6 +272,41 @@ fn channel_account_leave_requires_a_terminal_confirmation_or_yes() {
 }
 
 #[test]
+fn detach_refuses_keep_held_with_discard_pending_before_any_work() {
+    // The two switches are exclusive choices. The route refuses the pair as
+    // `invalid_request` (exit 2) before dispatch, so no journal or spool work
+    // can run and no confirmation prompt is reached.
+    let home = std::env::temp_dir().join(format!("pq-cli-detach-{}", Uuid::new_v4()));
+    let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args([
+            "channel",
+            "detach",
+            "--profile",
+            "eng",
+            "--channel",
+            "remote",
+            "--keep-held",
+            "--discard-pending",
+            "--json",
+        ])
+        .env("POSTQUAY_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run the postquay binary");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let value = envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("invalid_request"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+    assert_uuid(&value);
+    assert!(
+        !home.join("journal.sqlite").exists(),
+        "the refused detach creates no journal"
+    );
+}
+
+#[test]
 fn unknown_agent_operation_is_unsupported() {
     let output = postquay(&["agent", "frobnicate", "--json"]);
 

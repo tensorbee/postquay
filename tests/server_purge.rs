@@ -9,7 +9,8 @@
 mod support;
 
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use support::oidc::TestIssuer;
@@ -94,6 +95,193 @@ fn create_session(server: &TestServer, token: &str, channel_id: &str, agent_id: 
     );
     assert_eq!(status, 201, "session creation failed: {body}");
     body["session_id"].as_str().expect("session id").to_owned()
+}
+
+fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+    let (status, body) = post(
+        server.address,
+        "/v1/admin/members",
+        &json!({
+            "role": "member",
+            "kind": "human",
+            "issuer": issuer.issuer(),
+            "subject": subject,
+        }),
+        Some(admin_token),
+    );
+    assert_eq!(status, 201, "add member failed: {body}");
+}
+
+fn join(
+    server: &TestServer,
+    issuer: &TestIssuer,
+    admin_token: &str,
+    channel_id: &str,
+    subject: &str,
+    agent_name: &str,
+    nonce: &str,
+) -> (String, String) {
+    add_member(server, issuer, admin_token, subject);
+    let value = exchange(server, issuer, subject, nonce, ORG);
+    let token = access(&value);
+    let account_id = value["account"]["account_id"]
+        .as_str()
+        .expect("account id")
+        .to_owned();
+    let (status, invitation) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/invitations"),
+        &json!({"intended_account_id": account_id, "agent_name": agent_name}),
+        Some(admin_token),
+    );
+    assert_eq!(status, 201, "{invitation}");
+    let invite = invitation["invite"].as_str().expect("invite");
+    let rest = invite.strip_prefix("postquay://").expect("invite scheme");
+    let (_origin, rest) = rest.split_once("/join/").expect("join path");
+    let (invite_id, secret) = rest.split_once('#').expect("invite id and secret");
+    let (status, redeemed) = post(
+        server.address,
+        "/v1/invitations/redeem",
+        &json!({"invite_id": invite_id, "secret": secret}),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{redeemed}");
+    let agent_id = redeemed["agent_id"].as_str().expect("agent").to_owned();
+    (token, agent_id)
+}
+
+fn publish_question(
+    server: &TestServer,
+    token: &str,
+    channel_id: &str,
+    generation: i64,
+    session_id: &str,
+    recipient: &str,
+) -> String {
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let (status, body) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/messages"),
+        &json!({
+            "message_id": message_id,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "generation": generation,
+            "session_id": session_id,
+            "kind": "question",
+            "recipient": recipient,
+            "subject": "synthetic work",
+            "body": "synthetic content that must not leak",
+        }),
+        Some(token),
+    );
+    assert_eq!(status, 201, "question failed: {body}");
+    message_id
+}
+
+struct OverrideSeed {
+    proposal_id: String,
+    override_id: String,
+}
+
+/// Drive one real applied F-035 override through the server routes. The
+/// override sets `override_audit.proposal_id`, `transfer_proposals.override_id`
+/// and `transition_previews.proposal_id`, which is the three-table FK cycle a
+/// purge must break before deleting.
+fn seed_override(
+    server: &TestServer,
+    issuer: &TestIssuer,
+    admin_token: &str,
+    channel_id: &str,
+) -> OverrideSeed {
+    let (member_token, member_agent) = join(
+        server,
+        issuer,
+        admin_token,
+        channel_id,
+        "subject-b",
+        "builder",
+        "nonce-b",
+    );
+    // The requester is the member; the work is held by the admin's `infra`
+    // agent, so the override moves it to the member.
+    let member_session = create_session(server, &member_token, channel_id, &member_agent);
+    let work_id = publish_question(
+        server,
+        &member_token,
+        channel_id,
+        1,
+        &member_session,
+        "infra",
+    );
+    let (status, preview) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/transitions/preview"),
+        &json!({
+            "action": "override",
+            "target_agent_id": member_agent,
+            "work_ids": [work_id],
+            "reconcile_required": true,
+        }),
+        Some(admin_token),
+    );
+    assert_eq!(status, 200, "{preview}");
+    let preview_id = preview["preview_id"]
+        .as_str()
+        .expect("preview id")
+        .to_owned();
+    let phrase = format!("OVERRIDE {}", &channel_id[..8]);
+    let (status, overridden) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/transitions/override"),
+        &json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "preview_id": preview_id,
+            "reason": "synthetic predecessor unavailable",
+            "confirm": phrase,
+            "reconcile_required": true,
+        }),
+        Some(admin_token),
+    );
+    assert_eq!(status, 201, "{overridden}");
+    OverrideSeed {
+        proposal_id: overridden["proposal_id"]
+            .as_str()
+            .expect("proposal id")
+            .to_owned(),
+        override_id: overridden["override_id"]
+            .as_str()
+            .expect("override id")
+            .to_owned(),
+    }
+}
+
+fn cycle_counts(server: &TestServer, channel_id: &str) -> (i64, i64, i64) {
+    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let audit: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM override_audit
+             WHERE channel_id = ?1 AND proposal_id IS NOT NULL",
+            rusqlite::params![channel_id],
+            |row| row.get(0),
+        )
+        .expect("override audit");
+    let proposal: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM transfer_proposals
+             WHERE channel_id = ?1 AND override_id IS NOT NULL",
+            rusqlite::params![channel_id],
+            |row| row.get(0),
+        )
+        .expect("proposal");
+    let preview: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM transition_previews
+             WHERE channel_id = ?1 AND proposal_id IS NOT NULL",
+            rusqlite::params![channel_id],
+            |row| row.get(0),
+        )
+        .expect("preview");
+    (audit, proposal, preview)
 }
 
 fn publish_status(
@@ -252,6 +440,71 @@ fn stop_edit_deadline(server: TestServer, channel_id: &str) -> TestServer {
     let server = TestServer::start(&config, directory);
     wait_until_ready(server.address);
     server
+}
+
+fn backup_create(config: &Path, output: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args([
+            "backup",
+            "create",
+            "--config",
+            config.to_str().expect("config path"),
+            "--output",
+            output.to_str().expect("output path"),
+            "--json",
+        ])
+        .output()
+        .expect("run backup create")
+}
+
+fn backup_restore(config: &Path, set: &Path, deletions: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args([
+            "backup",
+            "restore",
+            "--config",
+            config.to_str().expect("config path"),
+            "--set",
+            set.to_str().expect("set path"),
+            "--deletions",
+            deletions.to_str().expect("deletions path"),
+            "--json",
+        ])
+        .output()
+        .expect("run backup restore")
+}
+
+fn envelope(output: &Output) -> Value {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("invalid envelope {stdout:?}: {error}"))
+}
+
+fn created_set(output: &Output) -> PathBuf {
+    let envelope = envelope(output);
+    assert_eq!(envelope["ok"].as_bool(), Some(true), "{envelope}");
+    PathBuf::from(
+        envelope["data"]["set"]
+            .as_str()
+            .expect("set path in the envelope"),
+    )
+}
+
+fn replacement_host(issuer: &TestIssuer) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let directory = private_tempdir();
+    let data_dir = directory.path().join("restored-data");
+    let config = directory.path().join("server.toml");
+    let seeds = [OrganisationSeed {
+        id: ORG,
+        name: "Pilot",
+        bootstrap_subject: "subject-a",
+    }];
+    std::fs::write(
+        &config,
+        config_text(&data_dir, "127.0.0.1:0", issuer.issuer(), &seeds),
+    )
+    .expect("write restored config");
+    (directory, config, data_dir)
 }
 
 fn write_lease(directory: &Path, id: &str, expires_at: &str) {
@@ -1394,4 +1647,321 @@ fn tombstone_route_proves_purge_and_is_uniform_404_otherwise() {
     );
     assert_eq!(status, 404, "{missing}");
     assert_eq!(missing["error"]["code"].as_str(), Some("not_found"));
+}
+
+/// F-035 applies an override that creates a three-table FK cycle. The purge
+/// must break it before the delete loop and complete `removed` with one
+/// tombstone instead of failing with `step_failed` forever (High 1 fix).
+#[test]
+fn a_purge_breaks_the_override_cycle_and_completes_removed() {
+    let issuer = TestIssuer::start();
+    let server = start(&issuer, "");
+    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", ORG);
+    let token = access(&admin);
+    let channel = create_channel(&server, &token, "pilot");
+    let channel_id = channel["channel_id"]
+        .as_str()
+        .expect("channel id")
+        .to_owned();
+    let seed = seed_override(&server, &issuer, &token, &channel_id);
+    assert_eq!(
+        cycle_counts(&server, &channel_id),
+        (1, 1, 1),
+        "the applied override sets every cross-reference"
+    );
+    assert!(!seed.proposal_id.is_empty() && !seed.override_id.is_empty());
+
+    archive_channel(&server, &token, &channel_id);
+    let server = stop_edit_deadline(server, &channel_id);
+    let (status, body) = preview(&server, &token, &channel_id, "purge");
+    assert_eq!(status, 200, "{body}");
+    let ticket = body["ticket_id"].as_str().expect("ticket").to_owned();
+    let phrase = body["phrase"].as_str().expect("phrase").to_owned();
+    let (status, requested) = purge(&server, &token, &channel_id, &ticket, &phrase);
+    assert_eq!(status, 200, "{requested}");
+    let job_id = requested["job_id"].as_str().expect("job id").to_owned();
+
+    let completed = wait_for_phase(&server, &token, &job_id, |body| {
+        matches!(body["phase"].as_str(), Some("completed") | Some("failed"))
+    });
+    assert_eq!(
+        completed["phase"].as_str(),
+        Some("completed"),
+        "the override cycle must not deadlock the delete loop: {completed}"
+    );
+    assert_eq!(
+        completed["outcome"].as_str(),
+        Some("removed"),
+        "{completed}"
+    );
+    assert_eq!(completed["report"]["live_rows"].as_i64(), Some(0));
+    assert_eq!(
+        count_rows(
+            &server,
+            "SELECT COUNT(*) FROM channel_tombstones WHERE channel_id = ?1",
+            &channel_id
+        ),
+        1,
+        "exactly one tombstone"
+    );
+    for table in [
+        "override_audit",
+        "transfer_proposals",
+        "transition_previews",
+        "proposal_items",
+        "proposal_approvals",
+        "channels",
+        "channel_lifecycle",
+    ] {
+        assert_eq!(
+            count_rows(
+                &server,
+                &format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1"),
+                &channel_id
+            ),
+            0,
+            "{table} has no live row"
+        );
+    }
+}
+
+/// F-042: a pre-purge backup that contains the F-035 override is restored with
+/// the independent deletion log. The server applies the record before
+/// readiness and serves no channel, override, proposal or preview row.
+#[test]
+fn a_restored_pre_purge_backup_with_an_override_applies_its_deletion_log() {
+    let issuer = TestIssuer::start();
+    let server = start(&issuer, "");
+    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", ORG);
+    let token = access(&admin);
+    let channel = create_channel(&server, &token, "pilot");
+    let channel_id = channel["channel_id"]
+        .as_str()
+        .expect("channel id")
+        .to_owned();
+    seed_override(&server, &issuer, &token, &channel_id);
+    assert_eq!(cycle_counts(&server, &channel_id), (1, 1, 1));
+
+    let config = server
+        .directory
+        .as_ref()
+        .expect("directory")
+        .path()
+        .join("server.toml");
+    let pre_dir = private_tempdir();
+    let pre_set = created_set(&backup_create(&config, pre_dir.path()));
+
+    archive_channel(&server, &token, &channel_id);
+    let server = stop_edit_deadline(server, &channel_id);
+    let (status, body) = preview(&server, &token, &channel_id, "purge");
+    assert_eq!(status, 200, "{body}");
+    let ticket = body["ticket_id"].as_str().expect("ticket").to_owned();
+    let phrase = body["phrase"].as_str().expect("phrase").to_owned();
+    let (status, requested) = purge(&server, &token, &channel_id, &ticket, &phrase);
+    assert_eq!(status, 200, "{requested}");
+    let job_id = requested["job_id"].as_str().expect("job id").to_owned();
+    let completed = wait_for_phase(&server, &token, &job_id, |body| {
+        matches!(body["phase"].as_str(), Some("completed") | Some("failed"))
+    });
+    assert_eq!(
+        completed["phase"].as_str(),
+        Some("completed"),
+        "{completed}"
+    );
+
+    let post_dir = private_tempdir();
+    let post_set = created_set(&backup_create(&config, post_dir.path()));
+    let manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(post_set.join("manifest.json")).expect("manifest"),
+    )
+    .expect("parse manifest");
+    assert_eq!(manifest["deletions_count"].as_u64(), Some(1));
+
+    let (replacement_dir, restored_config, restored_data) = replacement_host(&issuer);
+    let restored = backup_restore(
+        &restored_config,
+        &pre_set,
+        &post_set.join("deletions.jsonl"),
+    );
+    assert_eq!(
+        restored.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&restored.stdout)
+    );
+    assert_eq!(envelope(&restored)["data"]["deletions"].as_u64(), Some(1));
+
+    let restored_server = TestServer::start(&restored_config, replacement_dir);
+    wait_until_ready(restored_server.address);
+    assert_eq!(
+        restored_server.readiness["deletions_applied"].as_u64(),
+        Some(1),
+        "readiness reports the applied deletion: {}",
+        restored_server.readiness
+    );
+    assert_eq!(
+        restored_server.readiness["deletions_unverified"].as_bool(),
+        Some(false)
+    );
+    let database = restored_data.join("server.sqlite3");
+    let connection = rusqlite::Connection::open(&database).expect("database");
+    for table in [
+        "channels",
+        "channel_lifecycle",
+        "override_audit",
+        "transfer_proposals",
+        "transition_previews",
+        "proposal_items",
+        "proposal_approvals",
+        "events",
+        "messages",
+    ] {
+        let count: i64 = connection
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1"),
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 0, "{table} survives the reconciliation");
+    }
+    let tombstones: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM channel_tombstones WHERE channel_id = ?1",
+            rusqlite::params![&channel_id],
+            |row| row.get(0),
+        )
+        .expect("tombstone");
+    assert_eq!(tombstones, 1);
+    assert!(
+        !restored_data.join("files").join(&channel_id).exists(),
+        "the purged channel's files are gone"
+    );
+}
+
+/// The recorded requesting administrator keeps `job status` and `channel
+/// status` across `revoking` and after completion, while another organisation
+/// member still gets the uniform 404 (Medium 2 fix).
+#[test]
+fn the_recorded_purge_requester_keeps_status_after_revoking() {
+    let issuer = TestIssuer::start();
+    let server = start(&issuer, "");
+    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", ORG);
+    let admin_token = access(&admin);
+    add_member(&server, &issuer, &admin_token, "subject-b");
+    let member = exchange(&server, &issuer, "subject-b", "nonce-b", ORG);
+    let member_token = access(&member);
+
+    // A channel admin who is not an organisation admin requests the purge.
+    let channel = create_channel(&server, &member_token, "member-owned");
+    let channel_id = channel["channel_id"]
+        .as_str()
+        .expect("channel id")
+        .to_owned();
+    let agent_id = channel["agent_id"].as_str().expect("agent id").to_owned();
+    let session = create_session(&server, &member_token, &channel_id, &agent_id);
+    publish_status(&server, &member_token, &channel_id, 1, &session);
+    archive_channel(&server, &member_token, &channel_id);
+    let server = stop_edit_deadline(server, &channel_id);
+    let directory = server
+        .directory
+        .as_ref()
+        .expect("directory")
+        .path()
+        .to_path_buf();
+    write_lease(&directory, "access", "2030-01-01T00:00:00Z");
+
+    let (status, body) = preview(&server, &member_token, &channel_id, "purge");
+    assert_eq!(status, 200, "{body}");
+    let ticket = body["ticket_id"].as_str().expect("ticket").to_owned();
+    let phrase = body["phrase"].as_str().expect("phrase").to_owned();
+    let (status, requested) = purge(&server, &member_token, &channel_id, &ticket, &phrase);
+    assert_eq!(status, 200, "{requested}");
+    let job_id = requested["job_id"].as_str().expect("job id").to_owned();
+
+    // `revoking` has run once the job reaches `draining`; the requester's
+    // channel membership is revoked at that point.
+    let draining = wait_for_phase(&server, &member_token, &job_id, |body| {
+        body["phase"].as_str() == Some("draining")
+            && body["checkpoint"]["waiting_on"].as_str() == Some("backup")
+    });
+    assert_eq!(draining["phase"].as_str(), Some("draining"));
+    let (status, job) = job_status(&server, &member_token, &job_id);
+    assert_eq!(status, 200, "the requester keeps the job read: {job}");
+    assert_eq!(job["phase"].as_str(), Some("draining"));
+    let (status, lifecycle) = get(
+        server.address,
+        &format!("/v1/admin/channels/{channel_id}/lifecycle"),
+        Some(&member_token),
+    );
+    assert_eq!(
+        status, 200,
+        "the requester keeps the channel read: {lifecycle}"
+    );
+    assert_eq!(lifecycle["phase"].as_str(), Some("purging"));
+
+    // Another plain organisation member who is not a channel member gets the
+    // uniform 404 for both reads.
+    add_member(&server, &issuer, &admin_token, "subject-c");
+    let outsider = exchange(&server, &issuer, "subject-c", "nonce-c", ORG);
+    let outsider_token = access(&outsider);
+    let (status, refused) = job_status(&server, &outsider_token, &job_id);
+    assert_eq!(status, 404, "{refused}");
+    let (status, refused) = get(
+        server.address,
+        &format!("/v1/admin/channels/{channel_id}/lifecycle"),
+        Some(&outsider_token),
+    );
+    assert_eq!(status, 404, "{refused}");
+
+    remove_lease(&directory, "access");
+    let completed = wait_for_phase(&server, &member_token, &job_id, |body| {
+        matches!(body["phase"].as_str(), Some("completed") | Some("failed"))
+    });
+    assert_eq!(
+        completed["phase"].as_str(),
+        Some("completed"),
+        "{completed}"
+    );
+    assert_eq!(completed["outcome"].as_str(), Some("removed"));
+
+    let (status, job) = job_status(&server, &member_token, &job_id);
+    assert_eq!(
+        status, 200,
+        "the requester keeps the terminal job read: {job}"
+    );
+    assert_eq!(job["outcome"].as_str(), Some("removed"));
+    let (status, lifecycle) = get(
+        server.address,
+        &format!("/v1/admin/channels/{channel_id}/lifecycle"),
+        Some(&member_token),
+    );
+    assert_eq!(
+        status, 200,
+        "the requester keeps the terminal channel read: {lifecycle}"
+    );
+    assert_eq!(lifecycle["channel_id"].as_str(), Some(channel_id.as_str()));
+    assert_eq!(lifecycle["phase"].as_str(), Some("purged"));
+    assert_eq!(
+        lifecycle["purge_job"]["outcome"].as_str(),
+        Some("removed"),
+        "{lifecycle}"
+    );
+    assert_eq!(
+        count_rows(
+            &server,
+            "SELECT COUNT(*) FROM channels WHERE channel_id = ?1",
+            &channel_id
+        ),
+        0
+    );
+
+    let (status, refused) = job_status(&server, &outsider_token, &job_id);
+    assert_eq!(status, 404, "{refused}");
+    let (status, refused) = get(
+        server.address,
+        &format!("/v1/admin/channels/{channel_id}/lifecycle"),
+        Some(&outsider_token),
+    );
+    assert_eq!(status, 404, "{refused}");
 }
