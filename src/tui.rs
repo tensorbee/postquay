@@ -493,6 +493,10 @@ pub enum OperatorAction {
         profile: String,
         scope: String,
     },
+    /// Apply one unexpired local preview (F-045).
+    HistoryApply {
+        preview_id: String,
+    },
     /// Detach one remote channel locally and persistently (F-039/F-043).
     Detach {
         channel: String,
@@ -1315,6 +1319,59 @@ pub struct HistoryDeviceView {
     pub device_id: String,
     pub last_seen_at: String,
     pub unconfirmed: bool,
+}
+
+/// The result of one local apply (F-045). Counts, state and storage figures
+/// only; never a body, subject, name or path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryApplyView {
+    pub state: String,
+    pub threads: i64,
+    pub messages: i64,
+    pub attachments: i64,
+    pub files: i64,
+    pub bytes: u64,
+    pub cache_bytes_remaining: u64,
+    pub sqlite_free_pages: i64,
+    pub wal_bytes: i64,
+}
+
+impl HistoryApplyView {
+    fn from_value(value: &Value) -> Option<Self> {
+        let counts = value.get("counts");
+        Some(Self {
+            state: sanitize(value.get("state")?.as_str()?, 16),
+            threads: counts
+                .and_then(|counts| counts.get("threads"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            messages: counts
+                .and_then(|counts| counts.get("messages"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            attachments: counts
+                .and_then(|counts| counts.get("attachments"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            files: counts
+                .and_then(|counts| counts.get("files"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            bytes: counts
+                .and_then(|counts| counts.get("bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cache_bytes_remaining: value
+                .get("cache_bytes_remaining")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            sqlite_free_pages: value
+                .get("sqlite_free_pages")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            wal_bytes: value.get("wal_bytes").and_then(Value::as_i64).unwrap_or(0),
+        })
+    }
 }
 
 impl HistoryPreviewView {
@@ -2336,6 +2393,10 @@ pub struct LiveState {
     pub history: Option<HistoryPreviewView>,
     pub history_error: Option<String>,
     pub history_loading: bool,
+    /// The last local apply, opened with F (F-045).
+    pub history_apply_result: Option<HistoryApplyView>,
+    /// Set by F so the fresh local preview is applied once it returns.
+    pub history_apply_after_preview: bool,
     /// The last requested scope (`local` or `server`), so R re-runs it.
     pub history_scope: String,
     pub last_receipt: Option<ReceiptResultView>,
@@ -2904,17 +2965,60 @@ impl LiveState {
                         .and_then(HistoryPreviewView::from_value)
                     {
                         Some(preview) => {
+                            let apply =
+                                self.history_apply_after_preview && preview.scope == "local";
+                            let preview_id = preview.preview_id.clone();
                             self.history = Some(preview);
                             self.history_error = None;
+                            if apply {
+                                self.history_apply_after_preview = false;
+                                if let Some(preview_id) = preview_id {
+                                    self.pending_action =
+                                        Some(OperatorAction::HistoryApply { preview_id });
+                                }
+                            } else if self.history_apply_after_preview {
+                                // A server ticket can never satisfy a local
+                                // apply; never leave the flag set for a later
+                                // unrelated preview.
+                                self.history_apply_after_preview = false;
+                            }
                         }
                         None => {
                             self.history = None;
                             self.history_error =
                                 Some("The retention preview returned no usable data.".to_owned());
+                            self.history_apply_after_preview = false;
                         }
                     }
                 } else {
                     self.history = None;
+                    self.history_error = Some(outcome.message.clone());
+                    self.history_apply_after_preview = false;
+                }
+            }
+            OperatorAction::HistoryApply { .. } => {
+                self.history_loading = false;
+                if outcome.ok {
+                    match outcome.data.as_ref().and_then(HistoryApplyView::from_value) {
+                        Some(applied) => {
+                            if let Some(preview) = self.history.as_mut() {
+                                preview.threads = applied.threads;
+                                preview.messages = applied.messages;
+                                preview.attachments = applied.attachments;
+                                preview.bytes = applied.bytes;
+                                preview.empty = applied.state == "empty";
+                                preview.preview_id = None;
+                                preview.expires_at = None;
+                            }
+                            self.history_apply_result = Some(applied);
+                            self.history_error = None;
+                        }
+                        None => {
+                            self.history_error =
+                                Some("The local apply returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
                     self.history_error = Some(outcome.message.clone());
                 }
             }
@@ -3198,6 +3302,7 @@ impl LiveState {
                 self.history = None;
                 self.history_error = None;
                 self.history_loading = true;
+                self.history_apply_result = None;
                 self.history_scope = "local".to_owned();
                 self.coord_form = None;
                 self.action_notice = None;
@@ -3321,6 +3426,30 @@ impl LiveState {
             }
             KeyCode::Char('s') | KeyCode::Char('S') if self.view == LiveView::History => {
                 self.preview_history("server")
+            }
+            KeyCode::Char('f') | KeyCode::Char('F') if self.view == LiveView::History => {
+                // Apply the local preview in flight, or start a fresh local
+                // preview and apply it once it returns. A second local preview
+                // would replace the first ticket and make it stale, and a
+                // server ticket is never valid for the local apply.
+                if self.history_loading {
+                    if self.history_scope == "local" {
+                        self.history_apply_after_preview = true;
+                    } else {
+                        self.set_action_notice(
+                            "Wait for the server preview to finish · F applies local space.",
+                            true,
+                            false,
+                        );
+                    }
+                    KeyAction::Continue
+                } else {
+                    let action = self.preview_history("local");
+                    if matches!(action, KeyAction::Submit(_)) {
+                        self.history_apply_after_preview = true;
+                    }
+                    action
+                }
             }
             KeyCode::Enter => self.enter_view(),
             KeyCode::Char('a') | KeyCode::Char('A') if self.view == LiveView::Handover => {
@@ -4316,6 +4445,7 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
             Some(90 * 86_400),
             false,
         ),
+        OperatorAction::HistoryApply { preview_id } => service::history_apply(preview_id),
         OperatorAction::JobStatus { profile, job_id } => service::job_status(Some(profile), job_id),
         OperatorAction::Detach { channel, profile } => {
             // The terminal detach never settles pending work implicitly; the
@@ -4501,6 +4631,24 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
         }
         OperatorAction::HistoryPreview { channel, scope, .. } => {
             format!("{scope} retention preview ready for {channel}.")
+        }
+        OperatorAction::HistoryApply { .. } => {
+            let state = data_str(data, "state");
+            let threads = data
+                .and_then(|data| data.get("counts"))
+                .and_then(|counts| counts.get("threads"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let bytes = data
+                .and_then(|data| data.get("counts"))
+                .and_then(|counts| counts.get("bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if state == "empty" {
+                "Local trim applied · nothing eligible.".to_owned()
+            } else {
+                format!("Local trim applied · {threads} threads · {bytes} bytes reclaimed.")
+            }
         }
         OperatorAction::JobStatus { job_id, .. } => format!("Job {job_id} read."),
         OperatorAction::Detach { channel, .. } => {
@@ -6298,6 +6446,163 @@ mod tests {
         state.handle_key(KeyCode::Esc);
         assert_eq!(state.view, LiveView::Channels);
         assert!(state.history.is_none());
+    }
+
+    #[test]
+    fn f_previews_then_applies_a_local_trim_without_rendering_content() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        assert!(matches!(
+            state.handle_key(KeyCode::Char('z')),
+            KeyAction::Submit(OperatorAction::HistoryPreview { .. })
+        ));
+        // F applies the preview already in flight instead of replacing its
+        // ticket with a second preview.
+        assert!(matches!(
+            state.handle_key(KeyCode::Char('f')),
+            KeyAction::Continue
+        ));
+        assert!(state.history_apply_after_preview);
+        // Once the preview settles, F starts a fresh local preview.
+        state.history_loading = false;
+        match state.handle_key(KeyCode::Char('f')) {
+            KeyAction::Submit(OperatorAction::HistoryPreview { scope, .. }) => {
+                assert_eq!(scope, "local")
+            }
+            other => panic!("F must preview local first: {other:?}"),
+        }
+        assert!(state.history_apply_after_preview);
+        state.history_loading = true;
+        let preview_id = "00000000-0000-4000-8000-0000000000f1".to_owned();
+        state.apply_action(
+            &OperatorAction::HistoryPreview {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                scope: "local".into(),
+            },
+            ActionOutcome {
+                ok: true,
+                message: "local retention preview".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({
+                    "scope": "local",
+                    "channel": "remote",
+                    "cutoff": "2026-01-01T00:00:00Z",
+                    "cutoff_local": null,
+                    "high_water_seq": 9,
+                    "empty": false,
+                    "counts": {"threads": 2, "messages": 5, "attachments": 1, "bytes": 2048},
+                    "reasons": {"open": 1, "recent_activity": 2},
+                    "estimated_delay_seconds": 1,
+                    "devices": [],
+                    "legal_hold": false,
+                    "held_backups": 0,
+                    "backup_expiry": null,
+                    "backup_expiry_known": false,
+                    "preview_id": preview_id,
+                    "expires_at": "2026-01-01T00:15:00Z",
+                    "phrase": null,
+                    "retention_revision": 0,
+                    "local": {"queued": 0, "uncertain": 0, "held": 0,
+                              "spool_bytes": 0, "barriers": []},
+                })),
+            },
+        );
+        assert!(!state.history_apply_after_preview);
+        match state.pending_action.clone() {
+            Some(OperatorAction::HistoryApply { preview_id: id }) => {
+                assert_eq!(id, preview_id)
+            }
+            other => panic!("apply expected after preview: {other:?}"),
+        }
+        state.pending_action = None;
+        state.apply_action(
+            &OperatorAction::HistoryApply {
+                preview_id: preview_id.clone(),
+            },
+            ActionOutcome {
+                ok: true,
+                message: "local trim applied".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({
+                    "scope": "local",
+                    "channel": "remote",
+                    "state": "completed",
+                    "counts": {
+                        "threads": 2, "messages": 5, "attachments": 1,
+                        "files": 1, "bytes": 2048
+                    },
+                    "cache_bytes_remaining": 0,
+                    "sqlite_free_pages": 12,
+                    "wal_bytes": 4096,
+                })),
+            },
+        );
+        let applied = state.history_apply_result.as_ref().expect("apply result");
+        assert_eq!(applied.state, "completed");
+        assert_eq!(applied.bytes, 2048);
+        assert_eq!(applied.files, 1);
+        assert_eq!(applied.cache_bytes_remaining, 0);
+        let screen = text(&render(&state, 120, 40, true));
+        assert!(screen.contains("Applied"), "{screen}");
+        assert!(screen.contains("2 threads"), "{screen}");
+        assert!(screen.contains("Cache"), "{screen}");
+        assert!(screen.contains("F previews local"), "{screen}");
+        // No body, subject, attachment name or path is rendered.
+        assert!(!screen.contains("synthetic body"), "{screen}");
+        assert!(!screen.contains("evidence.bin"), "{screen}");
+        assert!(!screen.contains("/cache/"), "{screen}");
+    }
+
+    #[test]
+    fn f_never_applies_a_server_preview_ticket() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        assert!(matches!(
+            state.handle_key(KeyCode::Char('z')),
+            KeyAction::Submit(OperatorAction::HistoryPreview { .. })
+        ));
+        // A server preview is in flight; F must not claim its ticket for a
+        // local apply, because the daemon's local store does not hold it.
+        state.history_loading = true;
+        state.history_scope = "server".to_owned();
+        assert!(matches!(
+            state.handle_key(KeyCode::Char('f')),
+            KeyAction::Continue
+        ));
+        assert!(!state.history_apply_after_preview);
+        assert!(state.action_error);
+        // Even a stale flag never turns a server result into an apply.
+        state.history_apply_after_preview = true;
+        state.apply_action(
+            &OperatorAction::HistoryPreview {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                scope: "server".into(),
+            },
+            ActionOutcome {
+                ok: true,
+                message: "server retention preview".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({
+                    "scope": "server",
+                    "channel": "remote",
+                    "cutoff": "2026-01-01T00:00:00Z",
+                    "counts": {"threads": 1, "messages": 2, "attachments": 0, "bytes": 0},
+                    "preview_id": "00000000-0000-4000-8000-0000000000f2",
+                    "phrase": "TRIM 00000000 1",
+                })),
+            },
+        );
+        assert!(!state.history_apply_after_preview);
+        assert!(state.pending_action.is_none());
+        assert_eq!(
+            state.history.as_ref().map(|preview| preview.scope.as_str()),
+            Some("server")
+        );
     }
 
     #[test]

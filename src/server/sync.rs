@@ -110,6 +110,7 @@ pub fn message_json(message: &MessageRecord, seq: Option<i64>) -> Value {
             .map(|attachment| {
                 json!({
                     "file_id": attachment.index,
+                    "blob_id": attachment.blob_id,
                     "name": attachment.name,
                     "size_bytes": attachment.size_bytes,
                     "sha256": attachment.sha256,
@@ -165,6 +166,7 @@ pub fn events_page(
     channel_id: &str,
     after_seq: i64,
     retained_from_seq: i64,
+    thread_id: Option<&str>,
 ) -> Result<EventsPage, AuthError> {
     if Uuid::parse_str(channel_id).is_err() || after_seq < 0 {
         return Err(if Uuid::parse_str(channel_id).is_err() {
@@ -186,6 +188,28 @@ pub fn events_page(
         });
     }
     let first = (after_seq + 1).max(membership.visible_from_seq);
+    let floor = retained_from_seq.max(membership.visible_from_seq);
+    if let Some(thread_id) = thread_id {
+        if Uuid::parse_str(thread_id).is_err() {
+            return Err(AuthError::InvalidRequest);
+        }
+        // The thread filter must not bypass visibility or the retained floor: a
+        // thread with no event at or above the floor has no accessible content.
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM events e
+                     WHERE e.channel_id = ?1 AND e.seq >= ?2
+                       AND json_extract(e.payload, '$.thread_id') = ?3
+                 )",
+                params![channel_id, floor, thread_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        if !exists {
+            return Err(AuthError::ContentUnavailable);
+        }
+    }
     let retention_revision = retention_revision(&transaction, channel_id)?;
     let mut events: Vec<ChannelEvent> = Vec::new();
     let mut serialized = 0usize;
@@ -212,12 +236,16 @@ pub fn events_page(
                                     AND e.kind = 'message_published'
                                     AND m.message_id = json_extract(e.payload, '$.message_id')
                  WHERE e.channel_id = ?1 AND e.seq >= ?2
+                   AND (?3 IS NULL OR json_extract(e.payload, '$.thread_id') = ?3)
                  ORDER BY e.seq
-                 LIMIT ?3",
+                 LIMIT ?4",
             )
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id, first, MAX_EVENT_PAGE as i64], event_row)
+            .query_map(
+                params![channel_id, first, thread_id, MAX_EVENT_PAGE as i64],
+                event_row,
+            )
             .map_err(|_| AuthError::Internal)?;
         for row in rows {
             let mut event = row.map_err(|_| AuthError::Internal)?;
@@ -246,10 +274,11 @@ pub fn events_page(
         transaction
             .query_row(
                 "SELECT EXISTS(
-                     SELECT 1 FROM events
-                     WHERE channel_id = ?1 AND seq > ?2
+                     SELECT 1 FROM events e
+                     WHERE e.channel_id = ?1 AND e.seq > ?2
+                       AND (?3 IS NULL OR json_extract(e.payload, '$.thread_id') = ?3)
                  )",
-                params![channel_id, last_seq],
+                params![channel_id, last_seq, thread_id],
                 |row| row.get::<_, bool>(0),
             )
             .map_err(|_| AuthError::Internal)?
@@ -564,10 +593,10 @@ mod tests {
         let mut connection = migrated_connection();
         let context = fixture_context(&connection);
         let (channel_id, _) = channel(&mut connection, &context, HistoryPolicy::Full);
-        let page = events_page(&connection, &context, &channel_id, 0, 1).unwrap();
+        let page = events_page(&connection, &context, &channel_id, 0, 1, None).unwrap();
         assert!(!page.events.is_empty());
         let first = page.events[0].seq;
-        let page = events_page(&connection, &context, &channel_id, first, 1).unwrap();
+        let page = events_page(&connection, &context, &channel_id, first, 1, None).unwrap();
         assert!(page.events.iter().all(|event| event.seq > first));
         assert_eq!(
             page.next_after_seq,
@@ -584,7 +613,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .head_seq;
-        let page = events_page(&connection, &context, &channel_id, head, 1).unwrap();
+        let page = events_page(&connection, &context, &channel_id, head, 1, None).unwrap();
         assert!(page.events.is_empty());
         assert_eq!(page.next_after_seq, head);
         assert!(!page.has_more);
@@ -595,7 +624,7 @@ mod tests {
         let mut connection = migrated_connection();
         let context = fixture_context(&connection);
         let (channel_id, _) = channel(&mut connection, &context, HistoryPolicy::Full);
-        let error = events_page(&connection, &context, &channel_id, 0, 2).unwrap_err();
+        let error = events_page(&connection, &context, &channel_id, 0, 2, None).unwrap_err();
         assert!(matches!(error, AuthError::CursorExpired { .. }));
         assert_eq!(error.code(), "cursor_expired");
     }
@@ -672,7 +701,7 @@ mod tests {
                     seq,
                     Uuid::new_v4().to_string(),
                     agent_id,
-                    json!({"message_id": message_id}).to_string()
+                    json!({"message_id": message_id, "thread_id": message_id}).to_string()
                 ],
             )
             .unwrap();
@@ -693,6 +722,61 @@ mod tests {
     }
 
     #[test]
+    fn the_optional_thread_filter_respects_visibility_and_the_uniform_refusal() {
+        let mut connection = migrated_connection();
+        let context = fixture_context(&connection);
+        let (channel_id, agent_id) = channel(&mut connection, &context, HistoryPolicy::Full);
+        let first = insert_message_event(&connection, &channel_id, &agent_id, 2, "first");
+        let second = insert_message_event(&connection, &channel_id, &agent_id, 3, "second");
+
+        let page = events_page(&connection, &context, &channel_id, 0, 1, Some(&first)).unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].seq, 2);
+        assert!(!page.has_more, "the second thread is not in this page");
+        assert_eq!(
+            page.events[0]
+                .message
+                .as_ref()
+                .map(|message| message.message_id.as_str()),
+            Some(first.as_str())
+        );
+
+        // A thread that is not visible is the uniform content refusal, never an
+        // empty page.
+        connection
+            .execute(
+                "UPDATE channel_memberships SET visible_from_seq = 3 WHERE channel_id = ?1",
+                params![channel_id],
+            )
+            .unwrap();
+        assert_eq!(
+            events_page(&connection, &context, &channel_id, 0, 1, Some(&first)).unwrap_err(),
+            AuthError::ContentUnavailable
+        );
+        let page = events_page(&connection, &context, &channel_id, 0, 1, Some(&second)).unwrap();
+        assert_eq!(page.events.len(), 1);
+
+        // An unknown thread is content_unavailable, not not_found.
+        assert_eq!(
+            events_page(
+                &connection,
+                &context,
+                &channel_id,
+                0,
+                1,
+                Some(&Uuid::new_v4().to_string())
+            )
+            .unwrap_err(),
+            AuthError::ContentUnavailable
+        );
+        // A malformed thread ID is an invalid request.
+        assert_eq!(
+            events_page(&connection, &context, &channel_id, 0, 1, Some("not-a-uuid")).unwrap_err(),
+            AuthError::InvalidRequest
+        );
+    }
+
+    #[test]
     fn the_page_stops_below_the_serialized_byte_budget() {
         let mut connection = migrated_connection();
         let context = fixture_context(&connection);
@@ -701,7 +785,7 @@ mod tests {
         for index in 0..10 {
             insert_message_event(&connection, &channel_id, &agent_id, 2 + index, &body);
         }
-        let page = events_page(&connection, &context, &channel_id, 0, 1).unwrap();
+        let page = events_page(&connection, &context, &channel_id, 0, 1, None).unwrap();
         assert!(!page.events.is_empty());
         assert!(
             page_serialized_len(&page) <= MAX_PAGE_SERIALIZED_BYTES,
@@ -722,7 +806,7 @@ mod tests {
         // A control character escapes to six bytes in JSON, the worst case.
         let body = "\u{1}".repeat(65_536);
         insert_message_event(&connection, &channel_id, &agent_id, 2, &body);
-        let page = events_page(&connection, &context, &channel_id, 0, 1).unwrap();
+        let page = events_page(&connection, &context, &channel_id, 0, 1, None).unwrap();
         let message = page
             .events
             .iter()
@@ -751,7 +835,7 @@ mod tests {
                 params![channel_id],
             )
             .unwrap();
-        let page = events_page(&connection, &context, &channel_id, 0, 1).unwrap();
+        let page = events_page(&connection, &context, &channel_id, 0, 1, None).unwrap();
         assert!(page.events.iter().all(|event| event.seq >= 3));
         assert_eq!(page.visible_from_seq, 3);
     }

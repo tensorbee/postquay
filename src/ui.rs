@@ -1389,13 +1389,42 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                     ]));
                 }
             }
+            if let Some(applied) = &state.history_apply_result {
+                lines.push(Line::from(vec![
+                    "Applied  ".fg(MUTED),
+                    format!(
+                        "{} · {} threads · {} messages · {} attachments · {} files · {}",
+                        applied.state,
+                        applied.threads,
+                        applied.messages,
+                        applied.attachments,
+                        applied.files,
+                        size_label(applied.bytes)
+                    )
+                    .fg(if applied.state == "completed" {
+                        MINT
+                    } else {
+                        MUTED
+                    }),
+                ]));
+                lines.push(Line::from(vec![
+                    "Cache  ".fg(MUTED),
+                    format!(
+                        "{} remaining · {} free pages · {} WAL",
+                        size_label(applied.cache_bytes_remaining),
+                        applied.sqlite_free_pages,
+                        size_label(applied.wal_bytes as u64)
+                    )
+                    .fg(TEXT),
+                ]));
+            }
             lines.push(Line::from(
-                "Preview only · no body, subject, name, label, path or token is shown · nothing is removed."
+                "F previews local and applies it · no body, subject, name, label, path or token is shown."
                     .fg(MUTED),
             ));
         }
         None => lines.push(Line::from(
-            "No retention preview yet · L previews local free space · S previews server trimming."
+            "No retention preview yet · L previews local free space · F previews and applies it · S previews server trimming."
                 .fg(MUTED),
         )),
     }

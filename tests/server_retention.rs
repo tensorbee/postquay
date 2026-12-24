@@ -346,6 +346,92 @@ fn an_empty_preview_returns_no_ticket_and_pages_carry_the_revision() {
 }
 
 #[test]
+fn the_events_route_filters_one_thread_and_refuses_an_absent_one() {
+    let issuer = TestIssuer::start();
+    let server = start(&issuer, false);
+    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let admin_token = access(&admin);
+    let channel = create_channel(&server, &admin_token, "pilot", "infra");
+    let channel_id = channel["channel_id"]
+        .as_str()
+        .expect("channel id")
+        .to_owned();
+    let admin_agent = channel["agent_id"].as_str().expect("agent").to_owned();
+    let session = create_session(&server, &admin_token, &channel_id, &admin_agent);
+
+    let first = Uuid::new_v4().to_string();
+    let (status, published) = publish(
+        &server,
+        &admin_token,
+        &channel_id,
+        &json!({
+            "message_id": first,
+            "operation_id": Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": session,
+            "kind": "status",
+            "subject": "first",
+            "body": "first thread",
+        }),
+    );
+    assert_eq!(status, 201, "{published}");
+    let second = Uuid::new_v4().to_string();
+    let (status, published) = publish(
+        &server,
+        &admin_token,
+        &channel_id,
+        &json!({
+            "message_id": second,
+            "operation_id": Uuid::new_v4().to_string(),
+            "generation": 1,
+            "session_id": session,
+            "kind": "status",
+            "subject": "second",
+            "body": "second thread",
+        }),
+    );
+    assert_eq!(status, 201, "{published}");
+
+    // The filter returns only the named thread and does not report more.
+    let (status, page) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/events?after_seq=0&thread_id={first}"),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 200, "{page}");
+    let events = page["events"].as_array().expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0]["message"]["message_id"].as_str(),
+        Some(first.as_str())
+    );
+    assert_eq!(page["has_more"].as_bool(), Some(false));
+
+    // An absent thread is the uniform content refusal, not an empty page.
+    let (status, body) = get(
+        server.address,
+        &format!(
+            "/v1/channels/{channel_id}/events?after_seq=0&thread_id={}",
+            Uuid::new_v4()
+        ),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 410, "{body}");
+    assert_eq!(body["error"]["code"].as_str(), Some("content_unavailable"));
+
+    // A malformed filter is an invalid request.
+    let (status, body) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/events?after_seq=0&thread_id=not-a-uuid"),
+        Some(&admin_token),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"].as_str(), Some("invalid_request"));
+
+    let _ = server.stop_gracefully();
+}
+
+#[test]
 fn a_resolved_thread_is_eligible_and_the_ticket_binds_it() {
     let issuer = TestIssuer::start();
     let server = start(&issuer, false);

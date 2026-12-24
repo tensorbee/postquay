@@ -3446,6 +3446,7 @@ mod tests {
             &fixture.channel_id,
             0,
             1,
+            None,
         )
         .expect("page");
         assert_eq!(page.next_after_seq, page.head_seq);

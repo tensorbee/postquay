@@ -214,8 +214,8 @@ pub async fn events(
     Path(channel_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let after_seq = match parse_after_seq(&query) {
-        Ok(after_seq) => after_seq,
+    let (after_seq, thread_id) = match parse_events_query(&query) {
+        Ok(parsed) => parsed,
         Err(error) => return error.into_response(),
     };
     let Some(runtime) = state.auth() else {
@@ -233,6 +233,7 @@ pub async fn events(
             &reader_channel,
             after_seq,
             crate::server::sync::DEFAULT_RETAINED_FROM_SEQ,
+            thread_id.as_deref(),
         )?;
         // S6-R7: the read connection decides whether this page carries an
         // undelivered notice; only then does the route submit one writer
@@ -525,22 +526,32 @@ fn parse_snapshot_query(
     Ok((snapshot_head, after_seq, generation))
 }
 
-fn parse_after_seq(query: &HashMap<String, String>) -> Result<i64, AuthError> {
+fn parse_events_query(query: &HashMap<String, String>) -> Result<(i64, Option<String>), AuthError> {
     for key in query.keys() {
-        if key != "after_seq" {
+        if !matches!(key.as_str(), "after_seq" | "thread_id") {
             return Err(AuthError::InvalidRequest);
         }
     }
-    match query.get("after_seq") {
-        None => Ok(0),
+    let after_seq = match query.get("after_seq") {
+        None => 0,
         Some(value) => {
             let after_seq: i64 = value.parse().map_err(|_| AuthError::InvalidRequest)?;
             if after_seq < 0 {
                 return Err(AuthError::InvalidRequest);
             }
-            Ok(after_seq)
+            after_seq
         }
-    }
+    };
+    let thread_id = match query.get("thread_id") {
+        None => None,
+        Some(value) => {
+            if uuid::Uuid::parse_str(value).is_err() {
+                return Err(AuthError::InvalidRequest);
+            }
+            Some(value.clone())
+        }
+    };
+    Ok((after_seq, thread_id))
 }
 
 fn parse_account_leave(
@@ -746,22 +757,36 @@ mod tests {
     }
 
     #[test]
-    fn the_events_page_is_bounded_and_only_accepts_after_seq() {
+    fn the_events_page_is_bounded_and_only_accepts_after_seq_and_thread_id() {
         let mut query = HashMap::new();
-        assert_eq!(parse_after_seq(&query).expect("default"), 0);
+        assert_eq!(parse_events_query(&query).expect("default"), (0, None));
         query.insert("after_seq".to_owned(), "12".to_owned());
-        assert_eq!(parse_after_seq(&query).expect("twelve"), 12);
+        assert_eq!(parse_events_query(&query).expect("twelve"), (12, None));
         for value in ["-1", "many"] {
             query.insert("after_seq".to_owned(), value.to_owned());
             assert_eq!(
-                parse_after_seq(&query).unwrap_err(),
+                parse_events_query(&query).unwrap_err(),
                 AuthError::InvalidRequest
             );
         }
         query.clear();
         query.insert("limit".to_owned(), "10".to_owned());
         assert_eq!(
-            parse_after_seq(&query).unwrap_err(),
+            parse_events_query(&query).unwrap_err(),
+            AuthError::InvalidRequest
+        );
+        query.clear();
+        query.insert(
+            "thread_id".to_owned(),
+            "11111111-1111-4111-8111-111111111111".to_owned(),
+        );
+        assert_eq!(
+            parse_events_query(&query).expect("thread"),
+            (0, Some("11111111-1111-4111-8111-111111111111".to_owned()))
+        );
+        query.insert("thread_id".to_owned(), "not-a-uuid".to_owned());
+        assert_eq!(
+            parse_events_query(&query).unwrap_err(),
             AuthError::InvalidRequest
         );
     }

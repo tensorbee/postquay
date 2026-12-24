@@ -309,11 +309,62 @@ fn status_reports_running_details_and_stop_is_graceful() {
     assert_eq!(value["ok"].as_bool(), Some(true));
     assert_eq!(value["data"]["state"].as_str(), Some("running"));
     assert!(value["data"]["pid"].as_u64().is_some());
-    assert_eq!(value["data"]["schema_version"].as_u64(), Some(12));
+    assert_eq!(value["data"]["schema_version"].as_u64(), Some(13));
 
     let stop = run(&home, &["service", "stop"]);
     assert!(stop.status.success());
     assert_eq!(envelope(&stop)["data"]["state"].as_str(), Some("stopped"));
+    wait_exit(&mut child);
+    cleanup(&home);
+}
+
+#[test]
+fn history_apply_and_retrieve_are_local_ipc_commands_with_documented_exits() {
+    let home = home();
+    let mut child = start(&home);
+    wait_ready(&home);
+
+    // An unknown preview ticket is stale, not an unsupported command.
+    let output = run(
+        &home,
+        &[
+            "history",
+            "apply",
+            "--preview",
+            &Uuid::new_v4().to_string(),
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(6), "{output:?}");
+    let value = envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("stale_preview"));
+    assert_eq!(value["ok"].as_bool(), Some(false));
+
+    // A retrieve for an unknown channel is a missing context, not an
+    // unsupported command.
+    let output = run(
+        &home,
+        &[
+            "history",
+            "retrieve",
+            "--channel",
+            "pilot",
+            "--thread",
+            &Uuid::new_v4().to_string(),
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let value = envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("unknown_channel"));
+
+    // Neither envelope carries a journal path or message content.
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(!text.contains("journal.sqlite"), "{text}");
+    assert!(!text.contains("/cache/"), "{text}");
+
+    let stop = run(&home, &["service", "stop"]);
+    assert!(stop.status.success());
     wait_exit(&mut child);
     cleanup(&home);
 }

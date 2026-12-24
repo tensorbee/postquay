@@ -205,7 +205,7 @@ fn sync_status_and_repair_preserve_receipts_across_a_restart() {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("journal version");
-        assert_eq!(version, 12, "F-042 owns local migration 12");
+        assert_eq!(version, 13, "F-045 owns local migration 13");
         for table in ["channel_lifecycle", "lifecycle_tickets", "lifecycle_audit"] {
             let exists: bool = connection
                 .query_row(
@@ -684,6 +684,40 @@ mod acceptance {
         }
     }
 
+    /// Locally evict one message the way `history apply` does: clear content,
+    /// keep the row and its thread links, and mark it.
+    fn evict_message(home: &Path, message_id: &str) {
+        let connection =
+            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        connection
+            .execute(
+                "UPDATE messages
+                 SET subject = '', body = '', manifest_digest = NULL,
+                     evicted_at = '2026-02-01T00:00:00Z', eviction_reason = 'local_trim'
+                 WHERE message_id = ?1",
+                rusqlite::params![message_id],
+            )
+            .expect("evict message");
+        connection
+            .execute(
+                "DELETE FROM message_attachments WHERE message_id = ?1",
+                rusqlite::params![message_id],
+            )
+            .expect("evict attachments");
+    }
+
+    fn message_body(home: &Path, message_id: &str) -> (String, Option<String>) {
+        let connection =
+            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        connection
+            .query_row(
+                "SELECT body, evicted_at FROM messages WHERE message_id = ?1",
+                rusqlite::params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("message row")
+    }
+
     fn wait_lag_zero(home: &Path, limit: Duration) {
         let deadline = Instant::now() + limit;
         loop {
@@ -888,6 +922,70 @@ mod acceptance {
             );
         }
 
+        // F-045: one evicted thread is rehydrated explicitly while the server
+        // still holds it; a thread that was never evicted writes nothing.
+        let evicted = message_ids[2].clone();
+        evict_message(home.path(), &evicted);
+        let (body, marker) = message_body(home.path(), &evicted);
+        assert_eq!(body, "");
+        assert!(marker.is_some());
+        let retrieved = ok(
+            home.path(),
+            &[
+                "history",
+                "retrieve",
+                "--channel",
+                "remote",
+                "--thread",
+                &evicted,
+                "--profile",
+                "eng",
+                "--json",
+            ],
+        );
+        assert_eq!(retrieved["data"]["already_present"].as_bool(), Some(false));
+        assert_eq!(retrieved["data"]["counts"]["updated"].as_i64(), Some(1));
+        let (body, marker) = message_body(home.path(), &evicted);
+        assert_eq!(body, "third message", "the evicted body is restored");
+        assert_eq!(marker, None);
+        let present = ok(
+            home.path(),
+            &[
+                "history",
+                "retrieve",
+                "--channel",
+                "remote",
+                "--thread",
+                &message_ids[0],
+                "--profile",
+                "eng",
+                "--json",
+            ],
+        );
+        assert_eq!(present["data"]["already_present"].as_bool(), Some(true));
+        assert_eq!(present["data"]["counts"]["updated"].as_i64(), Some(0));
+
+        // An absent thread is the uniform content refusal, never an empty page.
+        let absent = run(
+            home.path(),
+            &[
+                "history",
+                "retrieve",
+                "--channel",
+                "remote",
+                "--thread",
+                &Uuid::new_v4().to_string(),
+                "--profile",
+                "eng",
+                "--json",
+            ],
+        );
+        assert_eq!(absent.status.code(), Some(3), "{absent:?}");
+        assert_eq!(
+            envelope(&absent)["error"]["code"].as_str(),
+            Some("content_unavailable")
+        );
+
         stop_daemon(home.path(), daemon);
         let _ = server.stop_gracefully();
     }
@@ -965,15 +1063,16 @@ mod acceptance {
         // Twelve 60 KiB messages force both the events feed and the snapshot to
         // span several serialized pages.
         let medium = "m".repeat(60_000);
+        let mut message_ids = Vec::new();
         for _ in 0..12 {
-            publish(
+            message_ids.push(publish(
                 &server,
                 &b_token,
                 &remote_channel_id,
                 &b_session,
                 generation,
                 &medium,
-            );
+            ));
         }
 
         ok(
@@ -998,6 +1097,11 @@ mod acceptance {
                 .expect("bump generation");
         }
         let generation = channel_generation(&server, &b_token, &remote_channel_id);
+
+        // Evict one message before the repair: the snapshot rebuild must keep
+        // the placeholder row and never re-download its body.
+        let evicted = message_ids[0].clone();
+        evict_message(home.path(), &evicted);
 
         proxy.hold_next_snapshot_after_first_page();
         let repaired = ok(
@@ -1062,6 +1166,9 @@ mod acceptance {
         );
         assert_eq!(inbox_count(home.path()), 13, "one inbox row per message");
         wait_lag_zero(home.path(), Duration::from_secs(20));
+        let (body, marker) = message_body(home.path(), &evicted);
+        assert_eq!(body, "", "a repair never re-downloads an evicted body");
+        assert!(marker.is_some(), "the eviction marker survives the repair");
 
         // The restarted daemon resumed the same pinned head and generation.
         let requests = proxy.requests();

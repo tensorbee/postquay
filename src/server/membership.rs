@@ -1327,6 +1327,7 @@ pub fn channel_events(
         channel_id,
         after_seq,
         crate::server::sync::DEFAULT_RETAINED_FROM_SEQ,
+        None,
     )
     .map(|page| page.events)
 }

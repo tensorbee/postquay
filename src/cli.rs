@@ -171,6 +171,14 @@ enum HistoryCommand {
         older_than_seconds: Option<u64>,
         attachments_only: bool,
     },
+    /// Apply one unexpired local preview (F-045).
+    Apply { preview_id: String },
+    /// Rehydrate one evicted thread from the server (F-045).
+    Retrieve {
+        profile: Option<String>,
+        channel: String,
+        thread: String,
+    },
 }
 
 enum Route {
@@ -1233,6 +1241,100 @@ fn route_history(args: &[String]) -> Route {
                 attachments_only,
             })
         }
+        [apply, rest @ ..] if apply == "apply" => {
+            let mut preview: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--preview" => {
+                        if preview.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => preview = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let Some(preview_id) = preview else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            if Uuid::parse_str(&preview_id).is_err() {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::History(HistoryCommand::Apply { preview_id })
+        }
+        [retrieve, rest @ ..] if retrieve == "retrieve" => {
+            let mut profile: Option<String> = None;
+            let mut channel: Option<String> = None;
+            let mut thread: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--thread" => {
+                        if thread.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => thread = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let (Some(channel), Some(thread)) = (channel, thread) else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            if Uuid::parse_str(&thread).is_err() {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::History(HistoryCommand::Retrieve {
+                profile,
+                channel,
+                thread,
+            })
+        }
         _ => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -1680,6 +1782,16 @@ fn history_command(command: HistoryCommand) -> ExitCode {
             before.as_deref(),
             older_than_seconds,
             attachments_only,
+        )),
+        HistoryCommand::Apply { preview_id } => service_result(service::history_apply(&preview_id)),
+        HistoryCommand::Retrieve {
+            profile,
+            channel,
+            thread,
+        } => service_result(service::history_retrieve(
+            profile.as_deref(),
+            &channel,
+            &thread,
         )),
     }
 }
@@ -2865,7 +2977,9 @@ fn service_exit_code(code: &str) -> u8 {
         | "ambiguous_remote_channel"
         | "unknown_agent"
         | "invite_not_found"
+        | "attachment_not_found"
         | "channel_purged"
+        | "content_unavailable"
         | "not_found" => 3,
         "session_required"
         | "session_invalid"
@@ -3207,6 +3321,29 @@ Usage:
                                 ticket with the phrase TRIM NAME ID8 COUNT. It
                                 never prints a body, subject, name, label, path
                                 or token.
+  postquay history apply --preview PREVIEW_ID --json
+                                Apply an unexpired local preview. It recomputes
+                                eligibility at the preview's cutoff and
+                                high-water mark, refuses a changed preview with
+                                stale_preview (exit 6), clears eligible cached
+                                bodies and subjects into content-free placeholder
+                                rows, evicts their downloaded files and reports
+                                threads, messages, attachments, files, bytes
+                                reclaimed, cache bytes remaining, SQLite free
+                                pages and WAL bytes. It makes no server call and
+                                works offline; a local-only channel is
+                                unsupported (exit 2), a purged channel
+                                channel_purged (exit 3) and a revoked membership
+                                membership_revoked (exit 5).
+  postquay history retrieve --channel NAME_OR_ID --thread THREAD_ID
+                [--profile NAME] --json
+                                Rehydrate one evicted thread while the server
+                                still holds it. A thread that was never evicted
+                                answers already_present:true with no write; an
+                                absent or retired thread is content_unavailable
+                                (exit 3) and an offline profile is
+                                remote_unavailable (exit 4). It never prints a
+                                body, subject, attachment name or path.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -3530,6 +3667,8 @@ mod tests {
         assert_eq!(service_exit_code("stale_generation"), 6);
         assert_eq!(service_exit_code("operation_conflict"), 6);
         assert_eq!(service_exit_code("stale_preview"), 6);
+        assert_eq!(service_exit_code("content_unavailable"), 3);
+        assert_eq!(service_exit_code("attachment_not_found"), 3);
         assert_eq!(service_exit_code("lifecycle_conflict"), 6);
         assert_eq!(service_exit_code("purge_blocked"), 2);
         assert_eq!(service_exit_code("reauth_required"), 5);

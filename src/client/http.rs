@@ -470,6 +470,17 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Read one thread's events through the optional `thread_id` filter (F-045).
+    fn fetch_thread_events(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _after_seq: i64,
+        _thread_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn fetch_snapshot(
         &self,
         _origin: &str,
@@ -1116,6 +1127,23 @@ impl RemoteApi for UreqRemoteApi {
     ) -> Result<HttpResponse, ClientError> {
         bearer_get_with_limit(
             &format!("{origin}/v1/channels/{channel_id}/events?after_seq={after_seq}"),
+            access_token,
+            MAX_PAGE_RESPONSE_BYTES,
+        )
+    }
+
+    fn fetch_thread_events(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        after_seq: i64,
+        thread_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get_with_limit(
+            &format!(
+                "{origin}/v1/channels/{channel_id}/events?after_seq={after_seq}&thread_id={thread_id}"
+            ),
             access_token,
             MAX_PAGE_RESPONSE_BYTES,
         )

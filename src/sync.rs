@@ -77,7 +77,6 @@ pub struct EventsPage {
     pub has_more: bool,
     /// The server's published retention revision (F-044). An older server omits
     /// it and the client treats it as 0.
-    #[allow(dead_code)] // Carried for F-045/F-046; F-044 only parses and bounds it.
     pub retention_revision: i64,
 }
 
@@ -95,7 +94,6 @@ pub struct SnapshotPage {
     pub next_after_seq: i64,
     pub has_more: bool,
     /// The server's published retention revision (F-044).
-    #[allow(dead_code)] // Carried for F-045/F-046; F-044 only parses and bounds it.
     pub retention_revision: i64,
 }
 
@@ -1116,6 +1114,13 @@ pub fn ingest_events(
             params![channel_id, page.generation],
         )
         .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE channels SET retention_revision = MAX(retention_revision, ?2)
+             WHERE channel_id = ?1",
+            params![channel_id, page.retention_revision],
+        )
+        .map_err(|_| journal_error())?;
     transaction.commit().map_err(|_| journal_error())?;
     Ok(IngestResult::Advanced {
         has_more: page.has_more,
@@ -1236,6 +1241,13 @@ pub fn ingest_snapshot(
             params![channel_id, page.generation],
         )
         .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE channels SET retention_revision = MAX(retention_revision, ?2)
+             WHERE channel_id = ?1",
+            params![channel_id, page.retention_revision],
+        )
+        .map_err(|_| journal_error())?;
     transaction.commit().map_err(|_| journal_error())?;
     if page.has_more {
         Ok(SnapshotResult::Advanced { has_more: true })
@@ -1345,9 +1357,9 @@ fn insert_message(
              (channel_id, message_id, thread_id, parent_id, sender_agent_id,
               recipient_agent_id, kind, requires_response, subject, body, created_at,
               actor_agent_name, actor_account_id, actor_username, actor_device_id,
-              actor_hostname, actor_session_id)
+              actor_hostname, actor_session_id, remote_seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                     ?12, ?13, ?14, ?15, ?16, ?17)",
+                     ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 channel_id,
                 message.message_id,
@@ -1366,10 +1378,182 @@ fn insert_message(
                 device,
                 hostname,
                 session,
+                seq,
             ],
         )
         .map_err(|_| journal_error())?;
+    // A placeholder row keeps its cleared content; only the server sequence is
+    // filled when it was not recorded before (F-045).
+    if let Some(seq) = seq {
+        connection
+            .execute(
+                "UPDATE messages SET remote_seq = COALESCE(remote_seq, ?3)
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, message.message_id, seq],
+            )
+            .map_err(|_| journal_error())?;
+    }
     Ok(())
+}
+
+/// The result of one explicit thread retrieval (F-045). A thread that was never
+/// evicted reports `already_present` and writes nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RehydrateResult {
+    pub updated: i64,
+    pub inserted: i64,
+    pub attachments: i64,
+    pub already_present: bool,
+}
+
+/// Rehydrate one evicted thread in one journal transaction from the server's
+/// filtered event pages. Placeholder content is restored, eviction markers are
+/// cleared and attachments return as `remote`; a missing message is inserted.
+/// A row that was never evicted is left byte for byte.
+pub fn rehydrate_thread(
+    connection: &mut Connection,
+    channel_id: &str,
+    thread_id: &str,
+    events: &[Value],
+) -> Result<RehydrateResult, ErrorBody> {
+    let generation: i64 = connection
+        .query_row(
+            "SELECT generation FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    let own = own_agents(connection, channel_id)?;
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    let mut result = RehydrateResult {
+        already_present: true,
+        ..RehydrateResult::default()
+    };
+    for event in events {
+        let Some(message) = event.get("message") else {
+            continue;
+        };
+        let parsed = parse_message(message)?;
+        if parsed.thread_id != thread_id {
+            continue;
+        }
+        let seq = event.get("seq").and_then(Value::as_i64);
+        let existing: Option<Option<String>> = transaction
+            .query_row(
+                "SELECT evicted_at FROM messages
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, parsed.message_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| journal_error())?;
+        match existing {
+            Some(Some(_)) => {
+                transaction
+                    .execute(
+                        "UPDATE messages
+                         SET subject = ?3, body = ?4, manifest_digest = NULL,
+                             evicted_at = NULL, eviction_reason = NULL,
+                             remote_seq = COALESCE(remote_seq, ?5)
+                         WHERE channel_id = ?1 AND message_id = ?2",
+                        params![
+                            channel_id,
+                            parsed.message_id,
+                            parsed.subject,
+                            parsed.body,
+                            seq
+                        ],
+                    )
+                    .map_err(|_| journal_error())?;
+                transaction
+                    .execute(
+                        "DELETE FROM message_attachments
+                         WHERE channel_id = ?1 AND message_id = ?2",
+                        params![channel_id, parsed.message_id],
+                    )
+                    .map_err(|_| journal_error())?;
+                result.attachments +=
+                    insert_retrieved_attachments(&transaction, channel_id, message)?;
+                result.updated += 1;
+                result.already_present = false;
+            }
+            Some(None) => {
+                if let Some(seq) = seq {
+                    transaction
+                        .execute(
+                            "UPDATE messages SET remote_seq = COALESCE(remote_seq, ?3)
+                             WHERE channel_id = ?1 AND message_id = ?2",
+                            params![channel_id, parsed.message_id, seq],
+                        )
+                        .map_err(|_| journal_error())?;
+                }
+            }
+            None => {
+                insert_message(
+                    &transaction,
+                    channel_id,
+                    &own,
+                    &parsed,
+                    parsed.attribution.as_ref(),
+                    seq,
+                    generation,
+                )?;
+                result.attachments +=
+                    insert_retrieved_attachments(&transaction, channel_id, message)?;
+                result.inserted += 1;
+                result.already_present = false;
+            }
+        }
+    }
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(result)
+}
+
+/// Insert the server's attachment metadata as `remote` rows after a rehydrate.
+/// The blob ID is required for a later explicit hydration.
+fn insert_retrieved_attachments(
+    connection: &Connection,
+    channel_id: &str,
+    message: &Value,
+) -> Result<i64, ErrorBody> {
+    let message_id = string(message, "message_id")?;
+    let mut inserted = 0;
+    if let Some(attachments) = message.get("attachments").and_then(Value::as_array) {
+        for attachment in attachments {
+            let file_id = integer(attachment, "file_id")?;
+            let Some(blob_id) = optional_string(attachment, "blob_id") else {
+                continue;
+            };
+            let name = string(attachment, "name")?;
+            let size_bytes = integer(attachment, "size_bytes")?;
+            let sha256 = string(attachment, "sha256")?;
+            if Uuid::parse_str(&blob_id).is_err() || !(1..=16).contains(&file_id) {
+                continue;
+            }
+            connection
+                .execute(
+                    "INSERT OR IGNORE INTO message_attachments
+                     (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                      sha256, blob_id, cache_path, verification_state, error,
+                      verified_at, created_at)
+                     VALUES (?1, ?2, ?3, 'remote', ?4, ?5, ?6, ?7, NULL, 'remote',
+                             NULL, NULL, ?8)",
+                    params![
+                        channel_id,
+                        message_id,
+                        file_id,
+                        name,
+                        size_bytes,
+                        sha256,
+                        blob_id,
+                        now_text()
+                    ],
+                )
+                .map_err(|_| journal_error())?;
+            inserted += 1;
+        }
+    }
+    Ok(inserted)
 }
 
 /// Record the honest state without moving the cursor.
@@ -3031,5 +3215,227 @@ mod tests {
             )
             .unwrap();
         assert_eq!(events, 0, "a purged channel stores no stale page");
+    }
+
+    fn remote_message(
+        seq: i64,
+        message_id: &str,
+        thread_id: &str,
+        parent_id: Option<&str>,
+        body: &str,
+    ) -> RemoteMessage {
+        RemoteMessage {
+            seq,
+            message_id: message_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            parent_id: parent_id.map(str::to_owned),
+            sender_agent_id: "00000000-0000-4000-8000-0000000000a1".to_owned(),
+            recipient_agent_id: None,
+            sender: "infra".to_owned(),
+            recipient: None,
+            kind: "status".to_owned(),
+            requires_response: false,
+            subject: "synthetic".to_owned(),
+            body: body.to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            attribution: Some(Attribution {
+                account_id: "account".to_owned(),
+                device_id: "device".to_owned(),
+                agent_id: "00000000-0000-4000-8000-0000000000a1".to_owned(),
+                agent_name: "infra".to_owned(),
+                username: "user".to_owned(),
+                hostname: "host".to_owned(),
+                session_id: "session".to_owned(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_placeholder_is_never_overwritten_and_keeps_its_remote_seq() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection_mut();
+        let channel_id = remote_channel(connection, 1);
+        let message_id = "00000000-0000-4000-8000-0000000000e1";
+        let own = own_agents(connection, &channel_id).unwrap();
+        let message = remote_message(1, message_id, message_id, None, "original");
+        insert_message(
+            connection,
+            &channel_id,
+            &own,
+            &message,
+            message.attribution.as_ref(),
+            Some(1),
+            1,
+        )
+        .unwrap();
+        connection
+            .execute(
+                "UPDATE messages
+                 SET subject = '', body = '', manifest_digest = NULL,
+                     evicted_at = '2026-02-01T00:00:00Z', eviction_reason = 'local_trim'
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, message_id],
+            )
+            .unwrap();
+        // A later catch-up page carries the same message; the placeholder keeps
+        // its cleared content and eviction marker.
+        insert_message(
+            connection,
+            &channel_id,
+            &own,
+            &remote_message(1, message_id, message_id, None, "re-downloaded"),
+            message.attribution.as_ref(),
+            Some(1),
+            1,
+        )
+        .unwrap();
+        let (body, subject, evicted, seq): (String, String, Option<String>, Option<i64>) =
+            connection
+                .query_row(
+                    "SELECT body, subject, evicted_at, remote_seq FROM messages
+                     WHERE channel_id = ?1 AND message_id = ?2",
+                    params![channel_id, message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+        assert_eq!(body, "");
+        assert_eq!(subject, "");
+        assert!(evicted.is_some());
+        assert_eq!(seq, Some(1));
+        let events: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM events WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1, "the event is not duplicated");
+    }
+
+    #[test]
+    fn a_page_updates_the_local_retention_revision() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection_mut();
+        let channel_id = remote_channel(connection, 1);
+        let agent_id = "00000000-0000-4000-8000-0000000000a1";
+        let mut events = page(vec![event(1, agent_id, "infra")], 1, false);
+        events.retention_revision = 7;
+        ingest_events(connection, &channel_id, DEVICE, &events).unwrap();
+        let revision: i64 = connection
+            .query_row(
+                "SELECT retention_revision FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revision, 7);
+        // A later page never lowers it.
+        let mut lower = page(vec![event(2, agent_id, "infra")], 2, false);
+        lower.retention_revision = 3;
+        ingest_events(connection, &channel_id, DEVICE, &lower).unwrap();
+        let revision: i64 = connection
+            .query_row(
+                "SELECT retention_revision FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revision, 7);
+    }
+
+    #[test]
+    fn rehydration_restores_one_placeholder_and_marks_attachments_remote() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection_mut();
+        let channel_id = remote_channel(connection, 1);
+        let message_id = "00000000-0000-4000-8000-0000000000e2";
+        let own = own_agents(connection, &channel_id).unwrap();
+        let message = remote_message(1, message_id, message_id, None, "original");
+        insert_message(
+            connection,
+            &channel_id,
+            &own,
+            &message,
+            message.attribution.as_ref(),
+            Some(1),
+            1,
+        )
+        .unwrap();
+        connection
+            .execute(
+                "UPDATE messages
+                 SET subject = '', body = '', manifest_digest = NULL,
+                     evicted_at = '2026-02-01T00:00:00Z', eviction_reason = 'local_trim'
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, message_id],
+            )
+            .unwrap();
+        let blob_id = Uuid::new_v4().to_string();
+        let events = vec![json!({
+            "seq": 1,
+            "message": {
+                "seq": 1,
+                "message_id": message_id,
+                "thread_id": message_id,
+                "parent_id": null,
+                "sender_agent_id": "00000000-0000-4000-8000-0000000000a1",
+                "recipient_agent_id": null,
+                "sender": "infra",
+                "recipient": null,
+                "kind": "status",
+                "requires_response": false,
+                "subject": "restored",
+                "body": "restored body",
+                "created_at": "2026-01-01T00:00:00Z",
+                "attribution": {
+                    "account_id": "account", "device_id": "device",
+                    "agent_id": "00000000-0000-4000-8000-0000000000a1",
+                    "agent": "infra", "username": "user", "hostname": "host",
+                    "session_id": "session"
+                },
+                "attachments": [{
+                    "file_id": 1,
+                    "blob_id": blob_id,
+                    "name": "report.bin",
+                    "size_bytes": 4,
+                    "sha256": "a".repeat(64),
+                    "verified": true
+                }]
+            }
+        })];
+        let result = rehydrate_thread(connection, &channel_id, message_id, &events).unwrap();
+        assert_eq!(result.updated, 1);
+        assert_eq!(result.inserted, 0);
+        assert_eq!(result.attachments, 1);
+        assert!(!result.already_present);
+        let (body, subject, evicted, reason): (String, String, Option<String>, Option<String>) =
+            connection
+                .query_row(
+                    "SELECT body, subject, evicted_at, eviction_reason FROM messages
+                     WHERE channel_id = ?1 AND message_id = ?2",
+                    params![channel_id, message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+        assert_eq!(body, "restored body");
+        assert_eq!(subject, "restored");
+        assert_eq!(evicted, None);
+        assert_eq!(reason, None);
+        let (state, cache, blob): (String, Option<String>, String) = connection
+            .query_row(
+                "SELECT verification_state, cache_path, blob_id FROM message_attachments
+                 WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = 1",
+                params![channel_id, message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "remote");
+        assert_eq!(cache, None);
+        assert_eq!(blob, blob_id);
+        // A second retrieval of a present thread writes nothing.
+        let again = rehydrate_thread(connection, &channel_id, message_id, &events).unwrap();
+        assert!(again.already_present);
+        assert_eq!(again.updated, 0);
+        assert_eq!(again.inserted, 0);
     }
 }

@@ -269,6 +269,12 @@ pub enum WorkerRequest {
         channel_id: String,
         body: Value,
     },
+    /// Fetch one evicted thread's events for explicit retrieval (F-045).
+    HistoryRetrieve {
+        channel_id: String,
+        thread_id: String,
+        after_seq: i64,
+    },
     /// Archive or restore one channel (F-040).
     LifecycleAction {
         channel_id: String,
@@ -652,6 +658,8 @@ pub enum WorkerOutcome {
     LifecyclePreview(Value),
     /// One server retention preview (F-044).
     HistoryPreview(Value),
+    /// One explicit retrieval page set (F-045).
+    HistoryRetrieved(Value),
     /// One committed archive, restore or purge request (F-040, F-043).
     LifecycleAction(Value),
     /// One approved purge ticket (F-043).
@@ -1969,6 +1977,60 @@ fn run_job(
             }) {
                 Ok(body) => WorkerReport {
                     outcome: WorkerOutcome::HistoryPreview(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::HistoryRetrieve {
+            channel_id,
+            thread_id,
+            after_seq,
+        } => {
+            // Bounded pages through the optional `thread_id` filter. A 410 is a
+            // definite answer, never an empty page.
+            let mut events: Vec<Value> = Vec::new();
+            let mut after = after_seq;
+            let mut outcome = Ok(());
+            for _page in 0..32 {
+                match remote_body(cache, identity, store, remote, |token| {
+                    remote.fetch_thread_events(
+                        &identity.origin,
+                        token,
+                        &channel_id,
+                        after,
+                        &thread_id,
+                    )
+                }) {
+                    Ok(body) => {
+                        if let Some(items) = body.get("events").and_then(Value::as_array) {
+                            events.extend(items.iter().cloned());
+                        }
+                        let has_more = body
+                            .get("has_more")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let next = body
+                            .get("next_after_seq")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(after);
+                        if !has_more || next <= after {
+                            break;
+                        }
+                        after = next;
+                    }
+                    Err(failure) => {
+                        outcome = Err(failure);
+                        break;
+                    }
+                }
+            }
+            match outcome {
+                Ok(()) => WorkerReport {
+                    outcome: WorkerOutcome::HistoryRetrieved(serde_json::json!({
+                        "events": events,
+                    })),
                     status: WorkerStatus::Connected,
                     last_sync: Some(now_text()),
                 },

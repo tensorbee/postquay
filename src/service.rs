@@ -325,6 +325,12 @@ fn run_daemon(
     for path in attachments::cache_temp_files(&state).unwrap_or_default() {
         files.remove(&path);
     }
+    // F-045: a local trim that stopped between its row commit and the file
+    // deletion leaves unreferenced cache files. The sweep removes them before
+    // any request is served.
+    for path in attachments::orphan_cache_files(journal.connection(), &state).unwrap_or_default() {
+        files.remove(&path);
+    }
     let mut profiles =
         ProfileRuntime::restore(journal.connection_mut(), store.as_ref(), SystemTime::now())
             .map_err(|error| {
@@ -1137,6 +1143,39 @@ pub fn history_preview(
     )
 }
 
+/// Apply one unexpired local preview (F-045). It is a local command: no worker
+/// request is made, so it keeps the 2 s budget and works offline.
+pub fn history_apply(preview_id: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "history_apply",
+        serde_json::json!({"preview_id": preview_id}),
+        false,
+    )
+}
+
+/// Rehydrate one evicted thread from the server (F-045). The worker fetches
+/// bounded filtered event pages; the daemon writes one transaction.
+pub fn history_retrieve(
+    profile: Option<&str>,
+    channel: &str,
+    thread: &str,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("thread".into(), json!(thread));
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    let path = state_dir()?;
+    request_at_with(
+        &path,
+        "history_retrieve",
+        Value::Object(fields),
+        false,
+        ipc::DEFERRED_READ_TIMEOUT,
+    )
+}
+
 pub fn channel_archive(
     profile: &str,
     channel: &str,
@@ -1873,6 +1912,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "channel_account_leave"
         | "channel_lifecycle_preview"
         | "history_preview"
+        | "history_retrieve"
         | "channel_archive"
         | "channel_restore"
         | "channel_purge"
@@ -2232,6 +2272,14 @@ enum DeferredKind {
         profile_id: String,
         channel_id: String,
         channel: String,
+    },
+    /// One explicit thread retrieval (F-045).
+    HistoryRetrieve {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        thread_id: String,
     },
     /// One archive or restore (F-040).
     LifecycleAction {
@@ -4646,6 +4694,27 @@ fn dispatch_async(
                 profiles,
                 workers,
                 sync_runtime,
+            ));
+            (success(domain::request_id(), Value::Null), false)
+        }
+        "history_apply" => {
+            pending_result = Some(history_apply_command(
+                value,
+                &request_id,
+                journal,
+                sync_runtime,
+                files,
+                spool_dir,
+            ));
+            (success(domain::request_id(), Value::Null), false)
+        }
+        "history_retrieve" => {
+            pending_result = Some(history_retrieve_command(
+                value,
+                &request_id,
+                journal,
+                profiles,
+                workers,
             ));
             (success(domain::request_id(), Value::Null), false)
         }
@@ -7073,6 +7142,379 @@ fn history_preview_command(
     }
 }
 
+/// Apply one unexpired, unchanged local preview (F-045). It recomputes
+/// eligibility at the preview's cutoff and high-water mark, applies one thread
+/// per short transaction, then schedules cache-file deletion on the file pool.
+/// No worker request is made, so it works offline and keeps the 2 s budget.
+fn history_apply_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    sync_runtime: &mut SyncRuntime,
+    files: &FilePool,
+    spool_dir: &Spool,
+) -> DispatchResult {
+    let result = (|| -> Result<DispatchResult, ErrorBody> {
+        reject_fields(value, &["version", "request_id", "command", "preview_id"])?;
+        let preview_id = field(value, "preview_id")?;
+        if Uuid::parse_str(preview_id).is_err() {
+            return Err(invalid_request());
+        }
+        let preview = sync_runtime
+            .history_previews
+            .take_by_id(preview_id, Instant::now())?;
+        let connection = journal.connection();
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
+                rusqlite::params![preview.channel_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| bindings::journal_error())?;
+        if !exists {
+            return Err(history_stale_preview("expired"));
+        }
+        if bindings::channel_purged(connection, &preview.channel_id)? {
+            return Err(ErrorBody::channel_purged());
+        }
+        if history_membership_revoked(connection, &preview.channel_id)? {
+            return Err(ErrorBody::membership_revoked());
+        }
+        let local_channel: i64 = connection
+            .query_row(
+                "SELECT remote_channel_id IS NULL FROM channels WHERE channel_id = ?1",
+                rusqlite::params![preview.channel_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| bindings::journal_error())?;
+        if local_channel != 0 {
+            return Err(ErrorBody::unsupported_history());
+        }
+        let attachments_only = preview
+            .data
+            .get("attachments_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let recomputed = retention::local_preview_at(
+            connection,
+            &preview.channel_id,
+            &preview.cutoff,
+            preview.high_water_seq,
+            attachments_only,
+        )?;
+        if recomputed.digest != preview.digest {
+            return Err(history_stale_preview("changed"));
+        }
+
+        let channel = preview
+            .data
+            .get("channel")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let profile = preview
+            .data
+            .get("profile")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let base = json!({
+            "scope": "local",
+            "channel_id": preview.channel_id,
+            "channel": channel,
+            "profile": profile,
+            "profile_id": preview.profile_id,
+            "cutoff": preview.cutoff,
+            "cutoff_local": retention::local_cutoff(&preview.cutoff),
+            "high_water_seq": preview.high_water_seq,
+            "attachments_only": attachments_only,
+            "reasons": preview.data.get("reasons").cloned().unwrap_or(Value::Null),
+        });
+        if recomputed.empty {
+            let mut body = base;
+            if let Some(object) = body.as_object_mut() {
+                object.insert("trim_id".into(), Value::Null);
+                object.insert("state".into(), json!("empty"));
+                object.insert(
+                    "counts".into(),
+                    json!({"threads": 0, "messages": 0, "attachments": 0, "files": 0, "bytes": 0}),
+                );
+                object.insert(
+                    "cache_bytes_remaining".into(),
+                    json!(retention::cache_bytes_remaining(
+                        connection,
+                        &preview.channel_id
+                    )?),
+                );
+                object.insert(
+                    "sqlite_free_pages".into(),
+                    json!(retention::sqlite_free_pages(connection)),
+                );
+                object.insert(
+                    "wal_bytes".into(),
+                    json!(journal_wal_bytes(spool_dir.state_dir())),
+                );
+            }
+            return Ok(DispatchResult::Reply(
+                success(request_id.to_owned(), body),
+                false,
+            ));
+        }
+
+        let counts_json = serde_json::json!({
+            "threads": recomputed.counts.threads,
+            "messages": recomputed.counts.messages,
+            "attachments": recomputed.counts.attachments,
+            "bytes": recomputed.counts.bytes,
+        })
+        .to_string();
+        let trim_id = retention::start_local_trim(
+            journal.connection(),
+            &preview.channel_id,
+            &preview.cutoff,
+            preview.high_water_seq,
+            &counts_json,
+        )?;
+        let rows = match retention::apply_local_rows(
+            journal.connection_mut(),
+            &preview.channel_id,
+            &recomputed.eligible_threads,
+            attachments_only,
+        ) {
+            Ok(rows) => rows,
+            Err(error) => {
+                let code = error.code;
+                let _ = retention::set_local_trim_state(
+                    journal.connection(),
+                    &trim_id,
+                    "failed",
+                    &counts_json,
+                    Some(code),
+                );
+                return Err(error);
+            }
+        };
+        let done_counts = json!({
+            "threads": rows.threads,
+            "messages": rows.messages,
+            "attachments": rows.attachments,
+            "files": rows.cache_files.len(),
+            "bytes": rows.bytes,
+        });
+        let done_json = done_counts.to_string();
+        retention::set_local_trim_state(
+            journal.connection(),
+            &trim_id,
+            "rows_done",
+            &done_json,
+            None,
+        )?;
+        for path in &rows.cache_files {
+            files.remove(path);
+        }
+        retention::set_local_trim_state(
+            journal.connection(),
+            &trim_id,
+            "completed",
+            &done_json,
+            None,
+        )?;
+
+        let mut body = base;
+        if let Some(object) = body.as_object_mut() {
+            object.insert("trim_id".into(), json!(trim_id));
+            object.insert("state".into(), json!("completed"));
+            object.insert("counts".into(), done_counts);
+            object.insert(
+                "cache_bytes_remaining".into(),
+                json!(retention::cache_bytes_remaining(
+                    journal.connection(),
+                    &preview.channel_id
+                )?),
+            );
+            object.insert(
+                "sqlite_free_pages".into(),
+                json!(retention::sqlite_free_pages(journal.connection())),
+            );
+            object.insert(
+                "wal_bytes".into(),
+                json!(journal_wal_bytes(spool_dir.state_dir())),
+            );
+        }
+        Ok(DispatchResult::Reply(
+            success(request_id.to_owned(), body),
+            false,
+        ))
+    })();
+    match result {
+        Ok(result) => result,
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+fn history_stale_preview(reason: &str) -> ErrorBody {
+    ErrorBody::new(
+        "stale_preview",
+        false,
+        "The local preview expired or changed; run the preview again.",
+    )
+    .with_details(json!({"reason": reason}))
+}
+
+/// The journal WAL sidecar's size. A missing sidecar is zero.
+fn journal_wal_bytes(state_dir: &std::path::Path) -> i64 {
+    let mut path = state_dir.join(JOURNAL_FILE).into_os_string();
+    path.push("-wal");
+    std::fs::metadata(std::path::Path::new(&path))
+        .map(|metadata| metadata.len() as i64)
+        .unwrap_or(0)
+}
+
+/// Rehydrate one evicted thread (F-045). A thread that was never evicted is
+/// answered locally with `already_present` and no write; otherwise the worker
+/// fetches bounded filtered pages and the daemon writes one transaction.
+fn history_retrieve_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DispatchResult, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "thread",
+            ],
+        )?;
+        let channel = field(value, "channel")?;
+        let thread_id = field(value, "thread")?;
+        if Uuid::parse_str(thread_id).is_err() {
+            return Err(invalid_request());
+        }
+        let profile = optional_text(value, "profile", 32)?;
+        if let Some(profile) = &profile
+            && !client::validate_profile_name(profile)
+        {
+            return Err(profile_invalid());
+        }
+        let resolved = resolve_history_channel(journal.connection(), channel, profile.as_deref())?;
+        let Some(_profile_id) = resolved.profile_id.clone() else {
+            return Err(ErrorBody::unsupported_history());
+        };
+        if let Some(error) = history_channel_refusal(journal.connection(), &resolved.channel_id)? {
+            return Err(error);
+        }
+        let Some(remote_channel_id) = resolved.remote_channel_id.clone() else {
+            return Err(ErrorBody::unsupported_history());
+        };
+        let connection = journal.connection();
+        let known: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2)",
+                rusqlite::params![resolved.channel_id, thread_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| bindings::journal_error())?;
+        let evicted: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NOT NULL)",
+                rusqlite::params![resolved.channel_id, thread_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| bindings::journal_error())?;
+        let base = json!({
+            "scope": "local",
+            "channel_id": resolved.channel_id,
+            "channel": resolved.name,
+            "profile": resolved.profile,
+            "profile_id": resolved.profile_id,
+            "thread_id": thread_id,
+        });
+        if known && !evicted {
+            let mut body = base;
+            if let Some(object) = body.as_object_mut() {
+                object.insert("already_present".into(), json!(true));
+                object.insert(
+                    "counts".into(),
+                    json!({"updated": 0, "inserted": 0, "attachments": 0}),
+                );
+            }
+            return Ok(DispatchResult::Reply(
+                success(request_id.to_owned(), body),
+                false,
+            ));
+        }
+
+        // Start after the thread's first server sequence when known, or after
+        // the first local event that names one of its messages.
+        let first_seq: Option<i64> = connection
+            .query_row(
+                "SELECT MIN(remote_seq) FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2 AND remote_seq IS NOT NULL",
+                rusqlite::params![resolved.channel_id, thread_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(|_| bindings::journal_error())?;
+        let first_seq = match first_seq {
+            Some(seq) => seq,
+            None => connection
+                .query_row(
+                    "SELECT MIN(e.sequence) FROM events e
+                     WHERE e.channel_id = ?1 AND e.kind = 'message_published'
+                       AND json_extract(e.payload, '$.message_id') IN (
+                           SELECT message_id FROM messages
+                           WHERE channel_id = ?1 AND thread_id = ?2
+                       )",
+                    rusqlite::params![resolved.channel_id, thread_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(|_| bindings::journal_error())?
+                .unwrap_or(1),
+        };
+        let after_seq = (first_seq - 1).max(0);
+
+        let Some(profile) = resolved.profile.clone() else {
+            return Err(profile_invalid());
+        };
+        let row = profile_access(journal, profiles, workers, &profile)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::HistoryRetrieve {
+                    channel_id: remote_channel_id,
+                    thread_id: thread_id.to_owned(),
+                    after_seq,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DispatchResult::Deferred(Box::new(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::HistoryRetrieve {
+                profile,
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                thread_id: thread_id.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })))
+    })();
+    match result {
+        Ok(result) => result,
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
 /// Resolve a channel by short name or immutable ID, with an optional profile.
 fn resolve_history_channel(
     connection: &rusqlite::Connection,
@@ -7136,6 +7578,23 @@ fn history_membership_revoked(
         )
         .map(|value| value != 0)
         .map_err(|_| bindings::journal_error())
+}
+
+/// A local history command is refused on a channel that is already purged or
+/// whose membership was revoked (F-045). The same check runs again when an
+/// explicit retrieval reply arrives, so a purge that landed while the worker
+/// was fetching cannot write content back into the local channel.
+fn history_channel_refusal(
+    connection: &rusqlite::Connection,
+    channel_id: &str,
+) -> Result<Option<ErrorBody>, ErrorBody> {
+    if bindings::channel_purged(connection, channel_id)? {
+        return Ok(Some(ErrorBody::channel_purged()));
+    }
+    if history_membership_revoked(connection, channel_id)? {
+        return Ok(Some(ErrorBody::membership_revoked()));
+    }
+    Ok(None)
 }
 
 fn history_reasons(value: &crate::retention::RetentionResult) -> Value {
@@ -11245,6 +11704,70 @@ fn resolve_deferred(
                         Err(error) => return failure(request_id, error),
                     }
                     success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::HistoryRetrieve {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            thread_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::HistoryRetrieved(value) => {
+                    match history_channel_refusal(journal.connection(), &channel_id) {
+                        Ok(Some(error)) => return failure(request_id, error),
+                        Err(error) => return failure(request_id, error),
+                        Ok(None) => {}
+                    }
+                    let events = value
+                        .get("events")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    match sync::rehydrate_thread(
+                        journal.connection_mut(),
+                        &channel_id,
+                        &thread_id,
+                        &events,
+                    ) {
+                        Ok(result) => success(
+                            request_id,
+                            json!({
+                                "scope": "local",
+                                "channel_id": channel_id,
+                                "channel": channel,
+                                "profile": profile,
+                                "profile_id": deferred_profile_id,
+                                "thread_id": thread_id,
+                                "already_present": result.already_present,
+                                "counts": {
+                                    "updated": result.updated,
+                                    "inserted": result.inserted,
+                                    "attachments": result.attachments,
+                                },
+                            }),
+                        ),
+                        Err(error) => failure(request_id, error),
+                    }
                 }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
@@ -19644,7 +20167,10 @@ mod tests {
             assert_eq!(client_read_timeout("profile_list"), ipc::IO_TIMEOUT);
             assert_eq!(client_read_timeout("queue_list"), ipc::IO_TIMEOUT);
             assert_eq!(client_read_timeout("queue_discard"), ipc::IO_TIMEOUT);
+            assert_eq!(client_read_timeout("history_apply"), ipc::IO_TIMEOUT);
             for command in [
+                "history_preview",
+                "history_retrieve",
                 "channel_create_remote",
                 "channel_join_preview",
                 "channel_join",
@@ -23007,6 +23533,164 @@ mod tests {
             response.error.as_ref().map(|error| error.code),
             Some("operator_forbidden"),
             "{response:?}"
+        );
+    }
+    #[test]
+    fn local_preview_then_apply_is_a_content_free_synchronous_trim() {
+        let mut harness = Harness::new();
+        let profile_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let message_id = Uuid::new_v4().to_string();
+        let now = "2020-01-01T00:00:00Z";
+        {
+            let connection = harness.journal.connection_mut();
+            connection
+                .execute(
+                    "INSERT INTO profiles
+                     (profile_id, name, origin, account_id, device_id, desired_state,
+                      observed_state, created_at, updated_at)
+                     VALUES (?1, 'pilot', 'https://example.test', 'account', 'device',
+                             'signed_in', 'connected', ?2, ?2)",
+                    rusqlite::params![profile_id, now],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO channels
+                     (channel_id, generation, name, desired_state, observed_state,
+                      created_at, updated_at, profile_id, remote_channel_id)
+                     VALUES (?1, 1, 'pilot', 'running', 'connected', ?2, ?2, ?3, ?4)",
+                    rusqlite::params![channel_id, now, profile_id, "remote-channel"],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO agents (agent_id, display_name, created_at)
+                     VALUES (?1, 'infra', ?2)",
+                    rusqlite::params![agent_id, now],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO memberships
+                     (channel_id, agent_id, display_name, joined_at, origin)
+                     VALUES (?1, ?2, 'infra', ?3, 'remote_self')",
+                    rusqlite::params![channel_id, agent_id, now],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, 1, ?2, 'message_published', ?3, 1, ?4, ?5)",
+                    rusqlite::params![
+                        channel_id,
+                        Uuid::new_v4().to_string(),
+                        agent_id,
+                        now,
+                        serde_json::json!({"message_id": message_id}).to_string()
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, NULL, ?3, 'status', 0, 'subject', 'body', ?4)",
+                    rusqlite::params![channel_id, message_id, agent_id, now],
+                )
+                .unwrap();
+            let cache = harness
+                .state
+                .path()
+                .join("cache")
+                .join("attachments")
+                .join(&channel_id)
+                .join(&message_id)
+                .join("1");
+            std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            std::fs::write(&cache, b"cached").unwrap();
+            connection
+                .execute(
+                    "INSERT INTO message_attachments
+                     (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                      sha256, blob_id, cache_path, verification_state, created_at)
+                     VALUES (?1, ?2, 1, 'remote', 'evidence.bin', 100, ?3, ?4, ?5,
+                             'verified', ?6)",
+                    rusqlite::params![
+                        channel_id,
+                        message_id,
+                        "a".repeat(64),
+                        Uuid::new_v4().to_string(),
+                        cache.to_string_lossy(),
+                        now
+                    ],
+                )
+                .unwrap();
+        }
+        let preview = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "history_preview",
+            "channel": "pilot",
+            "scope": "local",
+            "before": "2030-01-01T00:00:00Z",
+        }));
+        assert!(preview.error.is_none(), "{preview:?}");
+        let preview_data = preview.data.as_ref().expect("preview data");
+        let preview_id = preview_data["preview_id"]
+            .as_str()
+            .expect("preview id")
+            .to_owned();
+        let applied = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "history_apply",
+            "preview_id": preview_id,
+        }));
+        assert!(applied.error.is_none(), "{applied:?}");
+        let applied_data = applied.data.as_ref().expect("apply data");
+        let counts = &applied_data["counts"];
+        assert_eq!(counts["threads"].as_i64(), Some(1));
+        assert_eq!(counts["messages"].as_i64(), Some(1));
+        assert_eq!(counts["attachments"].as_i64(), Some(1));
+        assert_eq!(counts["files"].as_i64(), Some(1));
+        assert_eq!(counts["bytes"].as_u64(), Some(100));
+        assert_eq!(applied_data["state"].as_str(), Some("completed"));
+        assert_eq!(applied_data["cache_bytes_remaining"].as_u64(), Some(0));
+        let connection = harness.journal.connection();
+        let (body, subject, evicted): (String, String, Option<String>) = connection
+            .query_row(
+                "SELECT body, subject, evicted_at FROM messages WHERE message_id = ?1",
+                rusqlite::params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(body, "");
+        assert_eq!(subject, "");
+        assert!(evicted.is_some());
+        let attachments: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM message_attachments WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attachments, 0);
+        // The same ticket is consumed.
+        let again = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "history_apply",
+            "preview_id": preview_id,
+        }));
+        assert!(again.error.is_some());
+        assert_eq!(
+            again.error.as_ref().map(|error| error.code),
+            Some("stale_preview")
         );
     }
 }
