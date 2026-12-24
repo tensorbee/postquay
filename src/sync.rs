@@ -75,6 +75,10 @@ pub struct EventsPage {
     pub generation: i64,
     pub visible_from_seq: i64,
     pub has_more: bool,
+    /// The server's published retention revision (F-044). An older server omits
+    /// it and the client treats it as 0.
+    #[allow(dead_code)] // Carried for F-045/F-046; F-044 only parses and bounds it.
+    pub retention_revision: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +94,9 @@ pub struct SnapshotPage {
     pub messages: Vec<RemoteMessage>,
     pub next_after_seq: i64,
     pub has_more: bool,
+    /// The server's published retention revision (F-044).
+    #[allow(dead_code)] // Carried for F-045/F-046; F-044 only parses and bounds it.
+    pub retention_revision: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +259,9 @@ pub struct SyncRuntime {
     /// Channels with a tombstone probe in flight. It is separate from `inflight`
     /// so a probe never blocks a catch-up sync; only queue replay waits for it.
     pub purge_inflight: std::collections::HashSet<String>,
+    /// The daemon's process-local local-retention previews (F-044). One per
+    /// profile and channel, fifteen minutes, lost on restart.
+    pub history_previews: crate::retention::HistoryPreviewStore,
 }
 
 impl Default for SyncRuntime {
@@ -281,6 +291,7 @@ impl Default for SyncRuntime {
             purge_held: std::collections::HashSet::new(),
             purge_retry_at: HashMap::new(),
             purge_inflight: std::collections::HashSet::new(),
+            history_previews: crate::retention::HistoryPreviewStore::default(),
         }
     }
 }
@@ -604,6 +615,7 @@ pub fn parse_events_page(value: &Value) -> Result<EventsPage, ErrorBody> {
         generation: integer(value, "generation")?,
         visible_from_seq: integer(value, "visible_from_seq")?,
         has_more: boolean(value, "has_more")?,
+        retention_revision: retention_revision(value)?,
     })
 }
 
@@ -628,7 +640,20 @@ pub fn parse_snapshot_page(value: &Value) -> Result<SnapshotPage, ErrorBody> {
         messages: parsed,
         next_after_seq: integer(value, "next_after_seq")?,
         has_more: boolean(value, "has_more")?,
+        retention_revision: retention_revision(value)?,
     })
+}
+
+/// A server older than schema 013 omits the field; a present value must be a
+/// non-negative integer. F-044 only carries it for the later trim stories.
+fn retention_revision(value: &Value) -> Result<i64, ErrorBody> {
+    match value.get("retention_revision") {
+        None => Ok(0),
+        Some(value) => match value.as_i64() {
+            Some(revision) if revision >= 0 => Ok(revision),
+            _ => Err(invalid_remote_response()),
+        },
+    }
 }
 
 fn lifecycle_phase(value: &Value) -> Result<String, ErrorBody> {
@@ -1795,6 +1820,7 @@ mod tests {
             generation: 1,
             visible_from_seq: 1,
             has_more,
+            retention_revision: 0,
         }
     }
 
@@ -2062,6 +2088,7 @@ mod tests {
             }],
             next_after_seq: 2,
             has_more: false,
+            retention_revision: 0,
         };
         ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &snapshot).unwrap();
         let (account, device, username, hostname, session): (
@@ -2226,6 +2253,7 @@ mod tests {
             }],
             next_after_seq: 4,
             has_more: false,
+            retention_revision: 0,
         };
         let result =
             ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &snapshot).unwrap();
@@ -2409,6 +2437,7 @@ mod tests {
             messages: vec![message],
             next_after_seq: 1,
             has_more: true,
+            retention_revision: 0,
         };
         ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &snapshot).unwrap();
         let cursor = cursor(journal.connection(), &channel_id, DEVICE)
@@ -2484,6 +2513,7 @@ mod tests {
             generation,
             visible_from_seq: 1,
             has_more: false,
+            retention_revision: 0,
         }
     }
 
@@ -2635,6 +2665,7 @@ mod tests {
                 generation: 4,
                 visible_from_seq: 1,
                 has_more: false,
+            retention_revision: 0,
             },
         )
         .unwrap();
@@ -2691,6 +2722,7 @@ mod tests {
                 messages: Vec::new(),
                 next_after_seq: 5,
                 has_more: false,
+                retention_revision: 0,
             },
         )
         .unwrap();
@@ -2748,6 +2780,7 @@ mod tests {
                 messages: Vec::new(),
                 next_after_seq: 6,
                 has_more: false,
+                retention_revision: 0,
             },
         )
         .unwrap();
@@ -2797,6 +2830,7 @@ mod tests {
                 generation: 1,
                 visible_from_seq: 1,
                 has_more: false,
+                retention_revision: 0,
             },
         )
         .unwrap();
@@ -2840,6 +2874,7 @@ mod tests {
                 generation: 1,
                 visible_from_seq: 1,
                 has_more: false,
+                retention_revision: 0,
             },
         )
         .unwrap();
@@ -2886,6 +2921,7 @@ mod tests {
                 messages: Vec::new(),
                 next_after_seq: 3,
                 has_more: false,
+                retention_revision: 0,
             },
         )
         .unwrap();
@@ -2929,6 +2965,7 @@ mod tests {
                 messages: Vec::new(),
                 next_after_seq: 1,
                 has_more: false,
+                retention_revision: 0,
             },
         )
         .unwrap();
@@ -2980,6 +3017,7 @@ mod tests {
                 messages: Vec::new(),
                 next_after_seq: 1,
                 has_more: false,
+                retention_revision: 0,
             },
         )
         .unwrap();

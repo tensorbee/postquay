@@ -9,6 +9,7 @@ pub mod invitations;
 pub mod lifecycle;
 pub mod messages;
 pub mod org;
+pub mod retention;
 pub mod sessions;
 pub mod transitions;
 pub mod uploads;

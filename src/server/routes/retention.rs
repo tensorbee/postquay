@@ -1,0 +1,136 @@
+//! Retention preview and status routes (F-044).
+//!
+//! The caller's account and device come from `AuthContext`; the body carries
+//! only the scope and exactly one time selector. An agent session is refused
+//! `operator_forbidden`; caller-supplied identity fields are rejected before
+//! any lookup. The route merges the process and filesystem observations the
+//! writer cannot see (backup leases) into the preview response.
+
+use crate::server::AppState;
+use crate::server::context::AuthContext;
+use crate::server::error::AuthError;
+use crate::server::http::writer_error_response;
+use crate::server::retention::HistoryPreviewInput;
+use axum::Json;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Extension, Path, State};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+
+fn parse_preview(value: &Value, channel_id: String) -> Result<HistoryPreviewInput, AuthError> {
+    let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
+    if object.contains_key("session_id") {
+        return Err(AuthError::OperatorForbidden);
+    }
+    if object.contains_key("account_id") || object.contains_key("agent_id") {
+        return Err(AuthError::InvalidPayload);
+    }
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "scope" | "before" | "older_than_seconds"))
+    {
+        return Err(AuthError::InvalidPayload);
+    }
+    let scope = object
+        .get("scope")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?
+        .to_owned();
+    if scope != "server" {
+        return Err(AuthError::InvalidPayload);
+    }
+    let before = object
+        .get("before")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let older_than_seconds = object
+        .get("older_than_seconds")
+        .map(|value| value.as_u64().ok_or(AuthError::InvalidPayload))
+        .transpose()?;
+    Ok(HistoryPreviewInput {
+        channel_id,
+        scope,
+        before,
+        older_than_seconds,
+    })
+}
+
+/// `POST /v1/admin/channels/{channel_id}/history/preview`.
+pub async fn preview(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let value = match payload {
+        Ok(Json(value)) => value,
+        Err(_) => return AuthError::InvalidPayload.into_response(),
+    };
+    let input = match parse_preview(&value, channel_id) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let receiver = match runtime.writer.try_retention_preview(context, input) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(mut result)) => {
+            merge_backup_observations(&state, &runtime.database, &mut result).await;
+            Json(result).into_response()
+        }
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+/// Add the content-free backup lease count to the preview. A server with no
+/// backup state reports `unknown` rather than guessing an expiry.
+async fn merge_backup_observations(
+    state: &AppState,
+    database: &std::path::Path,
+    result: &mut Value,
+) {
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    let data_dir = database
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let now_seconds = crate::server::sessions::epoch_seconds(state.clock().now());
+    let leases = tokio::task::spawn_blocking(move || {
+        crate::server::purge::lease_state(&data_dir, now_seconds)
+    })
+    .await
+    .unwrap_or((0, None));
+    object.insert("held_backups".into(), json!(leases.0));
+    object.insert("backup_expiry".into(), Value::Null);
+    object.insert("backup_expiry_known".into(), json!(false));
+}
+
+/// `GET /v1/admin/channels/{channel_id}/retention`.
+pub async fn status(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let database = runtime.database.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        crate::server::retention::status(&connection, &context, &channel_id)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}

@@ -44,6 +44,9 @@ pub struct EventsPage {
     pub generation: i64,
     pub visible_from_seq: i64,
     pub has_more: bool,
+    /// The channel's published retention revision (F-044). Defaults to 0 when
+    /// no retention row exists.
+    pub retention_revision: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +62,21 @@ pub struct SnapshotPage {
     pub messages: Vec<MessageRecord>,
     pub next_after_seq: i64,
     pub has_more: bool,
+    /// The channel's published retention revision (F-044).
+    pub retention_revision: i64,
+}
+
+/// The published retention revision, or 0 when the channel predates schema 013
+/// or has no retention row yet (F-044).
+fn retention_revision(connection: &Connection, channel_id: &str) -> Result<i64, AuthError> {
+    connection
+        .query_row(
+            "SELECT COALESCE(
+                 (SELECT revision FROM channel_retention WHERE channel_id = ?1), 0)",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)
 }
 
 /// The JSON shape of one joined message. It is shared by the route and the
@@ -168,6 +186,7 @@ pub fn events_page(
         });
     }
     let first = (after_seq + 1).max(membership.visible_from_seq);
+    let retention_revision = retention_revision(&transaction, channel_id)?;
     let mut events: Vec<ChannelEvent> = Vec::new();
     let mut serialized = 0usize;
     {
@@ -242,6 +261,7 @@ pub fn events_page(
         visible_from_seq: membership.visible_from_seq,
         has_more,
         events,
+        retention_revision,
     };
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(page)
@@ -286,6 +306,7 @@ pub fn snapshot_page(
     let first = (after_seq + 1)
         .max(membership.visible_from_seq)
         .max(retained_from_seq);
+    let retention_revision = retention_revision(&transaction, channel_id)?;
     let mut messages: Vec<MessageRecord> = Vec::new();
     let mut serialized = 0usize;
     {
@@ -392,6 +413,7 @@ pub fn snapshot_page(
         messages,
         next_after_seq,
         has_more,
+        retention_revision,
     };
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(page)

@@ -47,3 +47,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S07 · [F-041 Resumable purge job](as-built/S07/F-041.md) · 2026-12-24
 - S07 · [F-042 Deletion records and backup reconciliation](as-built/S07/F-042.md) · 2026-12-24
 - S07 · [F-043 Lifecycle CLI and terminal](as-built/S07/F-043.md) · 2026-12-24
+- S08 · [F-044 Retention eligibility and preview](as-built/S08/F-044.md) · 2026-12-24

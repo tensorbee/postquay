@@ -1365,6 +1365,28 @@ pub(crate) fn require_active_member(
     }
 }
 
+/// Refuse a workload account on an operator-only route (S8-R4). The caller
+/// checks `require_active_member` first, so a missing or inactive membership is
+/// already refused; this adds the `kind='human'` requirement.
+pub(crate) fn require_human_member(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+) -> Result<(), AuthError> {
+    let kind: Option<String> = transaction
+        .query_row(
+            "SELECT kind FROM org_memberships
+             WHERE org_id = ?1 AND account_id = ?2 AND state = 'active'",
+            params![context.org.org_id, context.account_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    match kind.as_deref() {
+        Some("human") => Ok(()),
+        _ => Err(AuthError::OperatorForbidden),
+    }
+}
+
 /// Resolve a channel for a data route. A channel in the `purging` phase is
 /// refused `channel_not_open` before any content or membership lookup, so no
 /// data route can serve or mutate while the purge job runs (F-041). Admin

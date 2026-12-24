@@ -1491,3 +1491,36 @@ fn live_coordination_views_keep_no_color_and_narrow_resize() {
     wait_exit(&mut service);
     cleanup(&home);
 }
+
+#[test]
+fn history_key_refuses_a_local_channel_without_opening_a_preview() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+
+    let mut view = Pty::spawn(&home, 100, 30, false);
+    assert!(
+        view.wait_text("cleanroom", Duration::from_secs(5)),
+        "live view did not start: {:?}",
+        view.text()
+    );
+    view.send(b"z");
+    assert!(
+        view.wait_text(
+            "History is available only on remote profile channels.",
+            Duration::from_secs(5)
+        ),
+        "Z did not refuse a local channel: {:?}",
+        view.text()
+    );
+    // No History screen, ticket or cutoff is rendered for a local-only channel.
+    assert!(!view.text().contains("Z · HISTORY"), "{:?}", view.text());
+    assert!(!view.text().contains("Cutoff"), "{:?}", view.text());
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}

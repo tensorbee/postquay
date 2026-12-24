@@ -287,6 +287,12 @@ pub enum WriteRequest {
         input: crate::server::lifecycle::PreviewInput,
         reply: oneshot::Sender<Result<crate::server::lifecycle::PreviewOutcome, AuthError>>,
     },
+    /// Mint one retention preview ticket (F-044).
+    RetentionPreview {
+        context: AuthContext,
+        input: crate::server::retention::HistoryPreviewInput,
+        reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
+    },
     /// Archive one channel (F-040).
     LifecycleArchive {
         context: AuthContext,
@@ -997,6 +1003,20 @@ impl Writer {
                             reply,
                         } => {
                             let result = crate::server::lifecycle::preview(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                &lifecycle,
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::RetentionPreview {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::retention::preview(
                                 &mut connection,
                                 &context,
                                 &input,
@@ -2138,6 +2158,26 @@ impl WriterClient {
         send_request(
             &self.sender,
             WriteRequest::LifecyclePreview {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_retention_preview(
+        &self,
+        context: AuthContext,
+        input: crate::server::retention::HistoryPreviewInput,
+    ) -> Result<oneshot::Receiver<Result<serde_json::Value, AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::RetentionPreview {
                 context,
                 input,
                 reply,

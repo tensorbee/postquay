@@ -611,6 +611,16 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Mint one server retention preview ticket (F-044).
+    fn history_preview(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     /// Archive one channel (F-040).
     fn lifecycle_archive(
         &self,
@@ -1307,6 +1317,20 @@ impl RemoteApi for UreqRemoteApi {
     ) -> Result<HttpResponse, ClientError> {
         bearer_post(
             &format!("{origin}/v1/admin/channels/{channel_id}/preview"),
+            access_token,
+            body,
+        )
+    }
+
+    fn history_preview(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/history/preview"),
             access_token,
             body,
         )

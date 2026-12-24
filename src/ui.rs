@@ -371,6 +371,10 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
             "  A Archive   O Reopen   P Purge   Enter Confirm   R Re-read   Esc Close",
             "  Every action needs the exact server phrase · no global purge shortcut",
         ),
+        crate::tui::LiveView::History => (
+            "  L Free space here   S Trim server history   R Re-run   Esc Close",
+            "  Preview only · nothing is removed · content is never rendered",
+        ),
         crate::tui::LiveView::Channels => ("  ↑↓ Channel   ←→ Thread   R Refresh   Q Detach", ""),
     }
 }
@@ -384,6 +388,7 @@ fn live_view(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         crate::tui::LiveView::Departure => view_departure(f, state, area),
         crate::tui::LiveView::Detach => view_detach(f, state, area),
         crate::tui::LiveView::Lifecycle => view_lifecycle(f, state, area),
+        crate::tui::LiveView::History => view_history(f, state, area),
         crate::tui::LiveView::Channels => {}
     }
 }
@@ -1223,6 +1228,181 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     f.render_widget(
         Paragraph::new(lines)
             .block(card("Y · LIFECYCLE".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        tag("Z · HISTORY", MINT),
+        "   ".into(),
+        match &state.history {
+            Some(preview) => format!("# {}", fit(&preview.channel, 32)).fg(TEXT),
+            None => "no preview yet".fg(MUTED),
+        },
+        "   ".into(),
+        format!(
+            "{} · {}",
+            fit(&state.history_scope, 8),
+            if state.history_scope == "server" {
+                "Trim server history"
+            } else {
+                "Free space here"
+            }
+        )
+        .fg(MUTED),
+    ]));
+    if state.history_loading {
+        lines.push(Line::from("Reading retention preview…".fg(MUTED)));
+    }
+    if let Some(error) = &state.history_error {
+        lines.push(Line::from(format!("Preview failed · {error}").fg(ROSE)));
+    }
+    match &state.history {
+        Some(preview) => {
+            lines.push(Line::from(vec![
+                "Cutoff  ".fg(MUTED),
+                fit(&preview.cutoff, 20).fg(TEXT),
+                "   Local  ".fg(MUTED),
+                preview
+                    .cutoff_local
+                    .clone()
+                    .unwrap_or_else(|| "—".to_owned())
+                    .fg(TEXT),
+                "   High-water  ".fg(MUTED),
+                preview.high_water_seq.to_string().fg(TEXT),
+                "   Revision  ".fg(MUTED),
+                preview.retention_revision.to_string().fg(TEXT),
+            ]));
+            lines.push(Line::from(vec![
+                "Candidates  ".fg(MUTED),
+                format!(
+                    "{} threads · {} messages · {} attachments · {}",
+                    preview.threads,
+                    preview.messages,
+                    preview.attachments,
+                    size_label(preview.bytes)
+                )
+                .fg(if preview.empty { MUTED } else { TEXT }),
+                "   Delay  ".fg(MUTED),
+                format!("~{}s", preview.estimated_delay_seconds).fg(MUTED),
+            ]));
+            lines.push(Line::from(vec![
+                "Barriers  ".fg(MUTED),
+                format!(
+                    "legal hold {} · held backups {} · backup expiry {}",
+                    if preview.legal_hold { "on" } else { "off" },
+                    preview.held_backups,
+                    if preview.backup_expiry_known {
+                        "known"
+                    } else {
+                        "unknown"
+                    }
+                )
+                .fg(if preview.legal_hold { GOLD } else { MUTED }),
+            ]));
+            let active: Vec<String> = preview
+                .reasons
+                .iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(reason, count)| format!("{reason} {count}"))
+                .collect();
+            lines.push(Line::from(vec![
+                "Reasons  ".fg(MUTED),
+                if active.is_empty() {
+                    "—".to_owned().fg(MUTED)
+                } else {
+                    active.join(" · ").fg(GOLD)
+                },
+            ]));
+            let unconfirmed = preview
+                .devices
+                .iter()
+                .filter(|device| device.unconfirmed)
+                .count();
+            lines.push(Line::from(vec![
+                "Devices  ".fg(MUTED),
+                preview.devices.len().to_string().fg(TEXT),
+                "   Unconfirmed  ".fg(MUTED),
+                unconfirmed
+                    .to_string()
+                    .fg(if unconfirmed > 0 { GOLD } else { TEXT }),
+            ]));
+            for device in preview.devices.iter().take(4) {
+                lines.push(Line::from(
+                    format!(
+                        "  {} · last seen {} · {}",
+                        fit(&device.device_id, 40),
+                        fit(&device.last_seen_at, 20),
+                        if device.unconfirmed {
+                            "unconfirmed"
+                        } else {
+                            "confirmed"
+                        }
+                    )
+                    .fg(if device.unconfirmed { GOLD } else { MUTED }),
+                ));
+            }
+            lines.push(Line::from(vec![
+                "Local  ".fg(MUTED),
+                format!(
+                    "{} queued · {} uncertain · {} held · spool {}",
+                    preview.local.queued,
+                    preview.local.uncertain,
+                    preview.local.held,
+                    size_label(preview.local.spool_bytes)
+                )
+                .fg(
+                    if preview.local.queued + preview.local.uncertain + preview.local.held > 0 {
+                        GOLD
+                    } else {
+                        TEXT
+                    },
+                ),
+                if preview.local.barriers.is_empty() {
+                    "   barrier —".to_owned().fg(MUTED)
+                } else {
+                    format!("   barrier {}", preview.local.barriers.join(",")).fg(GOLD)
+                },
+            ]));
+            if preview.empty {
+                lines.push(Line::from(
+                    "Empty · no eligible thread · no ticket · nothing to trim.".fg(MUTED),
+                ));
+            } else if let Some(ticket) = &preview.preview_id {
+                lines.push(Line::from(vec![
+                    "Ticket  ".fg(MUTED),
+                    fit(ticket, 36).fg(TEXT),
+                    "   Expires  ".fg(MUTED),
+                    preview
+                        .expires_at
+                        .clone()
+                        .unwrap_or_else(|| "—".to_owned())
+                        .fg(TEXT),
+                ]));
+                if let Some(phrase) = &preview.phrase {
+                    lines.push(Line::from(vec![
+                        "Phrase  ".fg(MUTED),
+                        phrase.clone().fg(MINT),
+                    ]));
+                }
+            }
+            lines.push(Line::from(
+                "Preview only · no body, subject, name, label, path or token is shown · nothing is removed."
+                    .fg(MUTED),
+            ));
+        }
+        None => lines.push(Line::from(
+            "No retention preview yet · L previews local free space · S previews server trimming."
+                .fg(MUTED),
+        )),
+    }
+
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("Z · HISTORY".into(), MINT))
             .wrap(Wrap { trim: false }),
         area,
     );

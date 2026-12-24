@@ -1952,3 +1952,81 @@ fn requires_an_absolute_postquay_home() {
         Some("invalid_state_directory")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn history_preview_ipc_validates_before_any_preview() {
+    let home = home();
+    let mut child = start(&home);
+    wait_ready(&home);
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "cleanroom", "--agent", "infra"]
+        )
+        .status
+        .success()
+    );
+
+    let base = || {
+        json!({
+            "version": 1,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "history_preview",
+        })
+    };
+
+    // A local scope on a local-only channel has no recoverable copy, so it is
+    // refused rather than offering a destructive trim.
+    let mut request = base();
+    request["channel"] = json!("cleanroom");
+    request["scope"] = json!("local");
+    request["older_than_seconds"] = json!(7_776_000);
+    let response = raw_request(&home, request);
+    assert_eq!(response["ok"].as_bool(), Some(false));
+    assert_eq!(response["error"]["code"].as_str(), Some("unsupported"));
+
+    // Unknown scope, both time selectors, and server scope without a profile
+    // are invalid requests, never a preview.
+    let mut request = base();
+    request["channel"] = json!("cleanroom");
+    request["scope"] = json!("everywhere");
+    request["older_than_seconds"] = json!(7_776_000);
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
+
+    let mut request = base();
+    request["channel"] = json!("cleanroom");
+    request["scope"] = json!("local");
+    request["before"] = json!("2026-01-01T00:00:00Z");
+    request["older_than_seconds"] = json!(7_776_000);
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
+
+    let mut request = base();
+    request["channel"] = json!("cleanroom");
+    request["scope"] = json!("server");
+    request["older_than_seconds"] = json!(7_776_000);
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
+
+    // An unknown channel is refused by name, not by the engine.
+    let mut request = base();
+    request["channel"] = json!("absent");
+    request["scope"] = json!("local");
+    request["older_than_seconds"] = json!(7_776_000);
+    let response = raw_request(&home, request);
+    assert_eq!(response["error"]["code"].as_str(), Some("unknown_channel"));
+
+    // The response never carries a body, subject, name, path or token.
+    for marker in ["cleanroom", "infra", "synthetic"] {
+        assert!(
+            !response.to_string().contains(marker),
+            "response echoed {marker}: {response}"
+        );
+    }
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+}

@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -26,6 +26,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (10, include_str!("schema/010_transitions.sql")),
     (11, include_str!("schema/011_lifecycle.sql")),
     (12, include_str!("schema/012_purge.sql")),
+    (13, include_str!("schema/013_retention.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -165,6 +166,15 @@ const V12_PURGE_DELETE_TRIGGERS: &[&str] = &[
     "blobs_immutable_delete",
     "message_attachments_immutable_delete",
 ];
+
+const V13_TABLES: &[&str] = &["channel_retention", "retention_previews", "retention_audit"];
+const V13_INDEXES: &[&str] = &[
+    "retention_previews_by_actor",
+    "retention_previews_by_expiry",
+    "retention_audit_by_channel",
+    "messages_by_thread",
+];
+const V13_TRIGGERS: &[&str] = &["channels_retention_row"];
 
 #[derive(Debug)]
 #[allow(dead_code)] // Fields are diagnostics for tests and logs; public descriptions stay generic.
@@ -517,6 +527,29 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
                 Some(sql) if sql.contains("phase = 'purging'") => {}
                 _ => missing.push(format!("purge-aware trigger {trigger}")),
             }
+        }
+    }
+    if version >= 13 {
+        for table in V13_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V13_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        for trigger in V13_TRIGGERS {
+            if !object_exists(connection, "trigger", trigger)? {
+                missing.push(format!("trigger {trigger}"));
+            }
+        }
+        if !column_exists(connection, "channel_retention", "revision")? {
+            missing.push("column channel_retention.revision".to_owned());
+        }
+        if !column_exists(connection, "retention_previews", "eligible_digest")? {
+            missing.push("column retention_previews.eligible_digest".to_owned());
         }
     }
     if !missing.is_empty() {
@@ -1952,6 +1985,12 @@ mod tests {
                 "{trigger} must permit deletion only while purging"
             );
         }
+        for table in V13_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
         // The audit CHECK accepts the approval action added by 012.
         connection
             .execute_batch(
@@ -2058,6 +2097,120 @@ mod tests {
                     missing
                         .iter()
                         .any(|item| item.contains("purge_jobs_one_active"))
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn migrates_a_version_twelve_database_and_backfills_retention() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..12] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 12);
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000010', '2026-01-01T00:00:00Z');",
+            )
+            .expect("existing channel");
+
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, 13);
+        for table in V13_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        for index in V13_INDEXES {
+            assert!(
+                object_exists(&connection, "index", index).expect("lookup"),
+                "missing {index}"
+            );
+        }
+        for trigger in V13_TRIGGERS {
+            assert!(
+                object_exists(&connection, "trigger", trigger).expect("lookup"),
+                "missing {trigger}"
+            );
+        }
+
+        // Every existing channel is backfilled at revision 0.
+        let (revision, last_job, last_trim): (i64, Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT revision, last_job_id, last_trim_at FROM channel_retention
+                 WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("backfilled row");
+        assert_eq!(revision, 0);
+        assert!(last_job.is_none());
+        assert!(last_trim.is_none());
+
+        // The trigger keeps a row for a channel created after the migration.
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, org_id, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000030',
+                         '00000000-0000-4000-8000-000000000010', '2026-02-01T00:00:00Z')",
+                [],
+            )
+            .expect("new channel");
+        let revision: i64 = connection
+            .query_row(
+                "SELECT revision FROM channel_retention
+                 WHERE channel_id = '00000000-0000-4000-8000-000000000030'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("trigger row");
+        assert_eq!(revision, 0);
+    }
+
+    #[test]
+    fn a_failed_version_thirteen_migration_leaves_version_twelve_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..12] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            13,
+            "CREATE TABLE partial_retention (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 12);
+        assert!(!object_exists(&connection, "table", "partial_retention").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "channel_retention").expect("lookup"));
+        assert!(!object_exists(&connection, "index", "messages_by_thread").expect("lookup"));
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_thirteen_schema() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .execute_batch("DROP INDEX messages_by_thread")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        match error {
+            MigrationError::InvalidSchema { missing } => {
+                assert!(
+                    missing
+                        .iter()
+                        .any(|item| item.contains("messages_by_thread"))
                 );
             }
             other => panic!("unexpected error: {other:?}"),

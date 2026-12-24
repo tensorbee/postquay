@@ -487,6 +487,12 @@ pub enum OperatorAction {
         profile: String,
         job_id: String,
     },
+    /// Preview retention eligibility for one channel (F-044).
+    HistoryPreview {
+        channel: String,
+        profile: String,
+        scope: String,
+    },
     /// Detach one remote channel locally and persistently (F-039/F-043).
     Detach {
         channel: String,
@@ -562,6 +568,8 @@ pub enum LiveView {
     Detach,
     /// The channel lifecycle screen opened with Y (F-043).
     Lifecycle,
+    /// The retention preview screen opened with Z (F-044).
+    History,
 }
 
 /// One bounded coordination read, parsed from the operator IPC response. IDs,
@@ -1270,6 +1278,154 @@ impl LifecyclePreviewView {
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
             impact: LifecycleImpactView::from_value(value.get("impact")),
+            local: LifecycleLocalView::from_value(value.get("local")),
+        })
+    }
+}
+
+/// One retention preview for the History screen (F-044). Counts, reasons,
+/// timestamps and the ticket only; never a body, subject, name, path or token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPreviewView {
+    pub scope: String,
+    pub channel: String,
+    pub cutoff: String,
+    pub cutoff_local: Option<String>,
+    pub high_water_seq: i64,
+    pub empty: bool,
+    pub threads: i64,
+    pub messages: i64,
+    pub attachments: i64,
+    pub bytes: u64,
+    pub estimated_delay_seconds: i64,
+    pub reasons: Vec<(String, i64)>,
+    pub devices: Vec<HistoryDeviceView>,
+    pub legal_hold: bool,
+    pub held_backups: i64,
+    pub backup_expiry_known: bool,
+    pub preview_id: Option<String>,
+    pub expires_at: Option<String>,
+    pub phrase: Option<String>,
+    pub retention_revision: i64,
+    pub local: LifecycleLocalView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryDeviceView {
+    pub device_id: String,
+    pub last_seen_at: String,
+    pub unconfirmed: bool,
+}
+
+impl HistoryPreviewView {
+    fn from_value(value: &Value) -> Option<Self> {
+        let counts = value.get("counts");
+        let reasons = value
+            .get("reasons")
+            .and_then(Value::as_object)
+            .map(|reasons| {
+                let mut rows: Vec<(String, i64)> = reasons
+                    .iter()
+                    .map(|(reason, count)| (sanitize(reason, 32), count.as_i64().unwrap_or(0)))
+                    .collect();
+                rows.sort_by(|left, right| left.0.cmp(&right.0));
+                rows
+            })
+            .unwrap_or_default();
+        let devices = value
+            .get("devices")
+            .and_then(Value::as_array)
+            .map(|devices| {
+                devices
+                    .iter()
+                    .filter_map(|device| {
+                        Some(HistoryDeviceView {
+                            device_id: sanitize(device.get("device_id")?.as_str()?, 64),
+                            last_seen_at: sanitize(
+                                device
+                                    .get("last_seen_at")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown"),
+                                32,
+                            ),
+                            unconfirmed: device
+                                .get("unconfirmed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            scope: sanitize(value.get("scope")?.as_str()?, 16),
+            channel: sanitize(
+                value
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                64,
+            ),
+            cutoff: sanitize(value.get("cutoff")?.as_str()?, 32),
+            cutoff_local: value
+                .get("cutoff_local")
+                .and_then(Value::as_str)
+                .map(|cutoff| sanitize(cutoff, 32)),
+            high_water_seq: value
+                .get("high_water_seq")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            empty: value.get("empty").and_then(Value::as_bool).unwrap_or(false),
+            threads: counts
+                .and_then(|counts| counts.get("threads"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            messages: counts
+                .and_then(|counts| counts.get("messages"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            attachments: counts
+                .and_then(|counts| counts.get("attachments"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            bytes: counts
+                .and_then(|counts| counts.get("bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            estimated_delay_seconds: value
+                .get("estimated_delay_seconds")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            reasons,
+            devices,
+            legal_hold: value
+                .get("legal_hold")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            held_backups: value
+                .get("held_backups")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            backup_expiry_known: value
+                .get("backup_expiry_known")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            preview_id: value
+                .get("preview_id")
+                .and_then(Value::as_str)
+                .map(|id| sanitize(id, 64)),
+            expires_at: value
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .map(|expires| sanitize(expires, 32)),
+            phrase: value
+                .get("phrase")
+                .and_then(Value::as_str)
+                .map(|phrase| sanitize(phrase, 128)),
+            retention_revision: value
+                .get("retention_revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
             local: LifecycleLocalView::from_value(value.get("local")),
         })
     }
@@ -2176,6 +2332,12 @@ pub struct LiveState {
     pub lifecycle_job_error: Option<String>,
     /// The channel a lifecycle read and its confirmation are pinned to.
     pub lifecycle_target: Option<(String, String, String)>,
+    /// The retention preview opened with Z (F-044).
+    pub history: Option<HistoryPreviewView>,
+    pub history_error: Option<String>,
+    pub history_loading: bool,
+    /// The last requested scope (`local` or `server`), so R re-runs it.
+    pub history_scope: String,
     pub last_receipt: Option<ReceiptResultView>,
     pub coord_form: Option<CoordForm>,
     /// The selected row in a coordination list (eligible, proposal, item).
@@ -2733,6 +2895,29 @@ impl LiveState {
                     });
                 }
             }
+            OperatorAction::HistoryPreview { .. } => {
+                self.history_loading = false;
+                if outcome.ok {
+                    match outcome
+                        .data
+                        .as_ref()
+                        .and_then(HistoryPreviewView::from_value)
+                    {
+                        Some(preview) => {
+                            self.history = Some(preview);
+                            self.history_error = None;
+                        }
+                        None => {
+                            self.history = None;
+                            self.history_error =
+                                Some("The retention preview returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.history = None;
+                    self.history_error = Some(outcome.message.clone());
+                }
+            }
             OperatorAction::JobStatus { .. } => {
                 self.lifecycle_job_error = None;
                 if outcome.ok {
@@ -3000,6 +3185,28 @@ impl LiveState {
                 self.action_notice = None;
                 KeyAction::Submit(OperatorAction::LifecycleStatus { channel, profile })
             }
+            LiveView::History => {
+                let Some((channel, profile)) = self.selected_remote() else {
+                    self.set_action_notice(
+                        "History is available only on remote profile channels.",
+                        true,
+                        false,
+                    );
+                    return KeyAction::Continue;
+                };
+                self.view = LiveView::History;
+                self.history = None;
+                self.history_error = None;
+                self.history_loading = true;
+                self.history_scope = "local".to_owned();
+                self.coord_form = None;
+                self.action_notice = None;
+                KeyAction::Submit(OperatorAction::HistoryPreview {
+                    channel,
+                    profile,
+                    scope: "local".to_owned(),
+                })
+            }
             _ => {
                 let Some((channel, profile)) = self.selected_remote() else {
                     self.set_action_notice(
@@ -3050,6 +3257,8 @@ impl LiveState {
                 self.lifecycle_preview = None;
                 self.lifecycle_job = None;
                 self.lifecycle_target = None;
+                self.history = None;
+                self.history_error = None;
                 self.clear_join();
                 self.set_action_notice("Closed · no changes", false, false);
                 KeyAction::Continue
@@ -3077,6 +3286,10 @@ impl LiveState {
                     self.lifecycle_error = None;
                     return KeyAction::Submit(OperatorAction::LifecycleStatus { channel, profile });
                 }
+                if self.view == LiveView::History {
+                    let scope = self.history_scope.clone();
+                    return self.preview_history(&scope);
+                }
                 let Some((channel, profile)) = self.selected_remote() else {
                     return KeyAction::Continue;
                 };
@@ -3102,6 +3315,12 @@ impl LiveState {
             }
             KeyCode::Char('p') | KeyCode::Char('P') if self.view == LiveView::Lifecycle => {
                 self.preview_lifecycle("purge")
+            }
+            KeyCode::Char('l') | KeyCode::Char('L') if self.view == LiveView::History => {
+                self.preview_history("local")
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') if self.view == LiveView::History => {
+                self.preview_history("server")
             }
             KeyCode::Enter => self.enter_view(),
             KeyCode::Char('a') | KeyCode::Char('A') if self.view == LiveView::Handover => {
@@ -3216,6 +3435,7 @@ impl LiveState {
             LiveView::Departure => self.preview_leave(),
             LiveView::Detach => self.open_detach_confirm(),
             LiveView::Lifecycle => self.open_lifecycle_confirm_from_preview(),
+            LiveView::History => KeyAction::Continue,
             LiveView::Join | LiveView::Channels => KeyAction::Continue,
         }
     }
@@ -3257,6 +3477,28 @@ impl LiveState {
             channel,
             profile,
             action: action.to_owned(),
+        })
+    }
+
+    fn preview_history(&mut self, scope: &str) -> KeyAction {
+        if !matches!(scope, "local" | "server") {
+            return KeyAction::Continue;
+        }
+        let Some((channel, profile)) = self.selected_remote() else {
+            self.set_action_notice(
+                "History is available only on remote profile channels.",
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        };
+        self.history_scope = scope.to_owned();
+        self.history_loading = true;
+        self.history_error = None;
+        KeyAction::Submit(OperatorAction::HistoryPreview {
+            channel,
+            profile,
+            scope: scope.to_owned(),
         })
     }
 
@@ -3845,6 +4087,7 @@ impl LiveState {
             KeyCode::Char('j') | KeyCode::Char('J') => self.open_view(LiveView::Join),
             KeyCode::Char('v') | KeyCode::Char('V') => self.open_view(LiveView::Departure),
             KeyCode::Char('l') | KeyCode::Char('L') => self.open_view(LiveView::Detach),
+            KeyCode::Char('z') | KeyCode::Char('Z') => self.open_view(LiveView::History),
             KeyCode::Char('y') | KeyCode::Char('Y') => self.open_view(LiveView::Lifecycle),
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => KeyAction::Quit,
             KeyCode::Char('r') | KeyCode::Char('R') => KeyAction::Refresh,
@@ -4061,6 +4304,18 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
             "purge" => service::channel_purge(profile, channel, ticket, confirm),
             _ => Err(service::ServiceError::PeerRejected),
         },
+        OperatorAction::HistoryPreview {
+            channel,
+            profile,
+            scope,
+        } => service::history_preview(
+            Some(profile),
+            channel,
+            scope,
+            None,
+            Some(90 * 86_400),
+            false,
+        ),
         OperatorAction::JobStatus { profile, job_id } => service::job_status(Some(profile), job_id),
         OperatorAction::Detach { channel, profile } => {
             // The terminal detach never settles pending work implicitly; the
@@ -4243,6 +4498,9 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
             } else {
                 format!("{action} committed.")
             }
+        }
+        OperatorAction::HistoryPreview { channel, scope, .. } => {
+            format!("{scope} retention preview ready for {channel}.")
         }
         OperatorAction::JobStatus { job_id, .. } => format!("Job {job_id} read."),
         OperatorAction::Detach { channel, .. } => {
@@ -5951,6 +6209,95 @@ mod tests {
         assert!(screen.contains("ARCHIVE remote c1"), "{screen}");
         assert!(screen.contains("CONFIRM · ARCHIVE"), "{screen}");
         assert!(screen.contains("Phrase"), "{screen}");
+    }
+
+    #[test]
+    fn z_opens_the_history_screen_and_renders_only_a_content_free_preview() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        assert_eq!(
+            state.handle_key(KeyCode::Char('z')),
+            KeyAction::Submit(OperatorAction::HistoryPreview {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                scope: "local".into(),
+            })
+        );
+        assert_eq!(state.view, LiveView::History);
+        assert!(state.history_loading);
+        state.apply_action(
+            &OperatorAction::HistoryPreview {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                scope: "local".into(),
+            },
+            ActionOutcome {
+                ok: true,
+                message: "local retention preview".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({
+                    "scope": "local",
+                    "channel": "remote",
+                    "cutoff": "2026-01-01T00:00:00Z",
+                    "cutoff_local": "2026-01-01T01:00:00+01:00",
+                    "high_water_seq": 9,
+                    "empty": false,
+                    "counts": {"threads": 2, "messages": 5, "attachments": 1, "bytes": 2048},
+                    "reasons": {"open": 1, "recent_activity": 2, "active_claim": 0},
+                    "estimated_delay_seconds": 1,
+                    "devices": [
+                        {"device_id": "00000000-0000-4000-8000-0000000000d1",
+                         "last_seen_at": "2025-12-31T00:00:00Z", "unconfirmed": true}
+                    ],
+                    "legal_hold": false,
+                    "held_backups": 0,
+                    "backup_expiry": null,
+                    "backup_expiry_known": false,
+                    "preview_id": "00000000-0000-4000-8000-0000000000p1",
+                    "expires_at": "2026-01-01T00:15:00Z",
+                    "phrase": null,
+                    "retention_revision": 0,
+                    "local": {"queued": 2, "uncertain": 0, "held": 1,
+                              "spool_bytes": 4096, "barriers": ["stale_generation"]},
+                })),
+            },
+        );
+        assert!(!state.history_loading);
+        let preview = state.history.as_ref().expect("history preview");
+        assert_eq!(preview.threads, 2);
+        assert_eq!(preview.bytes, 2048);
+        assert_eq!(
+            preview
+                .reasons
+                .iter()
+                .find(|(r, _)| r == "open")
+                .map(|(_, c)| *c),
+            Some(1)
+        );
+        assert_eq!(preview.devices.len(), 1);
+        assert!(preview.devices[0].unconfirmed);
+        let screen = text(&render(&state, 120, 40, true));
+        assert!(screen.contains("Z · HISTORY"), "{screen}");
+        assert!(screen.contains("Cutoff"), "{screen}");
+        assert!(screen.contains("2026-01-01T00:00:00Z"), "{screen}");
+        assert!(screen.contains("open 1"), "{screen}");
+        assert!(screen.contains("recent_activity 2"), "{screen}");
+        assert!(screen.contains("unconfirmed"), "{screen}");
+        assert!(screen.contains("2 threads · 5 messages"), "{screen}");
+        assert!(screen.contains("Preview only"), "{screen}");
+
+        // S previews the server scope without submitting an action.
+        match state.handle_key(KeyCode::Char('s')) {
+            KeyAction::Submit(OperatorAction::HistoryPreview { scope, .. }) => {
+                assert_eq!(scope, "server")
+            }
+            other => panic!("server preview expected: {other:?}"),
+        }
+        // Esc closes and clears the preview.
+        state.handle_key(KeyCode::Esc);
+        assert_eq!(state.view, LiveView::Channels);
+        assert!(state.history.is_none());
     }
 
     #[test]

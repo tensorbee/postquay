@@ -153,6 +153,8 @@ fn events_page_is_exclusive_and_snapshot_pins_the_head() {
     assert_eq!(page["generation"].as_i64(), Some(1));
     assert_eq!(page["visible_from_seq"].as_i64(), Some(1));
     assert_eq!(page["has_more"].as_bool(), Some(false));
+    // F-044: pages publish the channel retention revision for trim fencing.
+    assert_eq!(page["retention_revision"].as_i64(), Some(0));
 
     let published: Vec<&Value> = events
         .iter()
@@ -190,6 +192,7 @@ fn events_page_is_exclusive_and_snapshot_pins_the_head() {
     assert_eq!(snapshot["messages"].as_array().unwrap().len(), 3);
     let next = snapshot["next_after_seq"].as_i64().expect("snapshot next");
     assert_eq!(snapshot["has_more"].as_bool(), Some(false));
+    assert_eq!(snapshot["retention_revision"].as_i64(), Some(0));
 
     // Passing the pinned head back returns the same head and no duplicate.
     let (status, again) = get(

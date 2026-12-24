@@ -264,6 +264,11 @@ pub enum WorkerRequest {
         channel_id: String,
         action: String,
     },
+    /// Mint one server retention preview ticket (F-044).
+    HistoryPreview {
+        channel_id: String,
+        body: Value,
+    },
     /// Archive or restore one channel (F-040).
     LifecycleAction {
         channel_id: String,
@@ -645,6 +650,8 @@ pub enum WorkerOutcome {
     AccountLeft(Value),
     /// One lifecycle preview ticket (F-040).
     LifecyclePreview(Value),
+    /// One server retention preview (F-044).
+    HistoryPreview(Value),
     /// One committed archive, restore or purge request (F-040, F-043).
     LifecycleAction(Value),
     /// One approved purge ticket (F-043).
@@ -717,6 +724,7 @@ pub struct ErrorDetails {
     pub reason: Option<String>,
     pub earliest_purge_at: Option<String>,
     pub phase: Option<String>,
+    pub job_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1955,6 +1963,18 @@ fn run_job(
                 Err(failure) => WorkerReport::failed(failure),
             }
         }
+        WorkerRequest::HistoryPreview { channel_id, body } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.history_preview(&identity.origin, token, &channel_id, &body)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::HistoryPreview(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::LifecycleAction {
             channel_id,
             action,
@@ -2464,6 +2484,7 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
                 reason: field("reason"),
                 earliest_purge_at: field("earliest_purge_at"),
                 phase: field("phase"),
+                job_id: field("job_id"),
             };
             if details == ErrorDetails::default() {
                 WorkerFailure::Remote(other.to_owned())

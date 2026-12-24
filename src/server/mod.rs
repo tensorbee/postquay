@@ -28,6 +28,7 @@ pub mod membership;
 pub mod messages;
 pub mod migrate;
 pub mod purge;
+pub mod retention;
 pub mod roster;
 pub mod routes;
 pub mod sessions;

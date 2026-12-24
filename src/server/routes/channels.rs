@@ -271,6 +271,7 @@ pub async fn events(
                 "generation": page.generation,
                 "visible_from_seq": page.visible_from_seq,
                 "has_more": page.has_more,
+                "retention_revision": page.retention_revision,
                 "limit": MAX_EVENT_PAGE,
             }))
             .into_response()
@@ -325,6 +326,7 @@ pub async fn snapshot(
                 "messages": messages,
                 "next_after_seq": page.next_after_seq,
                 "has_more": page.has_more,
+                "retention_revision": page.retention_revision,
             }))
             .into_response()
         }

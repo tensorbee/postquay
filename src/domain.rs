@@ -450,6 +450,16 @@ impl ErrorBody {
         )
     }
 
+    /// A local retention preview needs a remote profile channel: a local-only
+    /// journal is the only copy, so trimming it would be unrecoverable (F-044).
+    pub fn unsupported_history() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "A local retention preview is available only on remote profile channels.",
+        )
+    }
+
     /// Pending queued, uncertain or held work needs an explicit settle flag
     /// before a detach (F-039).
     pub fn pending_work(details: Value) -> Self {
@@ -778,6 +788,24 @@ impl ErrorBody {
                 false,
                 "The purge is blocked by policy, retention or a missing second approval.",
             ),
+            "retention_blocked" => (
+                false,
+                "The trim preview is blocked by a legal hold or retention policy.",
+            ),
+            "trim_in_progress" => (false, "A trim job is already running on this channel."),
+            "thread_retired" => (
+                false,
+                "The thread was retired by a trim; start a new topic instead.",
+            ),
+            "content_unavailable" => (
+                false,
+                "The requested content was retired and is no longer available.",
+            ),
+            "job_not_cancellable" => (false, "The job cannot be cancelled in its current phase."),
+            "preview_too_large" => (
+                false,
+                "The local preview exceeds its bounded size; narrow the cutoff and retry.",
+            ),
             "insufficient_storage" => (
                 true,
                 "The server does not have enough free space for this upload.",
@@ -863,6 +891,12 @@ impl ErrorBody {
             "reauth_required" => "reauth_required",
             "lifecycle_conflict" => "lifecycle_conflict",
             "purge_blocked" => "purge_blocked",
+            "retention_blocked" => "retention_blocked",
+            "trim_in_progress" => "trim_in_progress",
+            "thread_retired" => "thread_retired",
+            "content_unavailable" => "content_unavailable",
+            "job_not_cancellable" => "job_not_cancellable",
+            "preview_too_large" => "preview_too_large",
             _ => "remote_error",
         };
         Self::new(static_code, retryable, description)
@@ -899,6 +933,7 @@ impl ErrorBody {
             | "invite_not_found"
             | "attachment_not_found"
             | "channel_purged"
+            | "content_unavailable"
             | "not_found" => 3,
             "session_required"
             | "session_invalid"
@@ -940,9 +975,14 @@ impl ErrorBody {
             | "duty_exists"
             | "successor_revoked"
             | "lifecycle_conflict"
+            | "trim_in_progress"
             | "coordinator_vacant" => 6,
             "confirmation_required" => 2,
             "purge_blocked" => 2,
+            "retention_blocked"
+            | "thread_retired"
+            | "job_not_cancellable"
+            | "preview_too_large" => 2,
             "uncertain_outcome" => 7,
             "channel_not_open"
             | "invalid_recipient"

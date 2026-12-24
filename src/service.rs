@@ -20,6 +20,7 @@ use crate::journal::Journal;
 use crate::lifecycle::{Lifecycle, LifecycleError, Preferences};
 use crate::messages;
 use crate::profiles::{self, ProfileRow, ProfileRuntime, RuntimeProfile};
+use crate::retention;
 use crate::session::{self, Grant, Sessions};
 use crate::snapshot;
 use crate::spool::{self, Spool};
@@ -1095,6 +1096,47 @@ pub fn channel_lifecycle_preview(
     request_with("channel_lifecycle_preview", Value::Object(fields), false)
 }
 
+/// Preview retention eligibility (F-044). The local scope keeps the 2 s local
+/// budget and never contacts the server; the server scope joins the deferred
+/// worker budget.
+pub fn history_preview(
+    profile: Option<&str>,
+    channel: &str,
+    scope: &str,
+    before: Option<&str>,
+    older_than_seconds: Option<u64>,
+    attachments_only: bool,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("scope".into(), json!(scope));
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    if let Some(before) = before {
+        fields.insert("before".into(), json!(before));
+    }
+    if let Some(seconds) = older_than_seconds {
+        fields.insert("older_than_seconds".into(), json!(seconds));
+    }
+    if attachments_only {
+        fields.insert("attachments_only".into(), json!(true));
+    }
+    let path = state_dir()?;
+    let timeout = if scope == "local" {
+        ipc::IO_TIMEOUT
+    } else {
+        ipc::DEFERRED_READ_TIMEOUT
+    };
+    request_at_with(
+        &path,
+        "history_preview",
+        Value::Object(fields),
+        false,
+        timeout,
+    )
+}
+
 pub fn channel_archive(
     profile: &str,
     channel: &str,
@@ -1830,6 +1872,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "channel_leave"
         | "channel_account_leave"
         | "channel_lifecycle_preview"
+        | "history_preview"
         | "channel_archive"
         | "channel_restore"
         | "channel_purge"
@@ -2182,6 +2225,13 @@ enum DeferredKind {
         channel_id: String,
         channel: String,
         action: String,
+    },
+    /// One server retention preview (F-044).
+    HistoryPreview {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
     },
     /// One archive or restore (F-040).
     LifecycleAction {
@@ -4588,6 +4638,17 @@ fn dispatch_async(
             })();
             (command_result(request_id, result), false)
         }
+        "history_preview" => {
+            pending_result = Some(history_preview_command(
+                value,
+                &request_id,
+                journal,
+                profiles,
+                workers,
+                sync_runtime,
+            ));
+            (success(domain::request_id(), Value::Null), false)
+        }
         "status" => match journal.schema_version() {
             Ok(schema_version) => {
                 let preferences = lifecycle.preferences();
@@ -6847,6 +6908,284 @@ fn channel_lifecycle_preview_command(
         Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
         Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
     }
+}
+
+/// Preview retention eligibility (F-044). Local scope reads the journal in one
+/// read transaction, keeps the 2 s budget and never contacts the server. Server
+/// scope submits one worker request and merges the content-free local block.
+fn history_preview_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+) -> DispatchResult {
+    let result = (|| -> Result<DispatchResult, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "scope",
+                "before",
+                "older_than_seconds",
+                "attachments_only",
+            ],
+        )?;
+        let channel = field(value, "channel")?;
+        let scope = field(value, "scope")?;
+        if !matches!(scope, "local" | "server") {
+            return Err(invalid_request());
+        }
+        let profile = optional_text(value, "profile", 32)?;
+        if let Some(profile) = &profile
+            && !client::validate_profile_name(profile)
+        {
+            return Err(profile_invalid());
+        }
+        let before = optional_text(value, "before", 32)?;
+        let older_than_seconds = value
+            .get("older_than_seconds")
+            .map(|value| value.as_u64().ok_or_else(invalid_request))
+            .transpose()?;
+        if before.is_some() == older_than_seconds.is_some() {
+            return Err(invalid_request());
+        }
+        let attachments_only = optional_switch(value, "attachments_only")?;
+        if scope == "server" && attachments_only {
+            return Err(invalid_request());
+        }
+        let resolved = resolve_history_channel(journal.connection(), channel, profile.as_deref())?;
+        if scope == "local" {
+            let Some(profile_id) = resolved.profile_id.clone() else {
+                return Err(ErrorBody::unsupported_history());
+            };
+            if bindings::channel_purged(journal.connection(), &resolved.channel_id)? {
+                return Err(ErrorBody::channel_purged());
+            }
+            if history_membership_revoked(journal.connection(), &resolved.channel_id)? {
+                return Err(ErrorBody::membership_revoked());
+            }
+            let cutoff = match before {
+                Some(before) => retention::normalize_cutoff(&before).ok_or_else(invalid_request)?,
+                None => retention::cutoff_from_age(
+                    SystemTime::now(),
+                    older_than_seconds.unwrap_or_default(),
+                ),
+            };
+            let preview = retention::local_preview(
+                journal.connection(),
+                &resolved.channel_id,
+                &cutoff,
+                attachments_only,
+            )?;
+            let mut body =
+                local_history_value(journal.connection(), &resolved, &preview, attachments_only)?;
+            if !preview.empty {
+                let device_id = profiles::find_by_id(journal.connection(), &profile_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|row| row.device_id)
+                    .unwrap_or_default();
+                let preview_id = sync_runtime
+                    .history_previews
+                    .store(
+                        &profile_id,
+                        &device_id,
+                        &resolved.channel_id,
+                        &cutoff,
+                        preview.high_water_seq,
+                        &preview.digest,
+                        body.clone(),
+                        Instant::now(),
+                    )
+                    .ok_or_else(|| {
+                        ErrorBody::new(
+                            "preview_too_large",
+                            false,
+                            "The local preview exceeds its bounded size; narrow the cutoff and retry.",
+                        )
+                    })?;
+                if let Some(object) = body.as_object_mut() {
+                    object.insert("preview_id".into(), json!(preview_id));
+                    object.insert(
+                        "expires_at".into(),
+                        json!(crate::server::events::rfc3339_utc(
+                            SystemTime::now()
+                                + Duration::from_secs(retention::LOCAL_PREVIEW_TTL_SECONDS)
+                        )),
+                    );
+                }
+            }
+            return Ok(DispatchResult::Reply(
+                success(request_id.to_owned(), body),
+                false,
+            ));
+        }
+
+        let Some(profile) = profile else {
+            return Err(invalid_request());
+        };
+        let row = profile_access(journal, profiles, workers, &profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_lifecycle)?;
+        let mut body = Map::new();
+        body.insert("scope".into(), json!("server"));
+        if let Some(before) = before {
+            body.insert("before".into(), json!(before));
+        }
+        if let Some(seconds) = older_than_seconds {
+            body.insert("older_than_seconds".into(), json!(seconds));
+        }
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::HistoryPreview {
+                    channel_id: remote_channel_id,
+                    body: Value::Object(body),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DispatchResult::Deferred(Box::new(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::HistoryPreview {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })))
+    })();
+    match result {
+        Ok(result) => result,
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Resolve a channel by short name or immutable ID, with an optional profile.
+fn resolve_history_channel(
+    connection: &rusqlite::Connection,
+    channel: &str,
+    profile: Option<&str>,
+) -> Result<bindings::ChannelRef, ErrorBody> {
+    match bindings::resolve_channel(connection, channel, profile) {
+        Ok(resolved) => Ok(resolved),
+        Err(error)
+            if matches!(error.code, "invalid_name" | "unknown_channel")
+                && Uuid::parse_str(channel).is_ok() =>
+        {
+            if let Some(profile) = profile
+                && !client::validate_profile_name(profile)
+            {
+                return Err(profile_invalid());
+            }
+            match connection.query_row(
+                "SELECT c.channel_id, c.name, c.generation, c.desired_state,
+                        c.observed_state, c.profile_id, p.name, c.remote_channel_id,
+                        c.detached_at, c.cache_cleared_at
+                 FROM channels c
+                 LEFT JOIN profiles p ON p.profile_id = c.profile_id
+                 WHERE c.channel_id = ?1 AND (?2 IS NULL OR p.name = ?2)",
+                rusqlite::params![channel, profile],
+                |row| {
+                    Ok(bindings::ChannelRef {
+                        channel_id: row.get(0)?,
+                        name: row.get(1)?,
+                        generation: row.get(2)?,
+                        desired: row.get(3)?,
+                        observed: row.get(4)?,
+                        profile_id: row.get(5)?,
+                        profile: row.get(6)?,
+                        remote_channel_id: row.get(7)?,
+                        detached_at: row.get(8)?,
+                        cache_cleared_at: row.get(9)?,
+                    })
+                },
+            ) {
+                Ok(resolved) => Ok(resolved),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Err(error),
+                Err(_) => Err(bindings::journal_error()),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn history_membership_revoked(
+    connection: &rusqlite::Connection,
+    channel_id: &str,
+) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT observed_state = 'membership_revoked'
+                    OR COALESCE(last_error, '') = 'membership_revoked'
+             FROM channels WHERE channel_id = ?1",
+            rusqlite::params![channel_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .map_err(|_| bindings::journal_error())
+}
+
+fn history_reasons(value: &crate::retention::RetentionResult) -> Value {
+    Value::Object(
+        value
+            .reasons
+            .iter()
+            .map(|(reason, count)| ((*reason).to_owned(), json!(count)))
+            .collect(),
+    )
+}
+
+/// The local-scope preview response: counts, reasons, unique bytes, the local
+/// pending/spool block and a local ticket ID. It never carries content.
+fn local_history_value(
+    connection: &rusqlite::Connection,
+    resolved: &bindings::ChannelRef,
+    preview: &crate::retention::RetentionResult,
+    attachments_only: bool,
+) -> Result<Value, ErrorBody> {
+    let local = snapshot::leave_local(connection, &resolved.channel_id)?;
+    Ok(json!({
+        "scope": "local",
+        "channel_id": resolved.channel_id,
+        "channel": resolved.name,
+        "profile": resolved.profile,
+        "profile_id": resolved.profile_id,
+        "cutoff": preview.cutoff,
+        "cutoff_local": retention::local_cutoff(&preview.cutoff),
+        "high_water_seq": preview.high_water_seq,
+        "empty": preview.empty,
+        "counts": {
+            "threads": preview.counts.threads,
+            "messages": preview.counts.messages,
+            "attachments": preview.counts.attachments,
+            "bytes": preview.counts.bytes,
+        },
+        "reasons": history_reasons(preview),
+        "estimated_delay_seconds": retention::estimated_delay_seconds(&preview.counts),
+        "attachments_only": attachments_only,
+        "preview_id": Value::Null,
+        "expires_at": Value::Null,
+        "digest": preview.digest,
+        "retention_revision": 0,
+        "legal_hold": false,
+        "devices": [],
+        "backup_expiry": Value::Null,
+        "backup_expiry_known": false,
+        "local": local,
+    }))
 }
 
 /// Archive or restore one remote channel (F-040). The ticket and phrase come
@@ -9436,6 +9775,9 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
             if let Some(phase) = &details.phase {
                 map.insert("phase".into(), json!(phase));
             }
+            if let Some(job_id) = &details.job_id {
+                map.insert("job_id".into(), json!(job_id));
+            }
             ErrorBody::invite_error(code).with_details(Value::Object(map))
         }
         WorkerFailure::InvalidResponse => invalid_remote_response(),
@@ -10842,6 +11184,59 @@ fn resolve_deferred(
                         object.insert("action".into(), json!(action));
                     }
                     match snapshot::local_pending(journal.connection(), &channel_id) {
+                        Ok(local) => {
+                            if let Some(object) = body.as_object_mut() {
+                                object.insert("local".into(), local);
+                            }
+                        }
+                        Err(error) => return failure(request_id, error),
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::HistoryPreview {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::HistoryPreview(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        if let Some(cutoff) = object
+                            .get("cutoff")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                        {
+                            object.insert(
+                                "cutoff_local".into(),
+                                json!(retention::local_cutoff(&cutoff)),
+                            );
+                        }
+                    }
+                    match snapshot::leave_local(journal.connection(), &channel_id) {
                         Ok(local) => {
                             if let Some(object) = body.as_object_mut() {
                                 object.insert("local".into(), local);
