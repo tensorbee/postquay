@@ -489,6 +489,16 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Read one channel's purge tombstone (F-042). A 404 is the uniform answer
+    /// for a revoked membership, another organisation or a missing channel.
+    fn fetch_tombstone(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn claim_message(
         &self,
         _origin: &str,
@@ -1108,6 +1118,18 @@ impl RemoteApi for UreqRemoteApi {
     ) -> Result<HttpResponse, ClientError> {
         bearer_get(
             &format!("{origin}/v1/operations/{operation_id}"),
+            access_token,
+        )
+    }
+
+    fn fetch_tombstone(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/channels/{channel_id}/tombstone"),
             access_token,
         )
     }

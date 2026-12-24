@@ -69,6 +69,9 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("--check-config"));
     assert!(help.contains("postquay backup create --config PATH --output DIR"));
     assert!(help.contains("postquay backup restore --config PATH --set DIR"));
+    assert!(help.contains("postquay backup deletions --config PATH --out FILE"));
+    assert!(help.contains("--deletions PATH"));
+    assert!(help.contains("--no-independent-deletions"));
     assert!(help.contains("postquay channel account-leave"));
     assert!(help.contains("--transfer-admin-to AGENT_ID"));
     assert!(help.contains("--encrypt-to RECIPIENT"));

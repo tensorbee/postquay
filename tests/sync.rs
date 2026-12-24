@@ -195,8 +195,8 @@ fn sync_status_and_repair_preserve_receipts_across_a_restart() {
     let database = home.join("journal.sqlite");
 
     // Create the current local journal, then seed the synthetic remote channel
-    // while stopped. F-040 adds server schema 11 only (S7-R1): the local journal
-    // stays at 11 with none of the server lifecycle tables.
+    // while stopped. F-042 owns local migration 12; none of the server lifecycle
+    // tables appear locally.
     let guard = start(&home);
     wait_ready(&home);
     stop(&home, guard);
@@ -205,7 +205,7 @@ fn sync_status_and_repair_preserve_receipts_across_a_restart() {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("journal version");
-        assert_eq!(version, 11, "F-040 adds no local migration");
+        assert_eq!(version, 12, "F-042 owns local migration 12");
         for table in ["channel_lifecycle", "lifecycle_tickets", "lifecycle_audit"] {
             let exists: bool = connection
                 .query_row(

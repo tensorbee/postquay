@@ -1484,9 +1484,107 @@ pub fn fail(
 
 /// The deletion routine F-042's startup reconciliation calls: revoke, record
 /// the content-free inventory and delete every channel row in FK-safe batches.
+/// Apply one restored deletion record before the server serves anything
+/// (F-042, S7-R9). It reuses the F-041 delete routine without a purge job or
+/// inventory: revoke and delete every channel row in bounded batches, remove
+/// the channel's files, verify nothing remains, then insert the tombstone from
+/// the record. A leftover row or file is an error, never a served tree.
+pub fn reconcile_deletion(
+    connection: &mut Connection,
+    data_dir: &Path,
+    record: &crate::backup::DeletionRecord,
+) -> Result<(), AuthError> {
+    let crate::backup::DeletionRecord::ChannelPurge {
+        channel_id,
+        org_id,
+        generation,
+        archived_at,
+        purge_requested_at,
+        purged_at,
+        outcome,
+        audit_ref,
+    } = record;
+    if outcome != "removed" {
+        return Err(AuthError::Internal);
+    }
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if exists {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AuthError::Internal)?;
+        // The immutability triggers permit deletion only while the channel is
+        // `purging`; the lifecycle row is deleted with the channel, and
+        // `purged` is never stored (S7-R9). A set that predates server 011 is
+        // migrated before reconciliation, but insert defensively so an old
+        // channel without a lifecycle row still reaches `purging`.
+        transaction
+            .execute(
+                "INSERT INTO channel_lifecycle (channel_id, phase, updated_at)
+                 VALUES (?1, 'purging', ?2)
+                 ON CONFLICT(channel_id) DO UPDATE SET phase = 'purging', updated_at = ?2",
+                params![channel_id, purged_at],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        revoke_all(&transaction, channel_id, purged_at)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        for table in DELETE_TABLES {
+            loop {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|_| AuthError::Internal)?;
+                let deleted = delete_batch(&transaction, table, channel_id)?;
+                transaction.commit().map_err(|_| AuthError::Internal)?;
+                if deleted == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    delete_channel_files(data_dir, channel_id)?;
+    let (staged, files) = scan_channel_files(data_dir, channel_id)?;
+    if staged != 0 || files != 0 {
+        return Err(AuthError::Internal);
+    }
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    for table in DELETE_TABLES {
+        if remaining(&transaction, table, channel_id)? != 0 {
+            return Err(AuthError::Internal);
+        }
+    }
+    transaction
+        .execute(
+            "INSERT OR REPLACE INTO channel_tombstones
+             (channel_id, org_id, generation, archived_at, purge_requested_at,
+              purged_at, outcome, audit_ref)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'removed', ?7)",
+            params![
+                channel_id,
+                org_id,
+                generation,
+                archived_at,
+                purge_requested_at,
+                purged_at,
+                audit_ref
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
+/// The deletion routine F-041's purge job calls: revoke, record the
+/// content-free inventory and delete every channel row in FK-safe batches.
 /// The caller must have set the lifecycle phase to `purging` and must delete
 /// the channel directories itself after this returns.
-#[allow(dead_code)] // Public entry point for F-042 startup reconciliation.
+#[allow(dead_code)] // Public entry point retained for F-043 operator tooling.
 pub fn delete_channel_rows(
     connection: &mut Connection,
     channel_id: &str,

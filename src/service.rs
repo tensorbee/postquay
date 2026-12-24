@@ -395,6 +395,9 @@ fn run_daemon(
         poll_scale: tuning.poll_scale,
         ..SyncRuntime::default()
     };
+    // Every running channel and every channel with pending rows owes a
+    // tombstone probe before any replay on this start (F-042, S7-R8).
+    mark_purge_checks(&journal, &mut sync_runtime);
     // Promote interrupted effect intents before any new claim can repeat the
     // external action. Then renew every lease the daemon still believes active;
     // a failed renewal marks it locally instead of reviving it.
@@ -419,6 +422,19 @@ fn run_daemon(
     let _ = messages::expire_queued(journal.connection());
     if let Ok(profiles_with_queue) = messages::profiles_with_queue(journal.connection()) {
         sync_runtime.reconcile_due.extend(profiles_with_queue);
+    }
+    for deferred in background_purge_checks(
+        &journal,
+        &profiles,
+        &mut workers,
+        &mut sync_runtime,
+        MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+    ) {
+        pending.push(PendingRemote {
+            deferred,
+            connection: None,
+            deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+        });
     }
     for deferred in background_queue_reconcile(
         &mut journal,
@@ -630,10 +646,18 @@ fn daemon_loop(
                 }
             } else if Instant::now() >= pending[index].deadline {
                 let entry = pending.remove(index);
-                if let DeferredKind::Sync { channel_id, .. } = &entry.deferred.kind {
-                    // A timed-out catch-up job releases the single-flight slot;
-                    // the next tick retries from the persisted cursor.
-                    sync_runtime.finish(channel_id);
+                match &entry.deferred.kind {
+                    DeferredKind::Sync { channel_id, .. } => {
+                        // A timed-out catch-up job releases the single-flight
+                        // slot; the next tick retries from the persisted cursor.
+                        sync_runtime.finish(channel_id);
+                    }
+                    DeferredKind::Tombstone { channel_id, .. } => {
+                        // A timed-out probe is inconclusive; keep it due.
+                        sync_runtime.finish_purge_probe(channel_id);
+                        sync_runtime.purge_due.insert(channel_id.clone());
+                    }
+                    _ => {}
                 }
                 if let Some(mut connection) = entry.connection {
                     let error = remote_timeout(&entry.deferred.kind);
@@ -649,6 +673,22 @@ fn daemon_loop(
         // Continue a channel that has another page or whose refusal backoff
         // has expired, without waiting for the 30 s baseline tick.
         for deferred in follow_up_sync(
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
+            MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+        ) {
+            pending.push(PendingRemote {
+                deferred,
+                connection: None,
+                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+            });
+        }
+
+        // Probe purges before any replay. It runs on the worker so the accept
+        // loop keeps serving.
+        for deferred in background_purge_checks(
             journal,
             profiles,
             workers,
@@ -2115,6 +2155,11 @@ enum DeferredKind {
     /// Reconcile one held draft or queued row before resubmitting it.
     Resubmit {
         source: Box<messages::ResubmitSource>,
+    },
+    /// One purge tombstone probe before queue replay (F-042).
+    Tombstone {
+        channel_id: String,
+        device_id: String,
     },
     Session,
     Sync {
@@ -5176,8 +5221,10 @@ fn dispatch_async(
                     Some(access_token.to_owned()),
                 );
                 // Re-login resumes the worker and reconciles queued or
-                // uncertain rows after expiring overdue consented work.
+                // uncertain rows after expiring overdue consented work. A
+                // tombstone probe precedes every replay (F-042, S7-R8).
                 let _ = messages::expire_queued(journal.connection());
+                mark_purge_checks(journal, sync_runtime);
                 sync_runtime.reconcile_due.insert(row.profile_id.clone());
                 preflight.remove(profile);
                 Ok(json!({
@@ -10950,6 +10997,43 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
+        DeferredKind::Tombstone {
+            channel_id,
+            device_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            // A transport failure on a tombstone probe is inconclusive and
+            // must not mark the profile offline; only an auth failure pauses
+            // it. A successful probe reports `Connected` (S7-R6).
+            if !matches!(report.status, WorkerStatus::Offline { .. }) {
+                let _ = apply_worker_status_guarded(
+                    journal,
+                    profiles,
+                    sync_runtime,
+                    &profile_id,
+                    &report.status,
+                    report.last_sync.as_deref(),
+                );
+            }
+            sync_runtime.finish_purge_probe(&channel_id);
+            match report.outcome {
+                WorkerOutcome::Tombstone { page, .. } => {
+                    match apply_tombstone(journal, sync_runtime, &channel_id, &device_id, &page) {
+                        Ok(outcome) => success(request_id, json!({"tombstone": outcome})),
+                        Err(error) => failure(request_id, error),
+                    }
+                }
+                WorkerOutcome::Failed(_) | WorkerOutcome::Panicked => {
+                    // An inconclusive probe never proves a purge and never
+                    // releases replay; keep the channel due and back off.
+                    sync_runtime
+                        .schedule_purge_retry(&channel_id, std::time::Duration::from_secs(30));
+                    sync_runtime.purge_due.insert(channel_id.clone());
+                    success(request_id, json!({"tombstone": "inconclusive"}))
+                }
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
         DeferredKind::Sync {
             channel_id,
             device_id,
@@ -11224,8 +11308,10 @@ fn set_profile_connected(
     }
     if reconnected {
         // Reconcile queued and uncertain rows on reconnect, after expiring
-        // consented rows whose deadline passed while the profile was away.
+        // consented rows whose deadline passed while the profile was away. A
+        // tombstone probe precedes every replay (F-042, S7-R8).
         let _ = messages::expire_queued(journal.connection());
+        mark_purge_checks(journal, sync_runtime);
         sync_runtime.reconcile_due.insert(profile_id.to_owned());
     }
     Ok(())
@@ -11845,6 +11931,111 @@ fn background_heartbeats(
     jobs
 }
 
+/// Quarantine every pending row after a restored server reports a head or
+/// generation behind this device, then schedule a fixed-head snapshot rebuild.
+/// Local accepted messages and receipts stay; local events above the restored
+/// head are deleted so reused sequence numbers cannot be skipped (F-042).
+fn apply_regression(
+    journal: &mut Journal,
+    sync_runtime: &mut SyncRuntime,
+    channel_id: &str,
+    device_id: &str,
+    server_head: i64,
+    server_generation: i64,
+    reason: &'static str,
+) -> Result<(), ErrorBody> {
+    let report = crate::sync_quarantine::quarantine_regression(
+        journal.connection_mut(),
+        channel_id,
+        device_id,
+        server_head,
+        server_generation,
+        reason,
+    )?;
+    let _ = report;
+    // The cursor is now in `snapshot`; the next planned request is a snapshot.
+    sync_runtime.clear_gap(channel_id);
+    sync_runtime.clear_refusal(channel_id);
+    sync_runtime.continue_with(channel_id);
+    Ok(())
+}
+
+/// Apply one tombstone probe result. Only a 200 tombstone proves a purge and
+/// stops the channel for good; a 404 is `membership_revoked`, which holds
+/// replay without cleanup; any other answer is inconclusive and retried
+/// (S7-R6).
+fn apply_tombstone(
+    journal: &mut Journal,
+    sync_runtime: &mut SyncRuntime,
+    channel_id: &str,
+    device_id: &str,
+    page: &crate::workers::RemotePage,
+) -> Result<&'static str, ErrorBody> {
+    match page.status {
+        200 => {
+            let body: Value =
+                serde_json::from_str(&page.body).map_err(|_| invalid_remote_response())?;
+            let generation = body
+                .get("generation")
+                .and_then(Value::as_i64)
+                .ok_or_else(invalid_remote_response)?;
+            let outcome = body
+                .get("outcome")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid_remote_response)?;
+            if outcome != "removed" {
+                // A live channel of this organisation: no purge, replay may
+                // proceed.
+                sync_runtime.mark_purge_checked(channel_id);
+                return Ok("present");
+            }
+            bindings::apply_purged(journal.connection_mut(), channel_id, generation)?;
+            sync_runtime.clear_purge(channel_id);
+            sync_runtime.stop_follow_up(channel_id);
+            sync_runtime.clear_gap(channel_id);
+            sync_runtime.clear_refusal(channel_id);
+            Ok("purged")
+        }
+        404 => {
+            // The uniform answer for a revoked membership, another organisation
+            // or a missing channel. It never proves a purge and triggers no
+            // destructive cleanup (S7-R6). The channel stops syncing and its
+            // unsent rows become held drafts with `membership_revoked`.
+            messages::hold_channel_drafts(
+                journal.connection_mut(),
+                channel_id,
+                "membership_revoked",
+            )?;
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels
+                     SET desired_state = 'stopped',
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     WHERE channel_id = ?1",
+                    rusqlite::params![channel_id],
+                )
+                .map_err(|_| invalid_remote_response())?;
+            let _ = journal.connection().execute(
+                "UPDATE sync_cursors
+                 SET last_error = 'membership_revoked',
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 WHERE channel_id = ?1 AND device_id = ?2",
+                rusqlite::params![channel_id, device_id],
+            );
+            sync_runtime.mark_purge_held(channel_id);
+            Ok("membership_revoked")
+        }
+        _ => {
+            // 401/403/429/5xx and a transport failure are inconclusive. Retry
+            // with a backoff; nothing replays in the meantime.
+            sync_runtime.schedule_purge_retry(channel_id, std::time::Duration::from_secs(30));
+            sync_runtime.purge_due.insert(channel_id.to_owned());
+            Ok("inconclusive")
+        }
+    }
+}
+
 /// Apply one raw events page on the journal thread. The worker owns the
 /// network call; the cursor, event, message and inbox row commit here.
 fn apply_events_page(
@@ -11907,6 +12098,21 @@ fn apply_events_page(
                     // The detach landed inside the applying transaction.
                     sync_runtime.stop_follow_up(channel_id);
                     sync_runtime.take_hint(channel_id);
+                }
+                sync::IngestResult::Regression {
+                    server_head,
+                    server_generation,
+                    reason,
+                } => {
+                    apply_regression(
+                        journal,
+                        sync_runtime,
+                        channel_id,
+                        device_id,
+                        server_head,
+                        server_generation,
+                        reason,
+                    )?;
                 }
             }
             Ok(())
@@ -11983,6 +12189,21 @@ fn apply_snapshot_page(
                 sync::SnapshotResult::Detached => {
                     sync_runtime.stop_follow_up(channel_id);
                     sync_runtime.take_hint(channel_id);
+                }
+                sync::SnapshotResult::Regression {
+                    server_head,
+                    server_generation,
+                    reason,
+                } => {
+                    apply_regression(
+                        journal,
+                        sync_runtime,
+                        channel_id,
+                        device_id,
+                        server_head,
+                        server_generation,
+                        reason,
+                    )?;
                 }
             }
             Ok(())
@@ -12463,10 +12684,99 @@ fn prepare_queue_entries(
     prepared
 }
 
+/// Mark every running channel and every channel with pending rows as owing a
+/// purge tombstone probe. Called at start, reconnect and re-login (S7-R8).
+fn mark_purge_checks(journal: &Journal, sync_runtime: &mut SyncRuntime) {
+    if let Ok(targets) = sync::running_targets(journal.connection()) {
+        for target in targets {
+            sync_runtime.require_purge_check(&target.channel_id);
+        }
+    }
+    if let Ok(channels) = messages::channels_with_pending(journal.connection()) {
+        for channel_id in channels {
+            sync_runtime.require_purge_check(&channel_id);
+        }
+    }
+}
+
+/// Submit one purge tombstone probe per due channel. A probe is single-flight
+/// per channel and waits out an inconclusive answer's backoff.
+fn background_purge_checks(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+    limit: usize,
+) -> Vec<DeferredRemote> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let due: Vec<String> = sync_runtime.purge_due.iter().cloned().collect();
+    let mut jobs = Vec::new();
+    for channel_id in due {
+        if jobs.len() >= limit {
+            break;
+        }
+        // A probe is single-flight per channel but never shares the catch-up
+        // `inflight` slot, so a slow probe cannot block an events fetch.
+        if sync_runtime.purge_inflight(&channel_id) || !sync_runtime.purge_retry_ready(&channel_id)
+        {
+            continue;
+        }
+        let Ok(Some(target)) = sync::target(journal.connection(), &channel_id) else {
+            // Not a running remote target: nothing can replay from it.
+            sync_runtime.mark_purge_checked(&channel_id);
+            continue;
+        };
+        let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &target.profile_id) else {
+            continue;
+        };
+        if row.desired_state != profiles::SIGNED_IN {
+            continue;
+        }
+        if let Some(entry) = profiles.by_id(&target.profile_id)
+            && matches!(
+                entry.status.as_str(),
+                profiles::REAUTH_REQUIRED | profiles::LOCKED
+            )
+        {
+            continue;
+        }
+        if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+            continue;
+        }
+        let Some(receiver) = workers.submit(
+            &target.profile_id,
+            WorkerRequest::FetchTombstone {
+                channel_id: target.remote_channel_id.clone(),
+            },
+        ) else {
+            continue;
+        };
+        sync_runtime.take_purge_due(&channel_id);
+        sync_runtime.begin_purge_probe(&channel_id);
+        jobs.push(DeferredRemote {
+            request_id: domain::request_id(),
+            kind: DeferredKind::Tombstone {
+                channel_id: channel_id.clone(),
+                device_id: target.device_id.clone(),
+            },
+            replies: vec![PendingReply {
+                profile_id: target.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        });
+    }
+    jobs
+}
+
 /// Submit one reconciliation pass per profile in `reconcile_due`. The due flag
 /// is cleared before submission so a failed submit waits for the next trigger
 /// instead of spinning. A paused profile is skipped until re-login. Barriers are
-/// applied before any worker sees a row.
+/// applied before any worker sees a row. A channel that has not been probed for
+/// a purge tombstone is skipped and marked due, so nothing replays before the
+/// probe answers (F-042, S7-R8).
 fn background_queue_reconcile(
     journal: &mut Journal,
     profiles: &ProfileRuntime,
@@ -12505,9 +12815,30 @@ fn background_queue_reconcile(
             continue;
         };
         if entries.is_empty() {
+            // No queued or uncertain rows remain for this profile; do not keep
+            // the profile perpetually due (F-042 purge gate).
             continue;
         }
-        let prepared = prepare_queue_entries(journal, entries);
+        // A channel must be probed for a purge tombstone before its rows may
+        // replay. An unchecked channel is marked due and skipped; the probe
+        // schedules itself on the next tick.
+        let mut checked = Vec::new();
+        for entry in entries {
+            if sync_runtime.purge_checked(&entry.channel_id) {
+                checked.push(entry);
+            } else if !sync_runtime.purge_held(&entry.channel_id) {
+                // A held channel (membership_revoked) stays held until a new
+                // reconnect or re-login probes it again.
+                sync_runtime.require_purge_check(&entry.channel_id);
+            }
+        }
+        if checked.is_empty() {
+            // Nothing may replay until every channel is purge-checked. Keep the
+            // profile due so the next tick retries once the probe answers.
+            sync_runtime.reconcile_due.insert(profile_id.clone());
+            continue;
+        }
+        let prepared = prepare_queue_entries(journal, checked);
         if prepared.is_empty() {
             continue;
         }
@@ -14261,6 +14592,8 @@ mod tests {
             last_error: None,
         });
         let mut sync_runtime = SyncRuntime::default();
+        // F-042: replay waits for a completed tombstone probe.
+        sync_runtime.mark_purge_checked(&channel_id);
         sync_runtime.reconcile_due.insert(profile_id.clone());
         let store = Arc::new(MemoryStore::new());
         store
@@ -14458,6 +14791,8 @@ mod tests {
             last_error: None,
         });
         let mut sync_runtime = SyncRuntime::default();
+        // F-042: replay waits for a completed tombstone probe.
+        sync_runtime.mark_purge_checked(&channel_id);
         sync_runtime.reconcile_due.insert(profile_id.clone());
         let store = Arc::new(MemoryStore::new());
         store
@@ -20948,6 +21283,589 @@ mod tests {
                 "{command}: {response:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_tombstone_only_proves_a_purge_and_a_404_holds_replay() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let _capability = harness.remote_capability(workspace.path());
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels WHERE name = 'remote'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("channel");
+        let device_id = "00000000-0000-4000-8000-0000000000d1";
+
+        // A 200 with `present` is a live channel: no purge, replay may proceed.
+        let present = crate::workers::RemotePage {
+            status: 200,
+            body: json!({
+                "channel_id": channel_id,
+                "generation": 1,
+                "purged_at": null,
+                "outcome": "present"
+            })
+            .to_string(),
+            retry_after: None,
+        };
+        assert_eq!(
+            apply_tombstone(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &channel_id,
+                device_id,
+                &present,
+            )
+            .expect("present"),
+            "present"
+        );
+        assert!(harness.sync_runtime.purge_checked(&channel_id));
+        assert!(!harness.sync_runtime.purge_held(&channel_id));
+
+        // A bare 404 is never proof of a purge: the channel is held as
+        // `membership_revoked` and no cleanup runs.
+        let missing = crate::workers::RemotePage {
+            status: 404,
+            body: json!({"error": {"code": "not_found"}}).to_string(),
+            retry_after: None,
+        };
+        assert_eq!(
+            apply_tombstone(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &channel_id,
+                device_id,
+                &missing,
+            )
+            .expect("missing"),
+            "membership_revoked"
+        );
+        let (last_error, observed, desired): (Option<String>, String, String) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT last_error, observed_state, desired_state
+                 FROM channels WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("channel row");
+        assert_eq!(last_error.as_deref(), Some("membership_revoked"));
+        assert_eq!(observed, "membership_revoked");
+        assert_eq!(desired, "stopped", "a 404 stops syncing");
+        let bindings: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM bindings WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("bindings");
+        assert_eq!(bindings, 1, "a 404 performs no cleanup");
+        assert!(harness.sync_runtime.purge_held(&channel_id));
+
+        // Only a 200 `removed` tombstone proves the purge: it stops and
+        // unbinds the channel and records the durable `channel_purged` marker.
+        let removed = crate::workers::RemotePage {
+            status: 200,
+            body: json!({
+                "channel_id": channel_id,
+                "generation": 2,
+                "purged_at": "2026-01-01T00:00:00Z",
+                "outcome": "removed"
+            })
+            .to_string(),
+            retry_after: None,
+        };
+        assert_eq!(
+            apply_tombstone(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &channel_id,
+                device_id,
+                &removed,
+            )
+            .expect("removed"),
+            "purged"
+        );
+        let (desired, observed, last_error): (String, String, Option<String>) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state, last_error
+                 FROM channels WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("channel row");
+        assert_eq!(desired, "stopped");
+        assert_eq!(observed, "purged");
+        assert_eq!(last_error.as_deref(), Some("channel_purged"));
+        let bindings: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM bindings WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("bindings");
+        assert_eq!(bindings, 0, "the purge deletes every binding");
+        // The marker is durable: the channel can never restart or reattach.
+        let error = bindings::set_channel_state(
+            harness.journal.connection(),
+            "remote",
+            Some("engineering"),
+            "running",
+        )
+        .expect_err("a purged channel cannot restart");
+        assert_eq!(error.code, "channel_purged");
+        assert_eq!(error.exit_code(), 3);
+        // A confirmed purge leaves every process-local purge queue.
+        assert!(!harness.sync_runtime.purge_checked(&channel_id));
+        assert!(!harness.sync_runtime.purge_held(&channel_id));
+        assert!(!harness.sync_runtime.purge_due.contains(&channel_id));
+    }
+
+    #[test]
+    fn an_inconclusive_tombstone_answer_never_stops_or_cleans_up() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let _capability = harness.remote_capability(workspace.path());
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels WHERE name = 'remote'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("channel");
+        let agent_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1 LIMIT 1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("agent");
+        let device_id = "00000000-0000-4000-8000-0000000000d1";
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'queued',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![
+                    channel_id,
+                    agent_id,
+                    "00000000-0000-4000-8000-0000000000f1",
+                    "00000000-0000-4000-8000-0000000000e1"
+                ],
+            )
+            .unwrap();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO held_drafts
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, reason, held_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'digest', '{}', 'stale_generation',
+                         '2026-01-01T00:00:00Z')",
+                rusqlite::params![
+                    channel_id,
+                    agent_id,
+                    "00000000-0000-4000-8000-0000000000f2",
+                    "00000000-0000-4000-8000-0000000000e2"
+                ],
+            )
+            .unwrap();
+        for status in [401_u16, 403, 500] {
+            let page = crate::workers::RemotePage {
+                status,
+                body: json!({"error": {"code": "inconclusive"}}).to_string(),
+                retry_after: None,
+            };
+            assert_eq!(
+                apply_tombstone(
+                    &mut harness.journal,
+                    &mut harness.sync_runtime,
+                    &channel_id,
+                    device_id,
+                    &page,
+                )
+                .expect("inconclusive"),
+                "inconclusive",
+                "status {status} never proves a purge"
+            );
+            let (desired, observed): (String, String) = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT desired_state, observed_state FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![channel_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("channel row");
+            assert_eq!(desired, "running", "status {status} stops nothing");
+            assert_ne!(observed, "purged");
+            assert!(!harness.sync_runtime.purge_checked(&channel_id));
+            assert!(!harness.sync_runtime.purge_held(&channel_id));
+            assert!(harness.sync_runtime.purge_due.contains(&channel_id));
+        }
+        let bindings: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM bindings WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("bindings");
+        assert_eq!(bindings, 1, "an inconclusive answer performs no cleanup");
+        let queued: i64 = harness
+            .journal
+            .connection()
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .expect("outbox");
+        assert_eq!(queued, 1, "queued rows stay queued");
+        let held: i64 = harness
+            .journal
+            .connection()
+            .query_row("SELECT COUNT(*) FROM held_drafts", [], |row| row.get(0))
+            .expect("held");
+        assert_eq!(held, 1, "held drafts stay held");
+    }
+
+    #[test]
+    fn a_regression_quarantines_rows_and_rebuilds_without_skipping_a_reused_sequence() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let _capability = harness.remote_capability(workspace.path());
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels WHERE name = 'remote'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("channel");
+        let agent_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1 LIMIT 1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("agent");
+        let device_id = "00000000-0000-4000-8000-0000000000d1";
+        let timestamp = "2026-01-01T00:00:00Z";
+        // The device had synced to head 5 at generation 2.
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE channels SET generation = 2 WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+            )
+            .unwrap();
+        for seq in 1..=5 {
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, ?2, ?3, 'session_started', ?4, 2, ?5, '{}')",
+                    rusqlite::params![
+                        channel_id,
+                        seq,
+                        Uuid::new_v4().to_string(),
+                        agent_id,
+                        timestamp
+                    ],
+                )
+                .unwrap();
+        }
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO sync_cursors
+                 (channel_id, device_id, last_seq, state, last_error, updated_at)
+                 VALUES (?1, ?2, 5, 'idle', NULL, ?3)",
+                rusqlite::params![channel_id, device_id, timestamp],
+            )
+            .unwrap();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, sender_agent_id, kind, subject,
+                  body, created_at)
+                 VALUES (?1, ?2, ?2, ?3, 'status', 'kept', 'local history', ?4)",
+                rusqlite::params![
+                    channel_id,
+                    "00000000-0000-4000-8000-0000000000e9",
+                    agent_id,
+                    timestamp
+                ],
+            )
+            .unwrap();
+        for (operation_id, message_id, state) in [
+            (
+                "00000000-0000-4000-8000-0000000000f1",
+                "00000000-0000-4000-8000-0000000000e1",
+                "queued",
+            ),
+            (
+                "00000000-0000-4000-8000-0000000000f2",
+                "00000000-0000-4000-8000-0000000000e2",
+                "uncertain",
+            ),
+        ] {
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 2, 'digest', '[]', ?5, ?6, ?6)",
+                    rusqlite::params![
+                        channel_id,
+                        agent_id,
+                        operation_id,
+                        message_id,
+                        state,
+                        timestamp
+                    ],
+                )
+                .unwrap();
+        }
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO held_drafts
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, reason, held_at)
+                 VALUES (?1, ?2, ?3, ?4, 2, 'digest', '{}', 'stale_generation', ?5)",
+                rusqlite::params![
+                    channel_id,
+                    agent_id,
+                    "00000000-0000-4000-8000-0000000000f3",
+                    "00000000-0000-4000-8000-0000000000e3",
+                    timestamp
+                ],
+            )
+            .unwrap();
+
+        // The restored server is at head 3, generation 1.
+        let regression = crate::workers::RemotePage {
+            status: 200,
+            body: json!({
+                "events": [],
+                "next_after_seq": 3,
+                "head_seq": 3,
+                "generation": 1,
+                "visible_from_seq": 1,
+                "has_more": false
+            })
+            .to_string(),
+            retry_after: None,
+        };
+        apply_events_page(
+            &mut harness.journal,
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &channel_id,
+            device_id,
+            &regression,
+            timestamp,
+        )
+        .expect("regression page");
+        let quarantined: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM sync_quarantine WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(quarantined, 3, "queued, uncertain and held rows are moved");
+        let outbox: i64 = harness
+            .journal
+            .connection()
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        let held: i64 = harness
+            .journal
+            .connection()
+            .query_row("SELECT COUNT(*) FROM held_drafts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((outbox, held), (0, 0));
+        let events: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 3, "events above the restored head are deleted");
+        let (last_seq, state): (i64, String) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT last_seq, state FROM sync_cursors
+                 WHERE channel_id = ?1 AND device_id = ?2",
+                rusqlite::params![channel_id, device_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(last_seq, 0);
+        assert_eq!(state, "snapshot");
+        assert!(
+            harness.sync_runtime.more.contains(&channel_id),
+            "the snapshot rebuild is scheduled"
+        );
+        let generation: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT generation FROM channels WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation, 1, "the restored generation is adopted");
+
+        // The restored server appends a new message at sequence 4, a number
+        // this device had already passed. The snapshot rebuild delivers it once.
+        let new_message_id = "00000000-0000-4000-8000-000000000104";
+        let peer_id = "00000000-0000-4000-8000-0000000000b1";
+        let snapshot = crate::workers::RemotePage {
+            status: 200,
+            body: json!({
+                "channel_id": channel_id,
+                "phase": "open",
+                "generation": 1,
+                "snapshot_head": 4,
+                "visible_from_seq": 1,
+                "messages": [{
+                    "seq": 4,
+                    "message_id": new_message_id,
+                    "thread_id": new_message_id,
+                    "parent_id": null,
+                    "sender_agent_id": peer_id,
+                    "recipient_agent_id": null,
+                    "sender": "builder",
+                    "recipient": null,
+                    "kind": "status",
+                    "requires_response": false,
+                    "subject": "after restore",
+                    "body": "delivered once",
+                    "created_at": timestamp,
+                    "attribution": {
+                        "account_id": "unknown",
+                        "device_id": "unknown",
+                        "agent_id": peer_id,
+                        "agent": "builder",
+                        "username": "unknown",
+                        "hostname": "unknown",
+                        "session_id": "unknown"
+                    }
+                }],
+                "next_after_seq": 4,
+                "has_more": false
+            })
+            .to_string(),
+            retry_after: None,
+        };
+        apply_snapshot_page(
+            &mut harness.journal,
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &channel_id,
+            device_id,
+            &snapshot,
+            timestamp,
+        )
+        .expect("snapshot rebuild");
+        // A later empty events page at the same head is a duplicate, not a
+        // second delivery.
+        let tail = crate::workers::RemotePage {
+            status: 200,
+            body: json!({
+                "events": [],
+                "next_after_seq": 4,
+                "head_seq": 4,
+                "generation": 1,
+                "visible_from_seq": 1,
+                "has_more": false
+            })
+            .to_string(),
+            retry_after: None,
+        };
+        apply_events_page(
+            &mut harness.journal,
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &channel_id,
+            device_id,
+            &tail,
+            timestamp,
+        )
+        .expect("tail");
+        let delivered: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE message_id = ?1",
+                rusqlite::params![new_message_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(delivered, 1, "the reused sequence is delivered once");
+        let kept: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE message_id = ?1",
+                rusqlite::params!["00000000-0000-4000-8000-0000000000e9"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1, "local accepted messages are kept");
+        let cursor: (i64, String) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT last_seq, state FROM sync_cursors
+                 WHERE channel_id = ?1 AND device_id = ?2",
+                rusqlite::params![channel_id, device_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cursor, (4, "idle".to_owned()));
     }
 
     #[test]

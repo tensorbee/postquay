@@ -28,6 +28,7 @@ mod snapshot;
 mod spool;
 mod supervisor;
 mod sync;
+mod sync_quarantine;
 mod threads;
 mod tui;
 mod ui;

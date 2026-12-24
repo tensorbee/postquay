@@ -114,6 +114,14 @@ pub enum IngestResult {
     /// The channel was detached while this page was in flight (F-039). Nothing
     /// was stored and the cursor was not touched.
     Detached,
+    /// The page's head is below the local cursor or its generation is below the
+    /// local generation (F-042). A restored server must not be treated as a
+    /// duplicate: the caller quarantines pending work and rebuilds.
+    Regression {
+        server_head: i64,
+        server_generation: i64,
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +133,12 @@ pub enum SnapshotResult {
     /// The channel was detached while this page was in flight (F-039). Nothing
     /// was stored and the cursor was not touched.
     Detached,
+    /// The snapshot head or generation is behind this device (F-042).
+    Regression {
+        server_head: i64,
+        server_generation: i64,
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +239,19 @@ pub struct SyncRuntime {
     /// pass. Filled at daemon start, on reconnect, on re-login and after a
     /// resubmit; process-local only.
     pub reconcile_due: std::collections::HashSet<String>,
+    /// Channels that must be probed for a purge tombstone before any queue
+    /// replay (F-042, S7-R8). Filled at start, reconnect and re-login.
+    pub purge_due: std::collections::HashSet<String>,
+    /// Channels whose tombstone probe answered conclusively (a 200 tombstone or
+    /// a uniform 404). Only these may replay queued rows.
+    pub purge_checked: std::collections::HashSet<String>,
+    /// Channels whose 404 held replay without cleanup (`membership_revoked`).
+    pub purge_held: std::collections::HashSet<String>,
+    /// The earliest time an inconclusive probe may retry.
+    pub purge_retry_at: HashMap<String, std::time::Instant>,
+    /// Channels with a tombstone probe in flight. It is separate from `inflight`
+    /// so a probe never blocks a catch-up sync; only queue replay waits for it.
+    pub purge_inflight: std::collections::HashSet<String>,
 }
 
 impl Default for SyncRuntime {
@@ -249,6 +276,11 @@ impl Default for SyncRuntime {
             last_activity: HashMap::new(),
             ready_due: std::collections::HashSet::new(),
             reconcile_due: std::collections::HashSet::new(),
+            purge_due: std::collections::HashSet::new(),
+            purge_checked: std::collections::HashSet::new(),
+            purge_held: std::collections::HashSet::new(),
+            purge_retry_at: HashMap::new(),
+            purge_inflight: std::collections::HashSet::new(),
         }
     }
 }
@@ -320,6 +352,77 @@ impl SyncRuntime {
     pub fn clear_refusal(&mut self, channel_id: &str) {
         self.refusals.remove(channel_id);
         self.retry_at.remove(channel_id);
+    }
+
+    /// Mark one channel as owing a tombstone probe before any replay. A new
+    /// trigger (start, reconnect, re-login) invalidates an earlier check.
+    pub fn require_purge_check(&mut self, channel_id: &str) {
+        self.purge_checked.remove(channel_id);
+        self.purge_held.remove(channel_id);
+        self.purge_retry_at.remove(channel_id);
+        self.purge_due.insert(channel_id.to_owned());
+    }
+
+    pub fn purge_checked(&self, channel_id: &str) -> bool {
+        self.purge_checked.contains(channel_id)
+    }
+
+    pub fn purge_held(&self, channel_id: &str) -> bool {
+        self.purge_held.contains(channel_id)
+    }
+
+    pub fn mark_purge_checked(&mut self, channel_id: &str) {
+        self.purge_due.remove(channel_id);
+        self.purge_held.remove(channel_id);
+        self.purge_retry_at.remove(channel_id);
+        self.purge_checked.insert(channel_id.to_owned());
+    }
+
+    /// A 404 without a tombstone is `membership_revoked`: replay is held and
+    /// nothing is cleaned up (S7-R6).
+    pub fn mark_purge_held(&mut self, channel_id: &str) {
+        self.purge_due.remove(channel_id);
+        self.purge_retry_at.remove(channel_id);
+        self.purge_checked.remove(channel_id);
+        self.purge_held.insert(channel_id.to_owned());
+    }
+
+    /// An inconclusive answer keeps the channel due and waits out a backoff.
+    pub fn schedule_purge_retry(&mut self, channel_id: &str, delay: std::time::Duration) {
+        self.purge_retry_at
+            .insert(channel_id.to_owned(), std::time::Instant::now() + delay);
+    }
+
+    pub fn purge_retry_ready(&self, channel_id: &str) -> bool {
+        self.purge_retry_at
+            .get(channel_id)
+            .is_none_or(|at| std::time::Instant::now() >= *at)
+    }
+
+    pub fn take_purge_due(&mut self, channel_id: &str) -> bool {
+        self.purge_due.remove(channel_id)
+    }
+
+    pub fn purge_inflight(&self, channel_id: &str) -> bool {
+        self.purge_inflight.contains(channel_id)
+    }
+
+    pub fn begin_purge_probe(&mut self, channel_id: &str) {
+        self.purge_inflight.insert(channel_id.to_owned());
+    }
+
+    pub fn finish_purge_probe(&mut self, channel_id: &str) {
+        self.purge_inflight.remove(channel_id);
+    }
+
+    /// Drop all process-local purge state for one channel. A confirmed purge
+    /// never restarts, so the channel leaves every queue.
+    pub fn clear_purge(&mut self, channel_id: &str) {
+        self.purge_due.remove(channel_id);
+        self.purge_checked.remove(channel_id);
+        self.purge_held.remove(channel_id);
+        self.purge_retry_at.remove(channel_id);
+        self.purge_inflight.remove(channel_id);
     }
 
     /// Keep the channel scheduled and wait before the next attempt. The flag
@@ -725,6 +828,69 @@ fn ensure_actor(
     Ok(())
 }
 
+fn local_generation(connection: &Connection, channel_id: &str) -> Result<i64, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT generation FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
+
+/// A page whose head is below the local cursor or whose generation is below the
+/// local generation is a regression. A head regression takes precedence: the
+/// server is behind on durable events, so the restored generation is used too.
+fn regression(
+    connection: &Connection,
+    channel_id: &str,
+    local_cursor: i64,
+    server_head: i64,
+    server_generation: i64,
+) -> Result<Option<IngestResult>, ErrorBody> {
+    let local_generation = local_generation(connection, channel_id)?;
+    if server_head < local_cursor {
+        return Ok(Some(IngestResult::Regression {
+            server_head,
+            server_generation,
+            reason: crate::sync_quarantine::SERVER_REGRESSION,
+        }));
+    }
+    if server_generation < local_generation {
+        return Ok(Some(IngestResult::Regression {
+            server_head,
+            server_generation,
+            reason: crate::sync_quarantine::GENERATION_REGRESSION,
+        }));
+    }
+    Ok(None)
+}
+
+fn snapshot_regression(
+    connection: &Connection,
+    channel_id: &str,
+    local_cursor: i64,
+    snapshot_head: i64,
+    server_generation: i64,
+) -> Result<Option<SnapshotResult>, ErrorBody> {
+    let local_generation = local_generation(connection, channel_id)?;
+    if snapshot_head < local_cursor {
+        return Ok(Some(SnapshotResult::Regression {
+            server_head: snapshot_head,
+            server_generation,
+            reason: crate::sync_quarantine::SERVER_REGRESSION,
+        }));
+    }
+    if server_generation < local_generation {
+        return Ok(Some(SnapshotResult::Regression {
+            server_head: snapshot_head,
+            server_generation,
+            reason: crate::sync_quarantine::GENERATION_REGRESSION,
+        }));
+    }
+    Ok(None)
+}
+
 /// One page in one transaction. The cursor moves only after every event and
 /// message row is inserted, and never past a gap.
 pub fn ingest_events(
@@ -734,11 +900,29 @@ pub fn ingest_events(
     page: &EventsPage,
 ) -> Result<IngestResult, ErrorBody> {
     // A detached channel never accepts a server page: the bindings are gone
-    // and the cache may have been cleared (F-039).
+    // and the cache may have been cleared (F-039). A confirmed purge is equally
+    // final: an in-flight page fetched before the tombstone must not resurrect
+    // content after the local stop (F-042, S7-R7).
     if bindings::channel_detached(connection, channel_id)? {
         return Ok(IngestResult::Detached);
     }
+    if bindings::channel_purged(connection, channel_id)? {
+        return Ok(IngestResult::Detached);
+    }
     let current = ensure_cursor(connection, channel_id, device_id, page.visible_from_seq)?;
+    // A restored server may report a head or generation behind this device.
+    // The check runs before the duplicate and silent-complete branches, so a
+    // cursor ahead of the restored head is a regression, never a duplicate
+    // (F-042, S7-R8).
+    if let Some(result) = regression(
+        connection,
+        channel_id,
+        current.last_seq,
+        page.head_seq,
+        page.generation,
+    )? {
+        return Ok(result);
+    }
     if page.events.is_empty() {
         mark_state(
             connection,
@@ -923,24 +1107,26 @@ pub fn ingest_snapshot(
     device_id: &str,
     page: &SnapshotPage,
 ) -> Result<SnapshotResult, ErrorBody> {
-    // A detached channel never accepts a snapshot page (F-039).
+    // A detached channel never accepts a snapshot page (F-039). A purged
+    // channel keeps readable history but never accepts a stale snapshot page
+    // (F-042, S7-R7).
     if bindings::channel_detached(connection, channel_id)? {
         return Ok(SnapshotResult::Detached);
     }
+    if bindings::channel_purged(connection, channel_id)? {
+        return Ok(SnapshotResult::Detached);
+    }
     let current = ensure_cursor(connection, channel_id, device_id, page.visible_from_seq)?;
-    if page.snapshot_head < current.last_seq {
-        // A head below the cursor cannot rebuild anything; keep the cursor and
-        // let the events route continue.
-        connection
-            .execute(
-                "UPDATE sync_cursors
-                 SET state = 'idle', last_error = NULL, snapshot_head = NULL,
-                     snapshot_generation = NULL, updated_at = ?3
-                 WHERE channel_id = ?1 AND device_id = ?2",
-                params![channel_id, device_id, now_text()],
-            )
-            .map_err(|_| journal_error())?;
-        return Ok(SnapshotResult::Complete);
+    // Before the silent-complete branch: a snapshot head or generation behind
+    // this device is a regression, not an empty repair (F-042).
+    if let Some(result) = snapshot_regression(
+        connection,
+        channel_id,
+        current.last_seq,
+        page.snapshot_head,
+        page.generation,
+    )? {
+        return Ok(result);
     }
     let own = own_agents(connection, channel_id)?;
     let transaction = connection.transaction().map_err(|_| journal_error())?;
@@ -2579,5 +2765,233 @@ mod tests {
         assert_eq!(desired, "stopped", "a snapshot never starts the binding");
         assert_eq!(observed, "stopped", "the observed archive is cleared");
         assert_eq!(generation, 4);
+    }
+
+    #[test]
+    fn a_head_regression_is_detected_before_the_duplicate_branch() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        let applied = ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(
+                (1..=5).map(|seq| event(seq, &peer, "builder")).collect(),
+                5,
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(matches!(applied, IngestResult::Advanced { .. }));
+        // A restored server reports head 3 with no events. The old code would
+        // have called this a duplicate; F-042 detects the regression first.
+        let result = ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &EventsPage {
+                events: Vec::new(),
+                next_after_seq: 3,
+                head_seq: 3,
+                generation: 1,
+                visible_from_seq: 1,
+                has_more: false,
+            },
+        )
+        .unwrap();
+        match result {
+            IngestResult::Regression {
+                server_head,
+                server_generation,
+                reason,
+            } => {
+                assert_eq!(server_head, 3);
+                assert_eq!(server_generation, 1);
+                assert_eq!(reason, crate::sync_quarantine::SERVER_REGRESSION);
+            }
+            other => panic!("expected a head regression, got {other:?}"),
+        }
+        let cursor = cursor(journal.connection(), &channel_id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cursor.last_seq, 5,
+            "the regression writes nothing by itself"
+        );
+    }
+
+    #[test]
+    fn a_generation_regression_is_detected_before_the_duplicate_branch() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        let mut applied_page = page(vec![event(1, &peer, "builder")], 1, false);
+        applied_page.generation = 2;
+        ingest_events(journal.connection_mut(), &channel_id, DEVICE, &applied_page).unwrap();
+        let result = ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &EventsPage {
+                events: Vec::new(),
+                next_after_seq: 1,
+                head_seq: 1,
+                generation: 1,
+                visible_from_seq: 1,
+                has_more: false,
+            },
+        )
+        .unwrap();
+        match result {
+            IngestResult::Regression {
+                server_head,
+                server_generation,
+                reason,
+            } => {
+                assert_eq!(server_head, 1);
+                assert_eq!(server_generation, 1);
+                assert_eq!(reason, crate::sync_quarantine::GENERATION_REGRESSION);
+            }
+            other => panic!("expected a generation regression, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_head_regression_is_detected_before_the_silent_complete() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(
+                (1..=5).map(|seq| event(seq, &peer, "builder")).collect(),
+                5,
+                false,
+            ),
+        )
+        .unwrap();
+        let result = ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &SnapshotPage {
+                channel_id: channel_id.clone(),
+                phase: "open".to_owned(),
+                generation: 1,
+                snapshot_head: 3,
+                visible_from_seq: 1,
+                messages: Vec::new(),
+                next_after_seq: 3,
+                has_more: false,
+            },
+        )
+        .unwrap();
+        match result {
+            SnapshotResult::Regression {
+                server_head,
+                server_generation,
+                reason,
+            } => {
+                assert_eq!(server_head, 3);
+                assert_eq!(server_generation, 1);
+                assert_eq!(reason, crate::sync_quarantine::SERVER_REGRESSION);
+            }
+            other => panic!("expected a snapshot regression, got {other:?}"),
+        }
+        let cursor = cursor(journal.connection(), &channel_id, DEVICE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.last_seq, 5, "the snapshot writes nothing by itself");
+        assert_eq!(cursor.state, "idle");
+    }
+
+    #[test]
+    fn a_snapshot_generation_regression_is_detected() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        let mut applied_page = page(vec![event(1, &peer, "builder")], 1, false);
+        applied_page.generation = 2;
+        ingest_events(journal.connection_mut(), &channel_id, DEVICE, &applied_page).unwrap();
+        let result = ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &SnapshotPage {
+                channel_id: channel_id.clone(),
+                phase: "open".to_owned(),
+                generation: 1,
+                snapshot_head: 1,
+                visible_from_seq: 1,
+                messages: Vec::new(),
+                next_after_seq: 1,
+                has_more: false,
+            },
+        )
+        .unwrap();
+        match result {
+            SnapshotResult::Regression {
+                server_head,
+                server_generation,
+                reason,
+            } => {
+                assert_eq!(server_head, 1);
+                assert_eq!(server_generation, 1);
+                assert_eq!(reason, crate::sync_quarantine::GENERATION_REGRESSION);
+            }
+            other => panic!("expected a snapshot generation regression, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_purged_channel_never_accepts_a_stale_events_or_snapshot_page() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET observed_state = 'purged',
+                 last_error = 'channel_purged' WHERE channel_id = ?1",
+                params![channel_id],
+            )
+            .unwrap();
+        let peer = Uuid::new_v4().to_string();
+        let events = ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &page(vec![event(1, &peer, "builder")], 1, false),
+        )
+        .unwrap();
+        assert_eq!(events, IngestResult::Detached);
+        let snapshot = ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &SnapshotPage {
+                channel_id: channel_id.clone(),
+                phase: "open".to_owned(),
+                generation: 1,
+                snapshot_head: 1,
+                visible_from_seq: 1,
+                messages: Vec::new(),
+                next_after_seq: 1,
+                has_more: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(snapshot, SnapshotResult::Detached);
+        let events: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 0, "a purged channel stores no stale page");
     }
 }

@@ -353,6 +353,10 @@ pub enum WorkerRequest {
         after_seq: i64,
         generation: Option<i64>,
     },
+    /// Read one channel's purge tombstone before any queue replay (F-042).
+    FetchTombstone {
+        channel_id: String,
+    },
     /// Open (or retry) the profile's hint socket. The worker keeps reconnecting
     /// itself after the first request, so the service sends this once.
     OpenStream,
@@ -641,6 +645,12 @@ pub enum WorkerOutcome {
     LifecycleStatus(Value),
     /// One purge job status read (F-041).
     JobStatus(Value),
+    /// One tombstone probe result (F-042). The page status distinguishes a
+    /// confirmed tombstone (200), a uniform 404 and an inconclusive answer.
+    Tombstone {
+        channel_id: String,
+        page: RemotePage,
+    },
     /// One transfer or leave receipt read by the operator terminal (F-038).
     Receipt(Value),
     /// One created duty (F-035).
@@ -2201,6 +2211,16 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::FetchTombstone { channel_id } => {
+            match fetch_tombstone(cache, identity, store, remote, &channel_id) {
+                Ok(page) => WorkerReport {
+                    outcome: WorkerOutcome::Tombstone { channel_id, page },
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         // `OpenStream` is handled by the worker loop, which owns the socket.
         WorkerRequest::OpenStream => WorkerReport {
             outcome: WorkerOutcome::SessionActive,
@@ -2270,6 +2290,26 @@ fn fetch_snapshot(
         }),
         _ => Err(remote_failure(&response)),
     }
+}
+
+/// Probe one channel's purge tombstone. Every status is returned to the service
+/// so only a 200 tombstone proves a purge; 404, 401, 403, 5xx, a timeout and a
+/// transport failure never do (S7-R6).
+fn fetch_tombstone(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+) -> Result<RemotePage, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_tombstone(&identity.origin, token, channel_id)
+    })?;
+    Ok(RemotePage {
+        status: response.status,
+        body: response.body.to_string(),
+        retry_after: response.retry_after,
+    })
 }
 
 fn now_text() -> String {

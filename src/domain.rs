@@ -473,6 +473,24 @@ impl ErrorBody {
         )
     }
 
+    /// A confirmed purge is irreversible on this device (F-042).
+    pub fn channel_purged() -> Self {
+        Self::new(
+            "channel_purged",
+            false,
+            "The channel was purged; it can never be restarted or reattached on this device.",
+        )
+    }
+
+    /// The restored server is behind this device's cursor or generation (F-042).
+    pub fn server_regression() -> Self {
+        Self::new(
+            "server_regression",
+            false,
+            "The server is behind this device after a restore; pending work is quarantined and the channel rebuilds from a snapshot.",
+        )
+    }
+
     /// The export destination could not be written (F-039).
     pub fn export_failed() -> Self {
         Self::new(
@@ -874,6 +892,7 @@ impl ErrorBody {
             | "unknown_agent"
             | "invite_not_found"
             | "attachment_not_found"
+            | "channel_purged"
             | "not_found" => 3,
             "session_required"
             | "session_invalid"
@@ -896,7 +915,10 @@ impl ErrorBody {
             | "not_requester"
             | "grant_required"
             | "not_coordinator" => 5,
-            "stale_generation" | "operation_conflict" | "upload_offset_mismatch" => 6,
+            "stale_generation"
+            | "operation_conflict"
+            | "upload_offset_mismatch"
+            | "server_regression" => 6,
             "claim_held"
             | "lease_superseded"
             | "lease_expired"
@@ -934,7 +956,12 @@ impl ErrorBody {
             | "attachment_not_verified"
             | "request_too_large" => 2,
             "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
-            "pending_work" | "channel_detached" | "channel_not_detached" | "export_failed" => 2,
+            "pending_work"
+            | "channel_detached"
+            | "channel_not_detached"
+            | "export_failed"
+            | "deletions_unavailable"
+            | "deletions_invalid" => 2,
             _ => 2,
         }
     }

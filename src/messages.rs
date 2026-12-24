@@ -1214,6 +1214,24 @@ pub fn profiles_with_queue(connection: &Connection) -> Result<Vec<String>, Error
         .map_err(|_| journal_error())
 }
 
+/// Every channel that still holds queued, uncertain or held rows. A tombstone
+/// probe runs for each before any replay (F-042, S7-R8).
+pub fn channels_with_pending(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT DISTINCT channel_id FROM (
+                 SELECT channel_id FROM outbox WHERE state IN ('queued','uncertain')
+                 UNION SELECT channel_id FROM held_drafts
+             ) ORDER BY channel_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
 /// One stored queued or uncertain row by operation ID, or `None`.
 pub fn queue_entry(
     connection: &Connection,
@@ -1942,11 +1960,75 @@ pub fn queue_values(
             "age": age_seconds(Some(&updated_at)),
         }));
     }
+    // Quarantined rows are outside the sync queue. They carry IDs, state words,
+    // the quarantine reason and timestamps only: never a body, subject or
+    // replay payload (F-042).
+    let mut statement = connection
+        .prepare(
+            "SELECT q.channel_id, c.name, p.name, q.operation_id, q.message_id,
+                    q.source_state, q.original_reason, q.reason, q.quarantined_at
+             FROM sync_quarantine q
+             JOIN channels c ON c.channel_id = q.channel_id
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
+             WHERE (?1 IS NULL OR c.name = ?1)
+               AND (?2 IS NULL OR p.name = ?2)
+             ORDER BY q.quarantined_at, q.operation_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel, profile], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    let mut quarantined = Vec::new();
+    for row in rows {
+        let (
+            channel_id,
+            channel_name,
+            profile_name,
+            operation_id,
+            message_id,
+            source_state,
+            original_reason,
+            reason,
+            quarantined_at,
+        ) = row.map_err(|_| journal_error())?;
+        quarantined.push(json!({
+            "operation_id": operation_id,
+            "message_id": message_id,
+            "channel_id": channel_id,
+            "channel": channel_name,
+            "profile": profile_name,
+            "state": "quarantined",
+            "source_state": source_state,
+            "original_reason": original_reason,
+            "reason": reason,
+            "queued_at": Value::Null,
+            "expires_at": Value::Null,
+            "uncertain_since": Value::Null,
+            "remote_seq": Value::Null,
+            "result": Value::Null,
+            "age": age_seconds(Some(&quarantined_at)),
+        }));
+    }
+    let quarantined_count = quarantined.len();
     Ok(json!({
         "queued": queued,
         "uncertain": uncertain,
         "held": held,
         "expired": expired,
+        "quarantined": quarantined,
+        "quarantined_count": quarantined_count,
     }))
 }
 
@@ -1960,6 +2042,18 @@ fn validate_full_id(operation_id: &str) -> Result<(), ErrorBody> {
 /// call is made and no message is sent.
 pub fn discard(connection: &mut Connection, operation_id: &str) -> Result<Value, ErrorBody> {
     validate_full_id(operation_id)?;
+    // A quarantined row is outside the sync queue and is removed by full
+    // operation ID, together with its upload progress (S7-R2 decision 22).
+    if crate::sync_quarantine::find(connection, operation_id)?.is_some() {
+        let discarded = crate::sync_quarantine::discard(connection, operation_id)?
+            .ok_or_else(unknown_receipt)?;
+        return Ok(json!({
+            "operation_id": operation_id,
+            "discarded": true,
+            "state": "quarantined",
+            "reason": discarded.1,
+        }));
+    }
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     let held = transaction
         .execute(
@@ -2006,7 +2100,7 @@ pub fn discard(connection: &mut Connection, operation_id: &str) -> Result<Value,
         Some(_) => Err(ErrorBody::new(
             "not_discardable",
             false,
-            "Only a held draft or a queued row can be discarded.",
+            "Only a held draft, a queued row or a quarantined row can be discarded.",
         )),
         None => Err(unknown_receipt()),
     }
@@ -2141,6 +2235,15 @@ pub fn resubmit_source(
         result,
     )) = row
     else {
+        // A quarantined row can never be replayed automatically. Its
+        // generation no longer exists after a regression, and a purged channel
+        // can never be reattached (F-042, S7-R7).
+        if let Some((_, reason)) = crate::sync_quarantine::find(connection, operation_id)? {
+            return Err(match reason.as_str() {
+                "channel_purged" => ErrorBody::channel_purged(),
+                _ => ErrorBody::server_regression(),
+            });
+        }
         return Err(unknown_receipt());
     };
     if state == "uncertain" {

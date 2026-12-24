@@ -807,3 +807,109 @@ fn run_flow() {
     let _ = device_id;
     daemon.kill();
 }
+
+/// F-042: a quarantined row is outside the sync queue. It is listed by ID,
+/// state and reason only, discarded by full operation ID, and refused by
+/// `queue resubmit` with `server_regression` or `channel_purged`. The journal
+/// is seeded while the service is stopped; no credential or server is used.
+#[test]
+fn quarantined_rows_are_listed_discarded_and_refused_for_resubmit() {
+    let home = private_tempdir();
+    let guard = start_daemon(home.path());
+    assert!(run(home.path(), &["service", "stop"]).status.success());
+    drop(guard);
+    let database = home.path().join("journal.sqlite");
+    let connection = rusqlite::Connection::open(&database).expect("journal");
+    let channel_id = "00000000-0000-4000-8000-0000000000c1";
+    let agent_id = "00000000-0000-4000-8000-0000000000a1";
+    let regression = "00000000-0000-4000-8000-0000000000f1";
+    let purged = "00000000-0000-4000-8000-0000000000f2";
+    connection
+        .execute(
+            "INSERT INTO channels
+             (channel_id, generation, name, desired_state, observed_state,
+              policy_revision, last_error, created_at, updated_at)
+             VALUES (?1, 2, 'remote', 'stopped', 'purged', 0, 'channel_purged',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            rusqlite::params![channel_id],
+        )
+        .expect("channel");
+    for (operation_id, message_id, reason) in [
+        (
+            regression,
+            "00000000-0000-4000-8000-0000000000e1",
+            "server_regression",
+        ),
+        (
+            purged,
+            "00000000-0000-4000-8000-0000000000e2",
+            "channel_purged",
+        ),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO sync_quarantine
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, staged_files, source_state, original_reason, reason,
+                  quarantined_at)
+                 VALUES (?1, ?2, ?3, ?4, 2, 'digest', '{}', '[]', 'queued', 'queued',
+                         ?5, '2026-01-01T00:00:00Z')",
+                rusqlite::params![channel_id, agent_id, operation_id, message_id, reason],
+            )
+            .expect("quarantined row");
+    }
+    drop(connection);
+
+    let guard = start_daemon(home.path());
+    let list = ok(home.path(), &["queue", "list", "--json"]);
+    assert_eq!(
+        list["data"]["quarantined_count"].as_u64(),
+        Some(2),
+        "{list}"
+    );
+    let rows = list["data"]["quarantined"].as_array().expect("rows");
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["state"].as_str(), Some("quarantined"));
+        assert!(row["reason"].as_str().is_some());
+        assert!(row.get("body").is_none(), "no body");
+        assert!(row.get("subject").is_none(), "no subject");
+        assert!(row.get("payload").is_none(), "no replay payload");
+    }
+
+    // A regression row can never be replayed: its generation is gone.
+    let refused = run(home.path(), &["queue", "resubmit", regression, "--json"]);
+    let refused_value = envelope(&refused);
+    assert!(!refused.status.success(), "{refused_value}");
+    assert_eq!(
+        refused_value["error"]["code"].as_str(),
+        Some("server_regression")
+    );
+    assert_eq!(refused.status.code(), Some(6));
+
+    // A purged channel can never be reattached or resubmitted.
+    let refused = run(home.path(), &["queue", "resubmit", purged, "--json"]);
+    let refused_value = envelope(&refused);
+    assert!(!refused.status.success(), "{refused_value}");
+    assert_eq!(
+        refused_value["error"]["code"].as_str(),
+        Some("channel_purged")
+    );
+    assert_eq!(refused.status.code(), Some(3));
+
+    let discarded = ok(home.path(), &["queue", "discard", regression, "--json"]);
+    assert_eq!(discarded["data"]["discarded"].as_bool(), Some(true));
+    assert_eq!(discarded["data"]["state"].as_str(), Some("quarantined"));
+    assert_eq!(
+        discarded["data"]["reason"].as_str(),
+        Some("server_regression")
+    );
+    let list = ok(home.path(), &["queue", "list", "--json"]);
+    assert_eq!(
+        list["data"]["quarantined_count"].as_u64(),
+        Some(1),
+        "{list}"
+    );
+    assert!(run(home.path(), &["service", "stop"]).status.success());
+    drop(guard);
+}

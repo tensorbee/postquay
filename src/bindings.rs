@@ -181,6 +181,11 @@ pub fn set_channel_state(
     if desired == "running" && resolved.detached_at.is_some() {
         return Err(ErrorBody::channel_detached());
     }
+    if desired == "running" && channel_purged(connection, &resolved.channel_id)? {
+        // A confirmed purge is irreversible on this device: the channel can
+        // never be restarted or reattached (S7-R7).
+        return Err(ErrorBody::channel_purged());
+    }
     connection
         .execute(
             "UPDATE channels
@@ -243,11 +248,12 @@ struct PendingCounts {
     queued: i64,
     uncertain: i64,
     held: i64,
+    quarantined: i64,
 }
 
 impl PendingCounts {
     fn total(self) -> i64 {
-        self.queued + self.uncertain + self.held
+        self.queued + self.uncertain + self.held + self.quarantined
     }
 
     fn json(self) -> Value {
@@ -255,12 +261,13 @@ impl PendingCounts {
             "queued": self.queued,
             "uncertain": self.uncertain,
             "held": self.held,
+            "quarantined": self.quarantined,
         })
     }
 }
 
 fn pending_counts(connection: &Connection, channel_id: &str) -> Result<PendingCounts, ErrorBody> {
-    connection
+    let mut counts = connection
         .query_row(
             "SELECT
                (SELECT COUNT(*) FROM outbox
@@ -274,10 +281,13 @@ fn pending_counts(connection: &Connection, channel_id: &str) -> Result<PendingCo
                     queued: row.get(0)?,
                     uncertain: row.get(1)?,
                     held: row.get(2)?,
+                    quarantined: 0,
                 })
             },
         )
-        .map_err(|_| journal_error())
+        .map_err(|_| journal_error())?;
+    counts.quarantined = crate::sync_quarantine::count(connection, channel_id)?;
+    Ok(counts)
 }
 
 /// Detach one remote channel locally. One short `BEGIN IMMEDIATE` transaction
@@ -307,6 +317,11 @@ pub fn detach(
         && !options.discard_pending
         && options.export.is_none()
     {
+        return Err(ErrorBody::pending_work(pending.json()));
+    }
+    // A purged channel's history may be removed only after its quarantine is
+    // settled; otherwise the operator still has unsent material to inspect.
+    if options.remove_cache && pending.quarantined > 0 {
         return Err(ErrorBody::pending_work(pending.json()));
     }
     // Export copies are written before the transaction and never settle the
@@ -368,7 +383,9 @@ pub fn detach(
     transaction
         .execute(
             "UPDATE channels
-             SET desired_state = 'stopped', observed_state = 'detached',
+             SET desired_state = 'stopped',
+                 observed_state = CASE WHEN observed_state = 'purged'
+                     THEN 'purged' ELSE 'detached' END,
                  detached_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                  cache_cleared_at = CASE WHEN ?1 = 1
                      THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
@@ -576,6 +593,9 @@ pub fn reattach(
     if resolved.profile_id.is_none() || resolved.remote_channel_id.is_none() {
         return Err(ErrorBody::unsupported_detach());
     }
+    if channel_purged(connection, &resolved.channel_id)? {
+        return Err(ErrorBody::channel_purged());
+    }
     if resolved.detached_at.is_none() {
         return Err(ErrorBody::channel_not_detached());
     }
@@ -671,6 +691,83 @@ pub fn reattach(
         "agent": agent_name,
         "root": root,
         "detached_at": Value::Null,
+    }))
+}
+
+/// Whether a channel was confirmed purged on this device (F-042). The marker is
+/// durable: a purge can never be undone locally.
+pub(crate) fn channel_purged(connection: &Connection, channel_id: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT observed_state = 'purged'
+                    OR COALESCE(last_error, '') = 'channel_purged'
+             FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .map_err(|_| journal_error())
+}
+
+/// Apply a confirmed purge to one local channel (S7-R7). One transaction stops
+/// the channel, deletes every binding, marks it `purged`, suppresses its
+/// notifications by leaving it stopped, and moves every queued, uncertain and
+/// held row into `sync_quarantine` with `channel_purged`. Local history, spool
+/// files and `upload_progress` stay readable until the operator removes them.
+pub fn apply_purged(
+    connection: &mut Connection,
+    channel_id: &str,
+    generation: i64,
+) -> Result<Value, ErrorBody> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| journal_error())?;
+    let exists: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if !exists {
+        return Err(unknown_channel());
+    }
+    let report = crate::sync_quarantine::quarantine_purged(&transaction, channel_id)?;
+    transaction
+        .execute(
+            "DELETE FROM bindings WHERE channel_id = ?1",
+            params![channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE channels
+             SET desired_state = 'stopped', observed_state = 'purged',
+                 last_error = 'channel_purged',
+                 generation = MAX(generation, ?2),
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1",
+            params![channel_id, generation],
+        )
+        .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE sync_cursors
+             SET state = 'idle', snapshot_head = NULL, snapshot_generation = NULL,
+                 last_error = 'channel_purged',
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1",
+            params![channel_id],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(json!({
+        "channel_id": channel_id,
+        "observed_state": "purged",
+        "quarantined": report.total(),
+        "queued": report.queued,
+        "uncertain": report.uncertain,
+        "held": report.held,
     }))
 }
 

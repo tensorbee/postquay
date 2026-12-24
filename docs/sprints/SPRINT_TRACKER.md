@@ -47,3 +47,4 @@ Generated from done stories and completion records.
 | F-039 | Local detach and membership management | S07 | S | not measured | 2026-12-24 |
 | F-040 | Archive, restore and generation fencing | S07 | M | not measured | 2026-12-24 |
 | F-041 | Resumable purge job | S07 | M | not measured | 2026-12-24 |
+| F-042 | Deletion records and backup reconciliation | S07 | M | not measured | 2026-12-24 |

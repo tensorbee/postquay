@@ -73,17 +73,21 @@ pub struct TestServer {
     child: Child,
     pub address: SocketAddr,
     pub directory: Option<tempfile::TempDir>,
+    /// The single readiness line printed before serving (F-042 reports
+    /// `deletions_applied` and `deletions_unverified`).
+    pub readiness: Value,
     stderr: Option<ChildStderr>,
 }
 
 impl TestServer {
     pub fn start(config: &Path, directory: tempfile::TempDir) -> Self {
-        let (child, address) = spawn_server(config);
+        let (child, address, readiness) = spawn_server(config);
         Self {
             stderr: None,
             child,
             address,
             directory: Some(directory),
+            readiness,
         }
     }
 
@@ -141,9 +145,10 @@ impl TestServer {
         self.stderr = None;
         let directory = self.directory.as_ref().expect("server directory");
         let config = directory.path().join("server.toml");
-        let (child, address) = spawn_server(&config);
+        let (child, address, readiness) = spawn_server(&config);
         self.child = child;
         self.address = address;
+        self.readiness = readiness;
         self.stderr = self.child.stderr.take();
         wait_until_ready(address);
         self
@@ -159,7 +164,7 @@ impl Drop for TestServer {
     }
 }
 
-fn spawn_server(config: &Path) -> (Child, SocketAddr) {
+fn spawn_server(config: &Path) -> (Child, SocketAddr, Value) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(["serve", "--config"])
         .arg(config)
@@ -188,12 +193,24 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr) {
         "unexpected readiness line: {line:?}"
     );
     assert_eq!(readiness["schema_version"].as_u64(), Some(12));
+    assert!(
+        readiness
+            .get("deletions_applied")
+            .and_then(Value::as_u64)
+            .is_some(),
+        "the readiness line reports applied deletion records: {line:?}"
+    );
+    assert_eq!(
+        readiness["deletions_unverified"].as_bool(),
+        Some(false),
+        "the readiness line reports verified deletion history: {line:?}"
+    );
     let address: SocketAddr = readiness["listen"]
         .as_str()
         .expect("listen string")
         .parse()
         .expect("socket address");
-    (child, address)
+    (child, address, readiness)
 }
 
 fn wait_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {

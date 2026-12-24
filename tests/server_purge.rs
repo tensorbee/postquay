@@ -1268,3 +1268,130 @@ fn an_unremovable_channel_file_fails_honestly_and_resumes_after_a_restart() {
         "the channel directory is gone"
     );
 }
+
+/// F-042: the tombstone route is the only proof of a purge. A live channel is
+/// answered only to an active channel member (another organisation, a non-member
+/// or a revoked membership is the uniform 404); a purged channel answers 200 with
+/// `removed` to any active organisation member, because the purge deleted the
+/// memberships; an unknown channel is the uniform 404 (S7-R6).
+#[test]
+fn tombstone_route_proves_purge_and_is_uniform_404_otherwise() {
+    let issuer = TestIssuer::start();
+    let server = start(&issuer, "");
+    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", ORG);
+    let token = access(&admin);
+    let channel = create_channel(&server, &token, "pilot");
+    let channel_id = channel["channel_id"]
+        .as_str()
+        .expect("channel id")
+        .to_owned();
+    let agent_id = channel["agent_id"].as_str().expect("agent id").to_owned();
+    let session = create_session(&server, &token, &channel_id, &agent_id);
+    publish_status(&server, &token, &channel_id, 1, &session);
+
+    // A second active organisation member who is not in the channel sees the
+    // uniform 404 for a live channel: the route checks channel membership, like
+    // every other channel route.
+    let (status, body) = post(
+        server.address,
+        "/v1/admin/members",
+        &json!({
+            "role": "member",
+            "kind": "human",
+            "issuer": issuer.issuer(),
+            "subject": "subject-b",
+        }),
+        Some(&token),
+    );
+    assert_eq!(status, 201, "{body}");
+    let outsider = exchange(&server, &issuer, "subject-b", "nonce-b", ORG);
+    let outsider_token = access(&outsider);
+    let (status, missing) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/tombstone"),
+        Some(&outsider_token),
+    );
+    assert_eq!(status, 404, "{missing}");
+    assert_eq!(missing["error"]["code"].as_str(), Some("not_found"));
+
+    // A live channel: no tombstone, but the route still answers the active
+    // channel member with the live generation.
+    let (status, present) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/tombstone"),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{present}");
+    assert_eq!(present["channel_id"].as_str(), Some(channel_id.as_str()));
+    assert_eq!(present["outcome"].as_str(), Some("present"));
+    assert!(present["generation"].as_i64().unwrap_or(0) >= 1);
+    assert!(present["purged_at"].is_null());
+
+    let archived = archive_channel(&server, &token, &channel_id);
+    assert_eq!(archived["state"].as_str(), Some("archived"));
+    let server = stop_edit_deadline(server, &channel_id);
+    let (status, body) = preview(&server, &token, &channel_id, "purge");
+    assert_eq!(status, 200, "{body}");
+    let ticket = body["ticket_id"].as_str().expect("ticket").to_owned();
+    let phrase = body["phrase"].as_str().expect("phrase").to_owned();
+    let (status, requested) = purge(&server, &token, &channel_id, &ticket, &phrase);
+    assert_eq!(status, 200, "{requested}");
+    let job_id = requested["job_id"].as_str().expect("job id").to_owned();
+    let completed = wait_for_phase(&server, &token, &job_id, |body| {
+        matches!(body["phase"].as_str(), Some("completed") | Some("failed"))
+    });
+    assert_eq!(
+        completed["phase"].as_str(),
+        Some("completed"),
+        "{completed}"
+    );
+
+    let (status, tombstone) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/tombstone"),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{tombstone}");
+    assert_eq!(tombstone["channel_id"].as_str(), Some(channel_id.as_str()));
+    assert_eq!(tombstone["outcome"].as_str(), Some("removed"));
+    assert!(tombstone["generation"].as_i64().unwrap_or(0) >= 1);
+    assert!(tombstone["purged_at"].as_str().is_some());
+    // The tombstone branch stays organisation-scoped: the purge deleted the
+    // memberships that would prove past access, so any active organisation
+    // member can read the content-free proof.
+    let (status, removed) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/tombstone"),
+        Some(&outsider_token),
+    );
+    assert_eq!(status, 200, "{removed}");
+    assert_eq!(removed["outcome"].as_str(), Some("removed"));
+    // IDs and timestamps only: no content, name or actor.
+    for secret in ["pilot", "synthetic content", "infra", "subject-a"] {
+        assert!(
+            !tombstone.to_string().contains(secret),
+            "the tombstone has no {secret}"
+        );
+    }
+
+    // Another organisation's active member sees the uniform 404.
+    let other = exchange(&server, &issuer, "subject-e", "nonce-e", ORG_TWO);
+    let other_token = access(&other);
+    let (status, missing) = get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/tombstone"),
+        Some(&other_token),
+    );
+    assert_eq!(status, 404, "{missing}");
+    assert_eq!(missing["error"]["code"].as_str(), Some("not_found"));
+
+    // An unknown channel is the same 404.
+    let unknown = uuid::Uuid::new_v4().to_string();
+    let (status, missing) = get(
+        server.address,
+        &format!("/v1/channels/{unknown}/tombstone"),
+        Some(&token),
+    );
+    assert_eq!(status, 404, "{missing}");
+    assert_eq!(missing["error"]["code"].as_str(), Some("not_found"));
+}

@@ -49,7 +49,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-039 | Local detach and membership management | S07 | S | done | - | F-022, F-037 |
 | F-040 | Archive, restore and generation fencing | S07 | M | done | - | F-026, F-037 |
 | F-041 | Resumable purge job | S07 | M | done | - | F-030, F-040 |
-| F-042 | Deletion records and backup reconciliation | S07 | M | pending | - | F-032, F-041 |
+| F-042 | Deletion records and backup reconciliation | S07 | M | done | - | F-032, F-041 |
 | F-043 | Lifecycle CLI and terminal | S07 | S | pending | - | F-039, F-042 |
 | F-044 | Retention eligibility and preview | S08 | M | pending | - | F-027, F-033 |
 | F-045 | Local cache trimming | S08 | M | pending | - | F-044 |

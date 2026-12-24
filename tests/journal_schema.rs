@@ -1,7 +1,7 @@
-//! Local journal schema 11 migration through the real `postquay service start`
+//! Local journal schema 12 migration through the real `postquay service start`
 //! binary. The detailed migration unit tests live in `src/journal.rs`; this
-//! test proves the checked-in schema-1 fixture upgrades in place to schema 11,
-//! stays at version 11 across restarts and creates no plaintext profile sidecar.
+//! test proves the checked-in schema-1 fixture upgrades in place to schema 12,
+//! stays at version 12 across restarts and creates no plaintext profile sidecar.
 
 use serde_json::Value;
 use std::fs;
@@ -124,7 +124,7 @@ fn profiles_empty(database: &Path) -> bool {
 }
 
 #[test]
-fn upgrades_the_schema_one_fixture_and_keeps_version_eleven_across_restarts() {
+fn upgrades_the_schema_one_fixture_and_keeps_version_twelve_across_restarts() {
     let home = home();
     let database = home.join("journal.sqlite");
     fs::copy(fixture(), &database).expect("copy fixture");
@@ -134,7 +134,7 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_eleven_across_restarts() {
     wait_ready(&home);
     stop(&home, guard);
 
-    assert_eq!(version(&database), 11);
+    assert_eq!(version(&database), 12);
     assert!(profiles_empty(&database));
     {
         let connection = rusqlite::Connection::open(&database).expect("open database");
@@ -282,6 +282,27 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_eleven_across_restarts() {
                 "{column} must exist after the schema 11 upgrade"
             );
         }
+        let quarantine: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                 AND name='sync_quarantine')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("sync_quarantine table");
+        assert!(
+            quarantine,
+            "sync_quarantine must exist after the schema 12 upgrade"
+        );
+        let quarantine_index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+                 AND name='sync_quarantine_by_channel')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("sync_quarantine index");
+        assert!(quarantine_index);
         let snapshot: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
@@ -297,7 +318,7 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_eleven_across_restarts() {
         let guard = start(&home);
         wait_ready(&home);
         stop(&home, guard);
-        assert_eq!(version(&database), 11);
+        assert_eq!(version(&database), 12);
         assert!(profiles_empty(&database));
     }
 

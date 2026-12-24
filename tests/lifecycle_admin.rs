@@ -581,13 +581,13 @@ mod acceptance {
             desired == "running" && observed != "archived" && observed != "stopped"
         });
 
-        // No local migration: the journal stays at schema 11 without the
-        // server-only lifecycle tables.
+        // F-040 adds no local migration of its own; F-042 brings the journal to
+        // schema 12 without any server-only lifecycle table.
         let journal = open(&state);
         let version: i64 = journal
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("journal version");
-        assert_eq!(version, 11, "F-040 adds no local migration");
+        assert_eq!(version, 12, "F-042 owns local migration 12");
         for table in ["channel_lifecycle", "lifecycle_tickets", "lifecycle_audit"] {
             let exists: bool = journal
                 .query_row(

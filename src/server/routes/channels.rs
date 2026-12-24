@@ -19,6 +19,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -97,6 +98,85 @@ pub async fn channel_detail(
     .await;
     match result {
         Ok(Ok(channel)) => Json(access_json(&channel)).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+/// The durable proof of a purge (F-042, S7-R6). The caller must be an active
+/// member of the pinned organisation. A live channel is answered only to an
+/// active channel member; another organisation, a revoked membership, a caller
+/// without a channel membership or an unknown channel is the uniform 404. A
+/// purged channel's tombstone is organisation-scoped, because the purge deleted
+/// the memberships that would prove past access. A 404 alone never proves a
+/// purge: only this tombstone does.
+pub async fn tombstone(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+) -> Response {
+    if uuid::Uuid::parse_str(&channel_id).is_err() {
+        return AuthError::NotFound.into_response();
+    }
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let database = runtime.database.clone();
+    let org_id = context.org.org_id.clone();
+    let account_id = context.account_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        // A tombstone proves a purge to any active organisation member: the
+        // purge removed the channel and its memberships, so membership cannot
+        // prove past access (S7-R6).
+        let tombstone = connection
+            .query_row(
+                "SELECT generation, purged_at, outcome
+                 FROM channel_tombstones
+                 WHERE channel_id = ?1 AND org_id = ?2",
+                rusqlite::params![channel_id, org_id],
+                |row| {
+                    Ok(json!({
+                        "channel_id": channel_id,
+                        "generation": row.get::<_, i64>(0)?,
+                        "purged_at": row.get::<_, String>(1)?,
+                        "outcome": row.get::<_, String>(2)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|_| AuthError::Internal)?;
+        if tombstone.is_some() {
+            return Ok(tombstone);
+        }
+        // A live channel is private to its active members, like every other
+        // channel route. A non-member gets the same uniform 404 as another
+        // organisation, so this route cannot reveal the channel (S7-R6).
+        connection
+            .query_row(
+                "SELECT c.generation
+                 FROM channels c
+                 JOIN channel_memberships m ON m.channel_id = c.channel_id
+                 WHERE c.channel_id = ?1 AND c.org_id = ?2 AND m.account_id = ?3
+                   AND m.state = 'active'",
+                rusqlite::params![channel_id, org_id, account_id],
+                |row| {
+                    Ok(json!({
+                        "channel_id": channel_id,
+                        "generation": row.get::<_, i64>(0)?,
+                        "purged_at": Value::Null,
+                        "outcome": "present",
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|_| AuthError::Internal)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(value))) => Json(value).into_response(),
+        Ok(Ok(None)) => AuthError::NotFound.into_response(),
         Ok(Err(error)) => error.into_response(),
         Err(_) => AuthError::Internal.into_response(),
     }

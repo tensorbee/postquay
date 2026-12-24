@@ -115,6 +115,12 @@ enum BackupCommand {
         config: String,
         set: String,
         decrypt_with: Option<String>,
+        deletions: Option<String>,
+        no_independent_deletions: bool,
+    },
+    Deletions {
+        config: String,
+        out: String,
     },
 }
 
@@ -959,8 +965,12 @@ fn route_backup(args: &[String]) -> Route {
             }
         }
         "restore" => {
-            match parse_command_args(&args[1..], &["config", "set", "decrypt-with"], &["json"]) {
-                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+            match parse_command_args(
+                &args[1..],
+                &["config", "set", "decrypt-with", "deletions"],
+                &["json", "no-independent-deletions"],
+            ) {
+                Ok((positionals, mut values, switches)) if positionals.is_empty() => {
                     let (Some(config), Some(set)) = (values.remove("config"), values.remove("set"))
                     else {
                         return Route::Failure(backup_arguments_error());
@@ -969,11 +979,23 @@ fn route_backup(args: &[String]) -> Route {
                         config,
                         set,
                         decrypt_with: values.remove("decrypt-with"),
+                        deletions: values.remove("deletions"),
+                        no_independent_deletions: switches.contains("no-independent-deletions"),
                     })
                 }
                 _ => Route::Failure(backup_arguments_error()),
             }
         }
+        "deletions" => match parse_command_args(&args[1..], &["config", "out"], &["json"]) {
+            Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                let (Some(config), Some(out)) = (values.remove("config"), values.remove("out"))
+                else {
+                    return Route::Failure(backup_arguments_error());
+                };
+                Route::Backup(BackupCommand::Deletions { config, out })
+            }
+            _ => Route::Failure(backup_arguments_error()),
+        },
         _ => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -1522,10 +1544,33 @@ fn backup_command(command: BackupCommand) -> ExitCode {
             config,
             set,
             decrypt_with,
-        } => match crate::backup::run_restore(&config, &set, decrypt_with.as_deref()) {
-            Ok(report) => backup_success(report.to_json()),
+            deletions,
+            no_independent_deletions,
+        } => match crate::backup::run_restore(
+            &config,
+            &set,
+            decrypt_with.as_deref(),
+            deletions.as_deref(),
+            no_independent_deletions,
+        ) {
+            Ok(report) => {
+                if !report.deletions_independent {
+                    // Content-free operator warning: no path, channel, name or
+                    // body is printed (F-042).
+                    eprintln!(
+                        "warning: no independent deletion log was supplied; the restored deletion history is only as complete as the backup set (--no-independent-deletions)."
+                    );
+                }
+                backup_success(report.to_json())
+            }
             Err(error) => failure(error.to_error_body()),
         },
+        BackupCommand::Deletions { config, out } => {
+            match crate::backup::run_deletions_command(&config, &out) {
+                Ok(report) => backup_success(report.to_json()),
+                Err(error) => failure(error.to_error_body()),
+            }
+        }
     }
 }
 
@@ -2440,6 +2485,7 @@ fn service_exit_code(code: &str) -> u8 {
         | "ambiguous_remote_channel"
         | "unknown_agent"
         | "invite_not_found"
+        | "channel_purged"
         | "not_found" => 3,
         "session_required"
         | "session_invalid"
@@ -2462,7 +2508,7 @@ fn service_exit_code(code: &str) -> u8 {
         | "not_requester"
         | "grant_required"
         | "not_coordinator" => 5,
-        "stale_generation" | "operation_conflict" => 6,
+        "stale_generation" | "operation_conflict" | "server_regression" => 6,
         "claim_held"
         | "lease_superseded"
         | "lease_expired"
@@ -2666,8 +2712,16 @@ Usage:
                                 holding a maintenance lease. Plaintext by
                                 default; encryption is optional.
   postquay backup restore --config PATH --set DIR [--decrypt-with IDENTITY]
+                                (--deletions PATH | --no-independent-deletions)
                                 Verify a backup set and restore it into an empty
-                                data directory; never binds or serves.
+                                data directory; never binds or serves. Restore
+                                requires the separately replicated deletion log,
+                                or the explicit acknowledgement that the set's
+                                own log may be stale.
+  postquay backup deletions --config PATH --out FILE
+                                Export the durable purge tombstone log from a
+                                read-only connection at mode 0600 for off-host
+                                custody.
   postquay login --profile NAME --origin URL [--organisation ID]
                 [--device-code] [--yes]
                                 Sign in through the configured identity provider.
@@ -2874,8 +2928,20 @@ restore` verifies the manifest, every digest and the SQLite integrity, applies
 the revocations, ends sessions and expires interrupted uploads in one
 transaction, then renames the verified tree into an empty data directory. It
 refuses an incomplete set, a corrupt file, a newer schema or build, a non-empty
-target and a missing revocation log. No migration is added: server schema stays
-7 and local schema stays 9.
+target and a missing revocation log. F-042 exports the durable purge tombstones
+as a versioned `deletions.jsonl` (`deletions_available: true`); `postquay backup
+deletions` writes that log from a read-only connection at mode 0600. A set's own
+log is complete only up to the moment of the backup, so every restore requires
+the separately replicated log with `backup restore --deletions PATH`, which is
+merged and reported as `deletions_independent: true`; the operator may instead
+type `--no-independent-deletions` to acknowledge that the history is only as
+complete as the set, reported as `deletions_independent: false` with a warning.
+A set that predates the tombstone export has no authoritative log at all and
+still requires `--deletions`. Restore refuses `deletions_unavailable` without
+either input, `invalid_backup_arguments` when both are supplied, and
+`deletions_invalid` for a malformed record, and writes `pending-deletions.jsonl`
+for the server to apply before readiness. F-042 adds local journal schema 12 and
+no server migration.
 `send --attach` and `reply --attach` accept workspace-relative paths on a local
 channel; the daemon snapshots them into a private spool on a dedicated file
 thread, records a portable-name/size/SHA-256 manifest and commits the message,

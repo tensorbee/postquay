@@ -343,6 +343,38 @@ fn serve_result(config_path: &str) -> Result<(), ServeError> {
     runtime.block_on(serve_async(config, database))
 }
 
+/// Apply a restored server's pending deletion records before it serves any
+/// read or accepts any write (F-042, S7-R9). The records are applied in order;
+/// a leftover row or file is `deletions_invalid` and the server never becomes
+/// ready. On success the pending log is renamed to the applied log, mode 0600.
+fn reconcile_pending_deletions(
+    connection: &mut rusqlite::Connection,
+    data_dir: &Path,
+) -> Result<usize, crate::backup::BackupError> {
+    let pending = data_dir.join(crate::backup::PENDING_DELETIONS_FILE);
+    match std::fs::symlink_metadata(&pending) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(crate::backup::BackupError::deletions_invalid()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err(crate::backup::BackupError::deletions_invalid()),
+    }
+    let records = crate::backup::load_deletion_records(&pending)?;
+    for record in &records {
+        purge::reconcile_deletion(connection, data_dir, record)
+            .map_err(|_| crate::backup::BackupError::deletions_invalid())?;
+    }
+    let applied = data_dir.join(crate::backup::APPLIED_DELETIONS_FILE);
+    std::fs::rename(&pending, &applied)
+        .map_err(|_| crate::backup::BackupError::deletions_invalid())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&applied, std::fs::Permissions::from_mode(fs::DATABASE_MODE))
+            .map_err(|_| crate::backup::BackupError::deletions_invalid())?;
+    }
+    Ok(records.len())
+}
+
 fn init_logging(level: tracing::Level) {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -392,6 +424,12 @@ async fn serve_async(
     let clock = Arc::new(SystemClock);
     tenancy::bootstrap(&mut connection, &config.organisations, clock.now())
         .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
+
+    // A restored server applies every pending deletion record before it serves
+    // a read or accepts a write (F-042, S7-R9). A leftover row or file stops
+    // startup with `deletions_invalid` instead of serving purged content.
+    let deletions_applied = reconcile_pending_deletions(&mut connection, &config.data_dir)
+        .map_err(|error| ServeError::runtime(error.code, error.description))?;
 
     let state = AppState::new(listen, schema_version, clock.clone());
     let writer = db::Writer::start(
@@ -444,9 +482,10 @@ async fn serve_async(
         let mut stdout = std::io::stdout().lock();
         writeln!(
             stdout,
-            "{{\"ready\":true,\"listen\":\"{}\",\"schema_version\":{}}}",
+            "{{\"ready\":true,\"listen\":\"{}\",\"schema_version\":{},\"deletions_applied\":{},\"deletions_unverified\":false}}",
             state.listen(),
-            state.schema_version()
+            state.schema_version(),
+            deletions_applied
         )
         .map_err(|_| {
             ServeError::runtime(
