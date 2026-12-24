@@ -78,6 +78,9 @@ pub fn rename(
     require_active_member(&transaction, context)?;
     let channel = membership::resolve_channel(&transaction, &context.org.org_id, channel_id)?
         .ok_or(AuthError::NotFound)?;
+    if channel.state != crate::server::membership::ChannelState::Open {
+        return Err(AuthError::ChannelNotOpen);
+    }
     // Rename is an organisation-administrator action (plan F-064). A channel
     // admin who is only an organisation member cannot rewrite another
     // account's agent name.
@@ -235,6 +238,9 @@ pub fn assign(
     require_active_member(&transaction, context)?;
     let channel = membership::resolve_channel(&transaction, &context.org.org_id, channel_id)?
         .ok_or(AuthError::NotFound)?;
+    if channel.state != crate::server::membership::ChannelState::Open {
+        return Err(AuthError::ChannelNotOpen);
+    }
     // Assign is an organisation-administrator action (plan F-064); a channel
     // admin who is only an organisation member cannot take over another
     // account's agent.

@@ -561,6 +561,12 @@ pub fn leave_local(connection: &Connection, channel_id: &str) -> Result<Value, E
     }))
 }
 
+/// The content-free pending-work block used by F-039 detach and F-040
+/// lifecycle preview/status: counts, spool bytes and the barrier reason only.
+pub fn local_pending(connection: &Connection, channel_id: &str) -> Result<Value, ErrorBody> {
+    leave_local(connection, channel_id)
+}
+
 /// The held drafts for one channel: reason and full IDs, bounded per channel.
 fn held_drafts(connection: &Connection, channel_id: &str) -> Result<Value, ErrorBody> {
     let mut statement = connection

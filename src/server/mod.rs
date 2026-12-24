@@ -23,6 +23,7 @@ pub mod events;
 pub mod fs;
 pub mod http;
 pub mod invitations;
+pub mod lifecycle;
 pub mod membership;
 pub mod messages;
 pub mod migrate;

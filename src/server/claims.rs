@@ -1008,6 +1008,9 @@ pub fn renew(
     require_active_member(&transaction, context)?;
     let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
+    if channel.state != ChannelState::Open {
+        return Err(AuthError::ChannelNotOpen);
+    }
     let (agent_id, _device_id, _visible) = open_session(
         &transaction,
         context,
@@ -1203,6 +1206,9 @@ pub fn record_effect(
     require_active_member(&transaction, context)?;
     let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
+    if channel.state != ChannelState::Open {
+        return Err(AuthError::ChannelNotOpen);
+    }
     let (agent_id, _device_id, _visible) = open_session(
         &transaction,
         context,
@@ -1352,6 +1358,9 @@ pub fn resolve_effect(
     require_active_member(&transaction, context)?;
     let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
+    if channel.state != ChannelState::Open {
+        return Err(AuthError::ChannelNotOpen);
+    }
     let membership =
         membership::channel_membership(&transaction, &channel.channel_id, &context.account_id)?
             .ok_or(AuthError::NotFound)?;

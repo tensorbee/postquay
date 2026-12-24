@@ -1569,7 +1569,10 @@ fn no_server_migration_is_added() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 10, "server schema stays at 010");
+    assert_eq!(
+        version, 11,
+        "F-040 owns server schema 011; leave adds no table"
+    );
     let preview_action: Option<String> = connection
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transition_previews'",

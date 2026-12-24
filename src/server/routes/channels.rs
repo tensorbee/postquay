@@ -238,6 +238,7 @@ pub async fn snapshot(
                 .collect::<Vec<_>>();
             Json(json!({
                 "channel_id": page.channel_id,
+                "phase": page.phase,
                 "generation": page.generation,
                 "snapshot_head": page.snapshot_head,
                 "visible_from_seq": page.visible_from_seq,
@@ -299,6 +300,9 @@ pub fn access_json(channel: &ChannelAccess) -> Value {
         "history_policy": channel.history_policy.as_str(),
         "visible_from_seq": channel.visible_from_seq,
         "state": channel.state.as_str(),
+        "phase": channel.phase,
+        "archived_at": channel.archived_at,
+        "restore_deadline": channel.restore_deadline,
     })
 }
 

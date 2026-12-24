@@ -18,7 +18,7 @@ use crate::client::ws::{self, StreamClient, StreamState, StreamTransport};
 use crate::client::{self, ClientError};
 use crate::profiles::{ProfileRow, RuntimeProfile};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -259,6 +259,22 @@ pub enum WorkerRequest {
         body: Value,
         operation_id: String,
     },
+    /// Mint one lifecycle preview ticket (F-040).
+    LifecyclePreview {
+        channel_id: String,
+        action: String,
+    },
+    /// Archive or restore one channel (F-040).
+    LifecycleAction {
+        channel_id: String,
+        action: String,
+        body: Value,
+        operation_id: String,
+    },
+    /// Read one channel's lifecycle status (F-040).
+    LifecycleStatus {
+        channel_id: String,
+    },
     /// Create one named duty (F-035).
     DutyCreate {
         channel_id: String,
@@ -446,6 +462,9 @@ pub enum QueueOutcome {
         operation_id: String,
         channel_id: String,
         reason: String,
+        /// The server answered `channel_not_open`, so the channel is archived
+        /// and its remaining queue must be held locally (F-040).
+        archived: bool,
     },
     /// A documented rejection that is not one of the four barrier reasons.
     Failed { operation_id: String, code: String },
@@ -610,6 +629,12 @@ pub enum WorkerOutcome {
     TransitionApplied(Value),
     /// One committed account leave (F-039).
     AccountLeft(Value),
+    /// One lifecycle preview ticket (F-040).
+    LifecyclePreview(Value),
+    /// One committed archive or restore (F-040).
+    LifecycleAction(Value),
+    /// One lifecycle status read (F-040).
+    LifecycleStatus(Value),
     /// One transfer or leave receipt read by the operator terminal (F-038).
     Receipt(Value),
     /// One created duty (F-035).
@@ -1879,6 +1904,50 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::LifecyclePreview { channel_id, action } => {
+            let body = serde_json::json!({"action": action});
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.lifecycle_preview(&identity.origin, token, &channel_id, &body)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::LifecyclePreview(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::LifecycleAction {
+            channel_id,
+            action,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            match action.as_str() {
+                "archive" => remote.lifecycle_archive(&identity.origin, token, &channel_id, &body),
+                "restore" => remote.lifecycle_restore(&identity.origin, token, &channel_id, &body),
+                _ => Err(ClientError::ServiceUnavailable),
+            }
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::LifecycleAction(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::LifecycleStatus { channel_id } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.lifecycle_status(&identity.origin, token, &channel_id)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::LifecycleStatus(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::DutyCreate { channel_id, body } => {
             match remote_body(cache, identity, store, remote, |token| {
                 remote.duty_create(&identity.origin, token, &channel_id, &body)
@@ -3679,7 +3748,10 @@ fn claim_lease(
 }
 
 /// The S4-R3 refusal mapping: which documented server answer holds a row and
-/// whether the refusal applies to the whole profile or one channel.
+/// whether the refusal applies to the whole profile or one channel. A
+/// `channel_not_open` refusal is a channel-scoped hold with `stale_generation`
+/// as the local reason, because archive always advances the generation and local
+/// schema 11 has no archive reason (F-040).
 pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool)> {
     match failure {
         WorkerFailure::GrantRevoked => Some(("grant_revoked", true)),
@@ -3688,11 +3760,19 @@ pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool
         {
             Some(("membership_revoked", false))
         }
-        WorkerFailure::Remote(code) if code == "stale_generation" => {
+        WorkerFailure::Remote(code)
+            if matches!(code.as_str(), "stale_generation" | "channel_not_open") =>
+        {
             Some(("stale_generation", false))
         }
         _ => None,
     }
+}
+
+/// A `channel_not_open` refusal proves the channel is archived (F-040). The
+/// caller records the observed phase so the rest of the queue is held locally.
+pub(crate) fn archived_refusal(failure: &WorkerFailure) -> bool {
+    matches!(failure, WorkerFailure::Remote(code) if code == "channel_not_open")
 }
 
 fn status_rank(status: &WorkerStatus) -> u8 {
@@ -3729,6 +3809,9 @@ fn queue_reconcile(
     let mut status = WorkerStatus::Connected;
     let mut blocked_all: Option<&'static str> = None;
     let mut blocked_channels: HashMap<String, &'static str> = HashMap::new();
+    // Channels the server answered `channel_not_open` for (F-040). The service
+    // records the archive phase so the rest of the queue is held locally.
+    let mut archived_channels: HashSet<String> = HashSet::new();
 
     for entry in entries {
         let channel_id = entry.channel_id.clone();
@@ -3739,6 +3822,7 @@ fn queue_reconcile(
                     operation_id,
                     channel_id,
                     reason: reason.to_owned(),
+                    archived: false,
                 }
             } else {
                 QueueOutcome::Retry { operation_id }
@@ -3748,6 +3832,7 @@ fn queue_reconcile(
         if let Some(reason) = blocked_channels.get(&channel_id).copied() {
             outcomes.push(if entry.allow_queue {
                 QueueOutcome::Held {
+                    archived: archived_channels.contains(&channel_id),
                     operation_id,
                     channel_id,
                     reason: reason.to_owned(),
@@ -3793,15 +3878,20 @@ fn queue_reconcile(
                     Err(failure) => {
                         merge_status(&mut status, &failure);
                         if let Some((reason, wide)) = held_reason(&failure) {
+                            let archived = archived_refusal(&failure);
                             if wide {
                                 blocked_all = Some(reason);
                             } else {
                                 blocked_channels.insert(channel_id.clone(), reason);
+                                if archived {
+                                    archived_channels.insert(channel_id.clone());
+                                }
                             }
                             outcomes.push(QueueOutcome::Held {
                                 operation_id,
                                 channel_id,
                                 reason: reason.to_owned(),
+                                archived,
                             });
                         } else {
                             outcomes.push(QueueOutcome::Retry { operation_id });
@@ -3832,15 +3922,20 @@ fn queue_reconcile(
                     PublishAttempt::Refused(failure) => {
                         merge_status(&mut status, &failure);
                         if let Some((reason, wide)) = held_reason(&failure) {
+                            let archived = archived_refusal(&failure);
                             if wide {
                                 blocked_all = Some(reason);
                             } else {
                                 blocked_channels.insert(channel_id.clone(), reason);
+                                if archived {
+                                    archived_channels.insert(channel_id.clone());
+                                }
                             }
                             outcomes.push(QueueOutcome::Held {
                                 operation_id,
                                 channel_id,
                                 reason: reason.to_owned(),
+                                archived,
                             });
                         } else if let WorkerFailure::Remote(code) = &failure {
                             outcomes.push(QueueOutcome::Failed {
@@ -3859,15 +3954,20 @@ fn queue_reconcile(
             Err(failure) => {
                 merge_status(&mut status, &failure);
                 if let Some((reason, wide)) = held_reason(&failure) {
+                    let archived = archived_refusal(&failure);
                     if wide {
                         blocked_all = Some(reason);
                     } else {
                         blocked_channels.insert(channel_id.clone(), reason);
+                        if archived {
+                            archived_channels.insert(channel_id.clone());
+                        }
                     }
                     outcomes.push(QueueOutcome::Held {
                         operation_id,
                         channel_id,
                         reason: reason.to_owned(),
+                        archived,
                     });
                 } else if let WorkerFailure::Remote(code) = &failure {
                     outcomes.push(QueueOutcome::Failed {
@@ -5938,11 +6038,13 @@ mod tests {
                         operation_id: first.to_owned(),
                         channel_id: channel.clone(),
                         reason: reason.to_owned(),
+                        archived: false,
                     },
                     QueueOutcome::Held {
                         operation_id: second.to_owned(),
                         channel_id: expected_second_channel,
                         reason: reason.to_owned(),
+                        archived: false,
                     },
                 ],
                 "{reason}"
@@ -5954,6 +6056,90 @@ mod tests {
             );
             assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn a_channel_not_open_refusal_holds_the_channel_queue_as_stale_generation() {
+        // An offline device reconnects after the channel was archived. The
+        // receipt lookup finds nothing and the server refuses the session and
+        // the publish with `channel_not_open`. Both rows must end held, never
+        // failed, and the second row must be held locally without another
+        // request once the channel is known archived (F-040).
+        assert_eq!(
+            held_reason(&WorkerFailure::Remote("channel_not_open".to_owned())),
+            Some(("stale_generation", false))
+        );
+        assert!(archived_refusal(&WorkerFailure::Remote(
+            "channel_not_open".to_owned()
+        )));
+        assert!(!archived_refusal(&WorkerFailure::Remote(
+            "stale_generation".to_owned()
+        )));
+
+        let channel = publish_request().channel_id;
+        let remote = ScriptedRemote {
+            fetch: Some(lookup_missing),
+            session: scripted_session(),
+            publish: Some(|_| Ok(refused_response(409, "channel_not_open"))),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store synthetic secret");
+        let first = "00000000-0000-4000-8000-0000000000f1";
+        let second = "00000000-0000-4000-8000-0000000000f2";
+        let entries = vec![
+            QueueReconcileEntry {
+                channel_id: channel.clone(),
+                operation_id: first.to_owned(),
+                allow_queue: true,
+                replay: Some(replay_request(first)),
+            },
+            QueueReconcileEntry {
+                channel_id: channel.clone(),
+                operation_id: second.to_owned(),
+                allow_queue: true,
+                replay: Some(replay_request(second)),
+            },
+        ];
+        let (outcomes, status) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &entries,
+        );
+        assert_eq!(
+            outcomes,
+            vec![
+                QueueOutcome::Held {
+                    operation_id: first.to_owned(),
+                    channel_id: channel.clone(),
+                    reason: "stale_generation".to_owned(),
+                    archived: true,
+                },
+                QueueOutcome::Held {
+                    operation_id: second.to_owned(),
+                    channel_id: channel.clone(),
+                    reason: "stale_generation".to_owned(),
+                    archived: true,
+                },
+            ]
+        );
+        assert_eq!(
+            remote.publishes.load(Ordering::SeqCst),
+            1,
+            "the refused row is never retried"
+        );
+        assert_eq!(
+            remote.fetches.load(Ordering::SeqCst),
+            1,
+            "the second row is held by the channel block without another lookup"
+        );
+        assert_eq!(status, WorkerStatus::Connected);
     }
 
     #[test]

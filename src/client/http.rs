@@ -591,6 +591,45 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Mint one lifecycle preview ticket (F-040).
+    fn lifecycle_preview(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Archive one channel (F-040).
+    fn lifecycle_archive(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Restore one archived channel (F-040).
+    fn lifecycle_restore(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Read one channel's lifecycle status (F-040).
+    fn lifecycle_status(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     /// Create one named duty (F-035).
     fn duty_create(
         &self,
@@ -1205,6 +1244,60 @@ impl RemoteApi for UreqRemoteApi {
             &format!("{origin}/v1/channels/{channel_id}/account-leave"),
             access_token,
             body,
+        )
+    }
+
+    fn lifecycle_preview(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/preview"),
+            access_token,
+            body,
+        )
+    }
+
+    fn lifecycle_archive(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/archive"),
+            access_token,
+            body,
+        )
+    }
+
+    fn lifecycle_restore(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/restore"),
+            access_token,
+            body,
+        )
+    }
+
+    fn lifecycle_status(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/admin/channels/{channel_id}/lifecycle"),
+            access_token,
         )
     }
 

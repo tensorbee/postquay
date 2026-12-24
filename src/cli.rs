@@ -67,6 +67,33 @@ enum ChannelCommand {
         transfer_admin_to: Option<String>,
         yes: bool,
     },
+    /// Mint one archive or restore preview ticket (F-040).
+    Preview {
+        profile: String,
+        channel: String,
+        action: String,
+    },
+    /// Archive one channel with the preview ticket and typed phrase (F-040).
+    Archive {
+        profile: String,
+        channel: String,
+        ticket: String,
+        confirm: String,
+        yes: bool,
+    },
+    /// Restore one archived channel (F-040).
+    Restore {
+        profile: String,
+        channel: String,
+        ticket: String,
+        confirm: String,
+        yes: bool,
+    },
+    /// Read one channel's lifecycle status (F-040).
+    Status {
+        profile: String,
+        channel: String,
+    },
     ListAll,
     Start {
         name: String,
@@ -809,6 +836,70 @@ fn route_channel(args: &[String]) -> Route {
             }
             _ => Route::Failure(ErrorBody::unsupported()),
         },
+        "preview" => {
+            match parse_command_args(&args[1..], &["profile", "channel", "action"], &["json"]) {
+                Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                    let (Some(profile), Some(channel), Some(action)) = (
+                        values.remove("profile"),
+                        values.remove("channel"),
+                        values.remove("action"),
+                    ) else {
+                        return Route::Failure(ErrorBody::unsupported());
+                    };
+                    Route::Channel(ChannelCommand::Preview {
+                        profile,
+                        channel,
+                        action,
+                    })
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
+        "archive" | "restore" => match parse_command_args(
+            &args[1..],
+            &["profile", "channel", "ticket", "confirm"],
+            &["yes", "json"],
+        ) {
+            Ok((positionals, mut values, switches)) if positionals.is_empty() => {
+                let (Some(profile), Some(channel), Some(ticket), Some(confirm)) = (
+                    values.remove("profile"),
+                    values.remove("channel"),
+                    values.remove("ticket"),
+                    values.remove("confirm"),
+                ) else {
+                    return Route::Failure(ErrorBody::unsupported());
+                };
+                if command == "archive" {
+                    Route::Channel(ChannelCommand::Archive {
+                        profile,
+                        channel,
+                        ticket,
+                        confirm,
+                        yes: switches.contains("yes"),
+                    })
+                } else {
+                    Route::Channel(ChannelCommand::Restore {
+                        profile,
+                        channel,
+                        ticket,
+                        confirm,
+                        yes: switches.contains("yes"),
+                    })
+                }
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
+        "status" => match parse_command_args(&args[1..], &["profile", "channel"], &["json"]) {
+            Ok((positionals, mut values, _)) if positionals.is_empty() => {
+                let (Some(profile), Some(channel)) =
+                    (values.remove("profile"), values.remove("channel"))
+                else {
+                    return Route::Failure(ErrorBody::unsupported());
+                };
+                Route::Channel(ChannelCommand::Status { profile, channel })
+            }
+            _ => Route::Failure(ErrorBody::unsupported()),
+        },
         "list" => match parse_command_args(&args[1..], &[], &["all", "json"]) {
             Ok((positionals, _, switches))
                 if positionals.is_empty() && switches.contains("all") =>
@@ -1324,6 +1415,30 @@ fn channel_command(command: ChannelCommand) -> ExitCode {
             transfer_admin_to,
             yes,
         } => channel_account_leave(&profile, &channel, transfer_admin_to.as_deref(), yes),
+        ChannelCommand::Preview {
+            profile,
+            channel,
+            action,
+        } => service_result(service::channel_lifecycle_preview(
+            &profile, &channel, &action,
+        )),
+        ChannelCommand::Archive {
+            profile,
+            channel,
+            ticket,
+            confirm,
+            yes,
+        } => channel_lifecycle_action(&profile, &channel, &ticket, &confirm, yes, "archive"),
+        ChannelCommand::Restore {
+            profile,
+            channel,
+            ticket,
+            confirm,
+            yes,
+        } => channel_lifecycle_action(&profile, &channel, &ticket, &confirm, yes, "restore"),
+        ChannelCommand::Status { profile, channel } => {
+            service_result(service::channel_status(&profile, &channel))
+        }
         ChannelCommand::ListAll => service_result(service::channel_list()),
         ChannelCommand::Start { name, profile } => {
             service_result(service::channel_start(&name, profile.as_deref()))
@@ -1632,6 +1747,28 @@ fn channel_account_leave(
         channel,
         transfer_admin_to,
     ))
+}
+
+/// Archive or restore one remote channel (F-040). The preview ticket and typed
+/// phrase come from `postquay channel preview`; a non-terminal run must pass
+/// `--yes`. The server validates the phrase again before any write.
+fn channel_lifecycle_action(
+    profile: &str,
+    channel: &str,
+    ticket: &str,
+    confirm: &str,
+    yes: bool,
+    action: &str,
+) -> ExitCode {
+    if !yes {
+        return failure(ClientError::ConfirmationRequired.to_error_body());
+    }
+    let result = if action == "archive" {
+        service::channel_archive(profile, channel, ticket, confirm)
+    } else {
+        service::channel_restore(profile, channel, ticket, confirm)
+    };
+    service_result(result)
 }
 
 fn bind_command(path: String, channel: String, agent: String, profile: Option<String>) -> ExitCode {
@@ -2496,6 +2633,22 @@ Usage:
                                 and names, return its work and duties and clear
                                 a held coordinator role. Requires a successor
                                 for the last channel admin.
+  postquay channel preview --profile NAME --channel NAME --action archive|restore
+                                Mint a five-minute preview ticket with the
+                                content-free impact of an archive or restore.
+  postquay channel archive --profile NAME --channel NAME --ticket TICKET
+                --confirm \"ARCHIVE NAME ID8\" --yes
+                                Archive one channel: freeze writes, end leases,
+                                keep the coordinator holder and revision and
+                                record a seven-day restore deadline.
+  postquay channel restore --profile NAME --channel NAME --ticket TICKET
+                --confirm \"RESTORE NAME ID8\" --yes
+                                Restore one archived channel: reopen it, revoke
+                                pending invitations and leave the coordinator
+                                vacant with a new revision.
+  postquay channel status --profile NAME --channel NAME --json
+                                Show a channel's phase, deadline, coordinator
+                                revision and last lifecycle audit.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.

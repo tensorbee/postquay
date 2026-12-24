@@ -198,6 +198,12 @@ pub enum AuthError {
     SuccessorRevoked,
     /// The coordinator role is vacant; use a request or an admin grant.
     CoordinatorVacant,
+    /// The operator-only route requires a recent sign-in (S7-R3).
+    ReauthRequired,
+    /// A lifecycle action does not fit the channel's current phase (F-040).
+    LifecycleConflict {
+        phase: String,
+    },
     /// A duty name is empty, over 64 characters or contains control characters.
     InvalidDutyName,
     Internal,
@@ -284,6 +290,8 @@ impl AuthError {
             Self::SuccessorRevoked => "successor_revoked",
             Self::CoordinatorVacant => "coordinator_vacant",
             Self::InvalidDutyName => "invalid_name",
+            Self::ReauthRequired => "reauth_required",
+            Self::LifecycleConflict { .. } => "lifecycle_conflict",
             Self::Internal => "internal_error",
         }
     }
@@ -304,6 +312,7 @@ impl AuthError {
             | Self::IdTokenReplayed
             | Self::RefreshReuse
             | Self::GrantRevoked
+            | Self::ReauthRequired
             | Self::DeviceRevoked => StatusCode::UNAUTHORIZED,
             Self::OrgMembershipRequired { .. }
             | Self::AccountDisabled
@@ -348,6 +357,7 @@ impl AuthError {
             | Self::ConsentRequired
             | Self::DutyExists
             | Self::SuccessorRevoked
+            | Self::LifecycleConflict { .. }
             | Self::CoordinatorVacant => StatusCode::CONFLICT,
             Self::UploadSizeMismatch | Self::UploadDigestMismatch | Self::InvalidAttachmentName => {
                 StatusCode::BAD_REQUEST
@@ -549,6 +559,12 @@ impl AuthError {
             Self::InvalidDutyName => {
                 "Duty names must be 1 to 64 characters without control characters."
             }
+            Self::ReauthRequired => {
+                "This action requires a sign-in within the last ten minutes; run `postquay login --profile NAME`."
+            }
+            Self::LifecycleConflict { .. } => {
+                "The channel lifecycle phase does not allow this action."
+            }
             Self::Internal => "The server could not complete the request.",
         }
     }
@@ -612,6 +628,9 @@ impl IntoResponse for AuthError {
             }
             Self::StaleRevisionItems { items } => {
                 body["items"] = json!(items);
+            }
+            Self::LifecycleConflict { phase } => {
+                body["phase"] = json!(phase);
             }
             _ => {}
         }
@@ -782,6 +801,14 @@ mod tests {
         assert_eq!(AuthError::SuccessorRevoked.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::CoordinatorVacant.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::InvalidDutyName.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(AuthError::ReauthRequired.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            AuthError::LifecycleConflict {
+                phase: "archived".to_owned(),
+            }
+            .status(),
+            StatusCode::CONFLICT
+        );
         assert_eq!(
             AuthError::StalePreview { reason: "consumed" }.code(),
             "stale_preview"
@@ -807,6 +834,14 @@ mod tests {
         assert_eq!(AuthError::SuccessorRevoked.code(), "successor_revoked");
         assert_eq!(AuthError::CoordinatorVacant.code(), "coordinator_vacant");
         assert_eq!(AuthError::InvalidDutyName.code(), "invalid_name");
+        assert_eq!(AuthError::ReauthRequired.code(), "reauth_required");
+        assert_eq!(
+            AuthError::LifecycleConflict {
+                phase: "archived".to_owned(),
+            }
+            .code(),
+            "lifecycle_conflict"
+        );
         assert!(AuthError::InsufficientStorage.retryable());
         assert!(AuthError::JwksUnavailable.retryable());
         assert!(!AuthError::InvalidToken.retryable());
@@ -918,6 +953,10 @@ mod tests {
             AuthError::SuccessorRevoked,
             AuthError::CoordinatorVacant,
             AuthError::InvalidDutyName,
+            AuthError::ReauthRequired,
+            AuthError::LifecycleConflict {
+                phase: "archived".to_owned(),
+            },
             AuthError::Internal,
         ] {
             let description = error.description();

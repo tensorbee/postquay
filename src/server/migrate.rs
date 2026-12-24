@@ -10,7 +10,7 @@
 use rusqlite::Connection;
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -24,6 +24,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (8, include_str!("schema/008_claims.sql")),
     (9, include_str!("schema/009_coordination.sql")),
     (10, include_str!("schema/010_transitions.sql")),
+    (11, include_str!("schema/011_lifecycle.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -141,6 +142,13 @@ const V10_INDEXES: &[&str] = &[
     "named_duties_unique_active",
     "named_duties_by_channel",
     "override_audit_by_channel",
+];
+
+const V11_TABLES: &[&str] = &["channel_lifecycle", "lifecycle_tickets", "lifecycle_audit"];
+const V11_INDEXES: &[&str] = &[
+    "lifecycle_tickets_by_actor",
+    "lifecycle_tickets_by_expiry",
+    "lifecycle_audit_by_channel",
 ];
 
 #[derive(Debug)]
@@ -316,7 +324,8 @@ fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError
 /// mutation receipts; version 9 requires F-034's channel coordinator row, role
 /// lease and notice receipts; version 10 requires F-035's transition previews,
 /// transfer proposals, side-specific approvals, named duties and override
-/// audit.
+/// audit; version 11 requires F-040's channel lifecycle, one-use action tickets,
+/// lifecycle audit and the credential sign-in time.
 fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
     if version == 0 {
         return Ok(());
@@ -459,6 +468,21 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             if !object_exists(connection, "index", index)? {
                 missing.push(format!("index {index}"));
             }
+        }
+    }
+    if version >= 11 {
+        for table in V11_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V11_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        if !column_exists(connection, "refresh_credentials", "authenticated_at")? {
+            missing.push("column refresh_credentials.authenticated_at".to_owned());
         }
     }
     if !missing.is_empty() {
@@ -1070,7 +1094,7 @@ mod tests {
 
         let version = run(&mut connection).expect("upgrade");
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(read_user_version(&connection).unwrap(), 10);
+        assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
         for table in V9_TABLES {
             assert!(
                 object_exists(&connection, "table", table).expect("lookup"),
@@ -1172,7 +1196,7 @@ mod tests {
 
         let version = run(&mut connection).expect("upgrade");
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(read_user_version(&connection).unwrap(), 10);
+        assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
         for table in V10_TABLES {
             assert!(
                 object_exists(&connection, "table", table).expect("lookup"),
@@ -1219,6 +1243,171 @@ mod tests {
             (4, 0, 7),
             "the upgrade never resets an F-034 role revision, policy or lease fencing"
         );
+    }
+
+    #[test]
+    fn migrates_a_version_ten_database_and_backfills_lifecycle() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..10] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 10);
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000040', 'https://id.example.test', 'subject-1',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, name, display_name, state, generation, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010',
+                         'infra', 'Infra', 'open', 3, '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, name, display_name, state, generation, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000021', '00000000-0000-4000-8000-000000000010',
+                         'old', 'Old', 'archived', 5, '2026-01-01T00:00:00Z');
+                 INSERT INTO devices (device_id, account_id, hostname_label, created_at, updated_at, last_seen_at)
+                 VALUES ('00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000040',
+                         'synthetic-host', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO refresh_credentials
+                     (grant_id, device_id, account_id, org_id, refresh_hash, issued_at, expires_at)
+                 VALUES ('00000000-0000-4000-8000-000000000003',
+                         '00000000-0000-4000-8000-000000000002',
+                         '00000000-0000-4000-8000-000000000040',
+                         '00000000-0000-4000-8000-000000000010',
+                         zeroblob(32), '2026-01-01T00:00:00Z', '2026-01-31T00:00:00Z');",
+            )
+            .expect("pre-011 rows");
+
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(read_user_version(&connection).unwrap(), SCHEMA_VERSION);
+        for table in V11_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        for index in V11_INDEXES {
+            assert!(
+                object_exists(&connection, "index", index).expect("lookup"),
+                "missing {index}"
+            );
+        }
+        type LifecycleRow = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            i64,
+        );
+        let rows: Vec<LifecycleRow> = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT channel_id, phase, archived_at, restore_deadline,
+                            archived_generation, preview_revision
+                     FROM channel_lifecycle ORDER BY channel_id",
+                )
+                .expect("prepare");
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("rows")
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "00000000-0000-4000-8000-000000000020".to_owned(),
+                    "open".to_owned(),
+                    None,
+                    None,
+                    None,
+                    0
+                ),
+                (
+                    "00000000-0000-4000-8000-000000000021".to_owned(),
+                    "archived".to_owned(),
+                    Some("2026-01-01T00:00:00Z".to_owned()),
+                    Some("2026-01-08T00:00:00.000Z".to_owned()),
+                    Some(5),
+                    0
+                ),
+            ],
+            "open channels stay open; archived channels gain their creation time and a seven-day deadline"
+        );
+        let authenticated_at: String = connection
+            .query_row(
+                "SELECT authenticated_at FROM refresh_credentials
+                 WHERE grant_id = '00000000-0000-4000-8000-000000000003'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("authenticated_at");
+        assert_eq!(authenticated_at, "", "old credentials must sign in again");
+        for table in ["lifecycle_tickets", "lifecycle_audit"] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count");
+            assert_eq!(count, 0, "{table} starts empty");
+        }
+    }
+
+    #[test]
+    fn a_failed_version_eleven_migration_leaves_version_ten_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..10] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            11,
+            "CREATE TABLE partial_lifecycle (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 10);
+        assert!(!object_exists(&connection, "table", "partial_lifecycle").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "channel_lifecycle").expect("lookup"));
+        assert!(
+            !column_exists(&connection, "refresh_credentials", "authenticated_at").expect("column")
+        );
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_eleven_schema() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .execute_batch("DROP INDEX lifecycle_tickets_by_expiry")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        match error {
+            MigrationError::InvalidSchema { missing } => {
+                assert!(
+                    missing
+                        .iter()
+                        .any(|item| item.contains("lifecycle_tickets_by_expiry"))
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]

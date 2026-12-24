@@ -676,6 +676,60 @@ fn end_all_active(
     Ok(())
 }
 
+/// F-040: archive and restore end every active role lease without touching the
+/// holder or revision.
+pub(crate) fn end_all_active_for_archive(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+) -> Result<(), AuthError> {
+    end_all_active(transaction, channel_id, "ended")
+}
+
+/// F-040: restore clears the coordinator holder to vacant with revision + 1,
+/// creates no lease and appends the F-034 change event and notices so members
+/// see the vacancy (S7-R4). Nothing reinstates a coordinator automatically.
+pub(crate) fn restore_vacancy(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    channel_id: &str,
+    now_text: &str,
+) -> Result<i64, AuthError> {
+    let row: Option<(Option<String>, i64)> = transaction
+        .query_row(
+            "SELECT holder_agent_id, revision FROM channel_coordinators
+             WHERE channel_id = ?1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some((holder, revision)) = row else {
+        return Ok(0);
+    };
+    let new_revision = revision + 1;
+    transaction
+        .execute(
+            "UPDATE channel_coordinators
+             SET holder_agent_id = NULL, revision = ?1, updated_at = ?2,
+                 updated_by_agent_id = NULL, updated_by_account_id = ?3
+             WHERE channel_id = ?4",
+            params![new_revision, now_text, context.account_id, channel_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if let Some(holder) = holder {
+        let _ = append_role_cleared(
+            transaction,
+            context,
+            channel_id,
+            &holder,
+            revision,
+            new_revision,
+            now_text,
+        )?;
+    }
+    Ok(new_revision)
+}
+
 fn insert_lease_for_session(
     transaction: &Transaction<'_>,
     channel_id: &str,
@@ -830,7 +884,7 @@ pub(crate) fn resolve_open_channel(
     let channel = resolve_channel(transaction, &context.org.org_id, channel_id)?
         .ok_or(AuthError::NotFound)?;
     if channel.state != ChannelState::Open {
-        return Err(AuthError::NotFound);
+        return Err(AuthError::ChannelNotOpen);
     }
     Ok(channel)
 }

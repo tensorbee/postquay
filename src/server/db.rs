@@ -280,6 +280,24 @@ pub enum WriteRequest {
         reply:
             oneshot::Sender<Result<crate::server::account_leave::AccountLeaveOutcome, AuthError>>,
     },
+    /// Mint one lifecycle preview ticket (F-040).
+    LifecyclePreview {
+        context: AuthContext,
+        input: crate::server::lifecycle::PreviewInput,
+        reply: oneshot::Sender<Result<crate::server::lifecycle::PreviewOutcome, AuthError>>,
+    },
+    /// Archive one channel (F-040).
+    LifecycleArchive {
+        context: AuthContext,
+        input: crate::server::lifecycle::LifecycleInput,
+        reply: oneshot::Sender<Result<crate::server::lifecycle::ArchiveOutcome, AuthError>>,
+    },
+    /// Restore one archived channel (F-040).
+    LifecycleRestore {
+        context: AuthContext,
+        input: crate::server::lifecycle::LifecycleInput,
+        reply: oneshot::Sender<Result<crate::server::lifecycle::RestoreOutcome, AuthError>>,
+    },
     /// Create one named duty (F-035).
     DutyCreate {
         context: AuthContext,
@@ -913,6 +931,47 @@ impl Writer {
                             reply,
                         } => {
                             let result = crate::server::account_leave::account_leave(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::LifecyclePreview {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::lifecycle::preview(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::LifecycleArchive {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::lifecycle::archive(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::LifecycleRestore {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::lifecycle::restore(
                                 &mut connection,
                                 &context,
                                 &input,
@@ -1901,6 +1960,75 @@ impl WriterClient {
         send_request(
             &self.sender,
             WriteRequest::DutyCreate {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_lifecycle_preview(
+        &self,
+        context: AuthContext,
+        input: crate::server::lifecycle::PreviewInput,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::lifecycle::PreviewOutcome, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::LifecyclePreview {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_lifecycle_archive(
+        &self,
+        context: AuthContext,
+        input: crate::server::lifecycle::LifecycleInput,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::lifecycle::ArchiveOutcome, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::LifecycleArchive {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_lifecycle_restore(
+        &self,
+        context: AuthContext,
+        input: crate::server::lifecycle::LifecycleInput,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::lifecycle::RestoreOutcome, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::LifecycleRestore {
                 context,
                 input,
                 reply,

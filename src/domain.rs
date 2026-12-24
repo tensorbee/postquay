@@ -416,6 +416,16 @@ impl ErrorBody {
         )
     }
 
+    /// Archive, restore and lifecycle status exist only for a remote profile
+    /// channel (F-040); a local channel never has server lifecycle state.
+    pub fn unsupported_lifecycle() -> Self {
+        Self::new(
+            "unsupported",
+            false,
+            "Archive, restore and lifecycle status are available only on remote profile channels.",
+        )
+    }
+
     /// A detach or reattach is available only for a remote profile channel
     /// (F-039).
     pub fn unsupported_detach() -> Self {
@@ -516,6 +526,15 @@ impl ErrorBody {
             "stale_generation",
             false,
             "The channel generation changed; the queued write is held for review.",
+        )
+    }
+
+    /// The channel is archived or otherwise not open for this write (F-040).
+    pub fn channel_not_open() -> Self {
+        Self::new(
+            "channel_not_open",
+            false,
+            "The channel is archived or not open; restore it before sending.",
         )
     }
 
@@ -715,6 +734,14 @@ impl ErrorBody {
                 false,
                 "The change would leave the channel without an active administrator; name a successor.",
             ),
+            "reauth_required" => (
+                false,
+                "This action requires a recent sign-in; run `postquay login --profile NAME`.",
+            ),
+            "lifecycle_conflict" => (
+                false,
+                "The channel lifecycle phase does not allow this action.",
+            ),
             "insufficient_storage" => (
                 true,
                 "The server does not have enough free space for this upload.",
@@ -797,6 +824,8 @@ impl ErrorBody {
             "successor_revoked" => "successor_revoked",
             "coordinator_vacant" => "coordinator_vacant",
             "last_admin" => "last_admin",
+            "reauth_required" => "reauth_required",
+            "lifecycle_conflict" => "lifecycle_conflict",
             _ => "remote_error",
         };
         Self::new(static_code, retryable, description)
@@ -868,6 +897,7 @@ impl ErrorBody {
             | "consent_required"
             | "duty_exists"
             | "successor_revoked"
+            | "lifecycle_conflict"
             | "coordinator_vacant" => 6,
             "confirmation_required" => 2,
             "uncertain_outcome" => 7,

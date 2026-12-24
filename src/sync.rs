@@ -80,6 +80,10 @@ pub struct EventsPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotPage {
     pub channel_id: String,
+    /// The server's lifecycle phase at the pinned head (`open` or `archived`).
+    /// A rebuild must apply it, or an archived channel would look open locally
+    /// (F-040).
+    pub phase: String,
     pub generation: i64,
     pub snapshot_head: i64,
     pub visible_from_seq: i64,
@@ -514,6 +518,7 @@ pub fn parse_snapshot_page(value: &Value) -> Result<SnapshotPage, ErrorBody> {
     }
     Ok(SnapshotPage {
         channel_id: string(value, "channel_id")?,
+        phase: lifecycle_phase(value)?,
         generation: integer(value, "generation")?,
         snapshot_head: integer(value, "snapshot_head")?,
         visible_from_seq: integer(value, "visible_from_seq")?,
@@ -521,6 +526,14 @@ pub fn parse_snapshot_page(value: &Value) -> Result<SnapshotPage, ErrorBody> {
         next_after_seq: integer(value, "next_after_seq")?,
         has_more: boolean(value, "has_more")?,
     })
+}
+
+fn lifecycle_phase(value: &Value) -> Result<String, ErrorBody> {
+    let phase = string(value, "phase")?;
+    match phase.as_str() {
+        "open" | "archived" => Ok(phase),
+        _ => Err(invalid_remote_response()),
+    }
 }
 
 fn parse_event(value: &Value) -> Result<RemoteEvent, ErrorBody> {
@@ -842,6 +855,52 @@ pub fn ingest_events(
             params![channel_id, device_id, page.next_after_seq, now_text()],
         )
         .map_err(|_| journal_error())?;
+    // Lifecycle events apply in sequence order: the last one wins. A page that
+    // holds archive, restore and archive while a device was offline must leave
+    // the channel archived, not as if the restore were the newest (F-040).
+    let mut lifecycle = None;
+    for event in &page.events {
+        match event.kind.as_str() {
+            "channel_archived" => lifecycle = Some("archived"),
+            "channel_restored" => lifecycle = Some("restored"),
+            _ => {}
+        }
+    }
+    match lifecycle {
+        Some("archived") => {
+            transaction
+                .execute(
+                    "UPDATE channels
+                     SET desired_state = 'stopped', observed_state = 'archived',
+                         last_error = NULL, updated_at = ?2
+                     WHERE channel_id = ?1",
+                    params![channel_id, now_text()],
+                )
+                .map_err(|_| journal_error())?;
+            crate::messages::hold_older_generation_in_transaction(
+                &transaction,
+                channel_id,
+                page.generation,
+            )?;
+        }
+        Some("restored") => {
+            transaction
+                .execute(
+                    "UPDATE channels
+                     SET desired_state = 'stopped', observed_state = 'stopped',
+                         last_error = NULL, updated_at = ?2
+                     WHERE channel_id = ?1",
+                    params![channel_id, now_text()],
+                )
+                .map_err(|_| journal_error())?;
+            crate::messages::hold_older_generation_in_transaction(
+                &transaction,
+                channel_id,
+                page.generation,
+            )?;
+        }
+        _ => {}
+    }
     transaction
         .execute(
             "UPDATE channels SET generation = MAX(generation, ?2) WHERE channel_id = ?1",
@@ -926,6 +985,40 @@ pub fn ingest_snapshot(
             ],
         )
         .map_err(|_| journal_error())?;
+    // The final page carries the channel's lifecycle phase. A device that
+    // rebuilt from a snapshot never saw the archive event, so the phase must
+    // stop the channel and hold the older-generation work here (F-040).
+    if !page.has_more {
+        if page.phase == "archived" {
+            transaction
+                .execute(
+                    "UPDATE channels
+                     SET desired_state = 'stopped', observed_state = 'archived',
+                         last_error = NULL, updated_at = ?2
+                     WHERE channel_id = ?1",
+                    params![channel_id, now_text()],
+                )
+                .map_err(|_| journal_error())?;
+        } else {
+            // A channel restored while this device was offline: the snapshot
+            // proves it reopened. Keep the binding stopped; only an explicit
+            // `channel start` resumes it (F-040).
+            transaction
+                .execute(
+                    "UPDATE channels
+                     SET desired_state = 'stopped', observed_state = 'stopped',
+                         last_error = NULL, updated_at = ?2
+                     WHERE channel_id = ?1 AND observed_state = 'archived'",
+                    params![channel_id, now_text()],
+                )
+                .map_err(|_| journal_error())?;
+        }
+        crate::messages::hold_older_generation_in_transaction(
+            &transaction,
+            channel_id,
+            page.generation,
+        )?;
+    }
     transaction
         .execute(
             "UPDATE channels SET generation = MAX(generation, ?2) WHERE channel_id = ?1",
@@ -1753,6 +1846,7 @@ mod tests {
         let message_id = Uuid::new_v4().to_string();
         let snapshot = SnapshotPage {
             channel_id: channel_id.clone(),
+            phase: "open".to_owned(),
             generation: 7,
             snapshot_head: 2,
             visible_from_seq: 1,
@@ -1924,6 +2018,7 @@ mod tests {
         let message_id = Uuid::new_v4().to_string();
         let snapshot = SnapshotPage {
             channel_id: channel_id.clone(),
+            phase: "open".to_owned(),
             generation: 1,
             snapshot_head: 4,
             visible_from_seq: 1,
@@ -2121,6 +2216,7 @@ mod tests {
         };
         let snapshot = SnapshotPage {
             channel_id: channel_id.clone(),
+            phase: "open".to_owned(),
             generation: 1,
             snapshot_head: 3,
             visible_from_seq: 1,
@@ -2147,5 +2243,341 @@ mod tests {
             )
             .unwrap();
         assert_eq!(inbox, 1, "re-ingest does not duplicate the message");
+    }
+
+    fn queued_row(
+        connection: &Connection,
+        channel_id: &str,
+        sender_agent_id: &str,
+        generation: i64,
+    ) -> String {
+        let operation_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at, allow_queue,
+                  queued_at, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'digest', '[]', 'queued',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1,
+                         '2026-01-01T00:00:00Z', '{\"kind\":\"status\"}')",
+                params![
+                    channel_id,
+                    sender_agent_id,
+                    operation_id,
+                    Uuid::new_v4().to_string(),
+                    generation
+                ],
+            )
+            .expect("queued row");
+        operation_id
+    }
+
+    fn sender_agent(connection: &Connection, channel_id: &str) -> String {
+        connection
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1 LIMIT 1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("sender agent")
+    }
+
+    fn lifecycle_event(seq: i64, kind: &str, payload: &str) -> RemoteEvent {
+        let mut value = event(seq, "unknown", "infra");
+        value.kind = kind.to_owned();
+        value.payload = payload.to_owned();
+        value
+    }
+
+    fn lifecycle_page(generation: i64, event: RemoteEvent) -> EventsPage {
+        EventsPage {
+            events: vec![event],
+            next_after_seq: 1,
+            head_seq: 1,
+            generation,
+            visible_from_seq: 1,
+            has_more: false,
+        }
+    }
+
+    #[test]
+    fn an_archived_event_stops_sync_and_holds_older_generations() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let agent_id = sender_agent(journal.connection(), &channel_id);
+        let older = queued_row(journal.connection(), &channel_id, &agent_id, 1);
+        let newer = queued_row(journal.connection(), &channel_id, &agent_id, 3);
+
+        let result = ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &lifecycle_page(
+                3,
+                lifecycle_event(
+                    1,
+                    "channel_archived",
+                    "{\"archived_at\":\"2026-01-02T00:00:00Z\",\"restore_deadline\":\"2026-01-09T00:00:00Z\",\"generation\":3,\"actor_account_id\":\"account\"}",
+                ),
+            ),
+        )
+        .unwrap();
+        assert!(matches!(result, IngestResult::Advanced { .. }));
+
+        let (desired, observed, generation): (String, String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state, generation FROM channels
+                 WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped");
+        assert_eq!(observed, "archived");
+        assert_eq!(generation, 3);
+
+        let held: Vec<(String, i64, String)> = {
+            let mut statement = journal
+                .connection()
+                .prepare(
+                    "SELECT operation_id, generation, reason FROM held_drafts
+                     WHERE channel_id = ?1 ORDER BY generation",
+                )
+                .unwrap();
+            statement
+                .query_map(params![channel_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            held,
+            vec![(older.clone(), 1, "stale_generation".to_owned())],
+            "only rows older than the archived generation are held"
+        );
+        let remaining: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE channel_id = ?1 AND operation_id = ?2",
+                params![channel_id, newer],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1, "a row at the new generation survives");
+    }
+
+    #[test]
+    fn a_restored_event_keeps_the_channel_stopped() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived',
+                     generation = 2 WHERE channel_id = ?1",
+                params![channel_id],
+            )
+            .unwrap();
+
+        ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &lifecycle_page(
+                4,
+                lifecycle_event(
+                    1,
+                    "channel_restored",
+                    "{\"restored_at\":\"2026-01-02T00:00:00Z\",\"generation\":4,\"invalidated_invitations\":1,\"coordinator_revision\":2,\"actor_account_id\":\"account\"}",
+                ),
+            ),
+        )
+        .unwrap();
+
+        let (desired, observed, generation): (String, String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state, generation FROM channels
+                 WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped", "restore never starts the binding");
+        assert_eq!(observed, "stopped");
+        assert_eq!(generation, 4);
+    }
+
+    #[test]
+    fn the_last_lifecycle_event_on_a_page_wins() {
+        // A device that was offline sees archive, restore, archive on one page.
+        // Applying the flags by presence would leave the channel looking open;
+        // the last event must win (F-040).
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let agent_id = sender_agent(journal.connection(), &channel_id);
+        let older = queued_row(journal.connection(), &channel_id, &agent_id, 1);
+
+        let result = ingest_events(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &EventsPage {
+                events: vec![
+                    lifecycle_event(
+                        1,
+                        "channel_archived",
+                        "{\"archived_at\":\"2026-01-02T00:00:00Z\",\"restore_deadline\":\"2026-01-09T00:00:00Z\",\"generation\":2,\"actor_account_id\":\"account\"}",
+                    ),
+                    lifecycle_event(
+                        2,
+                        "channel_restored",
+                        "{\"restored_at\":\"2026-01-03T00:00:00Z\",\"generation\":3,\"invalidated_invitations\":0,\"coordinator_revision\":1,\"actor_account_id\":\"account\"}",
+                    ),
+                    lifecycle_event(
+                        3,
+                        "channel_archived",
+                        "{\"archived_at\":\"2026-01-04T00:00:00Z\",\"restore_deadline\":\"2026-01-11T00:00:00Z\",\"generation\":4,\"actor_account_id\":\"account\"}",
+                    ),
+                ],
+                next_after_seq: 3,
+                head_seq: 3,
+                generation: 4,
+                visible_from_seq: 1,
+                has_more: false,
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, IngestResult::Advanced { .. }));
+
+        let (desired, observed, generation): (String, String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state, generation FROM channels
+                 WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped");
+        assert_eq!(observed, "archived", "the last event wins");
+        assert_eq!(generation, 4);
+        let held_reason: String = journal
+            .connection()
+            .query_row(
+                "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                params![older],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(held_reason, "stale_generation");
+        let queued: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(queued, 0, "the older row is held, never left to replay");
+    }
+
+    #[test]
+    fn a_snapshot_rebuild_of_an_archived_channel_stops_it_and_holds_old_work() {
+        // A new device, or a device that rebuilt from a snapshot, never saw the
+        // archive event. The snapshot phase must stop the channel and hold the
+        // older-generation work (F-040).
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let agent_id = sender_agent(journal.connection(), &channel_id);
+        let older = queued_row(journal.connection(), &channel_id, &agent_id, 1);
+
+        let result = ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &SnapshotPage {
+                channel_id: channel_id.clone(),
+                phase: "archived".to_owned(),
+                generation: 3,
+                snapshot_head: 5,
+                visible_from_seq: 1,
+                messages: Vec::new(),
+                next_after_seq: 5,
+                has_more: false,
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, SnapshotResult::Complete));
+
+        let (desired, observed, generation): (String, String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state, generation FROM channels
+                 WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped", "an archived snapshot stops the binding");
+        assert_eq!(observed, "archived");
+        assert_eq!(generation, 3);
+        let held_reason: String = journal
+            .connection()
+            .query_row(
+                "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                params![older],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(held_reason, "stale_generation");
+    }
+
+    #[test]
+    fn a_snapshot_reporting_open_clears_an_observed_archive_without_starting() {
+        // The channel was restored while this device was offline. The snapshot
+        // proves it is open again, but the binding stays stopped until an
+        // explicit `channel start` (F-040).
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived',
+                 generation = 2 WHERE channel_id = ?1",
+                params![channel_id],
+            )
+            .unwrap();
+
+        let result = ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &SnapshotPage {
+                channel_id: channel_id.clone(),
+                phase: "open".to_owned(),
+                generation: 4,
+                snapshot_head: 6,
+                visible_from_seq: 1,
+                messages: Vec::new(),
+                next_after_seq: 6,
+                has_more: false,
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, SnapshotResult::Complete));
+
+        let (desired, observed, generation): (String, String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state, generation FROM channels
+                 WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped", "a snapshot never starts the binding");
+        assert_eq!(observed, "stopped", "the observed archive is cleared");
+        assert_eq!(generation, 4);
     }
 }

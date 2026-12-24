@@ -1,0 +1,1035 @@
+//! Channel archive, restore and generation fencing (F-040).
+//!
+//! Preview writes one short transaction that advances `preview_revision`, mints
+//! a five-minute actor-bound ticket and records an audit row. Archive and
+//! restore each run in one `BEGIN IMMEDIATE` transaction: the ticket binds the
+//! actor, action, channel, generation and preview revision; the typed phrase is
+//! validated server-side; the lifecycle phase is CAS'd; `channels.generation`
+//! advances by one; one event, one audit row and one account-keyed receipt are
+//! written. Archive freezes writes by setting `state = 'archived'` and ends
+//! active coordinator leases while keeping the holder and revision. Restore
+//! reopens the channel, revokes pending invitations, ends leases and clears the
+//! coordinator to vacant with revision + 1 and no new lease. Nothing deletes
+//! data; purge is F-041.
+
+use crate::server::context::AuthContext;
+use crate::server::coordination::{self, digest, stored_receipt, write_receipt};
+use crate::server::error::AuthError;
+use crate::server::events::{self, append_in_transaction, rfc3339_utc};
+use crate::server::membership::{
+    ChannelState, append_error, require_active_member, require_channel_admin, resolve_channel,
+};
+use crate::server::sessions;
+use crate::server::stream::StreamHub;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
+use uuid::Uuid;
+
+/// A lifecycle ticket is valid for five minutes.
+pub const PREVIEW_TTL_SECONDS: u64 = 300;
+/// The minimum restore window is seven days (S7-R4).
+pub const RESTORE_WINDOW_SECONDS: u64 = 604_800;
+/// A lifecycle admin action requires a sign-in within ten minutes (S7-R3).
+pub const RECENT_SIGN_IN_SECONDS: u64 = 600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleAction {
+    Archive,
+    Restore,
+    Purge,
+}
+
+impl LifecycleAction {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "archive" => Some(Self::Archive),
+            "restore" => Some(Self::Restore),
+            "purge" => Some(Self::Purge),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Restore => "restore",
+            Self::Purge => "purge",
+        }
+    }
+
+    fn phrase(self, channel_name: &str, channel_id: &str) -> String {
+        format!(
+            "{} {} {}",
+            self.as_str().to_ascii_uppercase(),
+            channel_name,
+            &channel_id[..8]
+        )
+    }
+
+    fn required_phase(self) -> &'static str {
+        match self {
+            Self::Archive => "open",
+            Self::Restore | Self::Purge => "archived",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewInput {
+    pub channel_id: String,
+    pub action: LifecycleAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleInput {
+    pub channel_id: String,
+    pub operation_id: String,
+    pub ticket_id: String,
+    pub confirm: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewOutcome {
+    pub channel_id: String,
+    pub channel: String,
+    pub generation: i64,
+    pub phase: String,
+    pub action: String,
+    pub preview_revision: i64,
+    pub ticket_id: String,
+    pub expires_at: String,
+    pub phrase: String,
+    pub impact: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveOutcome {
+    pub state: String,
+    pub generation: i64,
+    pub archived_at: String,
+    pub restore_deadline: String,
+    pub event_id: String,
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreOutcome {
+    pub state: String,
+    pub generation: i64,
+    pub restored_at: String,
+    pub invalidated_invitations: i64,
+    pub coordinator_revision: i64,
+    pub event_id: String,
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorStatus {
+    pub holder_agent_id: Option<String>,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleStatus {
+    pub channel_id: String,
+    pub channel: String,
+    pub generation: i64,
+    pub phase: String,
+    pub archived_at: Option<String>,
+    pub restore_deadline: Option<String>,
+    pub preview_revision: i64,
+    pub archived_generation: Option<i64>,
+    pub coordinator: CoordinatorStatus,
+    pub devices: Vec<Value>,
+    pub last_audit: Option<Value>,
+}
+
+fn validate_lifecycle(input: &LifecycleInput) -> Result<(), AuthError> {
+    if Uuid::parse_str(&input.operation_id).is_err() || Uuid::parse_str(&input.ticket_id).is_err() {
+        return Err(AuthError::InvalidPayload);
+    }
+    if input.confirm.is_empty() || input.confirm.len() > 128 {
+        return Err(AuthError::ConfirmationRequired);
+    }
+    Ok(())
+}
+
+fn lifecycle_digest(input: &LifecycleInput) -> String {
+    digest(&[&input.channel_id, &input.ticket_id, &input.confirm])
+}
+
+/// Refuse a lifecycle admin action without a sign-in inside the window. The
+/// exchange time is read from the credential that issued this access token;
+/// refresh rotation copies it, so rotation is not a fresh sign-in (S7-R3).
+fn require_recent_sign_in(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    let authenticated_at: Option<String> = transaction
+        .query_row(
+            "SELECT authenticated_at FROM refresh_credentials WHERE grant_id = ?1",
+            params![context.credential_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let cutoff = rfc3339_utc(
+        now.checked_sub(Duration::from_secs(RECENT_SIGN_IN_SECONDS))
+            .unwrap_or(SystemTime::UNIX_EPOCH),
+    );
+    match authenticated_at {
+        Some(value) if !value.is_empty() && value >= cutoff => Ok(()),
+        _ => Err(AuthError::ReauthRequired),
+    }
+}
+
+type PhaseTuple = (String, Option<String>, Option<String>, Option<i64>, i64);
+
+struct PhaseRow {
+    phase: String,
+    archived_at: Option<String>,
+    restore_deadline: Option<String>,
+    archived_generation: Option<i64>,
+    preview_revision: i64,
+}
+
+fn load_phase(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    state: ChannelState,
+) -> Result<PhaseRow, AuthError> {
+    let row: Option<PhaseTuple> = transaction
+        .query_row(
+            "SELECT phase, archived_at, restore_deadline, archived_generation, preview_revision
+             FROM channel_lifecycle WHERE channel_id = ?1",
+            params![channel_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    match row {
+        Some((phase, archived_at, restore_deadline, archived_generation, preview_revision)) => {
+            Ok(PhaseRow {
+                phase,
+                archived_at,
+                restore_deadline,
+                archived_generation,
+                preview_revision,
+            })
+        }
+        None => Ok(PhaseRow {
+            phase: state.as_str().to_owned(),
+            archived_at: None,
+            restore_deadline: None,
+            archived_generation: None,
+            preview_revision: 0,
+        }),
+    }
+}
+
+fn impact(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    phase: &PhaseRow,
+) -> Result<Value, AuthError> {
+    let participants: i64 = transaction
+        .query_row(
+            "SELECT COUNT(DISTINCT account_id) FROM channel_memberships
+             WHERE channel_id = ?1 AND state = 'active'",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let agents: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM channel_agents WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let messages: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let bytes: i64 = transaction
+        .query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM blobs WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let uploads_in_progress: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM uploads
+             WHERE channel_id = ?1 AND state IN ('reserved', 'uploading')",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let active_claims: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM claims WHERE channel_id = ?1 AND state = 'active'",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let active_leases: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM coordinator_leases
+             WHERE channel_id = ?1 AND state = 'active'",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let pending_invitations: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM invitations
+             WHERE channel_id = ?1 AND state = 'pending'",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let devices: Vec<Value> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT DISTINCT d.device_id, d.last_seen_at
+                 FROM devices d
+                 JOIN channel_memberships m ON m.account_id = d.account_id
+                 WHERE m.channel_id = ?1 AND m.state = 'active' AND d.revoked_at IS NULL
+                 ORDER BY d.last_seen_at, d.device_id LIMIT 100",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let rows = statement
+            .query_map(params![channel_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|_| AuthError::Internal)?;
+        rows.map(|row| {
+            let (device_id, last_seen_at) = row.map_err(|_| AuthError::Internal)?;
+            Ok(json!({"device_id": device_id, "last_seen_at": last_seen_at}))
+        })
+        .collect::<Result<Vec<_>, AuthError>>()?
+    };
+    Ok(json!({
+        "participants": participants,
+        "agents": agents,
+        "messages": messages,
+        "bytes": bytes,
+        "uploads_in_progress": uploads_in_progress,
+        "active_claims": active_claims,
+        "active_leases": active_leases,
+        "pending_invitations": pending_invitations,
+        "devices": devices,
+        "archived_at": phase.archived_at,
+        "restore_deadline": phase.restore_deadline,
+        "earliest_purge_at": phase.restore_deadline,
+        "legal_hold": false,
+        "retention_until": Value::Null,
+        "second_approver_required": false,
+        "backup_expiry": Value::Null,
+        "backup_expiry_known": false,
+    }))
+}
+
+/// One short transaction that advances the preview revision, mints one ticket
+/// and records one audit row. A phase that does not allow the action refuses
+/// before any write.
+pub fn preview(
+    connection: &mut Connection,
+    context: &AuthContext,
+    input: &PreviewInput,
+    now: SystemTime,
+) -> Result<PreviewOutcome, AuthError> {
+    if Uuid::parse_str(&input.channel_id).is_err() {
+        return Err(AuthError::NotFound);
+    }
+    let now_text = rfc3339_utc(now);
+    let expires_at = rfc3339_utc(now + Duration::from_secs(PREVIEW_TTL_SECONDS));
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    require_active_member(&transaction, context)?;
+    let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
+        .ok_or(AuthError::NotFound)?;
+    require_channel_admin(&transaction, context, &channel.channel_id)?;
+    require_recent_sign_in(&transaction, context, now)?;
+    let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
+    if phase.phase != input.action.required_phase() {
+        return Err(AuthError::LifecycleConflict { phase: phase.phase });
+    }
+    let impact = impact(&transaction, &channel.channel_id, &phase)?;
+    let preview_revision = phase.preview_revision + 1;
+    transaction
+        .execute(
+            "INSERT INTO channel_lifecycle
+             (channel_id, phase, archived_at, restore_deadline, archived_generation,
+              preview_revision, updated_at, updated_by_account_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(channel_id) DO UPDATE SET
+                 preview_revision = ?6, updated_at = ?7, updated_by_account_id = ?8",
+            params![
+                &channel.channel_id,
+                phase.phase,
+                phase.archived_at,
+                phase.restore_deadline,
+                phase.archived_generation,
+                preview_revision,
+                now_text,
+                context.account_id
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let ticket_id = Uuid::new_v4().to_string();
+    transaction
+        .execute(
+            "INSERT INTO lifecycle_tickets
+             (ticket_id, channel_id, actor_account_id, action, generation,
+              preview_revision, created_at, expires_at, consumed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+            params![
+                ticket_id,
+                &channel.channel_id,
+                context.account_id,
+                input.action.as_str(),
+                channel.generation,
+                preview_revision,
+                now_text,
+                expires_at
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let detail = json!({
+        "action": input.action.as_str(),
+        "ticket_id": ticket_id,
+        "preview_revision": preview_revision,
+    })
+    .to_string();
+    transaction
+        .execute(
+            "INSERT INTO lifecycle_audit
+             (audit_id, channel_id, actor_account_id, action, ticket_id,
+              preview_revision, generation, detail_json, created_at)
+             VALUES (?1, ?2, ?3, 'preview', ?4, ?5, ?6, ?7, ?8)",
+            params![
+                Uuid::new_v4().to_string(),
+                &channel.channel_id,
+                context.account_id,
+                ticket_id,
+                preview_revision,
+                channel.generation,
+                detail,
+                now_text
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(PreviewOutcome {
+        channel_id: channel.channel_id.clone(),
+        channel: channel.name.clone(),
+        generation: channel.generation,
+        phase: phase.phase,
+        action: input.action.as_str().to_owned(),
+        preview_revision,
+        ticket_id,
+        expires_at,
+        phrase: input.action.phrase(&channel.name, &channel.channel_id),
+        impact,
+    })
+}
+
+fn load_ticket(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    input: &LifecycleInput,
+    action: LifecycleAction,
+    generation: i64,
+    preview_revision: i64,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    let row: Option<(String, String, i64, i64, String, Option<String>)> = transaction
+        .query_row(
+            "SELECT actor_account_id, action, generation, preview_revision, expires_at, consumed_at
+             FROM lifecycle_tickets WHERE ticket_id = ?1 AND channel_id = ?2",
+            params![input.ticket_id, input.channel_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some((actor, ticket_action, ticket_generation, ticket_revision, expires_at, consumed_at)) =
+        row
+    else {
+        return Err(AuthError::StalePreview { reason: "consumed" });
+    };
+    if actor != context.account_id || ticket_action != action.as_str() {
+        return Err(AuthError::StalePreview {
+            reason: "revision_changed",
+        });
+    }
+    if consumed_at.is_some() {
+        return Err(AuthError::StalePreview { reason: "consumed" });
+    }
+    if expires_at.as_str() <= now_text {
+        return Err(AuthError::StalePreview { reason: "expired" });
+    }
+    if ticket_generation != generation || ticket_revision != preview_revision {
+        return Err(AuthError::StalePreview {
+            reason: "revision_changed",
+        });
+    }
+    Ok(())
+}
+
+fn consume_ticket(
+    transaction: &Transaction<'_>,
+    input: &LifecycleInput,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    let updated = transaction
+        .execute(
+            "UPDATE lifecycle_tickets SET consumed_at = ?1
+             WHERE ticket_id = ?2 AND consumed_at IS NULL",
+            params![now_text, input.ticket_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if updated != 1 {
+        return Err(AuthError::StalePreview { reason: "consumed" });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)] // Explicit audit inputs keep one row readable.
+fn write_audit(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+    channel_id: &str,
+    action: &str,
+    ticket_id: Option<&str>,
+    preview_revision: i64,
+    generation: i64,
+    detail: &Value,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    let detail_json = detail.to_string();
+    if detail_json.len() > 4096 {
+        return Err(AuthError::Internal);
+    }
+    transaction
+        .execute(
+            "INSERT INTO lifecycle_audit
+             (audit_id, channel_id, actor_account_id, action, ticket_id,
+              preview_revision, generation, detail_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                Uuid::new_v4().to_string(),
+                channel_id,
+                context.account_id,
+                action,
+                ticket_id,
+                preview_revision,
+                generation,
+                detail_json,
+                now_text
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
+fn publish_after_commit(
+    hints: Option<&StreamHub>,
+    context: &AuthContext,
+    channel_id: &str,
+    head_seq: i64,
+    generation: i64,
+) {
+    if let Some(hints) = hints {
+        hints.publish_hint(&context.org.org_id, channel_id, head_seq, generation);
+    }
+}
+
+/// Archive one channel. One `BEGIN IMMEDIATE` transaction moves the lifecycle
+/// from open to archived, advances the generation, ends every active role
+/// lease while keeping the holder and revision, appends one event and writes
+/// the receipt. Pending invitations stay pending but cannot be redeemed while
+/// the channel is not open.
+pub fn archive(
+    connection: &mut Connection,
+    context: &AuthContext,
+    input: &LifecycleInput,
+    now: SystemTime,
+    hints: Option<&StreamHub>,
+) -> Result<ArchiveOutcome, AuthError> {
+    validate_lifecycle(input)?;
+    let now_text = rfc3339_utc(now);
+    let expected_digest = lifecycle_digest(input);
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    let org: Option<String> = transaction
+        .query_row(
+            "SELECT org_id FROM channels WHERE channel_id = ?1",
+            params![&input.channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    if org.as_deref() != Some(context.org.org_id.as_str()) {
+        return Err(AuthError::NotFound);
+    }
+    if let Some(result_json) = stored_receipt(
+        &transaction,
+        &input.channel_id,
+        &context.account_id,
+        &input.operation_id,
+        &expected_digest,
+    )? {
+        let mut outcome: ArchiveOutcome =
+            serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
+        outcome.replayed = true;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(outcome);
+    }
+    require_active_member(&transaction, context)?;
+    let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
+        .ok_or(AuthError::NotFound)?;
+    require_channel_admin(&transaction, context, &channel.channel_id)?;
+    require_recent_sign_in(&transaction, context, now)?;
+    let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
+    if phase.phase != "open" {
+        return Err(AuthError::LifecycleConflict { phase: phase.phase });
+    }
+    load_ticket(
+        &transaction,
+        context,
+        input,
+        LifecycleAction::Archive,
+        channel.generation,
+        phase.preview_revision,
+        &now_text,
+    )?;
+    let phrase = LifecycleAction::Archive.phrase(&channel.name, &channel.channel_id);
+    if input.confirm != phrase {
+        return Err(AuthError::ConfirmationRequired);
+    }
+    consume_ticket(&transaction, input, &now_text)?;
+    let restore_deadline = rfc3339_utc(now + Duration::from_secs(RESTORE_WINDOW_SECONDS));
+    let updated = transaction
+        .execute(
+            "UPDATE channel_lifecycle
+             SET phase = 'archived', archived_at = ?1, restore_deadline = ?2,
+                 archived_generation = ?3, updated_at = ?1,
+                 updated_by_account_id = ?4
+             WHERE channel_id = ?5 AND phase = 'open'",
+            params![
+                now_text,
+                restore_deadline,
+                channel.generation,
+                context.account_id,
+                &channel.channel_id
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if updated != 1 {
+        return Err(AuthError::LifecycleConflict {
+            phase: "archived".to_owned(),
+        });
+    }
+    let generation = channel.generation + 1;
+    transaction
+        .execute(
+            "UPDATE channels SET state = 'archived', generation = ?2 WHERE channel_id = ?1",
+            params![&channel.channel_id, generation],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    coordination::end_all_active_for_archive(&transaction, &channel.channel_id)?;
+    let attribution = sessions::attribution_for(&transaction, context, &channel.channel_id)?;
+    let payload = json!({
+        "archived_at": now_text,
+        "restore_deadline": restore_deadline,
+        "generation": generation,
+        "actor_account_id": context.account_id,
+    })
+    .to_string();
+    let event = append_in_transaction(
+        &transaction,
+        &channel.channel_id,
+        events::CHANNEL_ARCHIVED,
+        &payload,
+        Some(&attribution),
+        &now_text,
+    )
+    .map_err(append_error)?;
+    write_audit(
+        &transaction,
+        context,
+        &channel.channel_id,
+        "archive",
+        Some(&input.ticket_id),
+        phase.preview_revision,
+        generation,
+        &json!({
+            "archived_at": now_text,
+            "restore_deadline": restore_deadline,
+            "generation": generation,
+        }),
+        &now_text,
+    )?;
+    let outcome = ArchiveOutcome {
+        state: "archived".to_owned(),
+        generation,
+        archived_at: now_text.clone(),
+        restore_deadline: restore_deadline.clone(),
+        event_id: event.event_id.clone(),
+        replayed: false,
+    };
+    write_receipt(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+        None,
+        &input.operation_id,
+        &expected_digest,
+        "archive",
+        &json!({
+            "state": "archived",
+            "generation": generation,
+            "archived_at": now_text,
+            "restore_deadline": restore_deadline,
+            "event_id": event.event_id,
+            "replayed": false,
+        }),
+        &now_text,
+    )?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    publish_after_commit(hints, context, &channel.channel_id, event.seq, generation);
+    Ok(outcome)
+}
+
+/// Restore one archived channel. One transaction reopens it, advances the
+/// generation, revokes every pending invitation, ends leases and clears the
+/// coordinator to vacant with revision + 1 and no new lease. The server never
+/// starts a client binding.
+pub fn restore(
+    connection: &mut Connection,
+    context: &AuthContext,
+    input: &LifecycleInput,
+    now: SystemTime,
+    hints: Option<&StreamHub>,
+) -> Result<RestoreOutcome, AuthError> {
+    validate_lifecycle(input)?;
+    let now_text = rfc3339_utc(now);
+    let expected_digest = lifecycle_digest(input);
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    let org: Option<String> = transaction
+        .query_row(
+            "SELECT org_id FROM channels WHERE channel_id = ?1",
+            params![&input.channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    if org.as_deref() != Some(context.org.org_id.as_str()) {
+        return Err(AuthError::NotFound);
+    }
+    if let Some(result_json) = stored_receipt(
+        &transaction,
+        &input.channel_id,
+        &context.account_id,
+        &input.operation_id,
+        &expected_digest,
+    )? {
+        let mut outcome: RestoreOutcome =
+            serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
+        outcome.replayed = true;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(outcome);
+    }
+    require_active_member(&transaction, context)?;
+    let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
+        .ok_or(AuthError::NotFound)?;
+    require_channel_admin(&transaction, context, &channel.channel_id)?;
+    require_recent_sign_in(&transaction, context, now)?;
+    let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
+    if phase.phase != "archived" {
+        return Err(AuthError::LifecycleConflict { phase: phase.phase });
+    }
+    load_ticket(
+        &transaction,
+        context,
+        input,
+        LifecycleAction::Restore,
+        channel.generation,
+        phase.preview_revision,
+        &now_text,
+    )?;
+    let phrase = LifecycleAction::Restore.phrase(&channel.name, &channel.channel_id);
+    if input.confirm != phrase {
+        return Err(AuthError::ConfirmationRequired);
+    }
+    consume_ticket(&transaction, input, &now_text)?;
+    let updated = transaction
+        .execute(
+            "UPDATE channel_lifecycle
+             SET phase = 'open', archived_at = NULL, restore_deadline = NULL,
+                 updated_at = ?1, updated_by_account_id = ?2
+             WHERE channel_id = ?3 AND phase = 'archived'",
+            params![now_text, context.account_id, &channel.channel_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if updated != 1 {
+        return Err(AuthError::LifecycleConflict {
+            phase: "open".to_owned(),
+        });
+    }
+    let generation = channel.generation + 1;
+    transaction
+        .execute(
+            "UPDATE channels SET state = 'open', generation = ?2 WHERE channel_id = ?1",
+            params![&channel.channel_id, generation],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let invalidated_invitations = transaction
+        .execute(
+            "UPDATE invitations SET state = 'revoked'
+             WHERE channel_id = ?1 AND state = 'pending'",
+            params![&channel.channel_id],
+        )
+        .map_err(|_| AuthError::Internal)? as i64;
+    coordination::end_all_active_for_archive(&transaction, &channel.channel_id)?;
+    let coordinator_revision =
+        coordination::restore_vacancy(&transaction, context, &channel.channel_id, &now_text)?;
+    let attribution = sessions::attribution_for(&transaction, context, &channel.channel_id)?;
+    let payload = json!({
+        "restored_at": now_text,
+        "generation": generation,
+        "invalidated_invitations": invalidated_invitations,
+        "coordinator_revision": coordinator_revision,
+        "actor_account_id": context.account_id,
+    })
+    .to_string();
+    let event = append_in_transaction(
+        &transaction,
+        &channel.channel_id,
+        events::CHANNEL_RESTORED,
+        &payload,
+        Some(&attribution),
+        &now_text,
+    )
+    .map_err(append_error)?;
+    write_audit(
+        &transaction,
+        context,
+        &channel.channel_id,
+        "restore",
+        Some(&input.ticket_id),
+        phase.preview_revision,
+        generation,
+        &json!({
+            "restored_at": now_text,
+            "generation": generation,
+            "invalidated_invitations": invalidated_invitations,
+            "coordinator_revision": coordinator_revision,
+        }),
+        &now_text,
+    )?;
+    let outcome = RestoreOutcome {
+        state: "open".to_owned(),
+        generation,
+        restored_at: now_text.clone(),
+        invalidated_invitations,
+        coordinator_revision,
+        event_id: event.event_id.clone(),
+        replayed: false,
+    };
+    write_receipt(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+        None,
+        &input.operation_id,
+        &expected_digest,
+        "restore",
+        &json!({
+            "state": "open",
+            "generation": generation,
+            "restored_at": now_text,
+            "invalidated_invitations": invalidated_invitations,
+            "coordinator_revision": coordinator_revision,
+            "event_id": event.event_id,
+            "replayed": false,
+        }),
+        &now_text,
+    )?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    publish_after_commit(hints, context, &channel.channel_id, event.seq, generation);
+    Ok(outcome)
+}
+
+/// One bounded control-plane read for a channel or organisation administrator.
+pub fn status(
+    connection: &Connection,
+    context: &AuthContext,
+    channel_id: &str,
+) -> Result<LifecycleStatus, AuthError> {
+    if Uuid::parse_str(channel_id).is_err() {
+        return Err(AuthError::NotFound);
+    }
+    let channel =
+        resolve_channel(connection, &context.org.org_id, channel_id)?.ok_or(AuthError::NotFound)?;
+    require_channel_admin_read(connection, context, &channel.channel_id)?;
+    let phase = load_phase_read(connection, &channel.channel_id, channel.state)?;
+    let (holder, revision): (Option<String>, i64) = connection
+        .query_row(
+            "SELECT holder_agent_id, revision FROM channel_coordinators
+             WHERE channel_id = ?1",
+            params![&channel.channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?
+        .unwrap_or((None, 0));
+    let devices = devices_read(connection, &channel.channel_id)?;
+    let last_audit: Option<Value> = connection
+        .query_row(
+            "SELECT audit_id, action, preview_revision, generation, created_at
+             FROM lifecycle_audit WHERE channel_id = ?1
+             ORDER BY created_at DESC, audit_id DESC LIMIT 1",
+            params![&channel.channel_id],
+            |row| {
+                Ok(json!({
+                    "audit_id": row.get::<_, String>(0)?,
+                    "action": row.get::<_, String>(1)?,
+                    "preview_revision": row.get::<_, i64>(2)?,
+                    "generation": row.get::<_, i64>(3)?,
+                    "created_at": row.get::<_, String>(4)?,
+                }))
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    Ok(LifecycleStatus {
+        channel_id: channel.channel_id.clone(),
+        channel: channel.name.clone(),
+        generation: channel.generation,
+        phase: phase.phase,
+        archived_at: phase.archived_at,
+        restore_deadline: phase.restore_deadline,
+        preview_revision: phase.preview_revision,
+        archived_generation: phase.archived_generation,
+        coordinator: CoordinatorStatus {
+            holder_agent_id: holder,
+            revision,
+        },
+        devices,
+        last_audit,
+    })
+}
+
+fn load_phase_read(
+    connection: &Connection,
+    channel_id: &str,
+    state: ChannelState,
+) -> Result<PhaseRow, AuthError> {
+    let row: Option<PhaseTuple> = connection
+        .query_row(
+            "SELECT phase, archived_at, restore_deadline, archived_generation, preview_revision
+             FROM channel_lifecycle WHERE channel_id = ?1",
+            params![channel_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    match row {
+        Some((phase, archived_at, restore_deadline, archived_generation, preview_revision)) => {
+            Ok(PhaseRow {
+                phase,
+                archived_at,
+                restore_deadline,
+                archived_generation,
+                preview_revision,
+            })
+        }
+        None => Ok(PhaseRow {
+            phase: state.as_str().to_owned(),
+            archived_at: None,
+            restore_deadline: None,
+            archived_generation: None,
+            preview_revision: 0,
+        }),
+    }
+}
+
+fn devices_read(connection: &Connection, channel_id: &str) -> Result<Vec<Value>, AuthError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT DISTINCT d.device_id, d.last_seen_at
+             FROM devices d
+             JOIN channel_memberships m ON m.account_id = d.account_id
+             WHERE m.channel_id = ?1 AND m.state = 'active' AND d.revoked_at IS NULL
+             ORDER BY d.last_seen_at, d.device_id LIMIT 100",
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let rows = statement
+        .query_map(params![channel_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|_| AuthError::Internal)?;
+    rows.map(|row| {
+        let (device_id, last_seen_at) = row.map_err(|_| AuthError::Internal)?;
+        Ok(json!({"device_id": device_id, "last_seen_at": last_seen_at}))
+    })
+    .collect::<Result<Vec<_>, AuthError>>()
+}
+
+fn require_channel_admin_read(
+    connection: &Connection,
+    context: &AuthContext,
+    channel_id: &str,
+) -> Result<(), AuthError> {
+    if context.org.role.is_admin() {
+        return Ok(());
+    }
+    let membership =
+        crate::server::membership::channel_membership(connection, channel_id, &context.account_id)?
+            .ok_or(AuthError::NotFound)?;
+    if membership.state != "active" {
+        return Err(AuthError::NotFound);
+    }
+    if membership.role != crate::server::membership::ChannelRole::Admin {
+        return Err(AuthError::Forbidden);
+    }
+    Ok(())
+}

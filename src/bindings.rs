@@ -674,6 +674,45 @@ pub fn reattach(
     }))
 }
 
+/// Record an observed archive or restore on one bound channel (F-040).
+///
+/// The server is the authority: `observed_state` becomes `archived` after an
+/// archive and `stopped` after a restore. Both keep the binding but stop the
+/// channel so no queued work replays against the old generation; the caller
+/// holds older queued rows separately. A local channel never reaches here.
+pub fn set_observed_lifecycle(
+    connection: &mut Connection,
+    channel_id: &str,
+    observed_state: &str,
+    generation: i64,
+) -> Result<(), ErrorBody> {
+    if !matches!(observed_state, "archived" | "stopped") {
+        return Err(ErrorBody::new(
+            "invalid_request",
+            false,
+            "The observed lifecycle state is not archived or stopped.",
+        ));
+    }
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| journal_error())?;
+    let updated = transaction
+        .execute(
+            "UPDATE channels
+             SET desired_state = 'stopped', observed_state = ?2,
+                 generation = MAX(generation, ?3), last_error = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1",
+            params![channel_id, observed_state, generation],
+        )
+        .map_err(|_| journal_error())?;
+    if updated != 1 {
+        return Err(unknown_channel());
+    }
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
+}
+
 pub fn bind_path(
     connection: &mut Connection,
     path: &str,
@@ -880,6 +919,20 @@ pub fn validate_session_context(
         .map_err(|_| membership_revoked())?;
     if row.generation != grant.generation {
         return Err(stale_generation());
+    }
+    // The profile connection label is not the channel phase; read the channel's
+    // own observed state. A client that observed the channel archived refuses
+    // the write with the server's code before the stopped-channel refusal.
+    let channel_observed: Option<String> = connection
+        .query_row(
+            "SELECT observed_state FROM channels WHERE channel_id = ?1",
+            params![&row.channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    if channel_observed.as_deref() == Some("archived") {
+        return Err(ErrorBody::channel_not_open());
     }
     if row.desired != "running" {
         return Err(channel_stopped());

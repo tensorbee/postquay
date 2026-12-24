@@ -1043,6 +1043,53 @@ pub fn channel_account_leave(
     request_with("channel_account_leave", Value::Object(fields), false)
 }
 
+pub fn channel_lifecycle_preview(
+    profile: &str,
+    channel: &str,
+    action: &str,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("action".into(), json!(action));
+    request_with("channel_lifecycle_preview", Value::Object(fields), false)
+}
+
+pub fn channel_archive(
+    profile: &str,
+    channel: &str,
+    ticket: &str,
+    confirm: &str,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("ticket".into(), json!(ticket));
+    fields.insert("confirm".into(), json!(confirm));
+    request_with("channel_archive", Value::Object(fields), false)
+}
+
+pub fn channel_restore(
+    profile: &str,
+    channel: &str,
+    ticket: &str,
+    confirm: &str,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("ticket".into(), json!(ticket));
+    fields.insert("confirm".into(), json!(confirm));
+    request_with("channel_restore", Value::Object(fields), false)
+}
+
+pub fn channel_status(profile: &str, channel: &str) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    request_with("channel_status", Value::Object(fields), false)
+}
+
 pub fn sync_status(profile: Option<&str>, channel: Option<&str>) -> Result<Value, ServiceError> {
     let mut fields = Map::new();
     if let Some(profile) = profile {
@@ -1661,6 +1708,10 @@ fn client_read_timeout(command: &str) -> Duration {
         | "channel_leave_preview"
         | "channel_leave"
         | "channel_account_leave"
+        | "channel_lifecycle_preview"
+        | "channel_archive"
+        | "channel_restore"
+        | "channel_status"
         | "channel_list"
         | "profile_logout"
         | "roster_remote"
@@ -1999,6 +2050,30 @@ enum DeferredKind {
         channel_id: String,
         channel: String,
         operation_id: String,
+    },
+    /// One lifecycle preview (F-040).
+    LifecyclePreview {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        action: String,
+    },
+    /// One archive or restore (F-040).
+    LifecycleAction {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        action: String,
+        operation_id: String,
+    },
+    /// One lifecycle status read (F-040).
+    LifecycleStatus {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
     },
     /// One created duty (F-035).
     DutyCreate {
@@ -2902,14 +2977,14 @@ impl PendingUpload {
             self.generation,
         ) {
             Ok(Some(reason)) => {
-                self.hold(journal, reason);
+                self.hold(journal, reason, false);
                 return true;
             }
             Ok(None) => {}
             Err(_) => return false,
         }
         if !self.session_id.is_empty() && sessions.check(&self.session_id).is_err() {
-            self.hold(journal, "profile_logged_out");
+            self.hold(journal, "profile_logged_out", false);
             return true;
         }
         if self.current >= self.entries.len() {
@@ -3295,22 +3370,30 @@ impl PendingUpload {
     ) -> bool {
         match failure {
             WorkerFailure::GrantRevoked => {
-                self.hold(journal, "grant_revoked");
+                self.hold(journal, "grant_revoked", false);
                 true
             }
             WorkerFailure::Remote(code)
                 if matches!(
                     code.as_str(),
-                    "stale_generation" | "membership_revoked" | "grant_revoked"
+                    "channel_not_open"
+                        | "stale_generation"
+                        | "membership_revoked"
+                        | "grant_revoked"
                 ) =>
             {
+                // An archive refusal is held as `stale_generation` and records
+                // the channel's archived phase so the rest of its queue is held
+                // locally without more requests (F-040).
+                let archived = code == "channel_not_open";
                 self.hold(
                     journal,
-                    if code == "stale_generation" {
+                    if archived || code == "stale_generation" {
                         "stale_generation"
                     } else {
                         "membership_revoked"
                     },
+                    archived,
                 );
                 true
             }
@@ -3510,12 +3593,17 @@ impl PendingUpload {
         self.attempts = 0;
     }
 
-    fn hold(&mut self, journal: &mut Journal, reason: &str) {
-        if let Ok(Some(entry)) = messages::queue_entry(journal.connection(), &self.operation_id)
-            && messages::hold_draft(journal.connection_mut(), &entry, reason).is_ok()
-        {
-            // The held draft keeps the spool copy and upload_progress so a
-            // resubmit resumes from the durable offset (S5-R4).
+    fn hold(&mut self, journal: &mut Journal, reason: &str, archived: bool) {
+        if let Ok(Some(entry)) = messages::queue_entry(journal.connection(), &self.operation_id) {
+            let held = if archived {
+                messages::hold_draft_archived(journal.connection_mut(), &entry)
+            } else {
+                messages::hold_draft(journal.connection_mut(), &entry, reason)
+            };
+            if held.is_ok() {
+                // The held draft keeps the spool copy and upload_progress so a
+                // resubmit resumes from the durable offset (S5-R4).
+            }
         }
         self.phase = UploadPhase::Done;
     }
@@ -5879,6 +5967,18 @@ fn remote_command(
         "channel_account_leave" => Some(channel_account_leave_command(
             value, request_id, journal, profiles, workers,
         )),
+        "channel_lifecycle_preview" => Some(channel_lifecycle_preview_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "channel_archive" => Some(channel_lifecycle_action_command(
+            value, request_id, journal, profiles, workers, "archive",
+        )),
+        "channel_restore" => Some(channel_lifecycle_action_command(
+            value, request_id, journal, profiles, workers, "restore",
+        )),
+        "channel_status" => Some(channel_status_command(
+            value, request_id, journal, profiles, workers,
+        )),
         "channel_list" => Some(channel_list_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -6246,6 +6346,32 @@ fn resolve_leave_channel(
     Ok((resolved, agent_id))
 }
 
+/// Resolve a remote channel for an admin lifecycle command (F-040). The
+/// lifecycle action is account-scoped on the server, so no agent is required;
+/// a local channel is refused with `unsupported`.
+fn resolve_lifecycle_channel(
+    connection: &rusqlite::Connection,
+    channel: &str,
+    profile: &str,
+) -> Result<bindings::ChannelRef, ErrorBody> {
+    let resolved = match bindings::resolve_channel(connection, channel, Some(profile)) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            if error.code == "unknown_channel"
+                && let Ok(local) = bindings::resolve_channel(connection, channel, None)
+                && local.profile_id.is_none()
+            {
+                return Err(ErrorBody::unsupported_lifecycle());
+            }
+            return Err(error);
+        }
+    };
+    if resolved.remote_channel_id.is_none() {
+        return Err(ErrorBody::unsupported_lifecycle());
+    }
+    Ok(resolved)
+}
+
 /// The operator's own agent for a remote channel (F-038). A local channel is
 /// refused with `unsupported` and the caller-supplied body never names an agent.
 fn resolve_operator_channel(
@@ -6481,6 +6607,194 @@ fn channel_account_leave_command(
                 channel_id: resolved.channel_id,
                 channel: resolved.name,
                 operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Mint one lifecycle preview ticket (F-040). The daemon merges a content-free
+/// local pending block after the server preview returns.
+fn channel_lifecycle_preview_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "action",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let action = field(value, "action")?;
+        if !matches!(action, "archive" | "restore" | "purge") {
+            return Err(invalid_request());
+        }
+        let resolved = resolve_lifecycle_channel(journal.connection(), channel, profile)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_lifecycle)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::LifecyclePreview {
+                    channel_id: remote_channel_id,
+                    action: action.to_owned(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::LifecyclePreview {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                action: action.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Archive or restore one remote channel (F-040). The ticket and phrase come
+/// from the server preview; the daemon generates the operation ID so a lost
+/// response can be settled through the account-keyed receipt.
+fn channel_lifecycle_action_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    action: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "ticket",
+                "confirm",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let ticket = field(value, "ticket")?;
+        let confirm = field(value, "confirm")?;
+        let resolved = resolve_lifecycle_channel(journal.connection(), channel, profile)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_lifecycle)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let body = json!({
+            "operation_id": operation_id,
+            "ticket_id": ticket,
+            "confirm": confirm,
+        });
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::LifecycleAction {
+                    channel_id: remote_channel_id,
+                    action: action.to_owned(),
+                    body,
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::LifecycleAction {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                action: action.to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Read one channel's lifecycle status (F-040).
+fn channel_status_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "profile", "channel"],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let resolved = resolve_lifecycle_channel(journal.connection(), channel, profile)?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_lifecycle)?;
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::LifecycleStatus {
+                    channel_id: remote_channel_id,
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::LifecycleStatus {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
             },
             replies: vec![PendingReply {
                 profile_id: row.profile_id,
@@ -9391,11 +9705,15 @@ fn resolve_deferred(
                 }
                 WorkerOutcome::Failed(worker_failure) if allow_queue => {
                     if let Some((reason, _)) = crate::workers::held_reason(&worker_failure) {
+                        let archived = crate::workers::archived_refusal(&worker_failure);
                         match messages::queue_entry(journal.connection(), &operation_id) {
                             Ok(Some(entry)) => {
-                                if let Err(error) =
+                                let held = if archived {
+                                    messages::hold_draft_archived(journal.connection_mut(), &entry)
+                                } else {
                                     messages::hold_draft(journal.connection_mut(), &entry, reason)
-                                {
+                                };
+                                if let Err(error) = held {
                                     return failure(request_id, error);
                                 }
                             }
@@ -9636,14 +9954,23 @@ fn resolve_deferred(
                 WorkerOutcome::Failed(worker_failure) => {
                     if let Some((reason, _)) = crate::workers::held_reason(&worker_failure) {
                         if !source.held {
+                            let archived = crate::workers::archived_refusal(&worker_failure);
                             match messages::queue_entry(journal.connection(), &source.operation_id)
                             {
                                 Ok(Some(entry)) => {
-                                    if let Err(error) = messages::hold_draft(
-                                        journal.connection_mut(),
-                                        &entry,
-                                        reason,
-                                    ) {
+                                    let held = if archived {
+                                        messages::hold_draft_archived(
+                                            journal.connection_mut(),
+                                            &entry,
+                                        )
+                                    } else {
+                                        messages::hold_draft(
+                                            journal.connection_mut(),
+                                            &entry,
+                                            reason,
+                                        )
+                                    };
+                                    if let Err(error) = held {
                                         return failure(request_id, error);
                                     }
                                 }
@@ -10170,6 +10497,166 @@ fn resolve_deferred(
                     request_id,
                     ErrorBody::uncertain_outcome().with_operation_id(operation_id),
                 ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::LifecyclePreview {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            action,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::LifecyclePreview(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("action".into(), json!(action));
+                    }
+                    match snapshot::local_pending(journal.connection(), &channel_id) {
+                        Ok(local) => {
+                            if let Some(object) = body.as_object_mut() {
+                                object.insert("local".into(), local);
+                            }
+                        }
+                        Err(error) => return failure(request_id, error),
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::LifecycleAction {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            action,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::LifecycleAction(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("action".into(), json!(action));
+                        object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    let generation = body.get("generation").and_then(Value::as_i64).unwrap_or(0);
+                    if action == "archive" {
+                        if let Err(error) = bindings::set_observed_lifecycle(
+                            journal.connection_mut(),
+                            &channel_id,
+                            "archived",
+                            generation,
+                        ) {
+                            return failure(request_id, error);
+                        }
+                    } else if action == "restore" {
+                        if let Err(error) = bindings::set_observed_lifecycle(
+                            journal.connection_mut(),
+                            &channel_id,
+                            "stopped",
+                            generation,
+                        ) {
+                            return failure(request_id, error);
+                        }
+                        if generation > 0
+                            && let Err(error) = messages::hold_older_generation(
+                                journal.connection_mut(),
+                                &channel_id,
+                                generation,
+                            )
+                        {
+                            return failure(request_id, error);
+                        }
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::LifecycleStatus {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::LifecycleStatus(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                    }
+                    match snapshot::local_pending(journal.connection(), &channel_id) {
+                        Ok(local) => {
+                            if let Some(object) = body.as_object_mut() {
+                                object.insert("local".into(), local);
+                            }
+                        }
+                        Err(error) => return failure(request_id, error),
+                    }
+                    success(request_id, body)
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
@@ -11972,12 +12459,17 @@ fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Res
             QueueOutcome::Held {
                 operation_id,
                 reason,
+                archived,
                 ..
             } => {
                 let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
                     continue;
                 };
-                messages::hold_draft(journal.connection_mut(), &entry, reason)?;
+                if *archived {
+                    messages::hold_draft_archived(journal.connection_mut(), &entry)?;
+                } else {
+                    messages::hold_draft(journal.connection_mut(), &entry, reason)?;
+                }
             }
             QueueOutcome::Failed { operation_id, code } => {
                 let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
@@ -13299,6 +13791,7 @@ mod tests {
                 operation_id: held.clone(),
                 channel_id: channel_id.clone(),
                 reason: "membership_revoked".to_owned(),
+                archived: false,
             },
             QueueOutcome::Failed {
                 operation_id: failed.clone(),
@@ -13384,6 +13877,94 @@ mod tests {
             .query_row("SELECT count(*) FROM held_drafts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(held_count, 1);
+    }
+
+    #[test]
+    fn an_archived_refusal_holds_the_queue_and_never_fails_it() {
+        // The stale-laptop case: a device queued work offline and reconnects
+        // after the channel was archived. Both rows must end in `held_drafts`
+        // as `stale_generation`, the channel must record the archive phase, and
+        // a later restore must not replay them (F-040).
+        let (mut journal, profile_id, channel_id, agent_id) = queue_environment();
+        let queued = queue_row(&journal, &channel_id, &agent_id, true, "queued");
+        let uncertain = queue_row(&journal, &channel_id, &agent_id, true, "uncertain");
+
+        let outcomes = vec![
+            QueueOutcome::Held {
+                operation_id: queued.clone(),
+                channel_id: channel_id.clone(),
+                reason: "stale_generation".to_owned(),
+                archived: true,
+            },
+            QueueOutcome::Held {
+                operation_id: uncertain.clone(),
+                channel_id: channel_id.clone(),
+                reason: "stale_generation".to_owned(),
+                archived: true,
+            },
+        ];
+        apply_queue_outcomes(&mut journal, &outcomes).unwrap();
+
+        let (desired, observed): (String, String) = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped");
+        assert_eq!(observed, "archived");
+
+        let held: Vec<(String, String)> = {
+            let mut statement = journal
+                .connection()
+                .prepare("SELECT operation_id, reason FROM held_drafts ORDER BY operation_id")
+                .unwrap();
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let mut expected = vec![
+            (queued.clone(), "stale_generation".to_owned()),
+            (uncertain.clone(), "stale_generation".to_owned()),
+        ];
+        expected.sort();
+        assert_eq!(held, expected);
+        let failed: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(failed, 0, "no queued or uncertain row is marked failed");
+        assert!(
+            messages::reconciliation_entries(journal.connection(), &profile_id)
+                .unwrap()
+                .is_empty(),
+            "the archived channel has nothing left to reconcile"
+        );
+
+        // A restore reopens the channel but never replays the held rows.
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET observed_state = 'stopped', generation = 2
+                 WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+            )
+            .unwrap();
+        assert!(
+            messages::reconciliation_entries(journal.connection(), &profile_id)
+                .unwrap()
+                .is_empty(),
+            "held drafts stay held until an explicit resubmit"
+        );
+        let held_after: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM held_drafts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(held_after, 2);
     }
 
     #[test]
@@ -14420,6 +15001,9 @@ mod tests {
         /// Return 410 `upload_expired` for this many publish requests, modelling
         /// a completed upload whose blob was reclaimed by the sweep.
         expire_publishes: AtomicUsize,
+        /// Return 409 `channel_not_open` for this many publish requests,
+        /// modelling a channel archived while the upload was in flight (F-040).
+        not_open_publishes: AtomicUsize,
         /// Answer this many chunk requests with 408, modelling a route timeout
         /// or a proxy timeout on a slow link.
         chunk_timeouts: AtomicUsize,
@@ -14572,6 +15156,14 @@ mod tests {
             body: &Value,
         ) -> Result<HttpResponse, ClientError> {
             self.publishes.fetch_add(1, Ordering::SeqCst);
+            if self.not_open_publishes.load(Ordering::SeqCst) > 0 {
+                self.not_open_publishes.fetch_sub(1, Ordering::SeqCst);
+                return Ok(HttpResponse {
+                    retry_after: None,
+                    status: 409,
+                    body: json!({"error": {"code": "channel_not_open"}}),
+                });
+            }
             if self.expire_publishes.load(Ordering::SeqCst) > 0 {
                 self.expire_publishes.fetch_sub(1, Ordering::SeqCst);
                 return Ok(HttpResponse {
@@ -15067,6 +15659,17 @@ mod tests {
                 .expect("outbox")
         }
 
+        fn held_draft(&self) -> (String, String) {
+            self.journal
+                .connection()
+                .query_row(
+                    "SELECT operation_id, reason FROM held_drafts WHERE operation_id = ?1",
+                    rusqlite::params![&self.operation_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("held draft")
+        }
+
         fn spool_exists(&self) -> bool {
             self.spool_dir.file_path(&self.spool_id).exists()
         }
@@ -15270,6 +15873,75 @@ mod tests {
         assert_eq!(harness_count(&fixture.journal, "spool_files"), 0);
         fixture.wait_for_spool_removal();
         assert!(!fixture.spool_exists());
+    }
+
+    #[test]
+    fn a_publish_refused_channel_not_open_holds_the_attachment_and_keeps_its_spool() {
+        // Archive during upload: the upload itself completes, but the publish is
+        // refused `channel_not_open`. The attachment row is held as
+        // `stale_generation` with its spool copy and progress, never failed, and
+        // the channel records the archive phase so the rest of the queue is
+        // held locally (F-040).
+        let bytes: Vec<u8> = (0..(1024 * 1024 + 9))
+            .map(|index| (index * 19) as u8)
+            .collect();
+        let mut fixture = UploadFixture::new(&bytes, 0, 0);
+        fixture.remote.not_open_publishes.store(1, Ordering::SeqCst);
+        fixture.settle();
+
+        assert_eq!(fixture.remote.completes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fixture.remote.publishes.load(Ordering::SeqCst),
+            1,
+            "an archived refusal is never retried"
+        );
+        let (held, reason) = fixture.held_draft();
+        assert_eq!(held, fixture.operation_id);
+        assert_eq!(reason, "stale_generation");
+        assert_eq!(
+            harness_count(&fixture.journal, "upload_progress"),
+            1,
+            "the held attachment keeps its durable progress"
+        );
+        assert_eq!(harness_count(&fixture.journal, "spool_files"), 1);
+        assert!(
+            fixture.spool_exists(),
+            "a held draft keeps the only local copy (S5-R4)"
+        );
+        let (desired, observed): (String, String) = fixture
+            .journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state FROM channels LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped");
+        assert_eq!(observed, "archived");
+        let failed: i64 = fixture
+            .journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE operation_id = ?1 AND state = 'failed'",
+                rusqlite::params![&fixture.operation_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(failed, 0);
+
+        // A restore does not replay the held attachment automatically.
+        fixture
+            .journal
+            .connection()
+            .execute(
+                "UPDATE channels SET observed_state = 'stopped', generation = 2",
+                [],
+            )
+            .unwrap();
+        let (held_after, reason_after) = fixture.held_draft();
+        assert_eq!(held_after, fixture.operation_id);
+        assert_eq!(reason_after, "stale_generation");
     }
 
     #[test]
@@ -16578,6 +17250,7 @@ mod tests {
         fn sync_snapshot_page(head: i64, messages: Vec<Value>, next: i64, has_more: bool) -> Value {
             json!({
                 "channel_id": "00000000-0000-4000-8000-0000000000c1",
+                "phase": "open",
                 "generation": 1,
                 "snapshot_head": head,
                 "visible_from_seq": 1,
@@ -17899,6 +18572,10 @@ mod tests {
                 "channel_join_preview",
                 "channel_join",
                 "channel_list",
+                "channel_lifecycle_preview",
+                "channel_archive",
+                "channel_restore",
+                "channel_status",
                 "profile_logout",
                 "send",
                 "reply",
@@ -18867,6 +19544,7 @@ mod tests {
                     retry_after: None,
                     body: json!({
                         "channel_id": channel_id,
+                        "phase": "open",
                         "generation": 1,
                         "snapshot_head": head,
                         "visible_from_seq": 1,

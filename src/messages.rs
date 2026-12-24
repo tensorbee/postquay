@@ -615,6 +615,20 @@ fn stage_remote(
     }
     let payload = payload.to_string();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
+    // A client that observed the channel archived refuses a new send before any
+    // outbox write. The server is still the authority; this is the local
+    // fail-closed copy of the same rule (F-040).
+    let observed: Option<String> = transaction
+        .query_row(
+            "SELECT observed_state FROM channels WHERE channel_id = ?1",
+            params![&context.channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    if observed.as_deref() == Some("archived") {
+        return Err(ErrorBody::channel_not_open());
+    }
     let existing: Option<(String, String, bool, Option<String>, String)> = transaction
         .query_row(
             "SELECT message_id, digest, allow_queue, payload, staged_files FROM outbox
@@ -1484,6 +1498,12 @@ pub fn barrier_for(
     if channel.0 == "membership_revoked" || channel.1.as_deref() == Some("membership_revoked") {
         return Ok(Some("membership_revoked"));
     }
+    // An observed archive is a channel-scoped barrier: the queue is held without
+    // another request until an explicit resubmit (F-040). Archive always
+    // advances the generation, so `stale_generation` is the honest local reason.
+    if channel.0 == "archived" {
+        return Ok(Some("stale_generation"));
+    }
     if channel.2 != generation {
         return Ok(Some("stale_generation"));
     }
@@ -1505,6 +1525,41 @@ pub fn hold_draft(
         mark_membership_revoked(&transaction, &entry.channel_id)?;
     }
     transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Move one queued row to `held_drafts` as `stale_generation` and record the
+/// server-observed archive phase on its channel in the same transaction
+/// (F-040). A `channel_not_open` refusal proves the channel is archived; the
+/// rest of its queue is then held by the local barrier without another request.
+pub fn hold_draft_archived(
+    connection: &mut Connection,
+    entry: &QueueEntry,
+) -> Result<(), ErrorBody> {
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    move_to_held(&transaction, entry, "stale_generation")?;
+    mark_archived_in_transaction(&transaction, &entry.channel_id)?;
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Record the server-observed archive phase on one channel inside a caller-owned
+/// transaction (F-040). The channel stops and its queue is held by the barrier;
+/// a restore clears this to `stopped` and never starts the binding.
+pub fn mark_archived_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+) -> Result<(), ErrorBody> {
+    transaction
+        .execute(
+            "UPDATE channels
+             SET desired_state = 'stopped', observed_state = 'archived',
+                 last_error = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1",
+            params![channel_id],
+        )
+        .map_err(|_| journal_error())?;
     Ok(())
 }
 
@@ -1544,6 +1599,40 @@ pub fn hold_channel_in_transaction(
         move_to_held(transaction, entry, reason)?;
     }
     Ok(entries.len())
+}
+
+/// Move every queued or uncertain row of one channel whose stored generation is
+/// older than `generation` to `held_drafts` as `stale_generation` (F-040). Held
+/// drafts, their staged manifest, upload progress and spool copies survive.
+pub fn hold_older_generation(
+    connection: &mut Connection,
+    channel_id: &str,
+    generation: i64,
+) -> Result<usize, ErrorBody> {
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    let held = hold_older_generation_in_transaction(&transaction, channel_id, generation)?;
+    transaction.commit().map_err(|_| journal_error())?;
+    Ok(held)
+}
+
+/// Move every queued or uncertain row of one channel whose stored generation is
+/// older than `generation` to `held_drafts` as `stale_generation` inside a
+/// caller-owned transaction (F-040). Newer rows keep their payload, staged
+/// manifest, upload progress and spool copies untouched.
+pub fn hold_older_generation_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+    generation: i64,
+) -> Result<usize, ErrorBody> {
+    let entries = channel_queue_entries(transaction, channel_id)?;
+    let mut held = 0;
+    for entry in &entries {
+        if entry.generation < generation {
+            move_to_held(transaction, entry, "stale_generation")?;
+            held += 1;
+        }
+    }
+    Ok(held)
 }
 
 fn move_to_held(
@@ -4057,6 +4146,95 @@ mod tests {
         assert_eq!(
             barrier_reason(journal.connection(), &entry).unwrap(),
             Some("stale_generation")
+        );
+    }
+
+    #[test]
+    fn an_observed_archive_is_a_local_stale_generation_barrier() {
+        // A device that learned `channel_not_open` or ingested the archive event
+        // holds the rest of the channel's queue without another request (F-040).
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, profile_id) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&operation_id, true, "held while archived"),
+        )
+        .unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        assert_eq!(barrier_reason(journal.connection(), &entry).unwrap(), None);
+
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'
+                 WHERE channel_id = ?1",
+                params![&context.channel_id],
+            )
+            .unwrap();
+        assert_eq!(
+            barrier_reason(journal.connection(), &entry).unwrap(),
+            Some("stale_generation"),
+            "an archived channel holds the queue before any request"
+        );
+
+        // The same refusal path records the archive phase and holds the row in
+        // one transaction; the row is never failed.
+        hold_draft_archived(journal.connection_mut(), &entry).unwrap();
+        let (desired, observed): (String, String) = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state FROM channels WHERE channel_id = ?1",
+                params![&context.channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped");
+        assert_eq!(observed, "archived");
+        let reason: String = journal
+            .connection()
+            .query_row(
+                "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                params![&operation_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "stale_generation");
+        let outbox: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            outbox, 0,
+            "no row is left queued and nothing is marked failed"
+        );
+        let failed: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE state = 'failed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(failed, 0);
+
+        // A restore keeps the row held: only an explicit resubmit may publish.
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'stopped', observed_state = 'stopped',
+                 generation = 2 WHERE channel_id = ?1",
+                params![&context.channel_id],
+            )
+            .unwrap();
+        assert!(
+            reconciliation_entries(journal.connection(), &profile_id)
+                .unwrap()
+                .is_empty(),
+            "held drafts are never replayed by reconciliation"
         );
     }
 

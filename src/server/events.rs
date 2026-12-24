@@ -30,6 +30,10 @@ pub const WORK_TRANSFERRED: &str = "work_transferred";
 pub const MEMBER_LEFT: &str = "member_left";
 /// F-039: one committed human account departure from a channel.
 pub const ACCOUNT_LEFT: &str = "account_left";
+/// F-040: one committed archive of a channel, with its deadline and generation.
+pub const CHANNEL_ARCHIVED: &str = "channel_archived";
+/// F-040: one committed restore of a channel, with its invalidation counts.
+pub const CHANNEL_RESTORED: &str = "channel_restored";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributionSnapshot {

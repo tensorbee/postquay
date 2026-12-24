@@ -107,6 +107,10 @@ pub enum Handler {
     DutyCreate,
     CoordinatorOverride,
     AccountLeave,
+    LifecyclePreview,
+    LifecycleArchive,
+    LifecycleRestore,
+    LifecycleStatus,
 }
 
 #[derive(Debug, Clone)]
@@ -416,6 +420,30 @@ pub const ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: Method::POST,
+        path: "/v1/admin/channels/{channel_id}/preview",
+        auth: AuthClass::Tenant,
+        handler: Handler::LifecyclePreview,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/channels/{channel_id}/archive",
+        auth: AuthClass::Tenant,
+        handler: Handler::LifecycleArchive,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/channels/{channel_id}/restore",
+        auth: AuthClass::Tenant,
+        handler: Handler::LifecycleRestore,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/admin/channels/{channel_id}/lifecycle",
+        auth: AuthClass::Tenant,
+        handler: Handler::LifecycleStatus,
+    },
+    RouteSpec {
+        method: Method::POST,
         path: "/v1/channels/{channel_id}/duties",
         auth: AuthClass::Tenant,
         handler: Handler::DutyCreate,
@@ -574,6 +602,10 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
             post(routes::transitions::override_proposal)
         }
         (Method::POST, Handler::AccountLeave) => post(routes::channels::account_leave),
+        (Method::POST, Handler::LifecyclePreview) => post(routes::lifecycle::preview),
+        (Method::POST, Handler::LifecycleArchive) => post(routes::lifecycle::archive),
+        (Method::POST, Handler::LifecycleRestore) => post(routes::lifecycle::restore),
+        (Method::GET, Handler::LifecycleStatus) => get(routes::lifecycle::status),
         (Method::POST, Handler::CreateUpload) => post(routes::uploads::create_upload),
         (Method::PATCH, Handler::UploadChunk) => patch(routes::uploads::upload_chunk),
         (Method::GET, Handler::UploadStatus) => get(routes::uploads::upload_status),
@@ -1158,7 +1190,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 56);
+        assert_eq!(ROUTES.len(), 60);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1205,6 +1237,10 @@ mod tests {
                 | "/v1/channels/{channel_id}/transitions"
                 | "/v1/channels/{channel_id}/transitions/override"
                 | "/v1/channels/{channel_id}/account-leave"
+                | "/v1/admin/channels/{channel_id}/preview"
+                | "/v1/admin/channels/{channel_id}/archive"
+                | "/v1/admin/channels/{channel_id}/restore"
+                | "/v1/admin/channels/{channel_id}/lifecycle"
                 | "/v1/channels/{channel_id}/duties"
                 | "/v1/channels/{channel_id}/uploads"
                 | "/v1/uploads/{upload_id}"
