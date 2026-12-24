@@ -3083,6 +3083,35 @@ pub fn apply(
     }
 
     if input.action == ACTION_LEAVE {
+        // A departure naming a proposal that is past its expiry marks it now,
+        // exactly as the F-035 accept path does: one `proposal_closed` event
+        // and receipts to the parties in this transaction, then the documented
+        // `proposal_closed {reason:"expired"}` refusal. An expired pending
+        // proposal is marked only by the next mutating route that touches it
+        // (docs/coordination.md step 2).
+        if let Some(proposal_id) = input.proposal_id.as_deref() {
+            let proposal = load_proposal(&transaction, &channel.channel_id, proposal_id)?;
+            if terminal_state(&proposal.state).is_none()
+                && proposal_is_expired(&proposal, &now_text)
+            {
+                let head_seq = mark_expired(
+                    &transaction,
+                    context,
+                    &channel.channel_id,
+                    &proposal,
+                    &now_text,
+                )?;
+                transaction.commit().map_err(|_| AuthError::Internal)?;
+                publish_if_event(
+                    hints,
+                    context,
+                    &channel.channel_id,
+                    Some(head_seq),
+                    channel.generation,
+                );
+                return Err(AuthError::ProposalClosed { reason: "expired" });
+            }
+        }
         let (outcome, seqs) = commit_leave(
             &transaction,
             context,

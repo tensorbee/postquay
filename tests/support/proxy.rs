@@ -30,6 +30,11 @@ enum Drop {
     HoldPublish = 4,
     CutUpload = 5,
     TransitionResponse = 6,
+    /// Drop the transition response, then the worker's immediate receipt
+    /// lookup, so the command reports an uncertain outcome (S06 fix).
+    TransitionThenReceipt = 7,
+    /// Drop the next `GET /v1/operations/{id}` response.
+    Receipt = 8,
 }
 
 /// A loopback proxy in front of a real server.
@@ -46,6 +51,13 @@ impl DroppingProxy {
     /// serves one connection per thread for the life of the process.
     pub fn start(upstream: SocketAddr, port: u16) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind the proxy listener");
+        Self::from_listener(listener, upstream)
+    }
+
+    /// Use a listener the caller already bound. A harness can bind an
+    /// ephemeral port, read it, and keep it held until the proxy starts, so no
+    /// port is reserved and released before it is bound (S06 fix finding 7).
+    pub fn from_listener(listener: TcpListener, upstream: SocketAddr) -> Self {
         let address = listener.local_addr().expect("proxy address");
         let mode = Arc::new(AtomicU8::new(Drop::None as u8));
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -93,6 +105,13 @@ impl DroppingProxy {
     pub fn drop_next_transition_response(&self) {
         self.mode
             .store(Drop::TransitionResponse as u8, Ordering::SeqCst);
+    }
+
+    /// Drop the next transition response and the receipt lookup that follows
+    /// it, so the daemon cannot settle the outcome and reports it uncertain.
+    pub fn drop_next_transition_and_receipt(&self) {
+        self.mode
+            .store(Drop::TransitionThenReceipt as u8, Ordering::SeqCst);
     }
 
     /// Drop the next message POST without forwarding it.
@@ -164,7 +183,13 @@ fn relay(
     let is_transition = is_transition_apply(&request);
     let is_snapshot = is_snapshot_get(&request);
     let is_upload = is_upload_patch(&request);
+    let is_receipt = is_operation_get(&request);
     let drop = mode.load(Ordering::SeqCst);
+    if is_receipt && drop == Drop::Receipt as u8 {
+        mode.store(Drop::None as u8, Ordering::SeqCst);
+        let _ = client.shutdown(Shutdown::Both);
+        return Ok(());
+    }
     if is_publish && drop == Drop::Request as u8 {
         mode.store(Drop::None as u8, Ordering::SeqCst);
         let _ = client.shutdown(Shutdown::Both);
@@ -209,6 +234,11 @@ fn relay(
 
     if is_transition && drop == Drop::TransitionResponse as u8 {
         mode.store(Drop::None as u8, Ordering::SeqCst);
+        let _ = client.shutdown(Shutdown::Both);
+        return Ok(());
+    }
+    if is_transition && drop == Drop::TransitionThenReceipt as u8 {
+        mode.store(Drop::Receipt as u8, Ordering::SeqCst);
         let _ = client.shutdown(Shutdown::Both);
         return Ok(());
     }
@@ -329,6 +359,20 @@ fn is_upload_patch(request: &[u8]) -> bool {
         return false;
     };
     method == "PATCH" && target.starts_with("/v1/uploads/")
+}
+
+fn is_operation_get(request: &[u8]) -> bool {
+    let Some(line) = request_line(request) else {
+        return false;
+    };
+    let mut parts = line.split_whitespace();
+    let Some(method) = parts.next() else {
+        return false;
+    };
+    let Some(target) = parts.next() else {
+        return false;
+    };
+    method == "GET" && target.starts_with("/v1/operations/")
 }
 
 fn is_snapshot_get(request: &[u8]) -> bool {

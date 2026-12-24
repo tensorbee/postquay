@@ -1788,7 +1788,7 @@ fn run_job(
             channel_id,
             operation_id,
             self_request,
-        } => match remote_body(cache, identity, store, remote, |token| {
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
             remote.coordination_action(
                 &identity.origin,
                 token,
@@ -2503,6 +2503,63 @@ fn coordination_read(
     })
 }
 
+/// Settle one mutation whose write call ended without an answer. The receipt
+/// lookup reuses the same operation ID the mutation carried: a found
+/// account-keyed mutation receipt is the committed result, and a missing or
+/// unusable answer leaves the outcome uncertain (exit 7), never success or
+/// failure (S4-R1, S6 sprint review finding 1).
+fn settle_mutation(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    operation_id: &str,
+) -> Result<Value, WorkerFailure> {
+    let response = match call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_operation(&identity.origin, token, operation_id)
+    }) {
+        Ok(response) => response,
+        Err(_) => return Err(WorkerFailure::Uncertain),
+    };
+    if response.status != 200 {
+        return Err(WorkerFailure::Uncertain);
+    }
+    let Some(mut result) = response
+        .body
+        .get("result")
+        .filter(|result| result.is_object())
+        .cloned()
+    else {
+        // A message receipt cannot prove this mutation committed.
+        return Err(WorkerFailure::Uncertain);
+    };
+    result["replayed"] = serde_json::json!(true);
+    Ok(result)
+}
+
+/// Run one mutation and reconcile a lost response through the same operation
+/// ID. A refusal with an answer keeps its own error; a transport failure may
+/// have committed, so it is settled from the receipt or reported uncertain.
+fn mutation_with_recovery<F>(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    operation_id: &str,
+    call: F,
+) -> Result<Value, WorkerFailure>
+where
+    F: FnMut(&str) -> Result<HttpResponse, ClientError>,
+{
+    match remote_body(cache, identity, store, remote, call) {
+        Ok(body) => Ok(body),
+        Err(WorkerFailure::Unavailable | WorkerFailure::Uncertain) => {
+            settle_mutation(cache, identity, store, remote, operation_id)
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
 /// Read the current revision (and lease or receipt) before one transition. The
 /// server remains the authority; the read only supplies the revision the
 /// caller must present.
@@ -2582,7 +2639,7 @@ fn coordination_transition(
         }
         _ => return Err(WorkerFailure::InvalidResponse),
     };
-    remote_body(cache, identity, store, remote, |token| {
+    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
         remote.coordination_action(&identity.origin, token, channel_id, action, &body)
     })
 }
@@ -2615,7 +2672,7 @@ fn coordination_grant(
         "target_agent_id": target_agent_id,
         "revision": revision,
     });
-    remote_body(cache, identity, store, remote, |token| {
+    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
         remote.coordination_action(&identity.origin, token, channel_id, "grant", &body)
     })
 }
@@ -2661,7 +2718,7 @@ fn transition_apply(
     )?;
     body["session_id"] = serde_json::json!(session_id);
     body["operation_id"] = serde_json::json!(operation_id);
-    remote_body(cache, identity, store, remote, |token| {
+    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
         remote.transition_apply(&identity.origin, token, channel_id, &body)
     })
 }
@@ -4631,6 +4688,132 @@ mod tests {
         }
     }
 
+    /// The committed result a transition or coordinator mutation stores in its
+    /// account-keyed receipt. `GET /v1/operations/{id}` returns it under
+    /// `result` with the receipt kind (S6-R2).
+    fn mutation_receipt_response() -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 200,
+            body: serde_json::json!({
+                "operation_id": "00000000-0000-4000-8000-0000000000f1",
+                "channel_id": "00000000-0000-4000-8000-0000000000c1",
+                "kind": "transfer",
+                "result": {
+                    "proposal_id": "proposal",
+                    "state": "pending",
+                    "preview_id": "preview",
+                },
+                "created_at": "2026-01-01T00:00:00Z",
+            }),
+        }
+    }
+
+    fn coordination_state_response() -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status: 200,
+            body: serde_json::json!({
+                "coordinator": {"holder_agent_id": "agent", "revision": 2},
+                "lease": {"lease_id": "lease", "fencing": 3, "expires_at": "2026-01-01T00:05:00Z"},
+                "receipts": [],
+            }),
+        }
+    }
+
+    /// A remote whose mutation call loses its response. `fetch_operation`
+    /// answers with the scripted receipt, so a test proves whether the worker
+    /// settles from the same operation ID or reports an uncertain outcome.
+    struct DroppedMutation {
+        applies: AtomicUsize,
+        fetches: AtomicUsize,
+        last_operation: Mutex<Option<String>>,
+        receipt: fn() -> HttpResponse,
+    }
+
+    impl DroppedMutation {
+        fn with_receipt(receipt: fn() -> HttpResponse) -> Self {
+            Self {
+                applies: AtomicUsize::new(0),
+                fetches: AtomicUsize::new(0),
+                last_operation: Mutex::new(None),
+                receipt,
+            }
+        }
+    }
+
+    impl RemoteApi for DroppedMutation {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("the token is cached")
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn create_session(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            Ok(session_response())
+        }
+        fn coordination_read(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            Ok(coordination_state_response())
+        }
+        fn coordination_action(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            self.applies.fetch_add(1, Ordering::SeqCst);
+            Err(ClientError::ServiceUnavailable)
+        }
+        fn transition_apply(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            self.applies.fetch_add(1, Ordering::SeqCst);
+            Err(ClientError::ServiceUnavailable)
+        }
+        fn fetch_operation(
+            &self,
+            _: &str,
+            _: &str,
+            operation_id: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            *self
+                .last_operation
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(operation_id.to_owned());
+            Ok((self.receipt)())
+        }
+    }
+
     #[derive(Default)]
     struct DroppedThenReceipt {
         publishes: AtomicUsize,
@@ -5025,6 +5208,121 @@ mod tests {
             assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
             assert_eq!(remote.refreshes.load(Ordering::SeqCst), refreshes);
         }
+    }
+
+    #[test]
+    fn a_dropped_transition_commit_is_settled_from_the_same_operation_receipt() {
+        // The server committed the transition but the response was lost. The
+        // worker reads the account-keyed receipt with the same operation ID and
+        // returns the stored result instead of reporting a failure.
+        let remote = DroppedMutation::with_receipt(mutation_receipt_response);
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let body = serde_json::json!({"action": "offer", "preview_id": "preview"});
+        let result = transition_apply(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            "channel",
+            "agent",
+            body,
+            "00000000-0000-4000-8000-0000000000f1",
+        )
+        .expect("the receipt settles the mutation");
+        assert_eq!(result["state"].as_str(), Some("pending"));
+        assert_eq!(result["proposal_id"].as_str(), Some("proposal"));
+        assert_eq!(result["replayed"].as_bool(), Some(true));
+        assert_eq!(remote.applies.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            remote.last_operation.lock().unwrap().as_deref(),
+            Some("00000000-0000-4000-8000-0000000000f1"),
+            "the lookup reuses the mutation's operation ID"
+        );
+    }
+
+    #[test]
+    fn a_dropped_transition_without_a_receipt_is_uncertain_not_a_failure() {
+        // Neither the write nor the lookup answered: the outcome is uncertain
+        // and the worker never reports success or a clean failure.
+        let remote = DroppedMutation::with_receipt(not_found);
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let body = serde_json::json!({"action": "leave", "preview_id": "preview"});
+        let result = transition_apply(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            "channel",
+            "agent",
+            body,
+            "00000000-0000-4000-8000-0000000000f1",
+        );
+        assert_eq!(result, Err(WorkerFailure::Uncertain));
+        assert_eq!(remote.applies.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_dropped_coordinator_request_is_settled_from_its_receipt() {
+        let remote = DroppedMutation::with_receipt(mutation_receipt_response);
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let result = coordination_transition(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            "channel",
+            "agent",
+            "request",
+            "00000000-0000-4000-8000-0000000000f1",
+            None,
+        )
+        .expect("the receipt settles the request");
+        assert_eq!(result["state"].as_str(), Some("pending"));
+        assert_eq!(result["replayed"].as_bool(), Some(true));
+        assert_eq!(remote.applies.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_dropped_coordinator_request_without_a_receipt_is_uncertain() {
+        let remote = DroppedMutation::with_receipt(not_found);
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let result = coordination_transition(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            "channel",
+            "agent",
+            "release",
+            "00000000-0000-4000-8000-0000000000f1",
+            None,
+        );
+        assert_eq!(result, Err(WorkerFailure::Uncertain));
+        assert_eq!(remote.applies.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
     }
 
     #[test]

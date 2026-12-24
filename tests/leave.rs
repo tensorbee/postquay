@@ -251,8 +251,9 @@ fn tools_available() -> bool {
 
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_LEAVE";
 const TEST_NAME: &str = "acceptance::departure_preserves_local_work";
+const TEST_RECOVERY: &str = "acceptance::a_lost_transition_or_leave_response_is_settled";
 
-fn enter_disposable() -> bool {
+fn enter_disposable(test_name: &str) -> bool {
     if std::env::var_os(ENV_MARKER).is_some() {
         return true;
     }
@@ -271,7 +272,7 @@ fn enter_disposable() -> bool {
     let status = Command::new("dbus-run-session")
         .arg("--")
         .arg(std::env::current_exe().expect("current test binary"))
-        .arg(TEST_NAME)
+        .arg(test_name)
         .arg("--exact")
         .arg("--nocapture")
         .env(ENV_MARKER, "1")
@@ -384,9 +385,113 @@ fn a_local_channel_refuses_leave_and_the_operator_path_is_refused_in_a_session()
 #[cfg(target_os = "linux")]
 mod acceptance {
     use super::*;
+    use std::net::TcpListener;
+    use support::proxy::DroppingProxy;
+    use support::server::post;
 
     fn now_text() -> String {
         "2026-12-23T00:00:00Z".to_owned()
+    }
+
+    fn exchange(server: &TestServer, issuer: &TestIssuer, subject: &str, nonce: &str) -> Value {
+        let token = issuer.browser_token(subject, nonce);
+        let (status, body) = post(
+            server.address,
+            "/v1/auth/exchange",
+            &json!({
+                "id_token": token,
+                "flow": "browser",
+                "nonce": nonce,
+                "organisation_id": ORG,
+                "device": {"hostname_label": "synthetic-member", "platform": "linux"},
+            }),
+            None,
+        );
+        assert_eq!(status, 200, "exchange {subject} failed: {body}");
+        body
+    }
+
+    /// Add one synthetic member and redeem an invitation for it, returning its
+    /// agent ID. Raw HTTP only; no daemon or real account is involved.
+    fn join_second_agent(
+        server: &TestServer,
+        issuer: &TestIssuer,
+        remote_channel_id: &str,
+        agent_name: &str,
+    ) -> String {
+        let admin = exchange(
+            server,
+            issuer,
+            "synthetic-subject",
+            &Uuid::new_v4().to_string(),
+        );
+        let admin_token = admin["access_token"].as_str().expect("admin token");
+        let (status, member) = post(
+            server.address,
+            "/v1/admin/members",
+            &json!({
+                "role": "member",
+                "kind": "human",
+                "issuer": issuer.issuer(),
+                "subject": "synthetic-second",
+            }),
+            Some(admin_token),
+        );
+        assert_eq!(status, 201, "add member failed: {member}");
+        let second = exchange(
+            server,
+            issuer,
+            "synthetic-second",
+            &Uuid::new_v4().to_string(),
+        );
+        let second_token = second["access_token"].as_str().expect("second token");
+        let account_id = second["account"]["account_id"]
+            .as_str()
+            .expect("second account");
+        let (status, invitation) = post(
+            server.address,
+            &format!("/v1/channels/{remote_channel_id}/invitations"),
+            &json!({"intended_account_id": account_id, "agent_name": agent_name}),
+            Some(admin_token),
+        );
+        assert_eq!(status, 201, "invitation failed: {invitation}");
+        let invite = invitation["invite"].as_str().expect("invite");
+        let rest = invite.strip_prefix("postquay://").expect("invite scheme");
+        let (_origin, rest) = rest.split_once("/join/").expect("join path");
+        let (invite_id, secret) = rest.split_once('#').expect("invite id and secret");
+        let (status, redeemed) = post(
+            server.address,
+            "/v1/invitations/redeem",
+            &json!({"invite_id": invite_id, "secret": secret}),
+            Some(second_token),
+        );
+        assert_eq!(status, 200, "redeem failed: {redeemed}");
+        redeemed["agent_id"]
+            .as_str()
+            .expect("second agent")
+            .to_owned()
+    }
+
+    fn membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
+        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        connection
+            .query_row(
+                "SELECT state FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
+                rusqlite::params![channel_id, agent_id],
+                |row| row.get(0),
+            )
+            .expect("membership state")
+    }
+
+    fn server_count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
+        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        connection
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("count")
     }
 
     fn server_membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
@@ -413,7 +518,7 @@ mod acceptance {
 
     #[test]
     fn departure_preserves_local_work() {
-        if !enter_disposable() {
+        if !enter_disposable(TEST_NAME) {
             return;
         }
         start_keyring();
@@ -773,6 +878,221 @@ mod acceptance {
         assert_eq!(observed.1.as_deref(), Some("membership_revoked"));
 
         ok(state.path(), &["service", "resume"]);
+        stop(state.path(), guard);
+        let _ = server.stop_gracefully();
+    }
+
+    #[test]
+    fn a_lost_transition_or_leave_response_is_settled() {
+        if !enter_disposable(TEST_RECOVERY) {
+            return;
+        }
+        start_keyring();
+        let issuer = TestIssuer::start();
+        let server_dir = private_tempdir();
+        // Bind the proxy listener before the config is written so its
+        // ephemeral port is known for the public origin, and hand the same
+        // listener to the proxy once the server reports its bound address.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind the proxy listener");
+        let proxy_origin = format!(
+            "http://{}",
+            proxy_listener.local_addr().expect("proxy address")
+        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0", &proxy_origin, &issuer);
+        let server = TestServer::start(&config, server_dir);
+        wait_until_ready(server.address);
+        let proxy = DroppingProxy::from_listener(proxy_listener, server.address);
+
+        let state = private_tempdir();
+        let guard = start(state.path());
+        let login = run(
+            state.path(),
+            &[
+                "login",
+                "--profile",
+                "eng",
+                "--origin",
+                &proxy_origin,
+                "--device-code",
+                "--yes",
+            ],
+        );
+        let login_value = envelope(&login);
+        assert!(
+            login.status.success(),
+            "login failed: {login_value} stderr={}",
+            String::from_utf8_lossy(&login.stderr)
+        );
+        let created = ok(
+            state.path(),
+            &[
+                "channel",
+                "create",
+                "remote",
+                "--profile",
+                "eng",
+                "--agent",
+                "infra",
+            ],
+        );
+        let remote_channel_id = created["data"]["remote_channel_id"]
+            .as_str()
+            .expect("remote channel id")
+            .to_owned();
+        let agent_a = created["data"]["agent_id"]
+            .as_str()
+            .expect("agent id")
+            .to_owned();
+        ok(
+            state.path(),
+            &["channel", "start", "remote", "--profile", "eng"],
+        );
+        let workspace = private_tempdir();
+        let binding = bind(state.path(), workspace.path(), "remote", "infra");
+        let agent_b = join_second_agent(&server, &issuer, &remote_channel_id, "builder");
+
+        // A takes the vacant coordinator role through the daemon, then offers
+        // it to B.
+        let requested = session_run(
+            state.path(),
+            workspace.path(),
+            &binding,
+            &["agent", "transition", "request", "--json"],
+        );
+        let requested_value = envelope(&requested);
+        assert!(requested.status.success(), "{requested_value}");
+        assert_eq!(
+            requested_value["data"]["holder_agent_id"].as_str(),
+            Some(agent_a.as_str())
+        );
+        assert_eq!(requested_value["data"]["revision"].as_i64(), Some(1));
+
+        let preview_body = json!({
+            "action": "offer",
+            "target_agent_id": agent_b,
+            "include_coordinator": true,
+        })
+        .to_string();
+        let previewed = session_run_stdin(
+            state.path(),
+            workspace.path(),
+            &binding,
+            &["agent", "transition-preview", "--stdin", "--json"],
+            preview_body.as_bytes(),
+        );
+        let previewed_value = envelope(&previewed);
+        assert!(previewed.status.success(), "{previewed_value}");
+        let preview_id = previewed_value["data"]["preview_id"]
+            .as_str()
+            .expect("preview id")
+            .to_owned();
+
+        // The server commits the offer, but both the commit response and the
+        // worker's receipt lookup are lost. The command reports exit 7 with the
+        // operation ID and never claims success or failure.
+        proxy.drop_next_transition_and_receipt();
+        let apply_body = json!({
+            "action": "offer",
+            "preview_id": preview_id,
+        })
+        .to_string();
+        let applied = session_run_stdin(
+            state.path(),
+            workspace.path(),
+            &binding,
+            &["agent", "transition", "--stdin", "--json"],
+            apply_body.as_bytes(),
+        );
+        let applied_value = envelope(&applied);
+        assert_eq!(applied.status.code(), Some(7), "{applied_value}");
+        assert_eq!(
+            applied_value["error"]["code"].as_str(),
+            Some("uncertain_outcome")
+        );
+        let operation_id = applied_value["error"]["operation_id"]
+            .as_str()
+            .expect("the uncertain outcome carries the operation ID")
+            .to_owned();
+
+        // Exactly one proposal committed: the lookup reused the operation ID
+        // and no second commit was sent.
+        assert_eq!(
+            server_count(&server, "transfer_proposals", &remote_channel_id),
+            1
+        );
+        let proposal_receipts: i64 = {
+            let connection =
+                rusqlite::Connection::open(server.database()).expect("server database");
+            connection
+                .query_row(
+                    "SELECT count(*) FROM mutation_receipts
+                     WHERE channel_id = ?1 AND kind = 'proposal'",
+                    rusqlite::params![&remote_channel_id],
+                    |row| row.get(0),
+                )
+                .expect("proposal receipt count")
+        };
+        assert_eq!(
+            proposal_receipts, 1,
+            "one receipt for the one committed proposal"
+        );
+
+        // The same operation ID settles the outcome through the server receipt.
+        let settled = session_run(
+            state.path(),
+            workspace.path(),
+            &binding,
+            &["agent", "receipt", &operation_id, "--json"],
+        );
+        let settled_value = envelope(&settled);
+        assert!(settled.status.success(), "{settled_value}");
+        assert_eq!(settled_value["data"]["kind"].as_str(), Some("proposal"));
+        assert_eq!(
+            settled_value["data"]["result"]["state"].as_str(),
+            Some("pending")
+        );
+
+        // A leave whose commit response is lost is settled from its own
+        // receipt: the daemon reports the committed departure, not a failure.
+        proxy.drop_next_transition_response();
+        let left = run(
+            state.path(),
+            &[
+                "channel",
+                "leave",
+                "--profile",
+                "eng",
+                "--channel",
+                "remote",
+                "--yes",
+                "--json",
+            ],
+        );
+        let left_value = envelope(&left);
+        assert!(left.status.success(), "{left_value}");
+        assert_eq!(left_value["data"]["state"].as_str(), Some("left"));
+        assert_eq!(left_value["data"]["replayed"].as_bool(), Some(true));
+        assert_eq!(
+            left_value["data"]["agent_id"].as_str(),
+            Some(agent_a.as_str())
+        );
+        assert_eq!(
+            membership_state(&server, &remote_channel_id, &agent_a),
+            "revoked"
+        );
+        let member_left: i64 = {
+            let connection =
+                rusqlite::Connection::open(server.database()).expect("server database");
+            connection
+                .query_row(
+                    "SELECT count(*) FROM events WHERE channel_id = ?1 AND kind = 'member_left'",
+                    rusqlite::params![&remote_channel_id],
+                    |row| row.get(0),
+                )
+                .expect("member_left count")
+        };
+        assert_eq!(member_left, 1, "the departure committed exactly once");
+
         stop(state.path(), guard);
         let _ = server.stop_gracefully();
     }

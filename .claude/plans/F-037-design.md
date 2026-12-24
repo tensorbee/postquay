@@ -36,7 +36,7 @@ Explicitly outside: account leave and human membership removal (F-039), local de
 
 **Commands.** The agent path is `postquay agent transition-preview --stdin --json` and `agent transition --stdin --json` with `action:"leave"`. The operator path is `postquay channel leave --profile NAME --channel NAME [--successor AGENT_ID] [--yes] --json`, refused inside an approved agent session (`operator_forbidden`) and requiring the typed confirmation or `--yes`; both join `client_read_timeout` (S4-R9). A local channel returns exit 2 `unsupported` and writes nothing.
 
-**Error codes and exits.** New: `consent_required` (409, exit 6). Reused: `successor_revoked` (409, exit 5), `stale_revision` (409, exit 6), `effect_uncertain` (409, exit 6), `session_closed` (409, exit 5), `forbidden` (403, exit 5), `not_found` (404, exit 3).
+**Error codes and exits.** New: `consent_required` (409, exit 6). Reused: `successor_revoked` (409, exit 6; erratum from the S06 sprint review: an earlier draft said exit 5, but docs/agents.md and src/domain.rs map it to 6), `stale_revision` (409, exit 6), `effect_uncertain` (409, exit 6), `session_closed` (409, exit 5), `forbidden` (403, exit 5), `not_found` (404, exit 3).
 
 **Failure and rollback.** Every refusal writes nothing; a lost response is recovered by `GET /v1/operations/{operation_id}` (kind `leave`, keyed by account, S6-R2) and the identical request replays without a second event or revision. No migration is added, so schema 010 and local schema 10 stay current and server 011 remains unused; rollback is the pre-commit database backup plus the previous binary.
 

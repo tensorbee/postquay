@@ -47,6 +47,10 @@ pub struct ErrorBody {
     pub code: &'static str,
     pub retryable: bool,
     pub description: String,
+    /// The operation whose commit could not be confirmed. An uncertain
+    /// transition, leave or coordinator mutation carries it so the caller can
+    /// settle the result with `agent receipt OPERATION_ID` (S4-R1).
+    pub operation_id: Option<String>,
 }
 
 impl ErrorBody {
@@ -55,7 +59,14 @@ impl ErrorBody {
             code,
             retryable,
             description: description.into(),
+            operation_id: None,
         }
+    }
+
+    /// Attach the persisted operation ID to an uncertain outcome.
+    pub fn with_operation_id(mut self, operation_id: impl Into<String>) -> Self {
+        self.operation_id = Some(operation_id.into());
+        self
     }
 
     pub fn missing_command() -> Self {
@@ -859,14 +870,15 @@ impl Envelope {
                 object.insert("data".into(), data.clone());
             }
             (_, Some(error)) => {
-                object.insert(
-                    "error".into(),
-                    json!({
-                        "code": error.code,
-                        "retryable": error.retryable,
-                        "description": error.description,
-                    }),
-                );
+                let mut body = json!({
+                    "code": error.code,
+                    "retryable": error.retryable,
+                    "description": error.description,
+                });
+                if let Some(operation_id) = &error.operation_id {
+                    body["operation_id"] = json!(operation_id);
+                }
+                object.insert("error".into(), body);
             }
             _ => {}
         }
@@ -998,6 +1010,25 @@ mod tests {
             assert_eq!(body.code, code);
             assert_eq!(body.exit_code(), exit);
         }
+    }
+
+    #[test]
+    fn an_uncertain_mutation_carries_its_operation_id_at_exit_seven() {
+        // A transition, leave or coordinator mutation that may have committed
+        // reports exit 7 with the same operation ID, never success or failure.
+        let body = ErrorBody::uncertain_outcome().with_operation_id("op-1");
+        assert_eq!(body.exit_code(), 7);
+        assert_eq!(body.operation_id.as_deref(), Some("op-1"));
+        let envelope = Envelope::failure(request_id(), body).to_json();
+        assert_eq!(
+            envelope["error"]["code"].as_str(),
+            Some("uncertain_outcome")
+        );
+        assert_eq!(envelope["error"]["operation_id"].as_str(), Some("op-1"));
+        assert!(envelope.get("data").is_none());
+        // An error without an operation ID keeps the documented shape.
+        let plain = Envelope::failure(request_id(), ErrorBody::uncertain_outcome()).to_json();
+        assert!(plain["error"].get("operation_id").is_none());
     }
 
     #[test]

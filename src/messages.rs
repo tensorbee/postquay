@@ -1921,6 +1921,11 @@ pub struct ResubmitSource {
     pub state: String,
     pub expires_at: Option<String>,
     pub held: bool,
+    /// The S4-R3 barrier a held draft was moved with. A held
+    /// `stale_generation` draft is refused before any remote lookup, because
+    /// the local generation can still equal the draft's until catch-up lands
+    /// and a stale draft is never rebased (S4-R3).
+    pub reason: Option<String>,
 }
 
 #[allow(clippy::type_complexity)] // One row of the resubmit source columns.
@@ -1933,7 +1938,7 @@ pub fn resubmit_source(
         .query_row(
             "SELECT h.channel_id, c.remote_channel_id, c.profile_id,
                     h.sender_agent_id, h.operation_id, h.message_id, h.generation,
-                    h.digest, h.payload
+                    h.digest, h.payload, h.reason
              FROM held_drafts h
              JOIN channels c ON c.channel_id = h.channel_id
              WHERE h.operation_id = ?1",
@@ -1953,6 +1958,7 @@ pub fn resubmit_source(
                     state: "held".to_owned(),
                     expires_at: None,
                     held: true,
+                    reason: row.get(9)?,
                 })
             },
         )
@@ -2068,6 +2074,7 @@ pub fn resubmit_source(
         state,
         expires_at,
         held: false,
+        reason: None,
     })
 }
 

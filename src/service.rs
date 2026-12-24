@@ -1943,6 +1943,9 @@ enum DeferredKind {
         channel_id: String,
         channel: String,
         action: String,
+        /// The persisted operation ID, so an uncertain outcome can be settled
+        /// with `agent receipt` (S4-R1).
+        operation_id: String,
     },
     /// One operator read of a transfer or leave receipt (F-038). It reads the
     /// account-keyed mutation receipt as well as a message receipt.
@@ -5419,7 +5422,7 @@ fn dispatch_async(
                         }
                     }
                 }
-                Ok((context, grant, operation_id, _, _)) => {
+                Ok((context, grant, operation_id, profile_id, _)) => {
                     match messages::receipt(journal.connection(), &context, &operation_id) {
                         Ok(data) => (
                             Envelope::success(
@@ -5429,6 +5432,36 @@ fn dispatch_async(
                             ),
                             false,
                         ),
+                        Err(error) if error.code == "unknown_receipt" && profile_id.is_some() => {
+                            // A transition, leave or coordinator mutation keeps
+                            // its receipt on the server only. Read the
+                            // account-keyed mutation receipt with the same
+                            // operation ID, so an uncertain outcome reported at
+                            // exit 7 can be settled (S4-R1).
+                            let profile_id = profile_id.expect("checked above");
+                            match submit_mutation_receipt(
+                                journal,
+                                profiles,
+                                workers,
+                                request_id.clone(),
+                                &profile_id,
+                                &context,
+                                &operation_id,
+                            ) {
+                                Ok(deferred) => {
+                                    pending_result =
+                                        Some(DispatchResult::Deferred(Box::new(deferred)));
+                                    (success(domain::request_id(), Value::Null), false)
+                                }
+                                Err(error) => {
+                                    pending_result = Some(DispatchResult::Reply(
+                                        failure(request_id, error),
+                                        false,
+                                    ));
+                                    (success(domain::request_id(), Value::Null), false)
+                                }
+                            }
+                        }
                         Err(error) => {
                             pending_result =
                                 Some(DispatchResult::Reply(failure(request_id, error), false));
@@ -6313,6 +6346,14 @@ fn queue_resubmit_command(
             }
             return Err(barrier_body(reason));
         }
+        // A held draft pinned to a stale generation stays held even while the
+        // local generation still equals the draft's: catch-up has not landed
+        // yet, and a stale draft is never rebased (S4-R3). Refuse before any
+        // remote lookup so a resubmit cannot report `queued` for a row the
+        // next publish will refuse.
+        if source.held && source.reason.as_deref() == Some("stale_generation") {
+            return Err(barrier_body("stale_generation"));
+        }
         worker_profile(journal, profiles, workers, &source.profile_id)?;
         let profile_id = source.profile_id.clone();
         let receiver = workers
@@ -7168,6 +7209,7 @@ fn transition_operator_command(
                     channel_id: resolved.channel_id,
                     channel: resolved.name,
                     action: action.to_owned(),
+                    operation_id,
                 },
                 replies: vec![PendingReply {
                     profile_id: row.profile_id,
@@ -7409,18 +7451,18 @@ fn transition_command(
             "request" => WorkerRequest::CoordinationRequest {
                 channel_id: remote_channel_id,
                 agent_id: context.agent_id.clone(),
-                operation_id,
+                operation_id: operation_id.clone(),
             },
             "release" => WorkerRequest::CoordinationRelease {
                 channel_id: remote_channel_id,
                 agent_id: context.agent_id.clone(),
-                operation_id,
+                operation_id: operation_id.clone(),
             },
             "acknowledge" => WorkerRequest::CoordinationAcknowledge {
                 channel_id: remote_channel_id,
                 agent_id: context.agent_id.clone(),
                 event_id: event_id.expect("validated").to_owned(),
-                operation_id,
+                operation_id: operation_id.clone(),
             },
             _ => return Err(invalid_request()),
         };
@@ -7438,6 +7480,7 @@ fn transition_command(
                 channel_id: context.channel_id,
                 channel: context.channel,
                 action: action.to_owned(),
+                operation_id,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -7485,6 +7528,7 @@ fn coordination_grant_command(
             .remote_channel_id
             .clone()
             .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let operation_id = Uuid::new_v4().to_string();
         let receiver = workers
             .submit(
                 &profile_id,
@@ -7492,7 +7536,7 @@ fn coordination_grant_command(
                     channel_id: remote_channel_id,
                     agent_id: context.agent_id.clone(),
                     target_agent_id: target_agent_id.to_owned(),
-                    operation_id: Uuid::new_v4().to_string(),
+                    operation_id: operation_id.clone(),
                 },
             )
             .ok_or_else(ErrorBody::profile_offline)?;
@@ -7507,6 +7551,7 @@ fn coordination_grant_command(
                 channel_id: context.channel_id,
                 channel: context.channel,
                 action: "grant".to_owned(),
+                operation_id,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -7560,6 +7605,7 @@ fn coordination_grant_operator_command(
             .remote_channel_id
             .clone()
             .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let operation_id = Uuid::new_v4().to_string();
         let receiver = workers
             .submit(
                 &row.profile_id,
@@ -7567,7 +7613,7 @@ fn coordination_grant_operator_command(
                     channel_id: remote_channel_id,
                     agent_id,
                     target_agent_id: target_agent_id.to_owned(),
-                    operation_id: Uuid::new_v4().to_string(),
+                    operation_id: operation_id.clone(),
                 },
             )
             .ok_or_else(ErrorBody::profile_offline)?;
@@ -7579,6 +7625,7 @@ fn coordination_grant_operator_command(
                 channel_id: resolved.channel_id,
                 channel: resolved.name,
                 action: "grant".to_owned(),
+                operation_id,
             },
             replies: vec![PendingReply {
                 profile_id: row.profile_id,
@@ -7629,12 +7676,13 @@ fn coordination_policy_command(
             .remote_channel_id
             .clone()
             .ok_or_else(ErrorBody::unsupported_coordination)?;
+        let operation_id = Uuid::new_v4().to_string();
         let receiver = workers
             .submit(
                 &profile_id,
                 WorkerRequest::CoordinationPolicy {
                     channel_id: remote_channel_id,
-                    operation_id: Uuid::new_v4().to_string(),
+                    operation_id: operation_id.clone(),
                     self_request,
                 },
             )
@@ -7650,6 +7698,7 @@ fn coordination_policy_command(
                 channel_id: context.channel_id,
                 channel: context.channel,
                 action: "policy".to_owned(),
+                operation_id,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -9688,6 +9737,7 @@ fn resolve_deferred(
             channel_id,
             channel,
             action,
+            operation_id,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
@@ -9711,6 +9761,10 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
@@ -9823,6 +9877,10 @@ fn resolve_deferred(
                     coordination.note_transition(&channel_id, &operation_id, &action, &body);
                     success(request_id, body)
                 }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
@@ -10461,6 +10519,41 @@ fn submit_receipt(
         kind: DeferredKind::Receipt {
             channel_id: context.channel_id.clone(),
             agent_id: context.agent_id.clone(),
+            operation_id: operation_id.to_owned(),
+        },
+        replies: vec![PendingReply {
+            profile_id: profile_id.to_owned(),
+            receiver,
+            report: None,
+        }],
+    })
+}
+
+/// Read one account-keyed transition, leave or coordinator receipt for an
+/// agent's `receipt OPERATION_ID`. Unlike a message receipt there is no local
+/// outbox row to settle, so the bounded server receipt is returned directly.
+fn submit_mutation_receipt(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    request_id: String,
+    profile_id: &str,
+    context: &bindings::Context,
+    operation_id: &str,
+) -> Result<DeferredRemote, ErrorBody> {
+    worker_profile(journal, profiles, workers, profile_id)?;
+    let receiver = workers
+        .submit(
+            profile_id,
+            WorkerRequest::FetchReceipt {
+                operation_id: operation_id.to_owned(),
+            },
+        )
+        .ok_or_else(ErrorBody::remote_unavailable)?;
+    Ok(DeferredRemote {
+        request_id,
+        kind: DeferredKind::ReceiptRead {
+            channel_id: context.channel_id.clone(),
             operation_id: operation_id.to_owned(),
         },
         replies: vec![PendingReply {
@@ -14975,6 +15068,74 @@ mod tests {
                 row.get(0)
             })
             .expect("count")
+    }
+
+    #[test]
+    fn a_held_stale_generation_draft_is_refused_before_any_remote_lookup() {
+        // The replay holds a stale-generation draft at generation N before
+        // catch-up raises the local generation to N + 1. While both still read
+        // N, a resubmit must return the stored barrier instead of queueing the
+        // row again; a stale draft is never rebased (S4-R3).
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let _capability = harness.remote_capability(workspace.path());
+        let (channel_id, generation): (String, i64) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id, generation FROM channels WHERE name = 'remote'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("channel");
+        let agent_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .expect("agent");
+        let operation_id = Uuid::new_v4().to_string();
+        let payload = json!({
+            "operation_id": operation_id,
+            "kind": "status",
+            "subject": "Synthetic held",
+            "body": "Disposable body.",
+        })
+        .to_string();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO held_drafts
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, reason, held_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'digest', ?6, 'stale_generation',
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                rusqlite::params![
+                    &channel_id,
+                    &agent_id,
+                    &operation_id,
+                    Uuid::new_v4().to_string(),
+                    generation,
+                    &payload,
+                ],
+            )
+            .expect("held draft");
+
+        let response = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "queue_resubmit",
+            "operation_id": operation_id,
+        }));
+        let error = response.error.as_ref().expect("refusal");
+        assert_eq!(error.code, "stale_generation");
+        assert_eq!(error.exit_code(), 6);
+        assert_eq!(harness.count("held_drafts"), 1, "the draft stays held");
+        assert_eq!(harness.count("outbox"), 0, "nothing is queued again");
     }
 
     #[test]

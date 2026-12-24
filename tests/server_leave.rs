@@ -1152,6 +1152,96 @@ fn an_unconsenting_successor_is_refused_and_the_role_stays() {
 }
 
 #[test]
+fn a_leave_naming_an_expired_proposal_marks_it_and_refuses_with_proposal_closed() {
+    let world = world();
+    let server = &world.server;
+    let channel_id = &world.channel_id;
+    let work_id = question(
+        server,
+        &world.third_token,
+        channel_id,
+        &world.third_session,
+        "infra",
+    );
+    let duty_id = create_duty(
+        server,
+        &world.admin_token,
+        channel_id,
+        "release duty",
+        &world.admin_agent,
+    );
+    let handover = status_message(server, &world.admin_token, channel_id, &world.admin_session);
+    let proposal_id = request_proposal(&world, &work_id, &duty_id, false, &handover);
+    {
+        // A synthetic expiry, so the test never waits 24 hours.
+        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        connection
+            .execute(
+                "UPDATE transfer_proposals SET expires_at = '2000-01-01T00:00:00Z'
+                 WHERE proposal_id = ?1",
+                rusqlite::params![&proposal_id],
+            )
+            .expect("expire proposal");
+    }
+    let work_before = work_row(server, channel_id, &work_id);
+    let duty_before = duty_row(server, channel_id, &duty_id);
+
+    let (status, refused) = apply(
+        server,
+        &world.admin_token,
+        channel_id,
+        &json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "preview_id": uuid::Uuid::new_v4().to_string(),
+            "action": "leave",
+            "session_id": world.admin_session,
+            "proposal_id": proposal_id,
+        }),
+    );
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("proposal_closed"));
+    assert_eq!(refused["reason"].as_str(), Some("expired"));
+
+    // The expired pending proposal is marked in the leave transaction, with
+    // one `proposal_closed` event and one receipt per party, and nothing moves.
+    let state: String = {
+        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        connection
+            .query_row(
+                "SELECT state FROM transfer_proposals WHERE proposal_id = ?1",
+                rusqlite::params![&proposal_id],
+                |row| row.get(0),
+            )
+            .expect("proposal state")
+    };
+    assert_eq!(state, "expired");
+    assert_eq!(event_count(server, "proposal_closed", channel_id), 1);
+    let receipts: i64 = {
+        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        connection
+            .query_row(
+                "SELECT count(*) FROM notice_receipts r
+                 JOIN events e ON e.event_id = r.event_id
+                 WHERE r.channel_id = ?1 AND e.kind = 'proposal_closed'",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("receipt count")
+    };
+    assert_eq!(
+        receipts, 2,
+        "the target and the outgoing holder are notified"
+    );
+    assert_eq!(work_row(server, channel_id, &work_id), work_before);
+    assert_eq!(duty_row(server, channel_id, &duty_id), duty_before);
+    assert_eq!(
+        membership_state(server, channel_id, &world.admin_agent),
+        "active"
+    );
+    assert_eq!(event_count(server, "member_left", channel_id), 0);
+}
+
+#[test]
 fn a_concurrent_revision_advance_refuses_the_leave() {
     let world = world();
     let server = &world.server;
