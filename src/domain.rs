@@ -181,6 +181,62 @@ impl ErrorBody {
         )
     }
 
+    /// A local channel is already bound to a legacy share role (F-054).
+    pub fn legacy_conflict(reason: &str) -> Self {
+        Self::new(
+            "legacy_conflict",
+            false,
+            "The legacy attachment cannot perform this operation in its current state.",
+        )
+        .with_details(json!({"reason": reason}))
+    }
+
+    /// Another writer holds the role's advisory lock (F-054).
+    pub fn legacy_writer_conflict() -> Self {
+        Self::new(
+            "legacy_writer_conflict",
+            false,
+            "Another writer holds this legacy role's lock; stop the other poller first.",
+        )
+    }
+
+    /// A channel cannot become a legacy attachment because it already has a
+    /// remote transport or pending work (F-054).
+    pub fn legacy_not_isolated(reason: &str, counts: Option<Value>) -> Self {
+        Self::new(
+            "legacy_not_isolated",
+            false,
+            "Only a stopped local channel without another transport or pending work can be attached.",
+        )
+        .with_details(match counts {
+            Some(counts) => json!({"reason": reason, "counts": counts}),
+            None => json!({"reason": reason}),
+        })
+    }
+
+    /// The role map must name exactly OWNER and INFRA with two distinct agents
+    /// (F-054).
+    pub fn legacy_role_map_conflict() -> Self {
+        Self::new(
+            "legacy_role_map_conflict",
+            false,
+            "The role map must name two distinct agents for OWNER and INFRA.",
+        )
+    }
+
+    /// A legacy channel does not support this operation (F-054).
+    pub fn unsupported_legacy(capability: &str, capabilities: &[&str]) -> Self {
+        Self::new(
+            "unsupported_legacy",
+            false,
+            "This operation is not available on a legacy share channel.",
+        )
+        .with_details(json!({
+            "capability": capability,
+            "capabilities": capabilities,
+        }))
+    }
+
     pub fn input_too_large() -> Self {
         Self::new(
             "input_too_large",
@@ -1126,6 +1182,10 @@ impl ErrorBody {
             // F-053: an invalid or mismatched legacy channel is a usage
             // refusal; the share itself being unavailable is exit 4 above.
             "legacy_channel_invalid" | "legacy_channel_mismatch" => 2,
+            // F-054: a held writer lock or an attachment conflict is a
+            // conflict; the remaining legacy refusals are usage refusals.
+            "legacy_writer_conflict" | "legacy_conflict" => 6,
+            "legacy_not_isolated" | "legacy_role_map_conflict" | "unsupported_legacy" => 2,
             // F-050: a target that drifted from the manifest is a conflict, not
             // a usage error; the remaining local refusals are exit 2.
             "skill_conflict" => 6,

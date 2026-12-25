@@ -329,6 +329,12 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, &'static str> {
         .get("files")
         .and_then(Value::as_array)
         .ok_or("malformed_manifest")?;
+    // A manifest lists message.json, body.txt and at most the documented
+    // attachment count. A larger array is refused before it is buffered into a
+    // journal record or a spool reservation (F-054 review).
+    if files.len() > crate::contract::ATTACHMENTS_MAX + 2 {
+        return Err("malformed_manifest");
+    }
     let mut entries = Vec::with_capacity(files.len());
     let mut seen = std::collections::HashSet::new();
     for file in files {
@@ -517,6 +523,29 @@ mod tests {
     fn rejects_a_manifest_name_with_a_path() {
         let bytes = json!({
             "files": [{"name": "../escape.txt", "size_bytes": 1, "sha256": "a".repeat(64)}],
+            "manifest_digest": "c".repeat(64),
+        })
+        .to_string()
+        .into_bytes();
+        assert_eq!(
+            parse_manifest(&bytes).expect_err("refused"),
+            "malformed_manifest"
+        );
+    }
+
+    #[test]
+    fn rejects_a_manifest_with_more_files_than_the_documented_bound() {
+        let files: Vec<Value> = (0..crate::contract::ATTACHMENTS_MAX + 3)
+            .map(|index| {
+                json!({
+                    "name": format!("{index}.bin"),
+                    "size_bytes": 1,
+                    "sha256": "a".repeat(64),
+                })
+            })
+            .collect();
+        let bytes = json!({
+            "files": files,
             "manifest_digest": "c".repeat(64),
         })
         .to_string()

@@ -1,7 +1,7 @@
-//! Local journal schema 16 migration through the real `postquay service start`
+//! Local journal schema 17 migration through the real `postquay service start`
 //! binary. The detailed migration unit tests live in `src/journal.rs`; this
-//! test proves the checked-in schema-1 fixture upgrades in place to schema 16,
-//! stays at version 16 across restarts and creates no plaintext profile sidecar.
+//! test proves the checked-in schema-1 fixture upgrades in place to schema 17,
+//! stays at version 17 across restarts and creates no plaintext profile sidecar.
 
 use serde_json::Value;
 use std::fs;
@@ -124,7 +124,7 @@ fn profiles_empty(database: &Path) -> bool {
 }
 
 #[test]
-fn upgrades_the_schema_one_fixture_and_keeps_version_sixteen_across_restarts() {
+fn upgrades_the_schema_one_fixture_and_keeps_version_seventeen_across_restarts() {
     let home = home();
     let database = home.join("journal.sqlite");
     fs::copy(fixture(), &database).expect("copy fixture");
@@ -134,7 +134,7 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_sixteen_across_restarts() {
     wait_ready(&home);
     stop(&home, guard);
 
-    assert_eq!(version(&database), 16);
+    assert_eq!(version(&database), 17);
     assert!(profiles_empty(&database));
     {
         let connection = rusqlite::Connection::open(&database).expect("open database");
@@ -471,13 +471,90 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_sixteen_across_restarts() {
             record_sql.contains("coalesced INTEGER NOT NULL DEFAULT 0"),
             "schema 16 keeps the coalesced counter"
         );
+        for table in ["legacy_attachments", "legacy_ingest", "legacy_publish"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("schema 17 table");
+            assert!(exists, "{table} must exist after the schema 17 upgrade");
+        }
+        let publish_index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+                 AND name='legacy_publish_by_state')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema 17 index");
+        assert!(publish_index);
+        let attachment_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_attachments')
+                 WHERE name IN ('channel_id','share_root','role','role_map_json',
+                                'legacy_channel_id','protocol_version','poll_interval_ms',
+                                'state','freeze_reason','attached_at','last_scan_at',
+                                'last_publish_at','last_error','updated_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_attachments columns");
+        assert_eq!(attachment_columns, 14);
+        let ingest_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_ingest')
+                 WHERE name IN ('channel_id','legacy_message_id','message_id',
+                                'sender_role','manifest_digest','ingested_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_ingest columns");
+        assert_eq!(ingest_columns, 6);
+        let publish_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_publish')
+                 WHERE name IN ('channel_id','message_id','state','attempts',
+                                'last_error','created_at','updated_at','published_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_publish columns");
+        assert_eq!(publish_columns, 8);
+        let attachments_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='legacy_attachments'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_attachments sql");
+        assert!(
+            attachments_sql.contains("poll_interval_ms BETWEEN 250 AND 60000"),
+            "schema 17 bounds the poll interval"
+        );
+        assert!(
+            attachments_sql.contains("state IN ('idle','running','frozen','retired')"),
+            "schema 17 constrains the attachment state"
+        );
+        let publish_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='legacy_publish'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_publish sql");
+        assert!(
+            publish_sql.contains("state IN ('pending','published','failed','held')"),
+            "schema 17 constrains the publish state"
+        );
     }
 
     for _ in 0..2 {
         let guard = start(&home);
         wait_ready(&home);
         stop(&home, guard);
-        assert_eq!(version(&database), 16);
+        assert_eq!(version(&database), 17);
         assert!(profiles_empty(&database));
     }
 
@@ -511,7 +588,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     {
         let connection = rusqlite::Connection::open(&database).expect("open");
         connection
-            .execute_batch("PRAGMA user_version = 17;")
+            .execute_batch("PRAGMA user_version = 18;")
             .expect("version");
     }
     let output = run(&newer, &["service", "start"]);
@@ -522,7 +599,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     );
     assert_eq!(
         version(&database),
-        17,
+        18,
         "the refusal must not modify the database"
     );
     let _ = fs::remove_dir_all(&newer);

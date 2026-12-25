@@ -1,12 +1,16 @@
-//! Read-only legacy share inspection (F-053).
+//! Legacy share inspection and the single-writer adapter (F-053, F-054).
 //!
 //! The module implements the assumed v1 Desktop/comms layout documented in
-//! `docs/legacy-protocol.md` (S10-O1). It reads a synthetic or operator-chosen
-//! share, never writes to it, opens no journal, contacts no daemon and owns no
-//! migration (S10-R1). Only `inventory` is exposed.
+//! `docs/legacy-protocol.md` (S10-O1). F-053 is the read-only inventory; F-054
+//! adds the attachment, ingest and publish adapter. The adapter writes only
+//! inside its own role directory and never opens a peer role directory for
+//! writing (S10-R3).
 
+pub mod adapter;
 pub mod inventory;
 pub mod protocol;
 pub mod share;
+pub mod writer;
 
+pub use adapter::{LegacyRuntime, feature_value};
 pub use inventory::inventory;

@@ -286,6 +286,16 @@ impl Sessions {
         }
     }
 
+    /// The channel behind one live capability. Used by F-054's capability
+    /// refusal before an agent command reaches a legacy attachment; an unknown,
+    /// expired or revoked capability returns `None` and the normal authorization
+    /// error is reported instead.
+    pub fn channel_for(&self, capability: &str) -> Option<String> {
+        self.grants
+            .get(&capability_hash(capability))
+            .map(|grant| grant.channel_id.clone())
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.grants.len()

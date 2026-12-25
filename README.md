@@ -117,6 +117,44 @@ any read. F-053 adds no migration: server 001-015 and local 001-016 stay
 byte-identical. Native macOS and Windows path acceptance is deferred to F-065;
 the code is cross-checked with strict Clippy on both targets.
 
+### Legacy share adapter (F-054)
+
+```console
+postquay legacy attach --share PATH --role OWNER|INFRA --channel NAME --map OWNER=AGENT,INFRA=AGENT --json
+postquay channel start NAME
+postquay legacy status [--channel NAME] --json
+postquay legacy detach --channel NAME --json
+```
+
+`postquay legacy attach` binds one stopped local channel to one role of an
+assumed v1 share. The map must name two distinct local agents. A channel with a
+profile or remote transport is `legacy_not_isolated`; a running channel or one
+with queued, uncertain or held work is `legacy_not_isolated` with
+`reason:"running"` or `"pending_work"`; an already attached channel is
+`legacy_conflict`. `channel start` takes the role's advisory `.lock` (`flock` on
+Unix, `LockFileEx` on Windows) and runs the poller and publisher instead of a
+profile worker; a lock held by another process is `legacy_writer_conflict`
+(exit 6). The adapter writes only inside its own role directory, by temporary
+directory plus rename with an absent-target check, verifies every peer manifest
+and file digest before reading a body, and freezes with
+`state='frozen'`/`freeze_reason='missing_mount'|'channel_mismatch'` when the
+share disappears or changes channel. `legacy detach` stops the adapter,
+releases the lock, marks pending publications failed with class `detached` and
+never writes to the share. `legacy status` reports the role, protocol version,
+state, freeze reason, last scan/publish times, publish and ingest counts and the
+last content-free error.
+
+On an attached channel `agent context` carries
+`features.legacy:{enabled, role, protocol_version, capabilities, unsupported}`,
+and claims, leases, effects, coordination, transitions, server-scope history
+and the remote lifecycle verbs answer `unsupported_legacy` (exit 2). Live
+ingest preserves the peer's IDs, timestamps and attachment digest with legacy
+provenance (`OWNER`/`INFRA`, `legacy`), records delivery and considers a wake
+exactly as a local publish does; a stopped channel records `notified = 0` and
+never requests one. The adapter adds local migration 17 only: server 001-015 and
+local 001-016 stay byte-identical. No test or agent reads a real share (S10-O1),
+and native macOS and Windows acceptance is deferred to F-065.
+
 ### Native acceptance checklist
 
 Use disposable state only: a fresh private `POSTQUAY_HOME`, synthetic JSON payloads, no live channels, no installed services and no real accounts. This is a procedure, not a claim that every row has been executed.

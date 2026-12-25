@@ -309,7 +309,7 @@ fn status_reports_running_details_and_stop_is_graceful() {
     assert_eq!(value["ok"].as_bool(), Some(true));
     assert_eq!(value["data"]["state"].as_str(), Some("running"));
     assert!(value["data"]["pid"].as_u64().is_some());
-    assert_eq!(value["data"]["schema_version"].as_u64(), Some(16));
+    assert_eq!(value["data"]["schema_version"].as_u64(), Some(17));
 
     let stop = run(&home, &["service", "stop"]);
     assert!(stop.status.success());
@@ -2301,4 +2301,107 @@ fn local_delivery_records_stages_and_the_supervisor_reports_an_outcome() {
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut child);
     cleanup(&home);
+}
+
+#[test]
+fn a_legacy_role_lock_is_held_while_running_and_released_on_stop() {
+    let first = home();
+    let second = home();
+    for home in [&first, &second] {
+        fs::create_dir_all(home).expect("home");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(home, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+    }
+    let share = first.join("share");
+    fs::create_dir_all(share.join("OWNER")).expect("owner");
+    fs::create_dir_all(share.join("INFRA")).expect("infra");
+    fs::write(
+        share.join("channel.json"),
+        json!({
+            "protocol_version": 1,
+            "channel_id": "11111111-1111-4111-8111-111111111111",
+            "roles": ["OWNER", "INFRA"],
+            "poll_interval_ms": 250,
+            "created_at": "2026-01-02T03:04:05.678Z",
+        })
+        .to_string(),
+    )
+    .expect("channel");
+
+    let guard_first = start(&first);
+    wait_ready(&first);
+    let guard_second = start(&second);
+    wait_ready(&second);
+    for home in [&first, &second] {
+        let created = run(
+            home,
+            &["channel", "create", "cleanroom", "--agent", "owner"],
+        );
+        assert!(
+            created.status.success(),
+            "{}",
+            String::from_utf8_lossy(&created.stdout)
+        );
+    }
+
+    let attach = |home: &Path| {
+        run(
+            home,
+            &[
+                "legacy",
+                "attach",
+                "--share",
+                share.to_str().expect("share"),
+                "--role",
+                "OWNER",
+                "--channel",
+                "cleanroom",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--json",
+            ],
+        )
+    };
+    let attached = attach(&first);
+    assert!(
+        attached.status.success(),
+        "{}",
+        String::from_utf8_lossy(&attached.stdout)
+    );
+    let started = run(&first, &["channel", "start", "cleanroom"]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stdout)
+    );
+
+    // The second home cannot take the same role while the first adapter runs.
+    let locked = attach(&second);
+    assert_eq!(locked.status.code(), Some(6));
+    assert_eq!(
+        envelope(&locked)["error"]["code"].as_str(),
+        Some("legacy_writer_conflict")
+    );
+
+    // A stop releases the OS lock, so the second home can attach.
+    let stopped = run(&first, &["channel", "stop", "cleanroom"]);
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stdout)
+    );
+    let released = attach(&second);
+    assert!(
+        released.status.success(),
+        "{}",
+        String::from_utf8_lossy(&released.stdout)
+    );
+
+    drop(guard_first);
+    drop(guard_second);
+    cleanup(&first);
+    cleanup(&second);
 }

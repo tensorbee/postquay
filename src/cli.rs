@@ -192,6 +192,18 @@ enum LegacyCommand {
         share: String,
         channel_id: Option<String>,
     },
+    Attach {
+        share: String,
+        role: String,
+        channel: String,
+        map: String,
+    },
+    Detach {
+        channel: String,
+    },
+    Status {
+        channel: Option<String>,
+    },
 }
 
 enum HistoryCommand {
@@ -2101,64 +2113,168 @@ fn route_skills(args: &[String]) -> Route {
     })
 }
 
-/// `postquay legacy inventory --share PATH [--channel-id UUID] --json` (F-053).
-/// It is a standalone read that works with the service stopped and is refused
-/// inside an approved agent session before any parsing or read.
+/// `postquay legacy inventory --share PATH [--channel-id UUID] --json` (F-053),
+/// plus `legacy attach|detach|status` (F-054). Inventory is a standalone read
+/// that works with the service stopped; attach, detach and status go through
+/// the daemon. Every subcommand is refused inside an approved agent session
+/// before any parsing or read.
 fn route_legacy(args: &[String]) -> Route {
     let Some(command) = args.first() else {
         return Route::Failure(ErrorBody::missing_command());
     };
-    if command != "inventory" {
-        return Route::Failure(ErrorBody::unsupported());
+    match command.as_str() {
+        "inventory" => {
+            let mut share: Option<String> = None;
+            let mut channel_id: Option<String> = None;
+            let mut json = false;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--share" => {
+                        if share.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match args.get(index + 1) {
+                            Some(value) => share = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::invalid_request()),
+                        }
+                        index += 2;
+                    }
+                    "--channel-id" => {
+                        if channel_id.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match args.get(index + 1) {
+                            Some(value) => channel_id = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::invalid_request()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        if json {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let Some(share) = share else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            if let Some(channel_id) = &channel_id
+                && !crate::legacy::protocol::canonical_uuid(channel_id)
+            {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::Legacy(LegacyCommand::Inventory { share, channel_id })
+        }
+        "attach" | "detach" | "status" => {
+            let parsed = match parse_legacy_flags(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(error) => return Route::Failure(error),
+            };
+            if !parsed.json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            match command.as_str() {
+                "attach" => {
+                    let (Some(share), Some(role), Some(channel), Some(map)) =
+                        (parsed.share, parsed.role, parsed.channel, parsed.map)
+                    else {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    };
+                    if !matches!(role.as_str(), "OWNER" | "INFRA") {
+                        return Route::Failure(ErrorBody::legacy_channel_invalid());
+                    }
+                    Route::Legacy(LegacyCommand::Attach {
+                        share,
+                        role,
+                        channel,
+                        map,
+                    })
+                }
+                "detach" => {
+                    if parsed.share.is_some() || parsed.role.is_some() || parsed.map.is_some() {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
+                    let Some(channel) = parsed.channel else {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    };
+                    Route::Legacy(LegacyCommand::Detach { channel })
+                }
+                _ => {
+                    if parsed.share.is_some() || parsed.role.is_some() || parsed.map.is_some() {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
+                    Route::Legacy(LegacyCommand::Status {
+                        channel: parsed.channel,
+                    })
+                }
+            }
+        }
+        _ => Route::Failure(ErrorBody::unsupported()),
     }
-    let mut share: Option<String> = None;
-    let mut channel_id: Option<String> = None;
-    let mut json = false;
-    let mut index = 1;
+}
+
+#[derive(Default)]
+struct LegacyFlags {
+    share: Option<String>,
+    role: Option<String>,
+    channel: Option<String>,
+    map: Option<String>,
+    json: bool,
+}
+
+fn parse_legacy_flags(args: &[String]) -> Result<LegacyFlags, ErrorBody> {
+    let mut flags = LegacyFlags::default();
+    let mut index = 0;
     while index < args.len() {
+        let value = args.get(index + 1);
         match args[index].as_str() {
             "--share" => {
-                if share.is_some() {
-                    return Route::Failure(ErrorBody::unsupported());
+                if flags.share.is_some() {
+                    return Err(ErrorBody::unsupported());
                 }
-                match args.get(index + 1) {
-                    Some(value) => share = Some(value.clone()),
-                    None => return Route::Failure(ErrorBody::invalid_request()),
-                }
+                flags.share = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
                 index += 2;
             }
-            "--channel-id" => {
-                if channel_id.is_some() {
-                    return Route::Failure(ErrorBody::unsupported());
+            "--role" => {
+                if flags.role.is_some() {
+                    return Err(ErrorBody::unsupported());
                 }
-                match args.get(index + 1) {
-                    Some(value) => channel_id = Some(value.clone()),
-                    None => return Route::Failure(ErrorBody::invalid_request()),
+                flags.role = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
+                index += 2;
+            }
+            "--channel" => {
+                if flags.channel.is_some() {
+                    return Err(ErrorBody::unsupported());
                 }
+                flags.channel = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
+                index += 2;
+            }
+            "--map" => {
+                if flags.map.is_some() {
+                    return Err(ErrorBody::unsupported());
+                }
+                flags.map = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
                 index += 2;
             }
             "--json" => {
-                if json {
-                    return Route::Failure(ErrorBody::unsupported());
+                if flags.json {
+                    return Err(ErrorBody::unsupported());
                 }
-                json = true;
+                flags.json = true;
                 index += 1;
             }
-            _ => return Route::Failure(ErrorBody::unsupported()),
+            _ => return Err(ErrorBody::unsupported()),
         }
     }
-    if !json {
-        return Route::Failure(ErrorBody::json_required());
-    }
-    let Some(share) = share else {
-        return Route::Failure(ErrorBody::invalid_request());
-    };
-    if let Some(channel_id) = &channel_id
-        && !crate::legacy::protocol::canonical_uuid(channel_id)
-    {
-        return Route::Failure(ErrorBody::invalid_request());
-    }
-    Route::Legacy(LegacyCommand::Inventory { share, channel_id })
+    Ok(flags)
 }
 
 fn legacy_command(command: LegacyCommand) -> ExitCode {
@@ -2176,6 +2292,16 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
                 }
                 Err(error) => failure(error),
             }
+        }
+        LegacyCommand::Attach {
+            share,
+            role,
+            channel,
+            map,
+        } => service_result(service::legacy_attach(&share, &role, &channel, &map)),
+        LegacyCommand::Detach { channel } => service_result(service::legacy_detach(&channel)),
+        LegacyCommand::Status { channel } => {
+            service_result(service::legacy_status(channel.as_deref()))
         }
     }
 }
@@ -4138,7 +4264,8 @@ fn service_exit_code(code: &str) -> u8 {
         | "remote_unavailable"
         | "profile_offline"
         | "queue_expired"
-        | "cursor_expired" => 4,
+        | "cursor_expired"
+        | "legacy_share_unavailable" => 4,
         "missing_context"
         | "ambiguous_binding"
         | "unknown_binding"
@@ -4188,7 +4315,9 @@ fn service_exit_code(code: &str) -> u8 {
         | "duty_exists"
         | "successor_revoked"
         | "coordinator_vacant"
-        | "lifecycle_conflict" => 6,
+        | "lifecycle_conflict"
+        | "legacy_writer_conflict"
+        | "legacy_conflict" => 6,
         "uncertain_outcome" => 7,
         "channel_not_open"
         | "invalid_recipient"
@@ -4623,6 +4752,29 @@ Usage:
                                 legacy_channel_mismatch (exit 2). It never
                                 writes to the share, opens no journal and works
                                 with the service stopped.
+  postquay legacy attach --share PATH --role OWNER|INFRA --channel NAME
+                         --map OWNER=AGENT,INFRA=AGENT --json
+                                Bind a stopped local channel to one legacy share
+                                role. The role map must name two distinct local
+                                agents. The adapter writes only inside its own
+                                role directory, takes an advisory role lock and
+                                publishes by temporary directory plus rename. It
+                                never starts the channel.
+  postquay legacy detach --channel NAME --json
+                                Stop the adapter, release the role lock and
+                                remove the attachment. Local messages, events,
+                                attachments and ingest rows stay; the share is
+                                never written or deleted.
+  postquay legacy status [--channel NAME] --json
+                                Report attached role, protocol version, state,
+                                freeze reason, last scan/publish times,
+                                pending/published/failed/held and ingested
+                                counts, and the last error. It never reads a
+                                body or subject. On a legacy share claims,
+                                coordinator transfers, handovers, server trim
+                                and purge, self-service membership and
+                                archive/restore answer unsupported_legacy
+                                (exit 2).
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.

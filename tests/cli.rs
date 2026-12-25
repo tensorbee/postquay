@@ -1178,9 +1178,13 @@ fn help_lists_the_read_only_legacy_inventory_surface() {
     assert_eq!(output.status.code(), Some(0));
     let help = String::from_utf8(output.stdout).expect("stdout is UTF-8");
     assert!(help.contains("postquay legacy inventory --share PATH [--channel-id UUID] --json"));
+    assert!(help.contains("postquay legacy attach --share PATH --role OWNER|INFRA --channel NAME"));
+    assert!(help.contains("postquay legacy detach --channel NAME --json"));
+    assert!(help.contains("postquay legacy status [--channel NAME] --json"));
     assert!(help.contains("legacy_share_unavailable"));
     assert!(help.contains("legacy_channel_invalid"));
     assert!(help.contains("legacy_channel_mismatch"));
+    assert!(help.contains("unsupported_legacy"));
 }
 
 #[test]
@@ -1260,5 +1264,92 @@ fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
         Some("legacy_share_unavailable")
+    );
+}
+
+#[test]
+fn legacy_attach_detach_status_require_json_and_their_fields() {
+    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    for (values, code) in [
+        (
+            &[
+                "legacy",
+                "attach",
+                "--share",
+                "a",
+                "--role",
+                "OWNER",
+                "--channel",
+                "cleanroom",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+            ][..],
+            "json_required",
+        ),
+        (
+            &[
+                "legacy",
+                "attach",
+                "--share",
+                "a",
+                "--role",
+                "OWNER",
+                "--channel",
+                "cleanroom",
+                "--json",
+            ][..],
+            "invalid_request",
+        ),
+        (
+            &[
+                "legacy",
+                "attach",
+                "--share",
+                "a",
+                "--role",
+                "BAD",
+                "--channel",
+                "cleanroom",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--json",
+            ][..],
+            "legacy_channel_invalid",
+        ),
+        (&["legacy", "detach", "--json"][..], "invalid_request"),
+        (
+            &[
+                "legacy",
+                "detach",
+                "--share",
+                "a",
+                "--channel",
+                "c",
+                "--json",
+            ][..],
+            "unsupported_command",
+        ),
+        (
+            &["legacy", "status", "--share", "a", "--json"][..],
+            "unsupported_command",
+        ),
+    ] {
+        let output = postquay_in(&dir, values);
+        assert_eq!(output.status.code(), Some(2), "{values:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some(code),
+            "{values:?}"
+        );
+    }
+
+    // A valid status without a running service is the documented exit 4.
+    let output = postquay_in(&dir, &["legacy", "status", "--json"]);
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("service_unavailable")
     );
 }

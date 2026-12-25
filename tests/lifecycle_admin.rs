@@ -585,7 +585,7 @@ mod acceptance {
         let version: i64 = journal
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("journal version");
-        assert_eq!(version, 16, "F-051 owns local migration 16");
+        assert_eq!(version, 17, "F-054 owns local migration 17");
         for table in ["channel_lifecycle", "lifecycle_tickets", "lifecycle_audit"] {
             let exists: bool = journal
                 .query_row(

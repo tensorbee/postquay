@@ -1,0 +1,2814 @@
+//! The legacy share adapter runtime and journal helpers (F-054).
+//!
+//! `LegacyRuntime` is one supervisor thread, like `WakeSupervisor`. It owns
+//! every share file operation: attach validation, the role lock, stale
+//! temporary cleanup, the poll scan, manifest verification, spool copies and
+//! atomic publication. The service thread sends commands and applies the
+//! events in short journal transactions; it never reads or writes share
+//! content (S5-R3). The runtime never opens the journal.
+//!
+//! Only the adapter writes to a share, and only inside its own role directory
+//! (S10-R3). A missing mount or a changed channel ID freezes writes; the
+//! poller keeps probing read-only so a restored share resumes without an
+//! operator command. Nothing here creates a substitute local directory.
+
+use crate::attachments::{self, ManifestEntry};
+use crate::contract::BODY_BYTES;
+use crate::domain::ErrorBody;
+use crate::file_io::SourceInfo;
+use crate::ipc;
+use crate::legacy::protocol::{self, Manifest, ManifestFile};
+use crate::legacy::share::{self, MAX_CHANNEL_BYTES, MAX_MANIFEST_BYTES};
+use crate::legacy::writer;
+use crate::spool;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// The two documented v1 roles.
+pub const ROLE_OWNER: &str = "OWNER";
+pub const ROLE_INFRA: &str = "INFRA";
+pub const MIN_POLL_INTERVAL_MS: u64 = 250;
+pub const MAX_POLL_INTERVAL_MS: u64 = 60_000;
+/// The most new peer messages one scan returns.
+pub const MAX_SCAN_MESSAGES: usize = 100;
+/// The longest backoff between re-verification attempts of a message whose
+/// parent or thread root is not local yet (F-054 review).
+pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// The documented verbs a legacy channel supports.
+pub const CAPABILITIES: &[&str] = &[
+    "inbox",
+    "thread",
+    "send",
+    "reply",
+    "resolve",
+    "receipt",
+    "attachment",
+    "wait",
+];
+/// The documented verbs a legacy channel refuses.
+pub const UNSUPPORTED: &[&str] = &[
+    "claim",
+    "renew",
+    "release",
+    "effect",
+    "coordination",
+    "transition",
+    "transition-preview",
+    "history",
+    "purge",
+    "leave",
+    "archive",
+    "restore",
+];
+
+pub const STATE_RETIRED: &str = "retired";
+
+pub const FREEZE_MISSING_MOUNT: &str = "missing_mount";
+pub const FREEZE_CHANNEL_MISMATCH: &str = "channel_mismatch";
+pub const FREEZE_CUTOVER: &str = "cutover";
+
+/// A bounded supervisor tick. Commands are drained on every pass.
+const TICK: Duration = Duration::from_millis(50);
+/// The control-command reply budget on the service thread.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+const COPY_CHUNK: usize = 64 * 1024;
+const MAX_PROCESSED_IDS: usize = 10_000;
+
+/// The two distinct local agents mapped to OWNER and INFRA.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleMap {
+    pub owner: String,
+    pub infra: String,
+}
+
+impl RoleMap {
+    pub fn agent_for(&self, role: &str) -> Option<&str> {
+        match role {
+            ROLE_OWNER => Some(self.owner.as_str()),
+            ROLE_INFRA => Some(self.infra.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn role_for_name(&self, name: &str) -> Option<&'static str> {
+        if name == self.owner {
+            Some(ROLE_OWNER)
+        } else if name == self.infra {
+            Some(ROLE_INFRA)
+        } else {
+            None
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        json!({"OWNER": self.owner, "INFRA": self.infra}).to_string()
+    }
+
+    pub fn parse_json(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let owner = value.get("OWNER")?.as_str()?.to_owned();
+        let infra = value.get("INFRA")?.as_str()?.to_owned();
+        if owner == infra
+            || !crate::names::is_valid_short_name(&owner)
+            || !crate::names::is_valid_short_name(&infra)
+        {
+            return None;
+        }
+        Some(Self { owner, infra })
+    }
+
+    /// Parse the CLI `OWNER=AGENT,INFRA=AGENT` shape. Exactly both roles, two
+    /// distinct valid short names.
+    pub fn parse_cli(text: &str) -> Result<Self, ErrorBody> {
+        let mut owner = None;
+        let mut infra = None;
+        for entry in text.split(',') {
+            let Some((role, name)) = entry.split_once('=') else {
+                return Err(ErrorBody::legacy_role_map_conflict());
+            };
+            if !crate::names::is_valid_short_name(name) {
+                return Err(ErrorBody::legacy_role_map_conflict());
+            }
+            match role {
+                ROLE_OWNER => {
+                    if owner.replace(name).is_some() {
+                        return Err(ErrorBody::legacy_role_map_conflict());
+                    }
+                }
+                ROLE_INFRA => {
+                    if infra.replace(name).is_some() {
+                        return Err(ErrorBody::legacy_role_map_conflict());
+                    }
+                }
+                _ => return Err(ErrorBody::legacy_role_map_conflict()),
+            }
+        }
+        let (Some(owner), Some(infra)) = (owner, infra) else {
+            return Err(ErrorBody::legacy_role_map_conflict());
+        };
+        if owner == infra {
+            return Err(ErrorBody::legacy_role_map_conflict());
+        }
+        Ok(Self {
+            owner: owner.to_owned(),
+            infra: infra.to_owned(),
+        })
+    }
+}
+
+/// One stored attachment row.
+#[derive(Clone, Debug)]
+pub struct AttachmentRow {
+    pub channel_id: String,
+    pub channel: String,
+    pub share_root: PathBuf,
+    pub role: String,
+    pub role_map: RoleMap,
+    pub legacy_channel_id: String,
+    pub protocol_version: i64,
+    pub poll_interval_ms: u64,
+    pub state: String,
+    pub freeze_reason: Option<String>,
+}
+
+/// The canonical share details returned by attach validation.
+#[derive(Clone, Debug)]
+pub struct AttachInfo {
+    pub share_root: PathBuf,
+    pub channel_id: String,
+    pub poll_interval_ms: u64,
+}
+
+/// One validated peer message ready for the service to ingest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngestRecord {
+    pub message_id: String,
+    pub thread_id: String,
+    pub parent_id: Option<String>,
+    pub kind: String,
+    pub subject: String,
+    pub body: String,
+    pub requires_response: bool,
+    pub created_at: String,
+    pub sender_role: String,
+    pub recipient_role: String,
+    pub share_manifest_digest: String,
+    pub attachment_manifest_digest: Option<String>,
+    pub attachments: Vec<IngestAttachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngestAttachment {
+    pub index: u32,
+    pub name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    /// The verified regular-file source. The service reserves quota and submits
+    /// the copy on the file pool; the runtime never copies ingest bytes.
+    pub source: SourceInfo,
+}
+
+/// One local message queued for publication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishJob {
+    pub channel_id: String,
+    pub message_id: String,
+    pub thread_id: String,
+    pub parent_id: Option<String>,
+    pub kind: String,
+    pub subject: String,
+    pub body: String,
+    pub requires_response: bool,
+    pub created_at: String,
+    pub sender_role: String,
+    pub recipient_role: String,
+    pub attachments: Vec<PublishAttachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishAttachment {
+    pub name: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+/// One supervisor event applied by the service thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Scanned {
+        channel_id: String,
+        at: String,
+    },
+    Ingested {
+        channel_id: String,
+        records: Vec<IngestRecord>,
+    },
+    Problem {
+        channel_id: String,
+        code: &'static str,
+        role: Option<&'static str>,
+        relative_dir: Option<String>,
+    },
+    Published {
+        channel_id: String,
+        message_id: String,
+    },
+    PublishFailed {
+        channel_id: String,
+        message_id: String,
+        class: &'static str,
+        permanent: bool,
+    },
+    Frozen {
+        channel_id: String,
+        reason: &'static str,
+        code: &'static str,
+    },
+    Resumed {
+        channel_id: String,
+    },
+}
+
+/// One start request built from the stored attachment row.
+#[derive(Clone, Debug)]
+pub struct StartRequest {
+    pub channel_id: String,
+    pub share_root: PathBuf,
+    pub role: String,
+    pub role_map: RoleMap,
+    pub legacy_channel_id: String,
+    pub poll_interval_ms: u64,
+    /// The legacy message IDs already in `legacy_ingest`.
+    pub known: Vec<String>,
+}
+
+enum Command {
+    Attach {
+        share: PathBuf,
+        role: String,
+        reply: SyncSender<Result<AttachInfo, ErrorBody>>,
+    },
+    Start {
+        request: StartRequest,
+        reply: SyncSender<Result<(), ErrorBody>>,
+    },
+    Stop {
+        channel_id: String,
+        reply: SyncSender<Result<(), ErrorBody>>,
+    },
+    Reconcile {
+        channel_id: String,
+        jobs: Vec<PublishJob>,
+    },
+    Retry {
+        channel_id: String,
+        message_ids: Vec<String>,
+    },
+    /// A message was ingested (or an earlier batch advanced the thread), so
+    /// waiting replies are eligible for an immediate re-check.
+    Progress {
+        channel_id: String,
+        completed: Vec<String>,
+    },
+    Shutdown,
+}
+
+struct Adapter {
+    channel_id: String,
+    share_root: PathBuf,
+    role: String,
+    peer_role: &'static str,
+    legacy_channel_id: String,
+    poll_interval: Duration,
+    _lock: writer::RoleLock,
+    seen: HashSet<String>,
+    /// Names removed from `seen` for a backed-off re-verification.
+    deferred: HashMap<String, Instant>,
+    /// How many times each deferred name has been retried.
+    retry_attempts: HashMap<String, u32>,
+    last_problem: HashMap<String, &'static str>,
+    publishes: VecDeque<PublishJob>,
+    processed: Vec<String>,
+    last_scan: Instant,
+    frozen: Option<&'static str>,
+    next_publish_attempt: Instant,
+}
+
+/// The supervisor handle held by the service.
+pub struct LegacyRuntime {
+    commands: Sender<Command>,
+    events: Receiver<Event>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl LegacyRuntime {
+    /// Start the supervisor thread. It owns share reads and writes only; the
+    /// service thread owns quota reservation and spool copies on the file pool.
+    pub fn start() -> Self {
+        let (command_tx, command_rx) = mpsc::channel::<Command>();
+        let (event_tx, event_rx) = mpsc::sync_channel::<Event>(256);
+        let handle = thread::Builder::new()
+            .name("postquay-legacy".into())
+            .spawn(move || run(command_rx, event_tx))
+            .expect("legacy supervisor thread");
+        Self {
+            commands: command_tx,
+            events: event_rx,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn attach(&self, share: &Path, role: &str) -> Result<AttachInfo, ErrorBody> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.commands
+            .send(Command::Attach {
+                share: share.to_path_buf(),
+                role: role.to_owned(),
+                reply,
+            })
+            .map_err(|_| legacy_unavailable())?;
+        receiver
+            .recv_timeout(CONTROL_TIMEOUT)
+            .map_err(|_| legacy_unavailable())?
+    }
+
+    pub fn start_channel(&self, request: StartRequest) -> Result<(), ErrorBody> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.commands
+            .send(Command::Start { request, reply })
+            .map_err(|_| legacy_unavailable())?;
+        receiver
+            .recv_timeout(CONTROL_TIMEOUT)
+            .map_err(|_| legacy_unavailable())?
+    }
+
+    pub fn stop_channel(&self, channel_id: &str) -> Result<(), ErrorBody> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.commands
+            .send(Command::Stop {
+                channel_id: channel_id.to_owned(),
+                reply,
+            })
+            .map_err(|_| legacy_unavailable())?;
+        receiver
+            .recv_timeout(CONTROL_TIMEOUT)
+            .map_err(|_| legacy_unavailable())?
+    }
+
+    pub fn reconcile(&self, channel_id: &str, jobs: Vec<PublishJob>) {
+        let _ = self.commands.send(Command::Reconcile {
+            channel_id: channel_id.to_owned(),
+            jobs,
+        });
+    }
+
+    pub fn retry(&self, channel_id: &str, message_ids: Vec<String>) {
+        if message_ids.is_empty() {
+            return;
+        }
+        let _ = self.commands.send(Command::Retry {
+            channel_id: channel_id.to_owned(),
+            message_ids,
+        });
+    }
+
+    /// A message was ingested: waiting replies may be re-checked immediately.
+    pub fn progress(&self, channel_id: &str, completed: Vec<String>) {
+        let _ = self.commands.send(Command::Progress {
+            channel_id: channel_id.to_owned(),
+            completed,
+        });
+    }
+
+    pub fn try_event(&self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.commands.send(Command::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for LegacyRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn legacy_unavailable() -> ErrorBody {
+    ErrorBody::new(
+        "service_busy",
+        true,
+        "The legacy adapter did not answer in time; retry.",
+    )
+}
+
+fn unknown_channel() -> ErrorBody {
+    ErrorBody::new("unknown_channel", false, "The channel does not exist.")
+}
+
+fn invalid_parent() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_parent",
+        false,
+        "The parent must be an addressed question in this channel.",
+    )
+}
+
+fn run(commands: Receiver<Command>, events: SyncSender<Event>) {
+    let mut adapters: HashMap<String, Adapter> = HashMap::new();
+    loop {
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => {
+                    adapters.clear();
+                    return;
+                }
+                Ok(command) => handle_command(command, &mut adapters, &events),
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        let now = Instant::now();
+        for adapter in adapters.values_mut() {
+            if now.duration_since(adapter.last_scan) >= adapter.poll_interval {
+                adapter.last_scan = now;
+                scan(adapter, &events);
+            }
+            if adapter.frozen.is_none() && now >= adapter.next_publish_attempt {
+                adapter.next_publish_attempt = now + adapter.poll_interval;
+                process_publishes(adapter, &events);
+            }
+        }
+        match commands.recv_timeout(TICK) {
+            Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                adapters.clear();
+                return;
+            }
+            Ok(command) => handle_command(command, &mut adapters, &events),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn handle_command(
+    command: Command,
+    adapters: &mut HashMap<String, Adapter>,
+    events: &SyncSender<Event>,
+) {
+    match command {
+        Command::Attach { share, role, reply } => {
+            let _ = reply.send(attach_share(&share, &role));
+        }
+        Command::Start { request, reply } => {
+            let result = start_adapter(request, adapters);
+            let _ = reply.send(result);
+        }
+        Command::Stop { channel_id, reply } => {
+            adapters.remove(&channel_id);
+            let _ = reply.send(Ok(()));
+        }
+        Command::Reconcile { channel_id, jobs } => {
+            if let Some(adapter) = adapters.get_mut(&channel_id) {
+                for job in jobs {
+                    if !adapter
+                        .publishes
+                        .iter()
+                        .any(|queued| queued.message_id == job.message_id)
+                    {
+                        adapter.publishes.push_back(job);
+                    }
+                }
+            }
+        }
+        Command::Retry {
+            channel_id,
+            message_ids,
+        } => {
+            if let Some(adapter) = adapters.get_mut(&channel_id) {
+                let now = Instant::now();
+                for message_id in message_ids {
+                    adapter.seen.remove(&message_id);
+                    adapter.last_problem.remove(&message_id);
+                    let attempts = adapter
+                        .retry_attempts
+                        .get(&message_id)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    adapter.retry_attempts.insert(message_id.clone(), attempts);
+                    let delay = retry_delay(adapter.poll_interval, attempts);
+                    adapter.deferred.insert(message_id, now + delay);
+                }
+            }
+        }
+        Command::Progress {
+            channel_id,
+            completed,
+        } => {
+            if let Some(adapter) = adapters.get_mut(&channel_id) {
+                let now = Instant::now();
+                for message_id in completed {
+                    adapter.deferred.remove(&message_id);
+                    adapter.retry_attempts.remove(&message_id);
+                }
+                // A newly ingested peer message may be the missing parent of a
+                // waiting reply: re-check every deferred name on the next scan.
+                for deadline in adapter.deferred.values_mut() {
+                    *deadline = now;
+                }
+            }
+        }
+        Command::Shutdown => {}
+    }
+    let _ = events;
+}
+
+/// A growing, capped re-verification delay for a message waiting on its parent.
+fn retry_delay(poll_interval: Duration, attempts: u32) -> Duration {
+    let base = poll_interval.max(Duration::from_millis(MIN_POLL_INTERVAL_MS));
+    let factor = 1u32 << attempts.min(16);
+    base.saturating_mul(factor).min(MAX_RETRY_DELAY)
+}
+
+fn start_adapter(
+    request: StartRequest,
+    adapters: &mut HashMap<String, Adapter>,
+) -> Result<(), ErrorBody> {
+    let share_root = match fs::symlink_metadata(&request.share_root) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(ErrorBody::legacy_share_unavailable());
+            }
+            request.share_root.clone()
+        }
+        Err(_) => return Err(ErrorBody::legacy_share_unavailable()),
+    };
+    let channel = read_channel(&share_root)?;
+    if channel.channel_id != request.legacy_channel_id {
+        return Err(ErrorBody::legacy_channel_mismatch());
+    }
+    let role_dir = check_role_dir(&share_root, &request.role)?;
+    let lock = writer::lock_role(&role_dir).map_err(|failure| match failure {
+        writer::LockFailure::Conflict => ErrorBody::legacy_writer_conflict(),
+        writer::LockFailure::Invalid => ErrorBody::invalid_request(),
+        writer::LockFailure::Io => ErrorBody::legacy_share_unavailable(),
+    })?;
+    let _ = writer::remove_stale_temps(&role_dir);
+    let processed = writer::read_state(&role_dir);
+    if request.role_map.owner.is_empty() || request.role_map.infra.is_empty() {
+        return Err(ErrorBody::legacy_role_map_conflict());
+    }
+    let peer_role = peer_role(&request.role).ok_or_else(ErrorBody::legacy_role_map_conflict)?;
+    let poll_interval = Duration::from_millis(clamp_poll(request.poll_interval_ms));
+    let mut seen: HashSet<String> = request.known.into_iter().collect();
+    seen.extend(processed.iter().cloned());
+    adapters.insert(
+        request.channel_id.clone(),
+        Adapter {
+            channel_id: request.channel_id,
+            share_root,
+            role: request.role,
+            peer_role,
+            legacy_channel_id: request.legacy_channel_id,
+            poll_interval,
+            _lock: lock,
+            seen,
+            deferred: HashMap::new(),
+            retry_attempts: HashMap::new(),
+            last_problem: HashMap::new(),
+            publishes: VecDeque::new(),
+            processed,
+            last_scan: Instant::now() - poll_interval,
+            frozen: None,
+            next_publish_attempt: Instant::now(),
+        },
+    );
+    Ok(())
+}
+
+/// Validate a share for attach. It canonicalises the root, refuses a symlink or
+/// a `..` path, reads the descriptor read-only, takes the role lock briefly,
+/// removes only our stale temporaries and releases the lock.
+pub fn attach_share(share: &Path, role: &str) -> Result<AttachInfo, ErrorBody> {
+    if !matches!(role, ROLE_OWNER | ROLE_INFRA) {
+        return Err(ErrorBody::legacy_channel_invalid());
+    }
+    let share_root = canonical_share(share)?;
+    let channel = read_channel(&share_root)?;
+    if !channel.roles.iter().any(|name| name == role) {
+        return Err(ErrorBody::legacy_channel_invalid());
+    }
+    let role_dir = check_role_dir(&share_root, role)?;
+    let _lock = writer::lock_role(&role_dir).map_err(|failure| match failure {
+        writer::LockFailure::Conflict => ErrorBody::legacy_writer_conflict(),
+        writer::LockFailure::Invalid => ErrorBody::invalid_request(),
+        writer::LockFailure::Io => ErrorBody::legacy_share_unavailable(),
+    })?;
+    let _ = writer::remove_stale_temps(&role_dir);
+    Ok(AttachInfo {
+        share_root,
+        channel_id: channel.channel_id,
+        poll_interval_ms: clamp_poll(channel.poll_interval_ms),
+    })
+}
+
+fn canonical_share(share: &Path) -> Result<PathBuf, ErrorBody> {
+    if share.as_os_str().is_empty() {
+        return Err(ErrorBody::invalid_request());
+    }
+    if share
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(ErrorBody::invalid_request());
+    }
+    let metadata = match fs::symlink_metadata(share) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ErrorBody::legacy_share_unavailable());
+        }
+        Err(_) => return Err(ErrorBody::legacy_share_unavailable()),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(ErrorBody::invalid_request());
+    }
+    if !metadata.is_dir() {
+        return Err(ErrorBody::invalid_request());
+    }
+    let canonical = fs::canonicalize(share).map_err(|_| ErrorBody::legacy_share_unavailable())?;
+    ipc::refuse_reparse(&canonical, "legacy share").map_err(|_| ErrorBody::invalid_request())?;
+    Ok(canonical)
+}
+
+fn read_channel(share_root: &Path) -> Result<protocol::Channel, ErrorBody> {
+    let path = share_root.join("channel.json");
+    if share::is_reparse(&path) {
+        return Err(ErrorBody::legacy_channel_invalid());
+    }
+    let bytes = share::read_file(&path, MAX_CHANNEL_BYTES)
+        .map_err(|_| ErrorBody::legacy_channel_invalid())?;
+    protocol::parse_channel(&bytes)
+}
+
+fn check_role_dir(share_root: &Path, role: &str) -> Result<PathBuf, ErrorBody> {
+    let path = share_root.join(role);
+    if share::is_reparse(&path) {
+        return Err(ErrorBody::invalid_request());
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => Ok(path),
+        _ => Err(ErrorBody::legacy_channel_invalid()),
+    }
+}
+
+fn clamp_poll(value: u64) -> u64 {
+    value.clamp(MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS)
+}
+
+fn peer_role(role: &str) -> Option<&'static str> {
+    match role {
+        ROLE_OWNER => Some(ROLE_INFRA),
+        ROLE_INFRA => Some(ROLE_OWNER),
+        _ => None,
+    }
+}
+
+/// Probe the share read-only. `Err((reason, code))` freezes writes.
+fn probe(adapter: &Adapter) -> Result<(), (&'static str, &'static str)> {
+    let metadata = match fs::symlink_metadata(&adapter.share_root) {
+        Ok(metadata) => metadata,
+        Err(_) => return Err((FREEZE_MISSING_MOUNT, "legacy_share_unavailable")),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err((FREEZE_MISSING_MOUNT, "legacy_share_unavailable"));
+    }
+    let channel = match read_channel(&adapter.share_root) {
+        Ok(channel) => channel,
+        Err(_) => return Err((FREEZE_CHANNEL_MISMATCH, "legacy_channel_invalid")),
+    };
+    if channel.channel_id != adapter.legacy_channel_id {
+        return Err((FREEZE_CHANNEL_MISMATCH, "legacy_channel_mismatch"));
+    }
+    if check_role_dir(&adapter.share_root, &adapter.role).is_err() {
+        return Err((FREEZE_MISSING_MOUNT, "legacy_share_unavailable"));
+    }
+    Ok(())
+}
+
+fn freeze(
+    adapter: &mut Adapter,
+    reason: &'static str,
+    code: &'static str,
+    events: &SyncSender<Event>,
+) {
+    if adapter.frozen == Some(reason) {
+        return;
+    }
+    adapter.frozen = Some(reason);
+    let _ = events.send(Event::Frozen {
+        channel_id: adapter.channel_id.clone(),
+        reason,
+        code,
+    });
+}
+
+fn scan(adapter: &mut Adapter, events: &SyncSender<Event>) {
+    if adapter.frozen.is_some() {
+        if probe(adapter).is_ok() {
+            adapter.frozen = None;
+            adapter.next_publish_attempt = Instant::now();
+            let _ = events.send(Event::Resumed {
+                channel_id: adapter.channel_id.clone(),
+            });
+        }
+        return;
+    }
+    if let Err((reason, code)) = probe(adapter) {
+        freeze(adapter, reason, code, events);
+        return;
+    }
+    let peer_dir = adapter.share_root.join(adapter.peer_role);
+    let names = share::list_dir(&peer_dir).unwrap_or_default();
+    let now = Instant::now();
+    let mut records = Vec::new();
+    for name in names {
+        if name == writer::LOCK_FILE
+            || name == writer::STATE_FILE
+            || share::is_temporary(&name)
+            || adapter.seen.contains(&name)
+        {
+            continue;
+        }
+        if adapter
+            .deferred
+            .get(&name)
+            .is_some_and(|deadline| now < *deadline)
+        {
+            continue;
+        }
+        if records.len() >= MAX_SCAN_MESSAGES {
+            break;
+        }
+        let dir = peer_dir.join(&name);
+        match verify_message(adapter, &dir, &name) {
+            Ok(record) => {
+                adapter.seen.insert(name.clone());
+                adapter.deferred.remove(&name);
+                adapter.last_problem.remove(&name);
+                records.push(record);
+            }
+            Err(code) => {
+                let previous = adapter.last_problem.get(&name).copied();
+                if previous != Some(code) {
+                    adapter.last_problem.insert(name.clone(), code);
+                    let _ = events.send(Event::Problem {
+                        channel_id: adapter.channel_id.clone(),
+                        code,
+                        role: Some(adapter.peer_role),
+                        relative_dir: Some(format!("{}/{}", adapter.peer_role, name)),
+                    });
+                }
+            }
+        }
+    }
+    if !records.is_empty() {
+        records.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.message_id.cmp(&right.message_id))
+        });
+        let _ = events.send(Event::Ingested {
+            channel_id: adapter.channel_id.clone(),
+            records,
+        });
+    }
+    let _ = events.send(Event::Scanned {
+        channel_id: adapter.channel_id.clone(),
+        at: crate::server::events::rfc3339_utc(std::time::SystemTime::now()),
+    });
+}
+
+/// Check the attachment subset against the F-028 per-file, per-message and byte
+/// bounds before quota is reserved or any byte is copied.
+fn check_attachment_bounds(files: &[ManifestFile]) -> Result<(), &'static str> {
+    if files.len() > spool::MAX_MESSAGE_FILES {
+        return Err("attachment_quota_exceeded");
+    }
+    let mut total = 0u64;
+    for file in files {
+        if file.size_bytes > spool::MAX_FILE_BYTES {
+            return Err("attachment_too_large");
+        }
+        total = total.saturating_add(file.size_bytes);
+    }
+    if total > spool::MAX_MESSAGE_BYTES {
+        return Err("attachment_quota_exceeded");
+    }
+    Ok(())
+}
+
+fn verify_message(adapter: &Adapter, dir: &Path, name: &str) -> Result<IngestRecord, &'static str> {
+    if share::is_reparse(dir) {
+        return Err("symlink_refused");
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        _ => return Err("unexpected_entry"),
+    }
+    let message_path = dir.join("message.json");
+    if share::is_reparse(&message_path) {
+        return Err("symlink_refused");
+    }
+    let message_bytes = share::read_regular(&message_path, MAX_CHANNEL_BYTES)
+        .map_err(|_| "unreadable_message_json")?;
+    let message = protocol::parse_message(&message_bytes)?;
+    if message.message_id != name {
+        return Err("id_mismatch");
+    }
+    if message.sender_role != adapter.peer_role {
+        return Err("invalid_sender_role");
+    }
+    if message.recipient_role != adapter.role {
+        return Err("invalid_recipient_role");
+    }
+    if matches!(message.body_file.as_str(), "message.json" | "manifest.json") {
+        return Err("invalid_body_file");
+    }
+
+    let manifest_path = dir.join("manifest.json");
+    if share::is_reparse(&manifest_path) {
+        return Err("symlink_refused");
+    }
+    let manifest_bytes = share::read_regular(&manifest_path, MAX_MANIFEST_BYTES)
+        .map_err(|_| "unreadable_manifest")?;
+    let manifest: Manifest = protocol::parse_manifest(&manifest_bytes)?;
+
+    let mut actual = Vec::new();
+    for entry in share::list_dir(dir).map_err(|_| "unreadable_message_dir")? {
+        if entry == "manifest.json" {
+            continue;
+        }
+        let path = dir.join(&entry);
+        if share::is_reparse(&path) {
+            return Err("symlink_refused");
+        }
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => actual.push(entry),
+            _ => return Err("unexpected_entry"),
+        }
+    }
+    for entry in &actual {
+        if !manifest.files.iter().any(|file| &file.name == entry) {
+            return Err("missing_entry");
+        }
+    }
+    for file in &manifest.files {
+        if !actual.iter().any(|entry| entry == &file.name) {
+            return Err("missing_file");
+        }
+    }
+    let entries = manifest.entries();
+    if attachments::manifest_digest(&entries) != manifest.manifest_digest {
+        return Err("manifest_digest_mismatch");
+    }
+    let message_entry = manifest
+        .files
+        .iter()
+        .find(|file| file.name == "message.json")
+        .ok_or("missing_file")?;
+    if message_entry.size_bytes != message_bytes.len() as u64
+        || message_entry.sha256 != hex_sha(&message_bytes)
+    {
+        return Err("digest_mismatch");
+    }
+
+    // Bound the attachment subset before reading a body or reserving quota. A
+    // peer manifest naming a huge or numerous file set is refused here, so the
+    // service never copies a byte for it (F-054 review).
+    let attachment_files: Vec<ManifestFile> = manifest
+        .files
+        .iter()
+        .filter(|file| file.name != "message.json" && file.name != message.body_file)
+        .cloned()
+        .collect();
+    check_attachment_bounds(&attachment_files)?;
+
+    let body_path = share::join(dir, &message.body_file);
+    if share::is_reparse(&body_path) {
+        return Err("symlink_refused");
+    }
+    let body_bytes =
+        share::read_regular(&body_path, BODY_BYTES as u64).map_err(|_| "unreadable_body")?;
+    let body_entry = manifest
+        .files
+        .iter()
+        .find(|file| file.name == message.body_file)
+        .ok_or("missing_file")?;
+    if body_entry.size_bytes != body_bytes.len() as u64 || body_entry.sha256 != hex_sha(&body_bytes)
+    {
+        return Err("digest_mismatch");
+    }
+    let body = String::from_utf8(body_bytes).map_err(|_| "invalid_body_encoding")?;
+
+    let canonical_dir = fs::canonicalize(dir).map_err(|_| "unreadable_message_dir")?;
+    let mut attachments_out = Vec::new();
+    let mut subset_entries = Vec::new();
+    for (offset, file) in attachment_files.iter().enumerate() {
+        let path = dir.join(&file.name);
+        if share::is_reparse(&path) {
+            return Err("symlink_refused");
+        }
+        let metadata = fs::symlink_metadata(&path).map_err(|_| "unreadable_file")?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("unexpected_entry");
+        }
+        if metadata.len() != file.size_bytes {
+            return Err("size_mismatch");
+        }
+        let canonical = fs::canonicalize(&path).map_err(|_| "unreadable_file")?;
+        if !canonical.starts_with(&canonical_dir) {
+            return Err("unexpected_entry");
+        }
+        let index = offset as u32 + 1;
+        subset_entries.push(ManifestEntry::new(
+            String::new(),
+            index,
+            file.name.clone(),
+            file.size_bytes,
+            file.sha256.clone(),
+        ));
+        attachments_out.push(IngestAttachment {
+            index,
+            name: file.name.clone(),
+            size_bytes: file.size_bytes,
+            sha256: file.sha256.clone(),
+            source: SourceInfo {
+                canonical,
+                size: metadata.len(),
+                mtime: metadata.modified().ok(),
+            },
+        });
+    }
+    let attachment_manifest_digest = if subset_entries.is_empty() {
+        None
+    } else {
+        Some(attachments::manifest_digest(&subset_entries))
+    };
+    Ok(IngestRecord {
+        message_id: message.message_id,
+        thread_id: message.thread_id,
+        parent_id: message.parent_id,
+        kind: message.kind,
+        subject: message.subject,
+        body,
+        requires_response: message.requires_response,
+        created_at: message.created_at,
+        sender_role: message.sender_role,
+        recipient_role: message.recipient_role,
+        share_manifest_digest: manifest.manifest_digest,
+        attachment_manifest_digest,
+        attachments: attachments_out,
+    })
+}
+
+fn copy_verified(
+    source: &Path,
+    temp: &Path,
+    final_path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), &'static str> {
+    match fs::symlink_metadata(source) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err("symlink_refused"),
+        Err(_) => return Err("unreadable_file"),
+    }
+    let mut input = File::open(source).map_err(|_| "unreadable_file")?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(temp).map_err(|_| "io_error")?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; COPY_CHUNK];
+    loop {
+        let read = input.read(&mut buffer).map_err(|_| "io_error")?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > expected_size {
+            let _ = fs::remove_file(temp);
+            return Err("size_mismatch");
+        }
+        hasher.update(&buffer[..read]);
+        output.write_all(&buffer[..read]).map_err(|_| "io_error")?;
+    }
+    if total != expected_size {
+        let _ = fs::remove_file(temp);
+        return Err("size_mismatch");
+    }
+    let sha256 = format!("{:x}", hasher.finalize());
+    if sha256 != expected_sha256 {
+        let _ = fs::remove_file(temp);
+        return Err("digest_mismatch");
+    }
+    output.flush().map_err(|_| "io_error")?;
+    output.sync_all().map_err(|_| "io_error")?;
+    drop(output);
+    if fs::rename(temp, final_path).is_err() {
+        let _ = fs::remove_file(temp);
+        return Err("io_error");
+    }
+    if let Some(parent) = final_path.parent()
+        && writer::fsync_dir(parent).is_err()
+    {
+        return Err("io_error");
+    }
+    Ok(())
+}
+
+fn process_publishes(adapter: &mut Adapter, events: &SyncSender<Event>) {
+    while let Some(job) = adapter.publishes.front().cloned() {
+        match publish_one(adapter, &job) {
+            Ok(()) => {
+                adapter.publishes.pop_front();
+                if !adapter.processed.contains(&job.message_id) {
+                    adapter.processed.push(job.message_id.clone());
+                    if adapter.processed.len() > MAX_PROCESSED_IDS {
+                        adapter.processed.remove(0);
+                    }
+                }
+                let now = crate::server::events::rfc3339_utc(std::time::SystemTime::now());
+                let _ = writer::write_state(
+                    &adapter.share_root.join(&adapter.role),
+                    &adapter.processed,
+                    &now,
+                );
+                let _ = events.send(Event::Published {
+                    channel_id: adapter.channel_id.clone(),
+                    message_id: job.message_id,
+                });
+            }
+            Err(PublishFailure::Collision) => {
+                adapter.publishes.pop_front();
+                let _ = events.send(Event::PublishFailed {
+                    channel_id: adapter.channel_id.clone(),
+                    message_id: job.message_id,
+                    class: "id_collision",
+                    permanent: true,
+                });
+            }
+            Err(PublishFailure::Permanent(class)) => {
+                adapter.publishes.pop_front();
+                let _ = events.send(Event::PublishFailed {
+                    channel_id: adapter.channel_id.clone(),
+                    message_id: job.message_id,
+                    class,
+                    permanent: true,
+                });
+            }
+            Err(PublishFailure::Transient(class)) => {
+                let _ = events.send(Event::PublishFailed {
+                    channel_id: adapter.channel_id.clone(),
+                    message_id: job.message_id,
+                    class,
+                    permanent: false,
+                });
+                break;
+            }
+        }
+    }
+}
+
+enum PublishFailure {
+    Collision,
+    Permanent(&'static str),
+    Transient(&'static str),
+}
+
+fn publish_one(adapter: &Adapter, job: &PublishJob) -> Result<(), PublishFailure> {
+    let role_dir = adapter.share_root.join(&adapter.role);
+    let temp =
+        writer::create_temporary(&role_dir).map_err(|_| PublishFailure::Transient("io_error"))?;
+    let result = build_publication(adapter, job, &temp);
+    match result {
+        Ok(()) => {}
+        Err(failure) => {
+            let _ = fs::remove_dir_all(&temp);
+            return Err(failure);
+        }
+    }
+    let target = role_dir.join(&job.message_id);
+    match writer::publish_directory(&temp, &target) {
+        Ok(()) => Ok(()),
+        Err(writer::PublishFailure::Collision) => {
+            let _ = fs::remove_dir_all(&temp);
+            Err(PublishFailure::Collision)
+        }
+        Err(writer::PublishFailure::Io) => {
+            let _ = fs::remove_dir_all(&temp);
+            Err(PublishFailure::Transient("io_error"))
+        }
+    }
+}
+
+fn build_publication(
+    adapter: &Adapter,
+    job: &PublishJob,
+    temp: &Path,
+) -> Result<(), PublishFailure> {
+    let protocol_files = ["message.json", "body.txt", "manifest.json"];
+    for attachment in &job.attachments {
+        if protocol_files
+            .iter()
+            .any(|reserved| attachment.name.eq_ignore_ascii_case(reserved))
+        {
+            return Err(PublishFailure::Permanent("attachment_name_collision"));
+        }
+    }
+    let message = json!({
+        "message_id": job.message_id,
+        "thread_id": job.thread_id,
+        "parent_id": job.parent_id,
+        "sender_role": job.sender_role,
+        "recipient_role": job.recipient_role,
+        "kind": job.kind,
+        "subject": job.subject,
+        "requires_response": job.requires_response,
+        "created_at": job.created_at,
+        "body_file": "body.txt",
+    })
+    .to_string();
+    writer::write_file_synced(&temp.join("message.json"), message.as_bytes())
+        .map_err(|_| PublishFailure::Transient("io_error"))?;
+    writer::write_file_synced(&temp.join("body.txt"), job.body.as_bytes())
+        .map_err(|_| PublishFailure::Transient("io_error"))?;
+    let mut files = vec![
+        (
+            "message.json".to_owned(),
+            message.len() as u64,
+            hex_sha(message.as_bytes()),
+        ),
+        (
+            "body.txt".to_owned(),
+            job.body.len() as u64,
+            hex_sha(job.body.as_bytes()),
+        ),
+    ];
+    for attachment in &job.attachments {
+        copy_verified(
+            &attachment.path,
+            &temp.join(format!(".copy-{}", Uuid::new_v4())),
+            &temp.join(&attachment.name),
+            attachment.size_bytes,
+            &attachment.sha256,
+        )
+        .map_err(|code| match code {
+            "digest_mismatch" | "size_mismatch" => PublishFailure::Permanent(code),
+            "unreadable_file" => PublishFailure::Permanent("missing_attachment"),
+            _ => PublishFailure::Transient("io_error"),
+        })?;
+        files.push((
+            attachment.name.clone(),
+            attachment.size_bytes,
+            attachment.sha256.clone(),
+        ));
+    }
+    let entries: Vec<ManifestEntry> = files
+        .iter()
+        .enumerate()
+        .map(|(offset, (name, size_bytes, sha256))| {
+            ManifestEntry::new(
+                String::new(),
+                (offset + 1) as u32,
+                name.clone(),
+                *size_bytes,
+                sha256.clone(),
+            )
+        })
+        .collect();
+    let manifest = json!({
+        "files": files
+            .iter()
+            .map(|(name, size_bytes, sha256)| json!({
+                "name": name,
+                "size_bytes": size_bytes,
+                "sha256": sha256,
+            }))
+            .collect::<Vec<_>>(),
+        "manifest_digest": attachments::manifest_digest(&entries),
+    })
+    .to_string();
+    writer::write_file_synced(&temp.join("manifest.json"), manifest.as_bytes())
+        .map_err(|_| PublishFailure::Transient("io_error"))?;
+    let _ = adapter;
+    Ok(())
+}
+
+fn hex_sha(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// True when the channel has a legacy attachment row.
+pub fn is_attached(connection: &Connection, channel_id: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM legacy_attachments WHERE channel_id = ?1)",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| crate::bindings::journal_error())
+}
+
+/// True when any channel on this device has a legacy attachment row.
+pub fn any_attachment(connection: &Connection) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM legacy_attachments)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| crate::bindings::journal_error())
+}
+
+/// Read one attachment row, if present.
+pub fn attachment(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<Option<AttachmentRow>, ErrorBody> {
+    let row = connection
+        .query_row(
+            "SELECT a.channel_id, c.name, a.share_root, a.role, a.role_map_json,
+                    a.legacy_channel_id, a.protocol_version, a.poll_interval_ms,
+                    a.state, a.freeze_reason
+             FROM legacy_attachments a
+             JOIN channels c ON c.channel_id = a.channel_id
+             WHERE a.channel_id = ?1",
+            params![channel_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| crate::bindings::journal_error())?;
+    let Some((
+        channel_id,
+        channel,
+        share_root,
+        role,
+        role_map_json,
+        legacy_channel_id,
+        protocol_version,
+        poll_interval_ms,
+        state,
+        freeze_reason,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let role_map =
+        RoleMap::parse_json(&role_map_json).ok_or_else(ErrorBody::legacy_role_map_conflict)?;
+    Ok(Some(AttachmentRow {
+        channel_id,
+        channel,
+        share_root: PathBuf::from(share_root),
+        role,
+        role_map,
+        legacy_channel_id,
+        protocol_version,
+        poll_interval_ms: poll_interval_ms.max(0) as u64,
+        state,
+        freeze_reason,
+    }))
+}
+
+/// The capability block for one channel.
+pub fn feature_value(connection: &Connection, channel_id: &str) -> Value {
+    let row = attachment(connection, channel_id).ok().flatten();
+    match row {
+        Some(row) if row.state != STATE_RETIRED => json!({
+            "enabled": true,
+            "role": row.role,
+            "protocol_version": 1,
+            "capabilities": CAPABILITIES,
+            "unsupported": UNSUPPORTED,
+        }),
+        _ => json!({"enabled": false}),
+    }
+}
+
+/// Insert one pending publish row inside the caller's message transaction. With
+/// no attachment the call is a no-op. An unmapped recipient is refused before
+/// the local message commits, so the local and share views cannot diverge.
+pub fn enqueue_publication(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    message_id: &str,
+) -> Result<(), ErrorBody> {
+    let Some(row) = attachment_on(transaction, channel_id)? else {
+        return Ok(());
+    };
+    let (kind, parent_id, sender_agent_id, recipient_agent_id): (
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    ) = transaction
+        .query_row(
+            "SELECT kind, parent_id, sender_agent_id, recipient_agent_id FROM messages
+             WHERE channel_id = ?1 AND message_id = ?2",
+            params![channel_id, message_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| crate::bindings::journal_error())?
+        .ok_or_else(crate::bindings::journal_error)?;
+    let _recipient_role = recipient_role_for(
+        transaction,
+        channel_id,
+        &row.role_map,
+        &kind,
+        parent_id.as_deref(),
+        &sender_agent_id,
+        recipient_agent_id.as_deref(),
+    )?;
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO legacy_publish
+             (channel_id, message_id, state, attempts, last_error, created_at, updated_at)
+             VALUES (?1, ?2, 'pending', 0, NULL,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            params![channel_id, message_id],
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    Ok(())
+}
+
+fn attachment_on(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+) -> Result<Option<AttachmentRow>, ErrorBody> {
+    let row = transaction
+        .query_row(
+            "SELECT a.channel_id, c.name, a.share_root, a.role, a.role_map_json,
+                    a.legacy_channel_id, a.protocol_version, a.poll_interval_ms,
+                    a.state, a.freeze_reason
+             FROM legacy_attachments a
+             JOIN channels c ON c.channel_id = a.channel_id
+             WHERE a.channel_id = ?1",
+            params![channel_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| crate::bindings::journal_error())?;
+    let Some((
+        channel_id,
+        channel,
+        share_root,
+        role,
+        role_map_json,
+        legacy_channel_id,
+        protocol_version,
+        poll_interval_ms,
+        state,
+        freeze_reason,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let role_map =
+        RoleMap::parse_json(&role_map_json).ok_or_else(ErrorBody::legacy_role_map_conflict)?;
+    Ok(Some(AttachmentRow {
+        channel_id,
+        channel,
+        share_root: PathBuf::from(share_root),
+        role,
+        role_map,
+        legacy_channel_id,
+        protocol_version,
+        poll_interval_ms: poll_interval_ms.max(0) as u64,
+        state,
+        freeze_reason,
+    }))
+}
+
+fn role_for_agent(
+    connection: &Connection,
+    channel_id: &str,
+    role_map: &RoleMap,
+    agent_id: &str,
+) -> Option<&'static str> {
+    let name: String = connection
+        .query_row(
+            "SELECT display_name FROM memberships
+             WHERE channel_id = ?1 AND agent_id = ?2",
+            params![channel_id, agent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()??;
+    role_map.role_for_name(&name)
+}
+
+/// Resolve the peer role a locally committed message is addressed to. A status
+/// is a broadcast to the only peer role. A parented message is addressed to
+/// the other party in its thread: the parent's sender role when that is not the
+/// new sender, otherwise the parent's recipient role. A top-level message is
+/// addressed to the role mapped to its recipient agent.
+fn recipient_role_for(
+    connection: &Connection,
+    channel_id: &str,
+    role_map: &RoleMap,
+    kind: &str,
+    parent_id: Option<&str>,
+    sender_agent_id: &str,
+    recipient_agent_id: Option<&str>,
+) -> Result<&'static str, ErrorBody> {
+    if kind == crate::threads::STATUS {
+        return peer_role_of(role_map);
+    }
+    let sender_role = role_for_agent(connection, channel_id, role_map, sender_agent_id)
+        .ok_or_else(ErrorBody::legacy_role_map_conflict)?;
+    if let Some(parent_id) = parent_id {
+        let parent: (String, Option<String>) = connection
+            .query_row(
+                "SELECT sender_agent_id, recipient_agent_id FROM messages
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, parent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| crate::bindings::journal_error())?
+            .ok_or_else(invalid_parent)?;
+        let parent_sender_role = role_for_agent(connection, channel_id, role_map, &parent.0);
+        if let Some(parent_sender_role) = parent_sender_role
+            && parent_sender_role != sender_role
+        {
+            return Ok(parent_sender_role);
+        }
+        let parent_recipient_role = parent
+            .1
+            .as_deref()
+            .and_then(|agent_id| role_for_agent(connection, channel_id, role_map, agent_id));
+        if let Some(parent_recipient_role) = parent_recipient_role
+            && parent_recipient_role != sender_role
+        {
+            return Ok(parent_recipient_role);
+        }
+        return Err(ErrorBody::legacy_role_map_conflict());
+    }
+    let Some(recipient_agent_id) = recipient_agent_id else {
+        return Err(ErrorBody::legacy_role_map_conflict());
+    };
+    let recipient_role = role_for_agent(connection, channel_id, role_map, recipient_agent_id)
+        .ok_or_else(ErrorBody::legacy_role_map_conflict)?;
+    if recipient_role == sender_role {
+        return Err(ErrorBody::legacy_role_map_conflict());
+    }
+    Ok(recipient_role)
+}
+
+/// The role that is not ours; a status is addressed to it.
+fn peer_role_of(role_map: &RoleMap) -> Result<&'static str, ErrorBody> {
+    // The two roles are distinct by construction; pick the peer of the first.
+    if role_map.role_for_name(&role_map.owner) == Some(ROLE_OWNER) {
+        Ok(ROLE_INFRA)
+    } else {
+        Ok(ROLE_OWNER)
+    }
+}
+
+/// The pending publish jobs for one channel, with spool paths. Used at start
+/// and after a freeze resumes so no committed message is lost from the share.
+pub fn pending_publish_jobs(
+    connection: &Connection,
+    channel_id: &str,
+    spool_root: &Path,
+) -> Result<Vec<PublishJob>, ErrorBody> {
+    let Some(att) = attachment(connection, channel_id)? else {
+        return Ok(Vec::new());
+    };
+    let mut statement = connection
+        .prepare(
+            "SELECT p.message_id, m.thread_id, m.parent_id, m.kind, m.subject, m.body,
+                    m.requires_response, m.created_at, m.sender_agent_id, m.recipient_agent_id
+             FROM legacy_publish p
+             JOIN messages m ON m.channel_id = p.channel_id AND m.message_id = p.message_id
+             WHERE p.channel_id = ?1 AND p.state IN ('pending','held')
+             ORDER BY p.created_at, p.message_id",
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(9)?,
+            ))
+        })
+        .map_err(|_| crate::bindings::journal_error())?;
+    let mut jobs = Vec::new();
+    for row in rows {
+        let (
+            message_id,
+            thread_id,
+            parent_id,
+            kind,
+            subject,
+            body,
+            requires_response,
+            created_at,
+            sender_agent_id,
+            recipient_agent_id,
+        ) = row.map_err(|_| crate::bindings::journal_error())?;
+        let Ok(sender_role) =
+            role_for_agent(connection, channel_id, &att.role_map, &sender_agent_id)
+                .ok_or_else(ErrorBody::legacy_role_map_conflict)
+        else {
+            continue;
+        };
+        let Ok(recipient_role) = recipient_role_for(
+            connection,
+            channel_id,
+            &att.role_map,
+            &kind,
+            parent_id.as_deref(),
+            &sender_agent_id,
+            recipient_agent_id.as_deref(),
+        ) else {
+            continue;
+        };
+        let attachments = publish_attachments(connection, channel_id, &message_id, spool_root)?;
+        jobs.push(PublishJob {
+            channel_id: channel_id.to_owned(),
+            message_id,
+            thread_id,
+            parent_id,
+            kind,
+            subject,
+            body,
+            requires_response: requires_response != 0,
+            created_at,
+            sender_role: sender_role.to_owned(),
+            recipient_role: recipient_role.to_owned(),
+            attachments,
+        });
+    }
+    Ok(jobs)
+}
+
+fn publish_attachments(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+    spool_root: &Path,
+) -> Result<Vec<PublishAttachment>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT name, size_bytes, sha256, spool_id
+             FROM message_attachments
+             WHERE channel_id = ?1 AND message_id = ?2 AND spool_id IS NOT NULL
+             ORDER BY attachment_index",
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id, message_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|_| crate::bindings::journal_error())?;
+    let mut attachments = Vec::new();
+    for row in rows {
+        let (name, size_bytes, sha256, spool_id) =
+            row.map_err(|_| crate::bindings::journal_error())?;
+        attachments.push(PublishAttachment {
+            name,
+            path: spool_root.join(spool_id),
+            size_bytes: size_bytes.max(0) as u64,
+            sha256,
+        });
+    }
+    Ok(attachments)
+}
+
+/// The result of applying one ingested record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IngestOutcome {
+    Applied {
+        inserted: bool,
+        recipient_agent_id: Option<String>,
+    },
+    /// The parent or thread root is not local yet; ask the runtime to retry.
+    Retry,
+}
+
+/// The pre-copy classification of a verified peer message. It lets the service
+/// avoid reserving quota or copying bytes for a message that will not insert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IngestPreflight {
+    Ready,
+    Retry,
+    Duplicate,
+    Conflict,
+}
+
+fn message_exists(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages
+             WHERE channel_id = ?1 AND message_id = ?2)",
+            params![channel_id, message_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| crate::bindings::journal_error())
+}
+
+fn ingest_digest(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+) -> Result<Option<Option<String>>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT manifest_digest FROM legacy_ingest
+             WHERE channel_id = ?1 AND legacy_message_id = ?2",
+            params![channel_id, message_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|_| crate::bindings::journal_error())
+}
+
+/// Classify a verified message before any quota reservation or copy. A message
+/// whose ID collides with an existing row but has no matching ingest digest is
+/// a conflict and is never overwritten (S10-R6, F-054 review).
+pub fn preflight_ingest(
+    connection: &Connection,
+    channel_id: &str,
+    record: &IngestRecord,
+) -> Result<IngestPreflight, ErrorBody> {
+    if let Some(parent_id) = record.parent_id.as_deref()
+        && !message_exists(connection, channel_id, parent_id)?
+    {
+        return Ok(IngestPreflight::Retry);
+    }
+    if record.thread_id != record.message_id
+        && !message_exists(connection, channel_id, &record.thread_id)?
+    {
+        return Ok(IngestPreflight::Retry);
+    }
+    if message_exists(connection, channel_id, &record.message_id)? {
+        return Ok(
+            match ingest_digest(connection, channel_id, &record.message_id)? {
+                Some(Some(existing)) if existing == record.share_manifest_digest => {
+                    IngestPreflight::Duplicate
+                }
+                _ => IngestPreflight::Conflict,
+            },
+        );
+    }
+    Ok(IngestPreflight::Ready)
+}
+
+/// Apply one verified peer message in one short transaction. The message keeps
+/// its original ID, thread, parent, timestamps and kind; attribution is legacy
+/// provenance (`actor_agent_name = sender_role`, everything else `legacy`), so
+/// an ingested message is never attributed to this device or session (S10-R5).
+/// The caller has reserved `spool_ids` and copied the bytes on the file pool;
+/// this transaction stages those rows, inserts the message and references them.
+/// A duplicate message gets no second event and no duplicate attachment rows; a
+/// colliding ID with a different digest is refused and nothing is overwritten.
+pub fn apply_ingest(
+    connection: &mut Connection,
+    channel_id: &str,
+    role_map: &RoleMap,
+    record: &IngestRecord,
+    spool_ids: &[String],
+) -> Result<IngestOutcome, ErrorBody> {
+    let transaction = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| crate::bindings::journal_error())?;
+    let Some(sender_name) = role_map.agent_for(&record.sender_role) else {
+        return Err(ErrorBody::legacy_role_map_conflict());
+    };
+    let sender_agent_id = ensure_membership(&transaction, channel_id, sender_name)?;
+    let recipient_agent_id = match role_map.agent_for(&record.recipient_role) {
+        Some(name) => Some(ensure_membership(&transaction, channel_id, name)?),
+        None => None,
+    };
+    if let Some(parent_id) = record.parent_id.as_deref()
+        && !message_exists(&transaction, channel_id, parent_id)?
+    {
+        return Ok(IngestOutcome::Retry);
+    }
+    if record.thread_id != record.message_id
+        && !message_exists(&transaction, channel_id, &record.thread_id)?
+    {
+        return Ok(IngestOutcome::Retry);
+    }
+    // A colliding ID is never overwritten. A matching ingest digest is a
+    // duplicate; anything else is a reported conflict and no ingest row is
+    // written (S10-R6, F-054 review).
+    if message_exists(&transaction, channel_id, &record.message_id)? {
+        match ingest_digest(&transaction, channel_id, &record.message_id)? {
+            Some(Some(existing)) if existing == record.share_manifest_digest => {
+                transaction
+                    .commit()
+                    .map_err(|_| crate::bindings::journal_error())?;
+                return Ok(IngestOutcome::Applied {
+                    inserted: false,
+                    recipient_agent_id,
+                });
+            }
+            _ => return Err(ErrorBody::legacy_conflict("id_collision")),
+        }
+    }
+    let generation: i64 = transaction
+        .query_row(
+            "SELECT generation FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| crate::bindings::journal_error())?
+        .ok_or_else(unknown_channel)?;
+    // Stage the reserved rows before the message insert so a partial manifest
+    // can never be committed. The rows were reserved by `spool::reserve`, so
+    // the same quota accounting as a local send applies.
+    let entries: Vec<ManifestEntry> = record
+        .attachments
+        .iter()
+        .zip(spool_ids.iter())
+        .map(|(attachment, spool_id)| {
+            ManifestEntry::new(
+                spool_id.clone(),
+                attachment.index,
+                attachment.name.clone(),
+                attachment.size_bytes,
+                attachment.sha256.clone(),
+            )
+        })
+        .collect();
+    if entries.len() != record.attachments.len() {
+        return Err(crate::bindings::journal_error());
+    }
+    spool::stage_rows(&transaction, &entries, channel_id, None)
+        .map_err(|_| crate::bindings::journal_error())?;
+    let changed = transaction
+        .execute(
+            "INSERT OR IGNORE INTO messages
+             (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+              recipient_agent_id, kind, requires_response, subject, body,
+              manifest_digest, actor_agent_name, actor_account_id, actor_username,
+              actor_device_id, actor_hostname, actor_session_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                     ?12, 'legacy', 'legacy', 'legacy', 'legacy', 'legacy', ?13)",
+            params![
+                channel_id,
+                &record.message_id,
+                &record.thread_id,
+                record.parent_id,
+                &sender_agent_id,
+                recipient_agent_id,
+                &record.kind,
+                record.requires_response as i64,
+                &record.subject,
+                &record.body,
+                record.attachment_manifest_digest,
+                &record.sender_role,
+                &record.created_at,
+            ],
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    if changed != 1 {
+        // The immediate transaction makes this unreachable with one writer; if
+        // it happens, roll back the staging and refuse rather than overwrite.
+        return Err(ErrorBody::legacy_conflict("id_collision"));
+    }
+    let sequence: i64 = transaction
+        .query_row(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    let payload = json!({
+        "message_id": record.message_id,
+        "thread_id": record.thread_id,
+        "parent_id": record.parent_id,
+        "kind": record.kind,
+    })
+    .to_string();
+    transaction
+        .execute(
+            "INSERT INTO events
+             (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+              created_at, payload)
+             VALUES (?1, ?2, ?3, 'message_published', ?4, ?5,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?6)",
+            params![
+                channel_id,
+                sequence,
+                Uuid::new_v4().to_string(),
+                &sender_agent_id,
+                generation,
+                payload,
+            ],
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    for (attachment, spool_id) in record.attachments.iter().zip(spool_ids.iter()) {
+        transaction
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, spool_id, blob_id, cache_path, verification_state, error,
+                  verified_at, created_at)
+                 VALUES (?1, ?2, ?3, 'local', ?4, ?5, ?6, ?7, NULL, NULL,
+                         'verified', NULL,
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                params![
+                    channel_id,
+                    &record.message_id,
+                    attachment.index as i64,
+                    &attachment.name,
+                    attachment.size_bytes as i64,
+                    &attachment.sha256,
+                    spool_id,
+                ],
+            )
+            .map_err(|_| crate::bindings::journal_error())?;
+    }
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO legacy_ingest
+             (channel_id, legacy_message_id, message_id, sender_role,
+              manifest_digest, ingested_at)
+             VALUES (?1, ?2, ?2, ?3, ?4,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            params![
+                channel_id,
+                &record.message_id,
+                &record.sender_role,
+                &record.share_manifest_digest,
+            ],
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    transaction
+        .commit()
+        .map_err(|_| crate::bindings::journal_error())?;
+    Ok(IngestOutcome::Applied {
+        inserted: true,
+        recipient_agent_id,
+    })
+}
+
+fn ensure_membership(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    name: &str,
+) -> Result<String, ErrorBody> {
+    if let Some(agent_id) = transaction
+        .query_row(
+            "SELECT agent_id FROM memberships
+             WHERE channel_id = ?1 AND display_name = ?2",
+            params![channel_id, name],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| crate::bindings::journal_error())?
+    {
+        return Ok(agent_id);
+    }
+    let agent_id = Uuid::new_v4().to_string();
+    transaction
+        .execute(
+            "INSERT INTO agents (agent_id, display_name, created_at)
+             VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            params![&agent_id, name],
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    transaction
+        .execute(
+            "INSERT INTO memberships
+             (channel_id, agent_id, display_name, joined_at, origin)
+             VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'local')",
+            params![channel_id, &agent_id, name],
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    Ok(agent_id)
+}
+
+/// Every attachment row on this device, ordered by channel name.
+pub fn all_attachments(connection: &Connection) -> Result<Vec<AttachmentRow>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT a.channel_id, c.name, a.share_root, a.role, a.role_map_json,
+                    a.legacy_channel_id, a.protocol_version, a.poll_interval_ms,
+                    a.state, a.freeze_reason
+             FROM legacy_attachments a
+             JOIN channels c ON c.channel_id = a.channel_id
+             ORDER BY c.name, a.channel_id",
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(9)?,
+            ))
+        })
+        .map_err(|_| crate::bindings::journal_error())?;
+    let mut attachments = Vec::new();
+    for row in rows {
+        let (
+            channel_id,
+            channel,
+            share_root,
+            role,
+            role_map_json,
+            legacy_channel_id,
+            protocol_version,
+            poll_interval_ms,
+            state,
+            freeze_reason,
+        ) = row.map_err(|_| crate::bindings::journal_error())?;
+        let role_map =
+            RoleMap::parse_json(&role_map_json).ok_or_else(ErrorBody::legacy_role_map_conflict)?;
+        attachments.push(AttachmentRow {
+            channel_id,
+            channel,
+            share_root: PathBuf::from(share_root),
+            role,
+            role_map,
+            legacy_channel_id,
+            protocol_version,
+            poll_interval_ms: poll_interval_ms.max(0) as u64,
+            state,
+            freeze_reason,
+        });
+    }
+    Ok(attachments)
+}
+
+/// Create any mapped membership that does not exist, inside the caller's
+/// attach transaction. Existing memberships are left untouched.
+pub fn ensure_role_memberships(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    role_map: &RoleMap,
+) -> Result<(), ErrorBody> {
+    ensure_membership(transaction, channel_id, &role_map.owner)?;
+    ensure_membership(transaction, channel_id, &role_map.infra)?;
+    Ok(())
+}
+
+/// The content-free operator status of one attachment or all of them (F-054).
+/// It reports IDs, role, state words, counts and the operator-facing share
+/// root; it never reads a body or a subject.
+pub fn status_value(connection: &Connection, channel: Option<&str>) -> Result<Value, ErrorBody> {
+    let rows = match channel {
+        Some(name) => {
+            let resolved = crate::bindings::resolve_channel(connection, name, None)?;
+            match attachment(connection, &resolved.channel_id)? {
+                Some(row) => vec![row],
+                None => return Err(ErrorBody::legacy_conflict("not_attached")),
+            }
+        }
+        None => all_attachments(connection)?,
+    };
+    let mut values = Vec::new();
+    for row in rows {
+        let counts: (i64, i64, i64, i64, i64) = connection
+            .query_row(
+                "SELECT
+                     (SELECT count(*) FROM legacy_publish
+                      WHERE channel_id = ?1 AND state = 'pending'),
+                     (SELECT count(*) FROM legacy_publish
+                      WHERE channel_id = ?1 AND state = 'published'),
+                     (SELECT count(*) FROM legacy_publish
+                      WHERE channel_id = ?1 AND state = 'failed'),
+                     (SELECT count(*) FROM legacy_publish
+                      WHERE channel_id = ?1 AND state = 'held'),
+                     (SELECT count(*) FROM legacy_ingest
+                      WHERE channel_id = ?1)",
+                params![row.channel_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .map_err(|_| crate::bindings::journal_error())?;
+        let times: (Option<String>, Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT last_scan_at, last_publish_at, last_error
+                 FROM legacy_attachments WHERE channel_id = ?1",
+                params![row.channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|_| crate::bindings::journal_error())?;
+        values.push(json!({
+            "channel_id": row.channel_id,
+            "channel": row.channel,
+            "role": row.role,
+            "protocol_version": row.protocol_version,
+            "state": row.state,
+            "freeze_reason": row.freeze_reason,
+            "last_scan_at": times.0,
+            "last_publish_at": times.1,
+            "last_error": times.2,
+            "counts": {
+                "pending": counts.0,
+                "published": counts.1,
+                "failed": counts.2,
+                "held": counts.3,
+                "ingested": counts.4,
+            },
+            "share_root": row.share_root.display().to_string(),
+        }));
+    }
+    let count = values.len();
+    Ok(json!({"attachments": values, "count": count}))
+}
+
+/// The legacy message IDs already in the ingest dedup map.
+pub fn known_ingest_ids(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<Vec<String>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT legacy_message_id FROM legacy_ingest
+             WHERE channel_id = ?1 ORDER BY legacy_message_id",
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id], |row| row.get::<_, String>(0))
+        .map_err(|_| crate::bindings::journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| crate::bindings::journal_error())
+}
+
+/// True when a pending or held publication would lose its body to a local trim.
+pub fn has_pending_publication(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM legacy_publish
+             WHERE channel_id = ?1 AND state IN ('pending','held'))",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| crate::bindings::journal_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::Journal;
+    use rusqlite::params;
+    use tempfile::TempDir;
+
+    const CHANNEL: &str = "11111111-1111-4111-8111-111111111111";
+    const OWNER_AGENT: &str = "22222222-2222-4222-8222-222222222222";
+    const INFRA_AGENT: &str = "33333333-3333-4333-8333-333333333333";
+    const MESSAGE: &str = "44444444-4444-4444-8444-444444444444";
+
+    fn journal() -> (TempDir, Journal) {
+        let temp = TempDir::new().expect("temp");
+        let journal = Journal::open(temp.path().join("journal.sqlite")).expect("journal");
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, created_at, updated_at)
+                 VALUES (?1, 1, 'cleanroom', 'stopped', 'stopped', 0,
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![CHANNEL],
+            )
+            .expect("channel");
+        for (agent, name) in [(OWNER_AGENT, "owner"), (INFRA_AGENT, "infra")] {
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO agents (agent_id, display_name, created_at)
+                     VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                    params![agent, name],
+                )
+                .expect("agent");
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO memberships
+                     (channel_id, agent_id, display_name, joined_at, origin)
+                     VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z', 'local')",
+                    params![CHANNEL, agent, name],
+                )
+                .expect("membership");
+        }
+        (temp, journal)
+    }
+
+    fn attach(journal: &Journal) {
+        let map = RoleMap {
+            owner: "owner".into(),
+            infra: "infra".into(),
+        };
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO legacy_attachments
+                 (channel_id, share_root, role, role_map_json, legacy_channel_id,
+                  protocol_version, poll_interval_ms, state, freeze_reason,
+                  attached_at, updated_at)
+                 VALUES (?1, '/synthetic/share', 'OWNER', ?2, ?3, 1, 1000,
+                         'idle', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![
+                    CHANNEL,
+                    map.to_json(),
+                    "55555555-5555-4555-8555-555555555555"
+                ],
+            )
+            .expect("attachment");
+    }
+
+    fn insert_message(journal: &Journal, kind: &str, parent_id: Option<&str>) {
+        let thread_id = parent_id.unwrap_or(MESSAGE);
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 'synthetic', 'synthetic', ?8)",
+                params![
+                    CHANNEL,
+                    MESSAGE,
+                    thread_id,
+                    parent_id,
+                    OWNER_AGENT,
+                    INFRA_AGENT,
+                    kind,
+                    "2026-01-02T03:04:05.678Z",
+                ],
+            )
+            .expect("message");
+    }
+
+    fn map() -> RoleMap {
+        RoleMap {
+            owner: "owner".into(),
+            infra: "infra".into(),
+        }
+    }
+
+    fn ingest_record(
+        message_id: &str,
+        thread_id: &str,
+        parent_id: Option<&str>,
+        body: &str,
+        digest: &str,
+        attachments: Vec<IngestAttachment>,
+    ) -> IngestRecord {
+        IngestRecord {
+            message_id: message_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            parent_id: parent_id.map(str::to_owned),
+            kind: "question".to_owned(),
+            subject: "synthetic".to_owned(),
+            body: body.to_owned(),
+            requires_response: false,
+            created_at: "2026-01-02T03:04:05.678Z".to_owned(),
+            sender_role: "OWNER".to_owned(),
+            recipient_role: "INFRA".to_owned(),
+            share_manifest_digest: digest.to_owned(),
+            attachment_manifest_digest: None,
+            attachments,
+        }
+    }
+
+    fn manifest_file(name: &str, size_bytes: u64) -> ManifestFile {
+        ManifestFile {
+            name: name.to_owned(),
+            size_bytes,
+            sha256: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn preflight_reports_an_id_collision_and_never_overwrites() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        insert_message(&journal, "question", None);
+        let record = ingest_record(
+            MESSAGE,
+            MESSAGE,
+            None,
+            "peer body",
+            &"a".repeat(64),
+            Vec::new(),
+        );
+        assert_eq!(
+            preflight_ingest(journal.connection(), CHANNEL, &record).expect("preflight"),
+            IngestPreflight::Conflict
+        );
+        let error = apply_ingest(journal.connection_mut(), CHANNEL, &map(), &record, &[])
+            .expect_err("refused");
+        assert_eq!(error.code, "legacy_conflict");
+        assert_eq!(error.details.expect("details")["reason"], "id_collision");
+        let body: String = journal
+            .connection()
+            .query_row(
+                "SELECT body FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                params![CHANNEL, MESSAGE],
+                |row| row.get(0),
+            )
+            .expect("body");
+        assert_eq!(body, "synthetic", "the existing message is not overwritten");
+        let ingest: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM legacy_ingest WHERE channel_id = ?1",
+                params![CHANNEL],
+                |row| row.get(0),
+            )
+            .expect("ingest");
+        assert_eq!(ingest, 0, "a conflict writes no ingest row");
+    }
+
+    #[test]
+    fn preflight_treats_a_matching_ingest_row_as_a_duplicate() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        insert_message(&journal, "question", None);
+        let digest = "a".repeat(64);
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO legacy_ingest
+                 (channel_id, legacy_message_id, message_id, sender_role,
+                  manifest_digest, ingested_at)
+                 VALUES (?1, ?2, ?2, 'OWNER', ?3, '2026-01-02T03:04:05.678Z')",
+                params![CHANNEL, MESSAGE, digest],
+            )
+            .expect("ingest row");
+        let record = ingest_record(MESSAGE, MESSAGE, None, "peer body", &digest, Vec::new());
+        assert_eq!(
+            preflight_ingest(journal.connection(), CHANNEL, &record).expect("preflight"),
+            IngestPreflight::Duplicate
+        );
+        let outcome = apply_ingest(journal.connection_mut(), CHANNEL, &map(), &record, &[])
+            .expect("duplicate");
+        assert_eq!(
+            outcome,
+            IngestOutcome::Applied {
+                inserted: false,
+                recipient_agent_id: Some(INFRA_AGENT.to_owned()),
+            }
+        );
+        let ingest: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM legacy_ingest WHERE channel_id = ?1",
+                params![CHANNEL],
+                |row| row.get(0),
+            )
+            .expect("ingest");
+        assert_eq!(ingest, 1);
+    }
+
+    #[test]
+    fn a_different_manifest_digest_on_an_existing_message_is_a_conflict() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        insert_message(&journal, "question", None);
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO legacy_ingest
+                 (channel_id, legacy_message_id, message_id, sender_role,
+                  manifest_digest, ingested_at)
+                 VALUES (?1, ?2, ?2, 'OWNER', ?3, '2026-01-02T03:04:05.678Z')",
+                params![CHANNEL, MESSAGE, "b".repeat(64)],
+            )
+            .expect("ingest row");
+        let record = ingest_record(
+            MESSAGE,
+            MESSAGE,
+            None,
+            "peer body",
+            &"a".repeat(64),
+            Vec::new(),
+        );
+        assert_eq!(
+            preflight_ingest(journal.connection(), CHANNEL, &record).expect("preflight"),
+            IngestPreflight::Conflict
+        );
+        let error = apply_ingest(journal.connection_mut(), CHANNEL, &map(), &record, &[])
+            .expect_err("refused");
+        assert_eq!(error.code, "legacy_conflict");
+    }
+
+    #[test]
+    fn attachment_bounds_refuse_before_any_copy() {
+        let too_many: Vec<ManifestFile> = (0..spool::MAX_MESSAGE_FILES + 1)
+            .map(|index| manifest_file(&format!("{index}.bin"), 1))
+            .collect();
+        assert_eq!(
+            check_attachment_bounds(&too_many),
+            Err("attachment_quota_exceeded")
+        );
+        assert_eq!(
+            check_attachment_bounds(&[manifest_file("huge.bin", spool::MAX_FILE_BYTES + 1)]),
+            Err("attachment_too_large")
+        );
+        let too_large: Vec<ManifestFile> = (0..3)
+            .map(|index| manifest_file(&format!("{index}.bin"), 200 * 1024 * 1024))
+            .collect();
+        assert_eq!(
+            check_attachment_bounds(&too_large),
+            Err("attachment_quota_exceeded")
+        );
+        let allowed: Vec<ManifestFile> = (0..spool::MAX_MESSAGE_FILES)
+            .map(|index| manifest_file(&format!("{index}.bin"), 1))
+            .collect();
+        assert_eq!(check_attachment_bounds(&allowed), Ok(()));
+    }
+
+    #[test]
+    fn retry_delay_grows_and_is_capped() {
+        let base = Duration::from_millis(250);
+        assert_eq!(retry_delay(base, 1), Duration::from_millis(500));
+        assert_eq!(retry_delay(base, 2), Duration::from_millis(1000));
+        assert_eq!(retry_delay(base, 4), Duration::from_millis(4000));
+        assert_eq!(retry_delay(base, 16), MAX_RETRY_DELAY);
+        assert_eq!(
+            retry_delay(Duration::from_secs(10), 1),
+            Duration::from_secs(20)
+        );
+        assert_eq!(retry_delay(Duration::from_secs(10), 16), MAX_RETRY_DELAY);
+    }
+
+    #[test]
+    fn apply_ingest_stages_reserved_rows_and_references_them() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        let spool_id = "88888888-8888-4888-8888-888888888888";
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO spool_files
+                 (spool_id, channel_id, profile_id, name, size_bytes, sha256,
+                  state, created_at, staged_at)
+                 VALUES (?1, ?2, NULL, 'synthetic.bin', 3, ?3, 'pending',
+                         '2026-01-01T00:00:00Z', NULL)",
+                params![spool_id, CHANNEL, "a".repeat(64)],
+            )
+            .expect("reserved row");
+        let attachment = IngestAttachment {
+            index: 1,
+            name: "synthetic.bin".to_owned(),
+            size_bytes: 3,
+            sha256: "a".repeat(64),
+            source: SourceInfo {
+                canonical: PathBuf::from("/synthetic/synthetic.bin"),
+                size: 3,
+                mtime: None,
+            },
+        };
+        let record = ingest_record(
+            MESSAGE,
+            MESSAGE,
+            None,
+            "synthetic",
+            &"b".repeat(64),
+            vec![attachment],
+        );
+        let outcome = apply_ingest(
+            journal.connection_mut(),
+            CHANNEL,
+            &map(),
+            &record,
+            &[spool_id.to_owned()],
+        )
+        .expect("applied");
+        assert_eq!(
+            outcome,
+            IngestOutcome::Applied {
+                inserted: true,
+                recipient_agent_id: Some(INFRA_AGENT.to_owned()),
+            }
+        );
+        let (state, referenced): (String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT s.state, ma.spool_id
+                 FROM spool_files s
+                 LEFT JOIN message_attachments ma ON ma.spool_id = s.spool_id
+                 WHERE s.spool_id = ?1",
+                params![spool_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("staged");
+        assert_eq!(state, "staged");
+        assert_eq!(referenced.as_deref(), Some(spool_id));
+    }
+
+    #[test]
+    fn enqueue_is_a_noop_without_an_attachment() {
+        let (_temp, mut journal) = journal();
+        insert_message(&journal, "question", None);
+        let transaction = journal.connection_mut().transaction().expect("tx");
+        enqueue_publication(&transaction, CHANNEL, MESSAGE).expect("no-op");
+        transaction.commit().expect("commit");
+        let count: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM legacy_publish", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn enqueue_inserts_one_pending_row_inside_the_transaction() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        insert_message(&journal, "question", None);
+        let transaction = journal.connection_mut().transaction().expect("tx");
+        enqueue_publication(&transaction, CHANNEL, MESSAGE).expect("enqueue");
+        transaction.commit().expect("commit");
+        let row: (String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT state, attempts FROM legacy_publish WHERE channel_id = ?1 AND message_id = ?2",
+                params![CHANNEL, MESSAGE],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("row");
+        assert_eq!(row, ("pending".to_owned(), 0));
+    }
+
+    #[test]
+    fn a_reply_uses_the_parent_sender_role() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        // The parent is a peer message ingested as infra.
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, ?4, 'question', 1, 'synthetic', 'synthetic', ?5)",
+                params![
+                    CHANNEL,
+                    MESSAGE,
+                    INFRA_AGENT,
+                    OWNER_AGENT,
+                    "2026-01-02T03:04:05.678Z"
+                ],
+            )
+            .expect("parent");
+        let reply = "66666666-6666-4666-8666-666666666666";
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?3, ?2, ?4, ?5, 'answer', 0, '', 'synthetic', ?6)",
+                params![
+                    CHANNEL,
+                    reply,
+                    MESSAGE,
+                    OWNER_AGENT,
+                    INFRA_AGENT,
+                    "2026-01-02T03:05:06.789Z"
+                ],
+            )
+            .expect("reply");
+        let transaction = journal.connection_mut().transaction().expect("tx");
+        enqueue_publication(&transaction, CHANNEL, reply).expect("enqueue");
+        transaction.commit().expect("commit");
+        let att = attachment(journal.connection(), CHANNEL)
+            .expect("attachment")
+            .expect("row");
+        assert_eq!(att.role, "OWNER");
+        assert_eq!(
+            recipient_role_for(
+                journal.connection(),
+                CHANNEL,
+                &att.role_map,
+                "answer",
+                Some(MESSAGE),
+                OWNER_AGENT,
+                Some(INFRA_AGENT)
+            )
+            .expect("role"),
+            "INFRA"
+        );
+    }
+
+    #[test]
+    fn an_unmapped_recipient_is_refused_before_the_message_commits() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        let stranger = "77777777-7777-4777-8777-777777777777";
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'stranger', '2026-01-01T00:00:00Z')",
+                params![stranger],
+            )
+            .expect("agent");
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO memberships
+                 (channel_id, agent_id, display_name, joined_at, origin)
+                 VALUES (?1, ?2, 'stranger', '2026-01-01T00:00:00Z', 'local')",
+                params![CHANNEL, stranger],
+            )
+            .expect("membership");
+        insert_message(&journal, "question", None);
+        journal
+            .connection()
+            .execute(
+                "UPDATE messages SET recipient_agent_id = ?2 WHERE channel_id = ?1 AND message_id = ?3",
+                params![CHANNEL, stranger, MESSAGE],
+            )
+            .expect("recipient");
+        let transaction = journal.connection_mut().transaction().expect("tx");
+        let error = enqueue_publication(&transaction, CHANNEL, MESSAGE).expect_err("refused");
+        assert_eq!(error.code, "legacy_role_map_conflict");
+        drop(transaction);
+        let count: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM legacy_publish", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(count, 0, "a refused enqueue writes no publish row");
+    }
+
+    #[test]
+    fn a_status_is_addressed_to_the_peer_role() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        insert_message(&journal, "status", None);
+        journal
+            .connection()
+            .execute(
+                "UPDATE messages SET recipient_agent_id = NULL WHERE channel_id = ?1 AND message_id = ?2",
+                params![CHANNEL, MESSAGE],
+            )
+            .expect("status");
+        let transaction = journal.connection_mut().transaction().expect("tx");
+        enqueue_publication(&transaction, CHANNEL, MESSAGE).expect("enqueue");
+        transaction.commit().expect("commit");
+        let att = attachment(journal.connection(), CHANNEL)
+            .expect("attachment")
+            .expect("row");
+        assert_eq!(
+            recipient_role_for(
+                journal.connection(),
+                CHANNEL,
+                &att.role_map,
+                "status",
+                None,
+                OWNER_AGENT,
+                None
+            )
+            .expect("role"),
+            "INFRA"
+        );
+    }
+
+    #[test]
+    fn the_cli_map_requires_two_distinct_roles() {
+        let map = RoleMap::parse_cli("OWNER=owner,INFRA=infra").expect("map");
+        assert_eq!(map.owner, "owner");
+        assert_eq!(map.infra, "infra");
+        for text in [
+            "OWNER=owner,INFRA=owner",
+            "OWNER=owner",
+            "OWNER=owner,INFRA=infra,OWNER=other",
+            "OWNER=Owner,INFRA=infra",
+            "OWNER=owner,AGENT=infra",
+            "",
+        ] {
+            assert_eq!(
+                RoleMap::parse_cli(text).expect_err("refused").code,
+                "legacy_role_map_conflict",
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn feature_value_reports_the_documented_block() {
+        let (_temp, journal) = journal();
+        assert_eq!(
+            feature_value(journal.connection(), CHANNEL),
+            json!({"enabled": false})
+        );
+        attach(&journal);
+        let value = feature_value(journal.connection(), CHANNEL);
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["role"], "OWNER");
+        assert_eq!(value["protocol_version"], 1);
+        assert_eq!(value["capabilities"], json!(CAPABILITIES));
+        assert_eq!(value["unsupported"], json!(UNSUPPORTED));
+        journal
+            .connection()
+            .execute(
+                "UPDATE legacy_attachments SET state = 'retired' WHERE channel_id = ?1",
+                params![CHANNEL],
+            )
+            .expect("retired");
+        assert_eq!(
+            feature_value(journal.connection(), CHANNEL),
+            json!({"enabled": false})
+        );
+    }
+
+    #[test]
+    fn status_is_content_free_and_counts_rows() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        insert_message(&journal, "question", None);
+        journal
+            .connection()
+            .execute(
+                "UPDATE messages SET subject = 'synthetic-secret-subject', body = 'synthetic-secret-body'
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![CHANNEL, MESSAGE],
+            )
+            .expect("content");
+        let transaction = journal.connection_mut().transaction().expect("tx");
+        enqueue_publication(&transaction, CHANNEL, MESSAGE).expect("enqueue");
+        transaction.commit().expect("commit");
+        let value = status_value(journal.connection(), Some("cleanroom")).expect("status");
+        let text = value.to_string();
+        assert!(!text.contains("synthetic-secret-body"));
+        assert!(!text.contains("synthetic-secret-subject"));
+        assert_eq!(value["count"], 1);
+        assert_eq!(value["attachments"][0]["role"], "OWNER");
+        assert_eq!(value["attachments"][0]["counts"]["pending"], 1);
+        assert_eq!(value["attachments"][0]["counts"]["published"], 0);
+        assert_eq!(value["attachments"][0]["counts"]["ingested"], 0);
+        assert_eq!(value["attachments"][0]["state"], "idle");
+    }
+
+    #[test]
+    fn pending_publish_jobs_carry_the_role_and_spool_paths() {
+        let (temp, mut journal) = journal();
+        attach(&journal);
+        insert_message(&journal, "question", None);
+        let spool_id = "88888888-8888-4888-8888-888888888888";
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO spool_files
+                 (spool_id, channel_id, profile_id, name, size_bytes, sha256, state,
+                  created_at, staged_at)
+                 VALUES (?1, ?2, NULL, 'synthetic.bin', 3, ?3, 'staged',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![spool_id, CHANNEL, "a".repeat(64)],
+            )
+            .expect("spool");
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, spool_id, blob_id, cache_path, verification_state, error,
+                  verified_at, created_at)
+                 VALUES (?1, ?2, 1, 'local', 'synthetic.bin', 3, ?3, ?4, NULL, NULL,
+                         'verified', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![CHANNEL, MESSAGE, "a".repeat(64), spool_id],
+            )
+            .expect("attachment");
+        let transaction = journal.connection_mut().transaction().expect("tx");
+        enqueue_publication(&transaction, CHANNEL, MESSAGE).expect("enqueue");
+        transaction.commit().expect("commit");
+        let jobs = pending_publish_jobs(journal.connection(), CHANNEL, temp.path()).expect("jobs");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].sender_role, "OWNER");
+        assert_eq!(jobs[0].recipient_role, "INFRA");
+        assert_eq!(jobs[0].attachments.len(), 1);
+        assert_eq!(jobs[0].attachments[0].path, temp.path().join(spool_id));
+    }
+}
