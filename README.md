@@ -155,6 +155,55 @@ never requests one. The adapter adds local migration 17 only: server 001-015 and
 local 001-016 stay byte-identical. No test or agent reads a real share (S10-O1),
 and native macOS and Windows acceptance is deferred to F-065.
 
+### Idempotent legacy history import (F-055)
+
+```console
+postquay legacy import --share PATH --channel NAME --map OWNER=AGENT,INFRA=AGENT [--dry-run] --json
+```
+
+`postquay legacy import` imports an assumed v1 share into an existing stopped
+local channel without writing to the share. The target must be local (no profile
+or remote transport), stopped and free of queued, uncertain, held or pending
+work; otherwise it is `legacy_not_isolated` (exit 2) with a content-free reason
+and counts, and an absent channel is `unknown_channel` (exit 3). The map must
+name two distinct local agents (`legacy_role_map_conflict`, exit 2). The full
+preflight verifies `channel.json`, every `message.json`, the root rule, the kind
+and size bounds and every manifest and file digest before any write; a damaged
+share is `legacy_manifest_mismatch` (exit 8). The filesystem scan runs on a
+worker thread so the daemon keeps answering other requests. `--dry-run` runs the
+same preflight, hashing every attachment, and writes nothing: no batch, spool
+file, membership, message or event.
+
+Messages are imported parent-first and keep their original `message_id`,
+`thread_id`, `parent_id`, `created_at`, `kind`, `subject` and `body`; the exact
+legacy manifest bytes are stored in `legacy_import_messages.manifest_json` and
+the F-028 attachment digest in `messages.manifest_digest`. Attribution is legacy
+provenance (`actor_agent_name` is the original `OWNER`/`INFRA`, every other
+`actor_*` is `legacy`), never this device or session. A reply whose parent is
+absent is skipped and reported as IDs and a reason, and is imported on a later
+run once the parent exists. A second run inserts nothing, writes no batch row
+and reports the same `ordered_digest`; a changed message under the same ID is
+`legacy_conflict {reason:"content_changed"}` (exit 6) and is never overwritten.
+An evicted placeholder is honoured and never rehydrated (`honoured_retirements`).
+
+A run is bounded to 500 messages or 256 MiB and reports `has_more`; re-run until
+`complete` is true. A single message may exceed the 256 MiB budget because the
+F-028 per-message bound is 512 MiB; it is imported alone. Chunks of at most 50
+messages or 64 MiB commit in one short transaction after the bytes are copied
+and verified on the file pool, and an interrupted batch is abandoned at the next
+start so the next run skips the committed IDs. While an import is in flight,
+`channel start`, `legacy attach`/`detach`, a local `history apply` trim and a
+scheduled local trim are refused with `legacy_conflict {reason:"import_running"}`
+(exit 6); a chunk commit re-checks the channel under `BEGIN IMMEDIATE` and ends
+the batch `partial` without writing if it is no longer importable. The import
+writes no wake record, notification, receipt, claim or
+outbox row, makes no server call and leaves the channel stopped. It adds local
+migration 18 only: server 001-015 and local 001-017 stay byte-identical. No test
+or agent reads a real share (S10-O1). Native Linux strict Clippy is clean;
+Windows x64 and macOS ARM64 cross Clippy need the C cross-compilers
+(`x86_64-w64-mingw32-gcc`, an Apple-targeting `cc`/SDK), which this host does
+not provide, and native acceptance on both is deferred to F-065.
+
 ### Native acceptance checklist
 
 Use disposable state only: a fresh private `POSTQUAY_HOME`, synthetic JSON payloads, no live channels, no installed services and no real accounts. This is a procedure, not a claim that every row has been executed.

@@ -204,6 +204,12 @@ enum LegacyCommand {
     Status {
         channel: Option<String>,
     },
+    Import {
+        share: String,
+        channel: String,
+        map: String,
+        dry_run: bool,
+    },
 }
 
 enum HistoryCommand {
@@ -2173,7 +2179,7 @@ fn route_legacy(args: &[String]) -> Route {
             }
             Route::Legacy(LegacyCommand::Inventory { share, channel_id })
         }
-        "attach" | "detach" | "status" => {
+        "attach" | "detach" | "status" | "import" => {
             let parsed = match parse_legacy_flags(&args[1..]) {
                 Ok(parsed) => parsed,
                 Err(error) => return Route::Failure(error),
@@ -2183,6 +2189,9 @@ fn route_legacy(args: &[String]) -> Route {
             }
             match command.as_str() {
                 "attach" => {
+                    if parsed.dry_run {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
                     let (Some(share), Some(role), Some(channel), Some(map)) =
                         (parsed.share, parsed.role, parsed.channel, parsed.map)
                     else {
@@ -2199,7 +2208,11 @@ fn route_legacy(args: &[String]) -> Route {
                     })
                 }
                 "detach" => {
-                    if parsed.share.is_some() || parsed.role.is_some() || parsed.map.is_some() {
+                    if parsed.share.is_some()
+                        || parsed.role.is_some()
+                        || parsed.map.is_some()
+                        || parsed.dry_run
+                    {
                         return Route::Failure(ErrorBody::unsupported());
                     }
                     let Some(channel) = parsed.channel else {
@@ -2207,8 +2220,28 @@ fn route_legacy(args: &[String]) -> Route {
                     };
                     Route::Legacy(LegacyCommand::Detach { channel })
                 }
+                "import" => {
+                    if parsed.role.is_some() {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
+                    let (Some(share), Some(channel), Some(map)) =
+                        (parsed.share, parsed.channel, parsed.map)
+                    else {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    };
+                    Route::Legacy(LegacyCommand::Import {
+                        share,
+                        channel,
+                        map,
+                        dry_run: parsed.dry_run,
+                    })
+                }
                 _ => {
-                    if parsed.share.is_some() || parsed.role.is_some() || parsed.map.is_some() {
+                    if parsed.share.is_some()
+                        || parsed.role.is_some()
+                        || parsed.map.is_some()
+                        || parsed.dry_run
+                    {
                         return Route::Failure(ErrorBody::unsupported());
                     }
                     Route::Legacy(LegacyCommand::Status {
@@ -2227,6 +2260,7 @@ struct LegacyFlags {
     role: Option<String>,
     channel: Option<String>,
     map: Option<String>,
+    dry_run: bool,
     json: bool,
 }
 
@@ -2263,6 +2297,13 @@ fn parse_legacy_flags(args: &[String]) -> Result<LegacyFlags, ErrorBody> {
                 }
                 flags.map = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
                 index += 2;
+            }
+            "--dry-run" => {
+                if flags.dry_run {
+                    return Err(ErrorBody::unsupported());
+                }
+                flags.dry_run = true;
+                index += 1;
             }
             "--json" => {
                 if flags.json {
@@ -2303,6 +2344,12 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
         LegacyCommand::Status { channel } => {
             service_result(service::legacy_status(channel.as_deref()))
         }
+        LegacyCommand::Import {
+            share,
+            channel,
+            map,
+            dry_run,
+        } => service_result(service::legacy_import(&share, &channel, &map, dry_run)),
     }
 }
 
@@ -4318,6 +4365,7 @@ fn service_exit_code(code: &str) -> u8 {
         | "lifecycle_conflict"
         | "legacy_writer_conflict"
         | "legacy_conflict" => 6,
+        "legacy_manifest_mismatch" => 8,
         "uncertain_outcome" => 7,
         "channel_not_open"
         | "invalid_recipient"
@@ -4775,6 +4823,24 @@ Usage:
                                 and purge, self-service membership and
                                 archive/restore answer unsupported_legacy
                                 (exit 2).
+  postquay legacy import --share PATH --channel NAME
+                         --map OWNER=AGENT,INFRA=AGENT [--dry-run] --json
+                                Idempotently import an assumed v1 share into an
+                                existing stopped local channel. It preserves the
+                                original message, thread, parent IDs, timestamps,
+                                kind and legacy manifest bytes, copies verified
+                                attachments through the private spool and writes
+                                legacy provenance, never this device or session.
+                                A reply whose parent is absent is skipped and
+                                reported; a second run inserts nothing; a changed
+                                message under the same ID is legacy_conflict
+                                (exit 6); a retired placeholder stays empty. A run
+                                is bounded to 500 messages or 256 MiB with
+                                has_more. A malformed message, manifest or file
+                                digest is legacy_manifest_mismatch (exit 8).
+                                --dry-run runs every preflight and writes
+                                nothing. It never writes to the share and emits
+                                no wake, receipt, claim or notification.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -5163,6 +5229,10 @@ mod tests {
         assert_eq!(service_exit_code("thread_not_answered"), 2);
         assert_eq!(service_exit_code("message_too_large"), 2);
         assert_eq!(service_exit_code("invalid_payload"), 2);
+        assert_eq!(service_exit_code("legacy_manifest_mismatch"), 8);
+        assert_eq!(service_exit_code("legacy_conflict"), 6);
+        assert_eq!(service_exit_code("legacy_role_map_conflict"), 2);
+        assert_eq!(service_exit_code("legacy_not_isolated"), 2);
     }
 
     fn args(values: &[&str]) -> Vec<String> {

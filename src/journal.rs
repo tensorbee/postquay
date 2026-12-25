@@ -22,7 +22,9 @@
 //! (F-047); schema 15 adds the owner-approved local retention policy and its
 //! content-free audit (F-048); schema 16 adds the opt-in per-binding wake
 //! settings and the content-free wake stage records (F-051); schema 17 adds
-//! the legacy share attachment, ingest dedup map and publish queue (F-054).
+//! the legacy share attachment, ingest dedup map and publish queue (F-054);
+//! schema 18 adds the idempotent legacy history import batches and provenance
+//! records (F-055).
 //! Unknown future versions, nonempty unversioned databases and incomplete
 //! journals are refused before any migration runs. Each migration is one
 //! transaction, so a failure leaves the previous version intact.
@@ -31,7 +33,7 @@ use rusqlite::Connection;
 use std::fmt;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -51,6 +53,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (15, include_str!("schema_015.sql")),
     (16, include_str!("schema_016.sql")),
     (17, include_str!("schema_017.sql")),
+    (18, include_str!("schema_018.sql")),
 ];
 
 #[derive(Debug)]
@@ -348,6 +351,40 @@ const V17_PUBLISH_COLUMNS: &[&str] = &[
     "published_at",
 ];
 const V17_INDEXES: &[&str] = &["legacy_publish_by_state"];
+const V18_TABLES: &[&str] = &["legacy_import_batches", "legacy_import_messages"];
+const V18_BATCH_COLUMNS: &[&str] = &[
+    "batch_id",
+    "channel_id",
+    "legacy_channel_id",
+    "share_root",
+    "role_map_json",
+    "state",
+    "started_at",
+    "finished_at",
+    "message_count",
+    "attachment_count",
+    "bytes",
+    "unresolved_count",
+    "honoured_retirements",
+    "ordered_digest",
+    "has_more",
+    "last_error",
+];
+const V18_MESSAGE_COLUMNS: &[&str] = &[
+    "channel_id",
+    "legacy_message_id",
+    "message_id",
+    "thread_id",
+    "parent_id",
+    "sender_role",
+    "recipient_role",
+    "legacy_created_at",
+    "manifest_digest",
+    "manifest_json",
+    "batch_id",
+    "imported_at",
+];
+const V18_INDEXES: &[&str] = &["legacy_import_messages_by_batch"];
 
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
@@ -399,6 +436,9 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     }
     if version >= 17 {
         required.extend_from_slice(V17_TABLES);
+    }
+    if version >= 18 {
+        required.extend_from_slice(V18_TABLES);
     }
     let mut missing = missing_schema_objects(connection, &required)?;
     if version >= 3 {
@@ -580,6 +620,23 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             V17_PUBLISH_COLUMNS,
         )?);
         for index in V17_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
+        }
+    }
+    if version >= 18 {
+        missing.extend(missing_columns(
+            connection,
+            "legacy_import_batches",
+            V18_BATCH_COLUMNS,
+        )?);
+        missing.extend(missing_columns(
+            connection,
+            "legacy_import_messages",
+            V18_MESSAGE_COLUMNS,
+        )?);
+        for index in V18_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(*index);
             }
@@ -850,12 +907,12 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(table_count(journal.connection()), 24);
+            assert_eq!(table_count(journal.connection()), 26);
         }
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen migrated database");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-            assert_eq!(table_count(journal.connection()), 24);
+            assert_eq!(table_count(journal.connection()), 26);
         }
         cleanup(&path);
     }
@@ -1267,7 +1324,7 @@ mod tests {
         }
         let journal = Journal::open(&path).expect("upgrade");
         assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(table_count(journal.connection()), 24);
+        assert_eq!(table_count(journal.connection()), 26);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
         assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());
@@ -1414,19 +1471,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_eighteen_journal() {
+    fn refuses_a_version_nineteen_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 18).unwrap();
+            connection.pragma_update(None, "user_version", 19).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 18 must be refused"),
+            Ok(_) => panic!("schema 19 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 18);
+                assert_eq!(found, 19);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),
@@ -1563,6 +1620,115 @@ mod tests {
         assert!(
             publish_sql.contains("state IN ('pending','published','failed','held')"),
             "schema 17 constrains the publish state"
+        );
+        drop(journal);
+        for _ in 0..2 {
+            let journal = Journal::open(&path).expect("reopen");
+            assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_eighteen_migration_leaves_seventeen_intact() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..17] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            assert_eq!(read_schema_version(&connection).unwrap(), 17);
+            // A conflicting table makes schema 18 fail after its first table is
+            // created; the whole transaction rolls back.
+            connection
+                .execute_batch("CREATE TABLE legacy_import_messages (unrelated INTEGER);")
+                .unwrap();
+        }
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            assert!(
+                apply_migration(&mut connection, 18, MIGRATIONS[17].1).is_err(),
+                "the conflicting table fails schema 18"
+            );
+            assert_eq!(
+                read_schema_version(&connection).unwrap(),
+                17,
+                "a failed migration leaves the previous version intact"
+            );
+            assert!(
+                !object_exists(&connection, "table", "legacy_import_batches").unwrap(),
+                "no schema 18 batch table survives a failed migration"
+            );
+            assert!(
+                !object_exists(&connection, "index", "legacy_import_messages_by_batch").unwrap(),
+                "no schema 18 index survives a failed migration"
+            );
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn upgrades_seventeen_to_eighteen_and_validates_the_new_objects() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..17] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            assert_eq!(read_schema_version(&connection).unwrap(), 17);
+        }
+        let journal = Journal::open(&path).expect("upgrade");
+        assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
+        for table in V18_TABLES {
+            assert!(
+                object_exists(journal.connection(), "table", table).unwrap(),
+                "{table} must exist after schema 18"
+            );
+        }
+        for index in V18_INDEXES {
+            assert!(
+                object_exists(journal.connection(), "index", index).unwrap(),
+                "{index} must exist after schema 18"
+            );
+        }
+        for (table, columns) in [
+            ("legacy_import_batches", V18_BATCH_COLUMNS),
+            ("legacy_import_messages", V18_MESSAGE_COLUMNS),
+        ] {
+            assert!(
+                missing_columns(journal.connection(), table, columns)
+                    .unwrap()
+                    .is_empty(),
+                "{table} keeps its schema 18 columns"
+            );
+        }
+        let batches_sql: String = journal
+            .connection()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='legacy_import_batches'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            batches_sql.contains("state IN ('running','complete','partial','abandoned')"),
+            "schema 18 constrains the batch state"
+        );
+        let messages_sql: String = journal
+            .connection()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='legacy_import_messages'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            messages_sql.contains("sender_role IN ('OWNER','INFRA')"),
+            "schema 18 constrains the sender role"
+        );
+        assert!(
+            messages_sql.contains("REFERENCES legacy_import_batches(batch_id) ON DELETE RESTRICT"),
+            "schema 18 keeps a committed provenance row from losing its batch"
         );
         drop(journal);
         for _ in 0..2 {

@@ -488,10 +488,13 @@ fn run_daemon(
 
     // Run every due owner-approved local policy once at start (F-048). A
     // missed slot runs once and never once per slot.
-    let _ = run_local_policy_due_at(&mut journal, &files, SystemTime::now());
+    let _ = run_local_policy_due_at(&mut journal, &files, SystemTime::now(), &HashSet::new());
     // F-051: keep the newest 500 wake records per binding and drop anything
     // older than 30 days before serving.
     let _ = crate::wake::sweep(journal.connection());
+    // F-055: a batch left `running` by a crash is abandoned before serving so a
+    // resumed import skips the already-committed IDs and never duplicates one.
+    let _ = crate::legacy::import::abandon_running_batches(journal.connection());
     // One dedicated supervisor thread owns every fixed launcher spawn.
     let wake_supervisor = crate::wake::WakeSupervisor::start();
     // F-054: one supervisor thread owns every legacy share read and write. It
@@ -541,6 +544,10 @@ const MAX_PENDING_ATTACHMENTS: usize = 16;
 /// spool rows while its file jobs run; the rest wait for a backed-off retry.
 const MAX_PENDING_LEGACY_INGESTS: usize = 32;
 
+/// The daemon budget for one bounded history import (F-055). The client uses
+/// the longer deferred read budget; the daemon answers slightly earlier.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(75);
+
 /// The client chunk size: the server's 1 MiB PATCH limit (S5-R1).
 const CLIENT_CHUNK_BYTES: u64 = 1024 * 1024;
 /// A short pause before retrying a resume after a broken link.
@@ -583,6 +590,11 @@ fn daemon_loop(
     let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
     let mut pending_waits: Vec<PendingWait> = Vec::new();
     let mut pending_legacy_ingests: Vec<PendingIngest> = Vec::new();
+    let mut pending_imports: Vec<PendingImport> = Vec::new();
+    // Channels with an import in flight, including the read-only preflight scan
+    // before any batch row exists. Other channel mutations are refused while an
+    // entry is present (F-055, S5-R3).
+    let mut active_imports: HashSet<String> = HashSet::new();
     loop {
         // F-051: apply supervisor reports here. The supervisor never opens the
         // journal; this thread alone writes the wake outcome.
@@ -614,6 +626,45 @@ fn daemon_loop(
                 pending_legacy_ingests.remove(legacy_index);
             } else {
                 legacy_index += 1;
+            }
+        }
+        // F-055: one bounded history import. Copies run on the file pool; each
+        // parent-first chunk commits in one short transaction. A timeout or a
+        // failed copy releases the chunk and abandons the batch.
+        let mut import_index = 0;
+        while import_index < pending_imports.len() {
+            let done = pending_imports[import_index].poll(journal, files, spool_dir);
+            if done {
+                let entry = pending_imports.remove(import_index);
+                active_imports.remove(&entry.channel_id);
+                if let Some(mut connection) = entry.connection
+                    && let Some(outcome) = entry.outcome
+                {
+                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
+                    let _ = connection.flush();
+                }
+            } else if !pending_imports[import_index].timed_out
+                && Instant::now() >= pending_imports[import_index].deadline
+            {
+                pending_imports[import_index].timed_out = true;
+                pending_imports[import_index].fail(
+                    journal,
+                    files,
+                    spool_dir,
+                    ErrorBody::new(
+                        "service_busy",
+                        true,
+                        "The legacy import did not finish in time; re-run it; the next run resumes.",
+                    ),
+                );
+                if let Some(mut connection) = pending_imports[import_index].connection.take()
+                    && let Some(outcome) = pending_imports[import_index].outcome.take()
+                {
+                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
+                    let _ = connection.flush();
+                }
+            } else {
+                import_index += 1;
             }
         }
         // Hints and stream state changes are process-local; the service thread
@@ -872,7 +923,7 @@ fn daemon_loop(
             >= Duration::from_secs(crate::retention::LOCAL_POLICY_INTERVAL_SECONDS)
         {
             last_policy_tick = Instant::now();
-            let _ = run_local_policy_due_at(journal, files, SystemTime::now());
+            let _ = run_local_policy_due_at(journal, files, SystemTime::now(), &active_imports);
         }
         if last_wake_tick.elapsed() >= Duration::from_secs(3600) {
             last_wake_tick = Instant::now();
@@ -912,6 +963,7 @@ fn daemon_loop(
                     coordination,
                     Some(wake),
                     Some(legacy),
+                    &active_imports,
                 );
                 match result {
                     DispatchResult::Reply(envelope, stop) => {
@@ -970,6 +1022,19 @@ fn daemon_loop(
                             let mut wait = *wait;
                             wait.connection = Some(connection);
                             pending_waits.push(wait);
+                        }
+                    }
+                    DispatchResult::DeferredImport(import) => {
+                        if pending_imports.len() >= MAX_PENDING_ATTACHMENTS {
+                            let envelope = failure(import.request_id.clone(), service_busy());
+                            let _ =
+                                connection.send(limit_response(envelope).to_string().as_bytes());
+                            let _ = connection.flush();
+                        } else {
+                            let mut import = *import;
+                            import.connection = Some(connection);
+                            active_imports.insert(import.channel_id.clone());
+                            pending_imports.push(import);
                         }
                     }
                     DispatchResult::ReplyThenBackground(envelope, stop, background) => {
@@ -1781,6 +1846,26 @@ pub fn legacy_status(channel: Option<&str>) -> Result<Value, ServiceError> {
     request_with("legacy_status", Value::Object(fields), false)
 }
 
+/// `postquay legacy import` (F-055). The daemon performs the full read-only
+/// preflight, then a bounded parent-first import with no wake or notification.
+pub fn legacy_import(
+    share: &str,
+    channel: &str,
+    map: &str,
+    dry_run: bool,
+) -> Result<Value, ServiceError> {
+    request_with(
+        "legacy_import",
+        json!({
+            "share": share,
+            "channel": channel,
+            "map": map,
+            "dry_run": dry_run,
+        }),
+        false,
+    )
+}
+
 pub fn bind(
     path: &str,
     channel: &str,
@@ -2340,7 +2425,8 @@ fn client_read_timeout(command: &str) -> Duration {
         | "agent_transition_apply"
         | "coordination_duty_create"
         | "coordination_override"
-        | "queue_resubmit" => ipc::DEFERRED_READ_TIMEOUT,
+        | "queue_resubmit"
+        | "legacy_import" => ipc::DEFERRED_READ_TIMEOUT,
         _ => ipc::IO_TIMEOUT,
     }
 }
@@ -5038,6 +5124,9 @@ enum DispatchResult {
     /// A bounded `wait` (F-049): the accept loop keeps answering while the
     /// daemon polls the journal for the caller's next addressed item.
     DeferredWait(Box<PendingWait>),
+    /// A bounded legacy history import (F-055): the file pool copies while the
+    /// service thread keeps answering; each chunk commits in one transaction.
+    DeferredImport(Box<PendingImport>),
     /// Answer the local command now, then poll background session jobs.
     ReplyThenBackground(Envelope, bool, Vec<DeferredRemote>),
 }
@@ -5058,6 +5147,7 @@ fn handle_connection(
     coordination: &mut snapshot::CoordinationCache,
     wake: Option<&crate::wake::WakeSupervisor>,
     legacy: Option<&crate::legacy::LegacyRuntime>,
+    active_imports: &HashSet<String>,
 ) -> DispatchResult {
     let buffer = match connection.recv(REQUEST_LIMIT) {
         Ok(buffer) => buffer,
@@ -5092,6 +5182,7 @@ fn handle_connection(
         coordination,
         wake,
         legacy,
+        active_imports,
     )
 }
 
@@ -5111,6 +5202,7 @@ fn dispatch_async(
     coordination: &mut snapshot::CoordinationCache,
     wake: Option<&crate::wake::WakeSupervisor>,
     legacy: Option<&crate::legacy::LegacyRuntime>,
+    active_imports: &HashSet<String>,
 ) -> DispatchResult {
     let request_id = match value.get("request_id").and_then(Value::as_str) {
         Some(id) => match Uuid::parse_str(id) {
@@ -5391,6 +5483,7 @@ fn dispatch_async(
                 sync_runtime,
                 files,
                 spool_dir,
+                active_imports,
             ));
             (success(domain::request_id(), Value::Null), false)
         }
@@ -5686,6 +5779,11 @@ fn dispatch_async(
                 if resolved.profile_id.is_some() || resolved.remote_channel_id.is_some() {
                     return Err(ErrorBody::legacy_not_isolated("remote", None));
                 }
+                // F-055: an import in flight owns the channel; attaching an
+                // adapter now would race the deferred chunks.
+                if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
+                    return Err(ErrorBody::legacy_conflict("import_running"));
+                }
                 if crate::legacy::adapter::is_attached(journal.connection(), &resolved.channel_id)?
                 {
                     return Err(ErrorBody::legacy_conflict("already_attached"));
@@ -5754,6 +5852,11 @@ fn dispatch_async(
                 reject_fields(value, &["version", "request_id", "command", "channel"])?;
                 let channel = field(value, "channel")?;
                 let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                // F-055: detaching an adapter during an import would race the
+                // deferred chunks and the plan's provenance.
+                if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
+                    return Err(ErrorBody::legacy_conflict("import_running"));
+                }
                 let Some(_) =
                     crate::legacy::adapter::attachment(journal.connection(), &resolved.channel_id)?
                 else {
@@ -5798,6 +5901,106 @@ fn dispatch_async(
             })();
             (command_result(request_id, result), false)
         }
+        "legacy_import" => {
+            let result = (|| -> Result<Box<PendingImport>, ErrorBody> {
+                reject_fields(
+                    value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "share",
+                        "channel",
+                        "map",
+                        "dry_run",
+                    ],
+                )?;
+                let share = field(value, "share")?;
+                let channel = field(value, "channel")?;
+                let map_text = field(value, "map")?;
+                let dry_run = optional_switch(value, "dry_run")?;
+                let role_map = crate::legacy::adapter::RoleMap::parse_cli(map_text)?;
+                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                if resolved.profile_id.is_some() || resolved.remote_channel_id.is_some() {
+                    return Err(ErrorBody::legacy_not_isolated("remote", None));
+                }
+                let mut counts = legacy_pending_counts(journal.connection(), &resolved.channel_id)?;
+                let pending_publish =
+                    import_pending_publish(journal.connection(), &resolved.channel_id)?;
+                if let Some(object) = counts.as_object_mut() {
+                    object.insert("pending_publish".into(), json!(pending_publish));
+                }
+                let pending_work = counts["queued"].as_i64().unwrap_or(0) > 0
+                    || counts["uncertain"].as_i64().unwrap_or(0) > 0
+                    || counts["held"].as_i64().unwrap_or(0) > 0
+                    || pending_publish > 0;
+                if resolved.desired != "stopped" {
+                    return Err(ErrorBody::legacy_not_isolated(
+                        "running",
+                        Some(counts.clone()),
+                    ));
+                }
+                if pending_work {
+                    return Err(ErrorBody::legacy_not_isolated("pending_work", Some(counts)));
+                }
+                if active_imports.contains(&resolved.channel_id)
+                    || crate::legacy::import::running_batch(
+                        journal.connection(),
+                        &resolved.channel_id,
+                    )?
+                {
+                    return Err(service_busy());
+                }
+                // The full read-only share scan (every manifest and file
+                // digest) runs on a worker thread so the daemon keeps answering
+                // other requests (S5-R3). The short journal reads, the plan and
+                // the batch insert stay on the service thread.
+                let share_root = PathBuf::from(share);
+                let (sender, receiver) = mpsc::channel();
+                let scan_handle = thread::Builder::new()
+                    .name("postquay-legacy-import-scan".into())
+                    .spawn(move || {
+                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
+                    })
+                    .map_err(|_| service_busy())?;
+                Ok(Box::new(PendingImport {
+                    request_id: request_id.clone(),
+                    connection: None,
+                    deadline: Instant::now() + IMPORT_TIMEOUT,
+                    timed_out: false,
+                    channel_id: resolved.channel_id,
+                    channel: resolved.name,
+                    role_map,
+                    dry_run,
+                    scan: Some(receiver),
+                    scan_handle: Some(scan_handle),
+                    batch_id: None,
+                    plan: None,
+                    next_index: 0,
+                    phase: ImportPhase::Reserve,
+                    chunk: Vec::new(),
+                    chunk_end: 0,
+                    spool_ids: Vec::new(),
+                    attachment_refs: Vec::new(),
+                    inserted: 0,
+                    attachments: 0,
+                    bytes: 0,
+                    skipped_extra: 0,
+                    honoured_extra: 0,
+                    outcome: None,
+                }))
+            })();
+            match result {
+                Ok(pending) => {
+                    pending_result = Some(DispatchResult::DeferredImport(pending));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
+        }
         "channel_start" => {
             let result = (|| {
                 reject_fields(
@@ -5808,6 +6011,12 @@ fn dispatch_async(
                 let profile = optional_text(value, "profile", 32)?;
                 let resolved =
                     bindings::resolve_channel(journal.connection(), channel, profile.as_deref())?;
+                // F-055: an import in flight owns the channel until its last
+                // chunk; starting it would let the import commit into a running
+                // channel.
+                if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
+                    return Err(ErrorBody::legacy_conflict("import_running"));
+                }
                 // F-054: a cutover-frozen attachment refuses the start until
                 // F-056's rollback clears it.
                 if let Some(att) =
@@ -7143,6 +7352,36 @@ fn legacy_pending_counts(
     Ok(json!({"queued": queued, "uncertain": uncertain, "held": held}))
 }
 
+/// A pending legacy publication would be lost or replayed by an import; a
+/// `held` one is allowed because a frozen adapter cannot publish it (F-055).
+fn import_pending_publish(
+    connection: &rusqlite::Connection,
+    channel_id: &str,
+) -> Result<i64, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT count(*) FROM legacy_publish
+             WHERE channel_id = ?1 AND state = 'pending'",
+            rusqlite::params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| bindings::journal_error())
+}
+
+/// True while an import is in flight for this channel, including the read-only
+/// preflight scan before any batch row exists (F-055). Other channel mutations
+/// are refused with `legacy_conflict {reason:"import_running"}`.
+fn import_in_progress(
+    imports: &HashSet<String>,
+    connection: &rusqlite::Connection,
+    channel_id: &str,
+) -> Result<bool, ErrorBody> {
+    if imports.contains(channel_id) {
+        return Ok(true);
+    }
+    crate::legacy::import::running_batch(connection, channel_id)
+}
+
 /// Refuse an operator command the legacy adapter cannot represent (F-054). The
 /// guard runs only outside an agent session; the normal resolution error is
 /// reported when the named channel does not exist.
@@ -7698,6 +7937,453 @@ impl PendingIngest {
     }
 }
 
+/// One bounded legacy history import in progress (F-055). The read-only share
+/// scan runs on a worker thread; the service thread owns the journal, builds the
+/// plan and commits each chunk. The file pool copies every attachment. A chunk
+/// is at most 50 messages or 64 MiB and commits in one `BEGIN IMMEDIATE`
+/// transaction.
+struct PendingImport {
+    request_id: String,
+    connection: Option<Connection>,
+    deadline: Instant,
+    timed_out: bool,
+    channel_id: String,
+    channel: String,
+    role_map: crate::legacy::adapter::RoleMap,
+    dry_run: bool,
+    /// The read-only share scan in flight before any batch row exists.
+    scan: Option<Receiver<Result<crate::legacy::import::ShareScan, ErrorBody>>>,
+    scan_handle: Option<thread::JoinHandle<()>>,
+    /// Assigned only after a non-empty plan; a dry run or a no-op run writes no
+    /// batch row.
+    batch_id: Option<String>,
+    plan: Option<crate::legacy::import::ImportPlan>,
+    next_index: usize,
+    phase: ImportPhase,
+    chunk: Vec<crate::legacy::import::PlannedMessage>,
+    chunk_end: usize,
+    spool_ids: Vec<Vec<String>>,
+    /// Flat `(chunk message index, attachment index)` for the copy results.
+    attachment_refs: Vec<(usize, usize)>,
+    inserted: usize,
+    attachments: usize,
+    bytes: u64,
+    skipped_extra: usize,
+    honoured_extra: usize,
+    outcome: Option<Envelope>,
+}
+
+enum ImportPhase {
+    Reserve,
+    Copy {
+        receivers: Vec<Option<Receiver<Result<CopyResult, FileFailure>>>>,
+        results: Vec<Option<Result<CopyResult, FileFailure>>>,
+        submit_failed: bool,
+    },
+    Commit,
+    Done,
+}
+
+impl PendingImport {
+    /// Advance the import by one step. Returns true when the final envelope is
+    /// ready. Every non-committing outcome releases the chunk's reserved rows
+    /// and files on the file pool (F-028, S5-R4).
+    fn poll(&mut self, journal: &mut Journal, files: &FilePool, spool_dir: &Spool) -> bool {
+        if self.outcome.is_some() || matches!(self.phase, ImportPhase::Done) {
+            return true;
+        }
+        loop {
+            // The read-only share scan runs on a worker thread. Nothing is
+            // written until it finishes; the short journal reads, the plan and
+            // the batch insert stay on the service thread (S5-R3).
+            if self.plan.is_none() {
+                let received = match self.scan.as_ref() {
+                    Some(receiver) => match receiver.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(TryRecvError::Empty) => None,
+                        Err(TryRecvError::Disconnected) => Some(Err(service_busy())),
+                    },
+                    None => Some(Err(service_busy())),
+                };
+                let Some(result) = received else {
+                    return false;
+                };
+                self.scan = None;
+                if let Some(handle) = self.scan_handle.take() {
+                    let _ = handle.join();
+                }
+                let scan = match result {
+                    Ok(scan) => scan,
+                    Err(error) => {
+                        self.fail(journal, files, spool_dir, error);
+                        return true;
+                    }
+                };
+                let plan = match crate::legacy::import::build_plan(
+                    journal.connection(),
+                    scan,
+                    &self.channel_id,
+                    &self.channel,
+                    &self.role_map,
+                ) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        self.fail(journal, files, spool_dir, error);
+                        return true;
+                    }
+                };
+                if self.dry_run || plan.new_messages.is_empty() {
+                    self.outcome = Some(Envelope::success(
+                        self.request_id.clone(),
+                        json!({"service": "local"}),
+                        plan.report(self.dry_run, None, 0, 0, 0),
+                    ));
+                    self.phase = ImportPhase::Done;
+                    return true;
+                }
+                let batch_id = Uuid::new_v4().to_string();
+                if let Err(error) =
+                    crate::legacy::import::insert_batch(journal.connection(), &plan, &batch_id)
+                {
+                    self.fail(journal, files, spool_dir, error);
+                    return true;
+                }
+                self.batch_id = Some(batch_id);
+                self.plan = Some(plan);
+                self.phase = ImportPhase::Reserve;
+                continue;
+            }
+            match std::mem::replace(&mut self.phase, ImportPhase::Done) {
+                ImportPhase::Reserve => {
+                    let start = self.next_index;
+                    let mut end = start;
+                    let mut chunk_bytes = 0u64;
+                    {
+                        let plan = self.plan.as_ref().expect("plan");
+                        while end < plan.new_messages.len()
+                            && end - start < crate::legacy::import::CHUNK_MESSAGES
+                        {
+                            let bytes = plan.new_messages[end].bytes;
+                            if end > start
+                                && chunk_bytes.saturating_add(bytes)
+                                    > crate::legacy::import::CHUNK_BYTES
+                            {
+                                break;
+                            }
+                            chunk_bytes = chunk_bytes.saturating_add(bytes);
+                            end += 1;
+                        }
+                    }
+                    self.chunk_end = end;
+                    self.chunk =
+                        self.plan.as_ref().expect("plan").new_messages[start..end].to_vec();
+                    self.spool_ids.clear();
+                    self.attachment_refs.clear();
+                    let mut reserve_error: Option<ErrorBody> = None;
+                    for (message_index, message) in self.chunk.iter().enumerate() {
+                        let candidates: Vec<spool::Candidate> = message
+                            .attachments
+                            .iter()
+                            .map(|attachment| spool::Candidate {
+                                name: attachment.name.clone(),
+                                size_bytes: attachment.size_bytes,
+                            })
+                            .collect();
+                        match spool::reserve(
+                            journal.connection_mut(),
+                            &self.channel_id,
+                            None,
+                            &candidates,
+                        ) {
+                            Ok(ids) => {
+                                for attachment_index in 0..message.attachments.len() {
+                                    self.attachment_refs.push((message_index, attachment_index));
+                                }
+                                self.spool_ids.push(ids);
+                            }
+                            Err(error) => {
+                                reserve_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(error) = reserve_error {
+                        self.fail(journal, files, spool_dir, error);
+                        return true;
+                    }
+                    let mut receivers: Vec<Option<Receiver<Result<CopyResult, FileFailure>>>> =
+                        Vec::with_capacity(self.attachment_refs.len());
+                    let results: Vec<Option<Result<CopyResult, FileFailure>>> =
+                        (0..self.attachment_refs.len()).map(|_| None).collect();
+                    let mut submit_failed = false;
+                    for (message_index, attachment_index) in &self.attachment_refs {
+                        let message = &self.chunk[*message_index];
+                        let attachment = &message.attachments[*attachment_index];
+                        let spool_id = &self.spool_ids[*message_index][*attachment_index];
+                        match files.copy(
+                            &attachment.source.canonical,
+                            &spool_dir.temp_path(spool_id),
+                            &spool_dir.file_path(spool_id),
+                            &attachment.source,
+                        ) {
+                            Ok(receiver) => receivers.push(Some(receiver)),
+                            Err(_) => {
+                                submit_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    while receivers.len() < self.attachment_refs.len() {
+                        receivers.push(None);
+                    }
+                    self.phase = ImportPhase::Copy {
+                        receivers,
+                        results,
+                        submit_failed,
+                    };
+                }
+                ImportPhase::Copy {
+                    mut receivers,
+                    mut results,
+                    submit_failed,
+                } => {
+                    let mut complete = true;
+                    for (index, slot) in receivers.iter_mut().enumerate() {
+                        if results[index].is_some() {
+                            continue;
+                        }
+                        let Some(receiver) = slot else {
+                            continue;
+                        };
+                        match receiver.try_recv() {
+                            Ok(result) => {
+                                results[index] = Some(result);
+                                *slot = None;
+                            }
+                            Err(TryRecvError::Empty) => complete = false,
+                            Err(TryRecvError::Disconnected) => {
+                                results[index] = Some(Err(FileFailure::Io));
+                                *slot = None;
+                            }
+                        }
+                    }
+                    if !complete {
+                        self.phase = ImportPhase::Copy {
+                            receivers,
+                            results,
+                            submit_failed,
+                        };
+                        return false;
+                    }
+                    if submit_failed {
+                        self.fail(journal, files, spool_dir, service_busy());
+                        return true;
+                    }
+                    let mut copy_error: Option<ErrorBody> = None;
+                    for (index, (message_index, attachment_index)) in
+                        self.attachment_refs.iter().enumerate()
+                    {
+                        let attachment = &self.chunk[*message_index].attachments[*attachment_index];
+                        match results[index].as_ref() {
+                            Some(Ok(copy))
+                                if copy.size == attachment.size_bytes
+                                    && copy.sha256 == attachment.sha256 => {}
+                            Some(Ok(_)) | Some(Err(FileFailure::Changed)) | None => {
+                                copy_error = Some(ErrorBody::legacy_manifest_mismatch());
+                                break;
+                            }
+                            Some(Err(FileFailure::Unsupported)) => {
+                                copy_error = Some(ErrorBody::new(
+                                    "invalid_attachment_name",
+                                    false,
+                                    "A legacy attachment name is not portable.",
+                                ));
+                                break;
+                            }
+                            Some(Err(FileFailure::Io)) => {
+                                copy_error = Some(service_busy());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(error) = copy_error {
+                        self.fail(journal, files, spool_dir, error);
+                        return true;
+                    }
+                    self.phase = ImportPhase::Commit;
+                }
+                ImportPhase::Commit => {
+                    let batch_id = self.batch_id.clone().expect("batch");
+                    match crate::legacy::import::commit_chunk(
+                        journal.connection_mut(),
+                        &batch_id,
+                        &self.channel_id,
+                        &self.role_map,
+                        &self.chunk,
+                        &self.spool_ids,
+                    ) {
+                        Ok(result) if result.stopped => {
+                            // Another request changed the channel between
+                            // chunks. Release every reserved row of this chunk
+                            // and end the batch `partial`; the next run resumes.
+                            let ids: Vec<String> =
+                                self.spool_ids.iter().flatten().cloned().collect();
+                            if !ids.is_empty() {
+                                spool::release(journal.connection(), files, spool_dir, &ids);
+                            }
+                            self.spool_ids.clear();
+                            self.attachment_refs.clear();
+                            let plan = self.plan.as_mut().expect("plan");
+                            plan.has_more = true;
+                            let _ = crate::legacy::import::finish_batch(
+                                journal.connection(),
+                                &batch_id,
+                                "partial",
+                                self.inserted,
+                                self.attachments,
+                                self.bytes,
+                                plan.unresolved.len(),
+                                plan.honoured_retirements + self.honoured_extra,
+                                &plan.ordered_digest,
+                                plan.has_more,
+                                Some("import_running"),
+                            );
+                            let data = plan.report(
+                                false,
+                                Some(&batch_id),
+                                self.inserted,
+                                self.skipped_extra,
+                                self.honoured_extra,
+                            );
+                            self.outcome = Some(Envelope::success(
+                                self.request_id.clone(),
+                                json!({"service": "local"}),
+                                data,
+                            ));
+                            self.phase = ImportPhase::Done;
+                            return true;
+                        }
+                        Ok(result) => {
+                            if !result.release_spool_ids.is_empty() {
+                                spool::release(
+                                    journal.connection(),
+                                    files,
+                                    spool_dir,
+                                    &result.release_spool_ids,
+                                );
+                            }
+                            self.inserted += result.inserted;
+                            self.attachments += result.attachments;
+                            self.bytes = self.bytes.saturating_add(result.bytes);
+                            self.skipped_extra += result.skipped;
+                            self.honoured_extra += result.honoured;
+                            // The chunk is committed: its staged rows belong to
+                            // the imported messages and must never be released
+                            // by a later chunk failure.
+                            self.spool_ids.clear();
+                            self.attachment_refs.clear();
+                            self.next_index = self.chunk_end;
+                            let plan = self.plan.as_ref().expect("plan");
+                            if self.next_index < plan.new_messages.len() {
+                                self.phase = ImportPhase::Reserve;
+                                continue;
+                            }
+                            let state = if plan.unresolved.is_empty() && !plan.has_more {
+                                "complete"
+                            } else {
+                                "partial"
+                            };
+                            let _ = crate::legacy::import::finish_batch(
+                                journal.connection(),
+                                &batch_id,
+                                state,
+                                self.inserted,
+                                self.attachments,
+                                self.bytes,
+                                plan.unresolved.len(),
+                                plan.honoured_retirements + self.honoured_extra,
+                                &plan.ordered_digest,
+                                plan.has_more,
+                                None,
+                            );
+                            let data = plan.report(
+                                false,
+                                Some(&batch_id),
+                                self.inserted,
+                                self.skipped_extra,
+                                self.honoured_extra,
+                            );
+                            self.outcome = Some(Envelope::success(
+                                self.request_id.clone(),
+                                json!({"service": "local"}),
+                                data,
+                            ));
+                            self.phase = ImportPhase::Done;
+                            return true;
+                        }
+                        Err(error) => {
+                            self.fail(journal, files, spool_dir, error);
+                            return true;
+                        }
+                    }
+                }
+                ImportPhase::Done => return true,
+            }
+        }
+    }
+
+    /// Release every reserved row and file of the current chunk and abandon the
+    /// batch with a content-free error code. A failure before the batch exists
+    /// writes nothing at all.
+    fn fail(
+        &mut self,
+        journal: &mut Journal,
+        files: &FilePool,
+        spool_dir: &Spool,
+        error: ErrorBody,
+    ) {
+        let ids: Vec<String> = self.spool_ids.iter().flatten().cloned().collect();
+        if !ids.is_empty() {
+            spool::release(journal.connection(), files, spool_dir, &ids);
+        }
+        self.spool_ids.clear();
+        self.attachment_refs.clear();
+        if let Some(batch_id) = &self.batch_id {
+            if let Some(plan) = &self.plan {
+                let _ = crate::legacy::import::finish_batch(
+                    journal.connection(),
+                    batch_id,
+                    "abandoned",
+                    self.inserted,
+                    self.attachments,
+                    self.bytes,
+                    plan.unresolved.len(),
+                    plan.honoured_retirements + self.honoured_extra,
+                    &plan.ordered_digest,
+                    plan.has_more,
+                    Some(error.code),
+                );
+            } else {
+                let _ = crate::legacy::import::finish_batch(
+                    journal.connection(),
+                    batch_id,
+                    "abandoned",
+                    self.inserted,
+                    self.attachments,
+                    self.bytes,
+                    0,
+                    self.honoured_extra,
+                    "",
+                    false,
+                    Some(error.code),
+                );
+            }
+        }
+        self.outcome = Some(failure(self.request_id.clone(), error));
+        self.phase = ImportPhase::Done;
+    }
+}
+
 fn wake_after_delivery(
     journal: &Journal,
     lifecycle: &Lifecycle,
@@ -8026,6 +8712,7 @@ fn dispatch_with(
         coordination,
         None,
         None,
+        &HashSet::new(),
     ) {
         DispatchResult::Reply(envelope, stop) => (envelope, stop),
         DispatchResult::Deferred(deferred) => {
@@ -8093,6 +8780,29 @@ fn dispatch_with(
                     WaitPoll::Pending => thread::sleep(WORKER_POLL),
                 }
             }
+        }
+        DispatchResult::DeferredImport(mut import) => {
+            let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
+            while !import.poll(journal, files, spool_dir) && Instant::now() < deadline {
+                thread::sleep(WORKER_POLL);
+            }
+            if import.outcome.is_none() {
+                import.fail(
+                    journal,
+                    files,
+                    spool_dir,
+                    ErrorBody::new(
+                        "service_busy",
+                        true,
+                        "The legacy import did not finish in time; re-run it; the next run resumes.",
+                    ),
+                );
+            }
+            let envelope = import
+                .outcome
+                .take()
+                .unwrap_or_else(|| failure(import.request_id.clone(), service_busy()));
+            (envelope, false)
         }
         DispatchResult::ReplyThenBackground(envelope, stop, background) => {
             for deferred in background {
@@ -8853,6 +9563,7 @@ fn history_apply_command(
     sync_runtime: &mut SyncRuntime,
     files: &FilePool,
     spool_dir: &Spool,
+    active_imports: &HashSet<String>,
 ) -> DispatchResult {
     let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(value, &["version", "request_id", "command", "preview_id"])?;
@@ -8873,6 +9584,11 @@ fn history_apply_command(
             .map_err(|_| bindings::journal_error())?;
         if !exists {
             return Err(history_stale_preview("expired"));
+        }
+        // F-055: an import in flight owns the channel; a local trim now could
+        // retire messages the deferred chunks are about to import.
+        if import_in_progress(active_imports, connection, &preview.channel_id)? {
+            return Err(ErrorBody::legacy_conflict("import_running"));
         }
         if bindings::channel_purged(connection, &preview.channel_id)? {
             return Err(ErrorBody::channel_purged());
@@ -9360,11 +10076,17 @@ fn run_local_policy_due_at(
     journal: &mut Journal,
     files: &FilePool,
     now: SystemTime,
+    active_imports: &HashSet<String>,
 ) -> Result<(), ErrorBody> {
     let now_text = crate::server::events::rfc3339_utc(now);
     let due = crate::retention::local_policy_due(journal.connection(), now)?;
     for policy in due {
         let channel_id = policy.channel_id.clone();
+        // F-055: never start a local trim while an import is in flight for the
+        // same channel; the import owns the channel until its last chunk.
+        if import_in_progress(active_imports, journal.connection(), &channel_id)? {
+            continue;
+        }
         let next_due_at =
             crate::server::events::rfc3339_utc(now + Duration::from_secs(policy.interval_seconds));
         if bindings::channel_purged(journal.connection(), &channel_id)? {
@@ -21306,6 +22028,7 @@ mod tests {
             &mut harness.coordination,
             None,
             None,
+            &HashSet::new(),
         ) else {
             panic!("an attachment send must be deferred");
         };
@@ -21423,6 +22146,7 @@ mod tests {
             &mut harness.coordination,
             None,
             None,
+            &HashSet::new(),
         ) else {
             panic!("an attachment send must be deferred");
         };
@@ -21499,6 +22223,7 @@ mod tests {
             &mut harness.coordination,
             None,
             None,
+            &HashSet::new(),
         ) else {
             panic!("an attachment send must be deferred");
         };
@@ -23262,6 +23987,7 @@ mod tests {
                 "agent_transition",
                 "coordination_duty_create",
                 "coordination_override",
+                "legacy_import",
             ] {
                 let budget = client_read_timeout(command);
                 assert_eq!(budget, ipc::DEFERRED_READ_TIMEOUT, "{command}");
@@ -25406,6 +26132,7 @@ mod tests {
             &mut harness.coordination,
             None,
             None,
+            &HashSet::new(),
         ) else {
             panic!("a detach answers first and cleans up in the background");
         };
@@ -25471,6 +26198,7 @@ mod tests {
             &mut harness.coordination,
             None,
             None,
+            &HashSet::new(),
         ) else {
             panic!("a detach answers first");
         };
@@ -26848,6 +27576,7 @@ mod tests {
             &mut harness.journal,
             harness.files.as_ref(),
             SystemTime::now(),
+            &HashSet::new(),
         )
         .expect("policy run");
 

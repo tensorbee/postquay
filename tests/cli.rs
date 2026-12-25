@@ -1181,6 +1181,8 @@ fn help_lists_the_read_only_legacy_inventory_surface() {
     assert!(help.contains("postquay legacy attach --share PATH --role OWNER|INFRA --channel NAME"));
     assert!(help.contains("postquay legacy detach --channel NAME --json"));
     assert!(help.contains("postquay legacy status [--channel NAME] --json"));
+    assert!(help.contains("postquay legacy import --share PATH --channel NAME"));
+    assert!(help.contains("legacy_manifest_mismatch"));
     assert!(help.contains("legacy_share_unavailable"));
     assert!(help.contains("legacy_channel_invalid"));
     assert!(help.contains("legacy_channel_mismatch"));
@@ -1347,6 +1349,142 @@ fn legacy_attach_detach_status_require_json_and_their_fields() {
 
     // A valid status without a running service is the documented exit 4.
     let output = postquay_in(&dir, &["legacy", "status", "--json"]);
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("service_unavailable")
+    );
+}
+
+#[test]
+fn legacy_import_requires_json_and_its_fields() {
+    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    for (values, code) in [
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--channel",
+                "migration",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+            ][..],
+            "json_required",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--channel",
+                "migration",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--json",
+            ][..],
+            "invalid_request",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--channel",
+                "migration",
+                "--json",
+            ][..],
+            "invalid_request",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--json",
+            ][..],
+            "invalid_request",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--role",
+                "OWNER",
+                "--channel",
+                "migration",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--json",
+            ][..],
+            "unsupported_command",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--channel",
+                "migration",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--dry-run",
+                "--dry-run",
+                "--json",
+            ][..],
+            "unsupported_command",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--channel",
+                "migration",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--bogus",
+                "--json",
+            ][..],
+            "unsupported_command",
+        ),
+    ] {
+        let output = postquay_in(&dir, values);
+        assert_eq!(output.status.code(), Some(2), "{values:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some(code),
+            "{values:?}"
+        );
+    }
+
+    // A valid import without a running service is the documented exit 4; the
+    // daemon performs the preflight and the role-map check.
+    let output = postquay_in(
+        &dir,
+        &[
+            "legacy",
+            "import",
+            "--share",
+            "a",
+            "--channel",
+            "migration",
+            "--map",
+            "OWNER=owner,INFRA=infra",
+            "--dry-run",
+            "--json",
+        ],
+    );
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),

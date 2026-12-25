@@ -205,7 +205,7 @@ fn sync_status_and_repair_preserve_receipts_across_a_restart() {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("journal version");
-        assert_eq!(version, 17, "F-054 owns local migration 17");
+        assert_eq!(version, 18, "F-055 owns local migration 18");
         for table in ["channel_lifecycle", "lifecycle_tickets", "lifecycle_audit"] {
             let exists: bool = connection
                 .query_row(

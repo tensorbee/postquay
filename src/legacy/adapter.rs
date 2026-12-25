@@ -1961,7 +1961,7 @@ pub fn apply_ingest(
     })
 }
 
-fn ensure_membership(
+pub fn ensure_membership(
     transaction: &Transaction<'_>,
     channel_id: &str,
     name: &str,

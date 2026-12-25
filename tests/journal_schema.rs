@@ -1,7 +1,7 @@
-//! Local journal schema 17 migration through the real `postquay service start`
+//! Local journal schema 18 migration through the real `postquay service start`
 //! binary. The detailed migration unit tests live in `src/journal.rs`; this
-//! test proves the checked-in schema-1 fixture upgrades in place to schema 17,
-//! stays at version 17 across restarts and creates no plaintext profile sidecar.
+//! test proves the checked-in schema-1 fixture upgrades in place to schema 18,
+//! stays at version 18 across restarts and creates no plaintext profile sidecar.
 
 use serde_json::Value;
 use std::fs;
@@ -124,7 +124,7 @@ fn profiles_empty(database: &Path) -> bool {
 }
 
 #[test]
-fn upgrades_the_schema_one_fixture_and_keeps_version_seventeen_across_restarts() {
+fn upgrades_the_schema_one_fixture_and_keeps_version_eighteen_across_restarts() {
     let home = home();
     let database = home.join("journal.sqlite");
     fs::copy(fixture(), &database).expect("copy fixture");
@@ -134,7 +134,7 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_seventeen_across_restarts()
     wait_ready(&home);
     stop(&home, guard);
 
-    assert_eq!(version(&database), 17);
+    assert_eq!(version(&database), 18);
     assert!(profiles_empty(&database));
     {
         let connection = rusqlite::Connection::open(&database).expect("open database");
@@ -548,13 +548,86 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_seventeen_across_restarts()
             publish_sql.contains("state IN ('pending','published','failed','held')"),
             "schema 17 constrains the publish state"
         );
+        for table in ["legacy_import_batches", "legacy_import_messages"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("schema 18 table");
+            assert!(exists, "{table} must exist after the schema 18 upgrade");
+        }
+        let import_index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+                 AND name='legacy_import_messages_by_batch')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema 18 index");
+        assert!(import_index);
+        let batch_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_import_batches')
+                 WHERE name IN ('batch_id','channel_id','legacy_channel_id','share_root',
+                                'role_map_json','state','started_at','finished_at',
+                                'message_count','attachment_count','bytes',
+                                'unresolved_count','honoured_retirements','ordered_digest',
+                                'has_more','last_error')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_import_batches columns");
+        assert_eq!(batch_columns, 16);
+        let import_message_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_import_messages')
+                 WHERE name IN ('channel_id','legacy_message_id','message_id','thread_id',
+                                'parent_id','sender_role','recipient_role',
+                                'legacy_created_at','manifest_digest','manifest_json',
+                                'batch_id','imported_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_import_messages columns");
+        assert_eq!(import_message_columns, 12);
+        let batch_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table'
+                 AND name='legacy_import_batches'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_import_batches sql");
+        assert!(
+            batch_sql.contains("state IN ('running','complete','partial','abandoned')"),
+            "schema 18 constrains the batch state"
+        );
+        let import_message_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table'
+                 AND name='legacy_import_messages'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_import_messages sql");
+        assert!(
+            import_message_sql.contains("length(manifest_json) BETWEEN 2 AND 65536"),
+            "schema 18 bounds the stored manifest bytes"
+        );
+        assert!(
+            import_message_sql
+                .contains("REFERENCES legacy_import_batches(batch_id) ON DELETE RESTRICT"),
+            "schema 18 keeps a provenance row from losing its batch"
+        );
     }
 
     for _ in 0..2 {
         let guard = start(&home);
         wait_ready(&home);
         stop(&home, guard);
-        assert_eq!(version(&database), 17);
+        assert_eq!(version(&database), 18);
         assert!(profiles_empty(&database));
     }
 
@@ -588,7 +661,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     {
         let connection = rusqlite::Connection::open(&database).expect("open");
         connection
-            .execute_batch("PRAGMA user_version = 18;")
+            .execute_batch("PRAGMA user_version = 19;")
             .expect("version");
     }
     let output = run(&newer, &["service", "start"]);
@@ -599,7 +672,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     );
     assert_eq!(
         version(&database),
-        18,
+        19,
         "the refusal must not modify the database"
     );
     let _ = fs::remove_dir_all(&newer);
@@ -760,4 +833,26 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
         "an incomplete version 10 must be refused without migration"
     );
     let _ = fs::remove_dir_all(&incomplete_ten);
+
+    // Version 18 without the import batch table, provenance table or index.
+    let incomplete_eighteen = home();
+    let database = incomplete_eighteen.join("journal.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open");
+        connection
+            .execute_batch("PRAGMA user_version = 18;")
+            .expect("version");
+    }
+    let output = run(&incomplete_eighteen, &["service", "start"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("journal_error")
+    );
+    assert_eq!(
+        version(&database),
+        18,
+        "an incomplete version 18 must be refused without migration"
+    );
+    let _ = fs::remove_dir_all(&incomplete_eighteen);
 }

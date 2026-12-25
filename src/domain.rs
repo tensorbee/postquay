@@ -224,6 +224,17 @@ impl ErrorBody {
         )
     }
 
+    /// A legacy message or manifest failed verification (F-055). The import
+    /// refuses the whole run before any write; a damaged share is never
+    /// imported partially.
+    pub fn legacy_manifest_mismatch() -> Self {
+        Self::new(
+            "legacy_manifest_mismatch",
+            false,
+            "A legacy message, manifest or file digest does not match; nothing was imported.",
+        )
+    }
+
     /// A legacy channel does not support this operation (F-054).
     pub fn unsupported_legacy(capability: &str, capabilities: &[&str]) -> Self {
         Self::new(
@@ -1186,6 +1197,9 @@ impl ErrorBody {
             // conflict; the remaining legacy refusals are usage refusals.
             "legacy_writer_conflict" | "legacy_conflict" => 6,
             "legacy_not_isolated" | "legacy_role_map_conflict" | "unsupported_legacy" => 2,
+            // F-055: a verified share whose bytes no longer match the manifest is
+            // exit 8, distinct from a usage refusal or a conflict.
+            "legacy_manifest_mismatch" => 8,
             // F-050: a target that drifted from the manifest is a conflict, not
             // a usage error; the remaining local refusals are exit 2.
             "skill_conflict" => 6,
