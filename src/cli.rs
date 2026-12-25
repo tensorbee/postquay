@@ -161,6 +161,31 @@ enum JobCommand {
     },
 }
 
+enum SkillsCommand {
+    /// Show target paths, conflicts and diffs without writing anything (F-050).
+    Plan {
+        host: Option<String>,
+        project: Option<String>,
+    },
+    /// Write the bundled skills into the selected host roots (F-050).
+    Install {
+        host: Option<String>,
+        project: Option<String>,
+        force: bool,
+    },
+    /// Rewrite only managed files whose bundled digest changed (F-050).
+    Update {
+        host: Option<String>,
+        project: Option<String>,
+        force: bool,
+    },
+    /// Remove only files whose digest still matches the manifest (F-050).
+    Uninstall {
+        host: Option<String>,
+        project: Option<String>,
+    },
+}
+
 enum HistoryCommand {
     /// Preview retention eligibility for one channel (F-044).
     Preview {
@@ -269,6 +294,7 @@ enum Route {
     History(HistoryCommand),
     Backup(BackupCommand),
     Job(JobCommand),
+    Skills(SkillsCommand),
     Bind {
         path: String,
         channel: String,
@@ -416,6 +442,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::History(command) => history_command(command),
         Route::Backup(command) => backup_command(command),
         Route::Job(command) => job_command(command),
+        Route::Skills(command) => skills_command(command),
         Route::Bind {
             path,
             channel,
@@ -499,6 +526,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "job"
                         | "history"
                         | "coordination"
+                        | "skills"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -512,6 +540,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "history" => route_history(rest),
         [first, rest @ ..] if first == "backup" => route_backup(rest),
         [first, rest @ ..] if first == "job" => route_job(rest),
+        [first, rest @ ..] if first == "skills" => route_skills(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
         [first, rest @ ..] if first == "roster" => route_roster(rest),
         [first, rest @ ..] if first == "sync" => route_sync(rest),
@@ -1743,6 +1772,116 @@ fn job_command(command: JobCommand) -> ExitCode {
         JobCommand::Status { profile, job_id } => {
             service_result(service::job_status(profile.as_deref(), &job_id))
         }
+    }
+}
+
+/// `postquay skills plan|install|update|uninstall` (F-050). All four are
+/// operator commands, require `--json` and are refused inside an approved agent
+/// session before any parsing.
+fn route_skills(args: &[String]) -> Route {
+    let Some(command) = args.first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    let action = match command.as_str() {
+        "plan" => crate::skills::Action::Plan,
+        "install" => crate::skills::Action::Install,
+        "update" => crate::skills::Action::Update,
+        "uninstall" => crate::skills::Action::Uninstall,
+        _ => return Route::Failure(ErrorBody::unsupported()),
+    };
+    let mut host: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut force = false;
+    let mut json = false;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--host" => {
+                if host.is_some() {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                match args.get(index + 1) {
+                    Some(value) => host = Some(value.clone()),
+                    None => return Route::Failure(ErrorBody::invalid_request()),
+                }
+                index += 2;
+            }
+            "--project" => {
+                if project.is_some() {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                match args.get(index + 1) {
+                    Some(value) => project = Some(value.clone()),
+                    None => return Route::Failure(ErrorBody::invalid_request()),
+                }
+                index += 2;
+            }
+            "--force" => {
+                if force {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                force = true;
+                index += 1;
+            }
+            "--json" => {
+                if json {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                json = true;
+                index += 1;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    if !json {
+        return Route::Failure(ErrorBody::json_required());
+    }
+    if action == crate::skills::Action::Uninstall && force {
+        return Route::Failure(ErrorBody::unsupported());
+    }
+    Route::Skills(match action {
+        crate::skills::Action::Plan => SkillsCommand::Plan { host, project },
+        crate::skills::Action::Install => SkillsCommand::Install {
+            host,
+            project,
+            force,
+        },
+        crate::skills::Action::Update => SkillsCommand::Update {
+            host,
+            project,
+            force,
+        },
+        crate::skills::Action::Uninstall => SkillsCommand::Uninstall { host, project },
+    })
+}
+
+fn skills_command(command: SkillsCommand) -> ExitCode {
+    let (action, host, project, force) = match command {
+        SkillsCommand::Plan { host, project } => {
+            (crate::skills::Action::Plan, host, project, false)
+        }
+        SkillsCommand::Install {
+            host,
+            project,
+            force,
+        } => (crate::skills::Action::Install, host, project, force),
+        SkillsCommand::Update {
+            host,
+            project,
+            force,
+        } => (crate::skills::Action::Update, host, project, force),
+        SkillsCommand::Uninstall { host, project } => {
+            (crate::skills::Action::Uninstall, host, project, false)
+        }
+    };
+    match crate::skills::run(action, host.as_deref(), project.as_deref(), force) {
+        Ok(data) => {
+            let envelope =
+                Envelope::success(domain::request_id(), json!({"service": "operator"}), data);
+            println!("{envelope}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => failure(error),
     }
 }
 
@@ -3977,6 +4116,29 @@ Usage:
                                 (exit 3) and an offline profile is
                                 remote_unavailable (exit 4). It never prints a
                                 body, subject, attachment name or path.
+  postquay skills plan [--host HOST|all] [--project PATH] --json
+                                Show each host root's target paths, per-file
+                                state and a bounded diff for managed files that
+                                changed. Writes nothing, not even .postquay.
+  postquay skills install [--host HOST|all] [--project PATH] [--force] --json
+                                Write the bundled postquay and
+                                postquay-coordinator skills into project-local
+                                host roots and record them in
+                                .postquay/skills.json. An unmanaged or edited
+                                target refuses skill_conflict (exit 6) unless
+                                --force overwrites and adopts it. Without --host
+                                it installs into the roots already present,
+                                else host_required (exit 2).
+  postquay skills update [--host HOST|all] [--project PATH] [--force] --json
+                                Rewrite only managed files whose bundled digest
+                                changed; an edited managed file refuses the whole
+                                run with skill_conflict (exit 6) unless --force.
+  postquay skills uninstall [--host HOST|all] [--project PATH] --json
+                                Remove only files whose digest still matches the
+                                manifest, preserve edited or unmanaged files, and
+                                leave a shared root while another host is still
+                                registered. HOST is codex, antigravity, opencode,
+                                claude-code, omp or all.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -4273,6 +4435,16 @@ catch-up. A transport
 failure after a remote publish checks the server receipt, then re-posts the
 identical request at most twice, and an exhausted retry exits 7
 `uncertain_outcome`.
+`postquay skills plan|install|update|uninstall` is a client-only operator
+command that opens no daemon and writes no journal, so it works with the
+service stopped. It installs only into the named project (`.agents/skills` for
+codex, antigravity and opencode; `.claude/skills` for claude-code; `.omp/skills`
+for omp), never into a user-global host directory, and records ownership in
+`.postquay/skills.json` with a SHA-256 per file. Writes are temp-file-plus-rename,
+symlinks and path escapes are refused, `plan` writes nothing, an edited or
+unmanaged target refuses `skill_conflict` (exit 6) unless `--force`, and
+uninstall removes only files whose digest still matches the manifest. All four
+are refused inside an approved agent session with `operator_forbidden`.
 Only `postquay demo` opens sample data. `postquay serve --config PATH` runs
 the private self-hosted server. `postquay serve --config PATH --check-config`
 validates the configuration and data directory read-only: it never binds,

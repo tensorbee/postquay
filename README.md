@@ -76,6 +76,17 @@ The view is operator-only. An inherited agent handle is rejected with `operator_
 
 Snapshots are bounded before materializing history: up to 100 channels, 10 bindings per channel, and up to 100 recent messages per channel within a shared per-channel byte budget. When a limit applies, the view keeps the channel list usable and shows a partial-snapshot notice plus per-channel and per-message truncation markers. If JSON escaping would exceed the IPC response limit, thread previews are dropped while channel and thread counts remain. Truncation is distinct from a lost connection; reading a snapshot never changes the journal, and older history stays on disk and remains available to agent reads. Only the explicit keyboard actions change local state.
 
+### Project-local skills (F-050)
+
+```console
+postquay skills plan --host all --project .
+postquay skills install --host codex --project .
+postquay skills update --host codex --project .
+postquay skills uninstall --host codex --project .
+```
+
+`postquay skills plan|install|update|uninstall` writes the bundled `postquay` and `postquay-coordinator` skills into one project's host discovery roots: `.agents/skills` for Codex, Antigravity and OpenCode (one shared copy), `.claude/skills` for Claude Code and `.omp/skills` for OMP. It never installs into a user-global host directory, needs no daemon and writes no journal, so it works with the service stopped. `--host` is `codex`, `antigravity`, `opencode`, `claude-code`, `omp` or `all`; without it, `plan` and `install` use the roots already present in the project (`host_required`, exit 2, when there is none), while `update` and `uninstall` use the roots recorded in the manifest. Ownership is recorded in `.postquay/skills.json` (owner-only, mode 0600 on Unix) with a SHA-256 per file and the bundle version `0.1.0+<12 hex>`; no marker is written inside `SKILL.md`. `plan` writes nothing, not even `.postquay`, and reports target paths, per-file state (`missing`, `unchanged`, `update_available`, `modified`, `unmanaged`) and a bounded diff for a changed managed file. An edited or unmanaged target refuses `skill_conflict` (exit 6) and the whole run writes nothing until `--force` overwrites and adopts it; `uninstall` removes only files whose digest still matches, preserves an edited or unmanaged file, and keeps a shared root while another host is still registered. A missing or corrupt manifest refuses `skill_unmanaged` (exit 2). Writes are temp-file-plus-rename; a symlinked or reparse-point root or target, an absolute or `..` target and a `--project` containing `..` are refused `invalid_project` (exit 2) before any write, and all four commands are refused inside an approved agent session with `operator_forbidden` (exit 5). The tests use disposable temp projects only and never install into this repository (S9-R4); native macOS and Windows path acceptance is deferred to F-065 and the code is cross-checked with strict Clippy on both targets.
+
 ### Native acceptance checklist
 
 Use disposable state only: a fresh private `POSTQUAY_HOME`, synthetic JSON payloads, no live channels, no installed services and no real accounts. This is a procedure, not a claim that every row has been executed.

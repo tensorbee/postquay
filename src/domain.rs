@@ -532,6 +532,64 @@ impl ErrorBody {
         )
     }
 
+    /// A target skill file differs from the bundled copy or is not owned by the
+    /// manifest, so it is never overwritten without `--force` (F-050).
+    pub fn skill_conflict(paths: Vec<String>) -> Self {
+        Self::new(
+            "skill_conflict",
+            false,
+            "A target skill file is unmanaged or was edited; pass --force to overwrite and adopt it.",
+        )
+        .with_details(json!({"paths": paths}))
+    }
+
+    /// No readable manifest entry proves that Postquay owns the target files, so
+    /// update and uninstall refuse rather than guess (F-050).
+    pub fn skill_unmanaged() -> Self {
+        Self::new(
+            "skill_unmanaged",
+            false,
+            "No readable skills manifest entry proves ownership; run `postquay skills install --force` to adopt these files.",
+        )
+    }
+
+    /// An unknown `--host` value (F-050).
+    pub fn unsupported_host() -> Self {
+        Self::new(
+            "unsupported_host",
+            false,
+            "Unknown host. Use codex, antigravity, opencode, claude-code, omp or all.",
+        )
+    }
+
+    /// No host root exists in the project and no `--host` was given (F-050).
+    pub fn host_required() -> Self {
+        Self::new(
+            "host_required",
+            false,
+            "No host skill root exists in this project; pass --host codex, antigravity, opencode, claude-code, omp or all.",
+        )
+    }
+
+    /// The project directory is missing, not a directory, contains a parent
+    /// traversal or a symlinked target (F-050).
+    pub fn invalid_project() -> Self {
+        Self::new(
+            "invalid_project",
+            false,
+            "The project directory is missing, not a directory, contains a parent traversal or a symlinked target.",
+        )
+    }
+
+    /// A skill file or manifest write failed; the previous file is intact (F-050).
+    pub fn write_failed() -> Self {
+        Self::new(
+            "write_failed",
+            false,
+            "A skills file or manifest could not be written; the previous file is intact.",
+        )
+    }
+
     /// The export destination could not be written (F-039).
     pub fn export_failed() -> Self {
         Self::new(
@@ -1036,6 +1094,11 @@ impl ErrorBody {
             // F-049: a usage refusal and a protocol mismatch are documented
             // exit 2, not the catch-all by accident.
             "unsupported_command" | "unsupported_protocol" => 2,
+            // F-050: a target that drifted from the manifest is a conflict, not
+            // a usage error; the remaining local refusals are exit 2.
+            "skill_conflict" => 6,
+            "skill_unmanaged" | "unsupported_host" | "host_required" | "invalid_project"
+            | "write_failed" => 2,
             _ => 2,
         }
     }
@@ -1191,6 +1254,29 @@ mod tests {
             "unsupported_protocol"
         );
         assert!(!ErrorBody::unsupported_protocol().retryable);
+
+        // F-050 local skill installation codes.
+        assert_eq!(
+            ErrorBody::skill_conflict(vec![".agents/skills/postquay/SKILL.md".into()]).exit_code(),
+            6
+        );
+        assert_eq!(
+            ErrorBody::skill_conflict(vec![]).details.as_ref().unwrap()["paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        for body in [
+            ErrorBody::skill_unmanaged(),
+            ErrorBody::unsupported_host(),
+            ErrorBody::host_required(),
+            ErrorBody::invalid_project(),
+            ErrorBody::write_failed(),
+        ] {
+            assert_eq!(body.exit_code(), 2, "{}", body.code);
+            assert!(!body.retryable, "{}", body.code);
+        }
 
         // F-032 backup and restore codes keep their documented exit status.
         for code in [

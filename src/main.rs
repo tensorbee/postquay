@@ -26,6 +26,7 @@ mod retention;
 mod server;
 mod service;
 mod session;
+mod skills;
 mod snapshot;
 mod spool;
 mod supervisor;

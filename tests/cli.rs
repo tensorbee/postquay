@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -9,6 +10,20 @@ fn postquay(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(args)
         .env("POSTQUAY_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run the postquay binary")
+}
+
+/// Run from a disposable working directory so no command ever targets this
+/// repository (S9-R4).
+fn postquay_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(args)
+        .current_dir(dir)
+        .env("POSTQUAY_HOME", dir.join(".pq-home"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1002,4 +1017,157 @@ fn oversized_stdin_is_refused_before_any_daemon_call() {
     let value = envelope(&output);
     assert_eq!(value["error"]["code"].as_str(), Some("input_too_large"));
     assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+}
+
+#[test]
+fn help_lists_the_project_local_skills_surface() {
+    let output = postquay(&["--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    assert!(help.contains("postquay skills plan [--host HOST|all] [--project PATH] --json"));
+    assert!(
+        help.contains(
+            "postquay skills install [--host HOST|all] [--project PATH] [--force] --json"
+        )
+    );
+    assert!(
+        help.contains("postquay skills update [--host HOST|all] [--project PATH] [--force] --json")
+    );
+    assert!(help.contains("postquay skills uninstall [--host HOST|all] [--project PATH] --json"));
+    assert!(help.contains("skill_conflict"));
+    assert!(help.contains("host_required"));
+    assert!(help.contains("codex, antigravity, opencode,"));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn skills_commands_require_json_and_refuse_bad_argument_shapes() {
+    let project = tempfile::TempDir::new().expect("temp project");
+    let dir = project.path();
+
+    let output = postquay_in(dir, &["skills"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("missing_command")
+    );
+
+    let output = postquay_in(dir, &["skills", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("unsupported_command")
+    );
+
+    for args in [
+        vec!["skills", "plan", "--host", "all"],
+        vec!["skills", "install", "--host", "codex"],
+        vec!["skills", "update", "--host", "codex"],
+        vec!["skills", "uninstall", "--host", "codex"],
+    ] {
+        let output = postquay_in(dir, &args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some("json_required"),
+            "{args:?}"
+        );
+    }
+
+    for args in [
+        vec![
+            "skills", "install", "--host", "codex", "--host", "omp", "--json",
+        ],
+        vec!["skills", "plan", "--host", "all", "--json", "--json"],
+        vec![
+            "skills",
+            "uninstall",
+            "--host",
+            "codex",
+            "--force",
+            "--json",
+        ],
+        vec!["skills", "plan", "--host", "all", "--bogus", "--json"],
+        vec!["skills", "install", "extra", "--json"],
+    ] {
+        let output = postquay_in(dir, &args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some("unsupported_command"),
+            "{args:?}"
+        );
+    }
+
+    for args in [
+        vec!["skills", "plan", "--host"],
+        vec!["skills", "plan", "--project"],
+        vec!["skills", "install", "--host", "codex", "--project"],
+    ] {
+        let output = postquay_in(dir, &args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some("invalid_request"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn skills_exit_codes_match_the_documented_mapping() {
+    let project = tempfile::TempDir::new().expect("temp project");
+    let dir = project.path();
+
+    let output = postquay_in(dir, &["skills", "install", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("host_required")
+    );
+
+    let output = postquay_in(dir, &["skills", "plan", "--host", "cursor", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("unsupported_host")
+    );
+
+    let missing = dir.join("missing");
+    let output = postquay_in(
+        dir,
+        &[
+            "skills",
+            "plan",
+            "--project",
+            missing.to_str().expect("utf-8 path"),
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("invalid_project")
+    );
+
+    let output = postquay_in(dir, &["skills", "install", "--host", "codex", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let edited = dir.join(".agents/skills/postquay/SKILL.md");
+    std::fs::write(&edited, "user edit\n").expect("edit");
+    let output = postquay_in(dir, &["skills", "update", "--host", "codex", "--json"]);
+    assert_eq!(output.status.code(), Some(6));
+    let value = envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("skill_conflict"));
+    assert_eq!(
+        value["error"]["details"]["paths"],
+        serde_json::json!([".agents/skills/postquay/SKILL.md"])
+    );
+
+    std::fs::remove_file(dir.join(".postquay/skills.json")).expect("remove manifest");
+    let output = postquay_in(dir, &["skills", "update", "--host", "codex", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("skill_unmanaged")
+    );
 }
