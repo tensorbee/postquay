@@ -59,7 +59,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-049 | Versioned agent command contract | S09 | M | done | - | F-015, F-027, F-030, F-038 |
 | F-050 | Install and update runtime skills | S09 | S | done | - | F-006, F-049 |
 | F-051 | Notifications and wake receipts | S09 | M | done | - | F-025, F-049 |
-| F-052 | Five-host compatibility pilot | S09 | M | pending | - | F-050, F-051 |
+| F-052 | Five-host compatibility pilot | S09 | M | done | - | F-050, F-051 |
 | F-053 | Read-only legacy inventory | S10 | S | pending | - | F-028 |
 | F-054 | Legacy share adapter | S10 | M | pending | - | F-012, F-053 |
 | F-055 | Idempotent history import | S10 | M | pending | - | F-047, F-053 |

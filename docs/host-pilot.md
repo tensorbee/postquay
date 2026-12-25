@@ -1,0 +1,227 @@
+# Five-host compatibility pilot (F-052)
+
+This runbook is the operator-owned live half of F-052. The automated half is
+`tests/exit_s09.rs`, which runs five synthetic host profiles against one real
+binary, a disposable loopback server and a scripted POSIX driver. The live run
+below is recorded as an external gap in the sprint review; no automated test
+starts a real coding host or spends model credits (S9-O1).
+
+Run every step against a **disposable** project and a synthetic test channel.
+A pilot run against a shared or real channel is not permitted. Never run
+`postquay skills` against the Postquay repository itself; use a temporary
+project (S9-R4).
+
+## Prerequisites
+
+- A signed-in local profile: `postquay profile list --json` shows it with
+  `observed_state: connected`.
+- A running local service: `postquay service status --json` answers
+  `state: running`. The harness never starts or stops it.
+- A registered test channel with two agents: `postquay channel list --all
+  --json` shows it `desired: running`, and `postquay roster --profile pilot
+  --channel pilot --json` lists at least two agents (the requester and a second
+  handler).
+- A binding for the requester's project root. `scripts/host_pilot.py` creates
+  the directory and binds idempotently when the channel and profile are ready.
+- The host binary on `PATH` when a live run is intended. The harness records
+  `<binary> --version` only and never executes a pilot step itself.
+
+`scripts/host_pilot.py` is stdlib-only and importable without side effects:
+
+```sh
+python3 scripts/host_pilot.py --project DIR [--host HOST] [--record FILE] \
+    [--outcome STEP=OUTCOME]... [--profile NAME] [--channel NAME] \
+    [--agent NAME] [--home DIR] [--json]
+```
+
+`--host` is one of `codex`, `claude-code`, `antigravity`, `opencode`, `omp`;
+without it all five profiles are recorded. `--record` defaults to
+`DIR/host-pilot-results.json` and must resolve inside `DIR`. The command refuses
+a missing profile, a stopped service, an unregistered channel, a channel with
+fewer than two members, an unknown host or outcome, and a missing host
+binary that the operator tries to record as `pass` (exit 2, no results file).
+A missing host binary without an explicit outcome records every step `blocked`
+and exits 0.
+
+## Per-host table
+
+| Host | Project root | First check | Wake mode in this pilot |
+|---|---|---|---|
+| Codex | `.agents/skills` | Ask `$postquay` for context only | `local_notification` until a recorded verified wake |
+| Claude Code | `.claude/skills` | Invoke `/postquay` with a context-only request | `local_notification` until a recorded verified wake |
+| Antigravity | `.agents/skills` | Ask to use Postquay for context only | `blocked` (binary not installed on this machine) |
+| OpenCode | `.agents/skills` | Ask to load postquay and check context | `local_notification` until a recorded verified wake |
+| OMP / Oh My Pi | `.omp/skills` | Confirm the active provider sees postquay | `blocked` (binary not installed on this machine) |
+
+`host_automation_verified` is recorded only after an operator records a real
+wake-to-session chain for that host. An unsupported host label records
+`unsupported`; everything else stays `local_notification` (S9-R2).
+
+## Disposable setup
+
+Use one synthetic server and one test channel for all five profiles:
+
+```sh
+export POSTQUAY_HOME="$(mktemp -d)"
+postquay service start
+postquay login --profile pilot --origin http://127.0.0.1:PORT --device-code --yes
+postquay channel create pilot --profile pilot --agent requester
+postquay channel start pilot --profile pilot
+# Invite the second agent through the server's admin route, then redeem the
+# invitation from that agent's own disposable home and profile:
+POSTQUAY_HOME="$SECOND_HOME" postquay channel join --profile pilot --stdin --yes < INVITE
+POSTQUAY_HOME="$SECOND_HOME" postquay channel start pilot --profile pilot
+postquay channel start pilot --profile pilot
+```
+
+The synthetic server in `tests/exit_s09.rs` uses a loopback OIDC issuer and a
+disposable Secret Service on Linux. A live operator run uses the same shapes
+with a server the operator is authorised to use.
+
+## The six steps
+
+Each host runs one approved session:
+
+```sh
+postquay session launch --binding BINDING -- <host>
+```
+
+Inside that session the host runs the following. Record the step as `pass`,
+`fail`, `blocked` or `not_run` with no free text.
+
+1. **Context only.** `postquay agent context --json`. Read `protocol.major` and
+   `protocol.minor`, `commands`, `limits.stdin_bytes`, `limits.inbox_max` and
+   `features.wake {enabled, verified, host, mode}`. The requester must see
+   `context`, `inbox`, `send`, `reply`, `claim`, `transition` and
+   `transition-preview`; a local channel omits the remote verbs.
+2. **Triage.** `postquay agent inbox --open --limit 20 --json`, then
+   `postquay agent thread THREAD_ID --json`. Confirm the addressed head and the
+   thread fields (`message_id`, `thread_id`, `parent_id`, `sender`, `kind`).
+3. **Question.** `postquay agent send --stdin --json` with
+   `{"operation_id":"UUID","to":"handler","kind":"question","subject":"...",
+   "body":"..."}`. Expect `state: accepted`, `message_id`, `remote_seq` and
+   `recipient_id` once the local row joins the event.
+4. **Reply.** In the same session: `postquay agent claim MESSAGE_ID --json`,
+   then `postquay agent reply --stdin --json` with
+   `{"operation_id":"UUID","parent_id":"MESSAGE_ID","kind":"answer",
+   "body":"..."}`. Expect `lease_id`, `fencing` and `state: accepted`.
+5. **Handover.** The requester commits a standalone `status` message as the
+   handover reference, then:
+   - `postquay agent transition-preview --stdin --json` with
+     `{"action":"offer","target_agent_id":"HANDLER","work_ids":["WORK_ID"],
+     "handover_ref":"REF"}`
+   - `postquay agent transition --stdin --json` with
+     `{"preview_id":"PREVIEW_ID","action":"offer"}`
+   - the handler previews and accepts:
+     `{"action":"accept","proposal_id":"PROPOSAL_ID"}`, then
+     `{"preview_id":"PREVIEW_ID","action":"accept","proposal_id":"PROPOSAL_ID"}`.
+
+   Expect `state: committed`, one `work_transferred` event, the work revision
+   advanced by one and the channel generation unchanged.
+6. **Refusals and wake mode.** Run the refusal checks below and record the wake
+   mode from `postquay wake status --binding BINDING --json`.
+
+## Refusal checks
+
+| Check | Invocation | Exit | `error.code` |
+|---|---|---|---|
+| Unknown verb | `postquay agent unknown-verb --json` inside a session | 2 | `unsupported_command` |
+| Newer protocol | raw IPC `{"version":2,...}` on `$POSTQUAY_HOME/service.sock` | 2 | `unsupported_protocol` |
+| Operator command | `postquay channel stop pilot --profile pilot --json` inside a session | 5 | `operator_forbidden` |
+| Operator history | `postquay history preview --channel pilot --profile pilot --scope local --older-than 90d --json` inside a session | 5 | `operator_forbidden` |
+
+A refusal must not open another surface: `ok` is false, `error.code` is the
+documented code and the command changes no channel state.
+
+## Wake evidence
+
+The automated test proves the F-051 wake chain on the fifth profile: one fixed
+launcher (a script that appends its argv to a file), one launch for the first
+addressed message, one coalesced duplicate with no second launch, a message body
+containing `$(touch …)`, backticks and newlines that never reaches the launcher
+and creates no file, and a pending wake cancelled with a content-free reason
+when the profile's device grant is revoked and the channel is stopped. The
+launcher receives only the configured fixed arguments, never message text.
+
+For a live host, configure and verify explicitly:
+
+```sh
+postquay wake configure --binding BINDING --enable --host HOST \
+    --launcher SCRIPT --launcher-arg ARG --coalesce 60 --rate-limit 6 --yes --json
+postquay wake status --binding BINDING --json
+```
+
+Nothing is verified before a real wake-to-session chain. A host that is asleep
+or a chat that is closed can delay action indefinitely; wake is a best-effort
+nudge, never a delivery guarantee.
+
+## Operator-only coordination drills
+
+The automated exit test does not attempt these; the operator records them:
+
+- race two eligible successors and confirm exactly one commit;
+- revoke a successor during approval and confirm `successor_revoked`;
+- drop the commit response and recover the same revisions and event through
+  `postquay agent receipt` or `GET /v1/operations/{operation_id}`;
+- crash an agent with an unresolved `uncertain` effect and confirm the next
+  accept is held with `effect_uncertain`;
+- expire an invitation and try to reuse a retired name;
+- leave as the only agent with unresolved work.
+
+See `docs/coordination.md` § Verification before live use and
+`docs/delivery.md` drills 7 and 9.
+
+## Results schema
+
+`host-pilot-results.json` is written atomically with mode 0600:
+
+```json
+{
+  "version": 1,
+  "generated_at": "2026-01-01T00:00:00Z",
+  "hosts": [
+    {
+      "host": "codex",
+      "host_version": "codex 0.x.y",
+      "installed_paths": [
+        {"path": ".agents/skills/postquay/SKILL.md", "digest": "…64 hex…"}
+      ],
+      "steps": [
+        {"step": "context", "outcome": "pass"}
+      ],
+      "wake_mode": "local_notification"
+    }
+  ]
+}
+```
+
+`steps` are `context`, `triage`, `question`, `reply`, `handover`, `refusal`;
+outcomes are `pass`, `fail`, `blocked`, `not_run`. `installed_paths` are sorted
+project-relative paths with their SHA-256 digests. `wake_mode` is
+`local_notification`, `host_automation_verified` or `unsupported`.
+
+## Redaction rules
+
+The results file carries no body, subject, attachment name, message ID,
+credential, token, invite secret, launcher path, binding root or absolute
+project path. A `fail` records the step, the envelope `error.code` and the exit
+status only. The automated test sweeps captured stdout and stderr, the local
+journal's wake rows, `wake status`, the snapshot and the server database for the
+synthetic bodies, subjects, launcher path and tokens it created, and asserts no
+`CARGO_MANIFEST_DIR` path leaks.
+
+## Residual gaps
+
+- Antigravity and OMP are not installed on this machine, so their live runs are
+  `blocked`. Their automated synthetic profiles still run in
+  `tests/exit_s09.rs`.
+- Every live run is operator-owned and recorded as an external gap; no
+  automated test invokes a real host (S9-O1).
+- The synthetic server's admin device revocation surfaces on the client as
+  `invalid_token` (a reauthentication pause), not `grant_revoked`. The exit test
+  therefore cancels the pending wake through the documented channel-stop path
+  and records `channel_stopped`; the F-051 `grant_revoked` class remains covered
+  by its unit path.
+- Native macOS and Windows host acceptance is deferred to F-065. The harness and
+  exit test are cross-checked with strict Clippy on both targets; the POSIX
+  driver is gated to Unix.
