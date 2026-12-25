@@ -1,0 +1,1453 @@
+//! F-051 notifications and wake receipts.
+//!
+//! The local acceptance test runs on Linux through the real `postquay service
+//! start` binary and a synthetic launcher script; no real host is launched and
+//! no model credit is spent. The remote acceptance test runs only inside a
+//! disposable Secret Service against the real server binary and synthetic OIDC
+//! issuer. macOS and Windows native launcher and PTY acceptance is deferred to
+//! F-065.
+
+#![cfg(target_os = "linux")]
+
+mod support;
+
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use support::agent::{self, ServiceGuard};
+use uuid::Uuid;
+
+struct Harness {
+    home: PathBuf,
+    _guard: ServiceGuard,
+    infra_binding: String,
+    owner_binding: String,
+    infra_ws: PathBuf,
+    owner_ws: PathBuf,
+    launcher_dir: PathBuf,
+    launcher: PathBuf,
+    log: PathBuf,
+}
+
+impl Harness {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = agent::home();
+        fs::create_dir_all(&home).expect("state dir");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let guard = agent::start(&home);
+        agent::wait_ready(&home);
+        let created = agent::run(
+            &home,
+            &["channel", "create", "cleanroom", "--agent", "infra"],
+        );
+        assert!(
+            created.status.success(),
+            "channel create: {}",
+            String::from_utf8_lossy(&created.stdout)
+        );
+        let infra_ws = home.join("infra-ws");
+        let owner_ws = home.join("owner-ws");
+        fs::create_dir_all(&infra_ws).expect("infra workspace");
+        fs::create_dir_all(&owner_ws).expect("owner workspace");
+        let infra_binding = agent::bind(&home, &infra_ws, "cleanroom", "infra");
+        let owner_binding = agent::bind(&home, &owner_ws, "cleanroom", "owner");
+        let started = agent::run(&home, &["channel", "start", "cleanroom"]);
+        assert!(
+            started.status.success(),
+            "channel start: {}",
+            String::from_utf8_lossy(&started.stdout)
+        );
+
+        let launcher_dir = home.join("launcher");
+        fs::create_dir_all(&launcher_dir).expect("launcher dir");
+        let launcher = launcher_dir.join("launcher.sh");
+        let log = launcher_dir.join("argv.log");
+        fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\n{{ pwd; printf '%s\\n' \"$@\"; }} >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        )
+        .expect("launcher script");
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).expect("launcher mode");
+
+        Self {
+            home,
+            _guard: guard,
+            infra_binding,
+            owner_binding,
+            infra_ws,
+            owner_ws,
+            launcher_dir,
+            launcher,
+            log,
+        }
+    }
+
+    fn status(&self) -> Value {
+        let output = agent::run(
+            &self.home,
+            &["wake", "status", "--binding", &self.owner_binding, "--json"],
+        );
+        let value = agent::envelope(&output);
+        assert!(output.status.success(), "wake status failed: {value}");
+        value["data"]["bindings"][0].clone()
+    }
+
+    fn configure(&self, extra: &[&str]) -> Output {
+        let mut args = vec![
+            "wake",
+            "configure",
+            "--binding",
+            self.owner_binding.as_str(),
+        ];
+        args.extend_from_slice(extra);
+        args.push("--json");
+        agent::run(&self.home, &args)
+    }
+
+    fn enable(&self, extra: &[&str]) -> Value {
+        let mut args = vec![
+            "--enable",
+            "--host",
+            "codex",
+            "--launcher",
+            self.launcher.to_str().expect("launcher"),
+            "--launcher-arg",
+            "--fixed",
+            "--launcher-arg",
+            "two words",
+            "--yes",
+        ];
+        args.extend_from_slice(extra);
+        let output = self.configure(&args);
+        let value = agent::envelope(&output);
+        assert!(output.status.success(), "configure failed: {value}");
+        value["data"].clone()
+    }
+
+    fn send(&self, subject: &str, body: &str) -> Value {
+        let payload = json!({
+            "operation_id": Uuid::new_v4().to_string(),
+            "to": "owner",
+            "kind": "question",
+            "subject": subject,
+            "body": body,
+        });
+        let output = agent::session_run_stdin(
+            &self.home,
+            &self.infra_ws,
+            &self.infra_binding,
+            &["agent", "send", "--stdin", "--json"],
+            payload.to_string().as_bytes(),
+        );
+        let value = agent::envelope(&output);
+        assert!(output.status.success(), "send failed: {value}");
+        value["data"].clone()
+    }
+
+    fn reply(&self, parent: &str, body: &str) -> Value {
+        let payload = json!({
+            "operation_id": Uuid::new_v4().to_string(),
+            "parent_id": parent,
+            "kind": "answer",
+            "body": body,
+        });
+        let output = agent::session_run_stdin(
+            &self.home,
+            &self.owner_ws,
+            &self.owner_binding,
+            &["agent", "reply", "--stdin", "--json"],
+            payload.to_string().as_bytes(),
+        );
+        let value = agent::envelope(&output);
+        assert!(output.status.success(), "reply failed: {value}");
+        value["data"].clone()
+    }
+
+    fn owner_session(&self, args: &[&str]) -> Output {
+        agent::session_run_in(&self.home, &self.owner_ws, &self.owner_binding, args)
+    }
+
+    fn launches(&self) -> Vec<String> {
+        fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn wait_launches(&self, expected: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let lines = self.launches();
+            if lines.len() >= expected * 3 {
+                return lines;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fixed launcher did not run: {lines:?}"
+            );
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_for(&self, what: &str, mut predicate: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if predicate() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn record(&self, message_id: &str) -> Record {
+        let connection =
+            rusqlite::Connection::open(self.home.join("journal.sqlite")).expect("open journal");
+        connection
+            .query_row(
+                "SELECT received_at, notified_at, wake_requested_at, session_started_at,
+                        claimed_at, handled_at, wake_outcome, failure_class, coalesced
+                 FROM wake_records
+                 WHERE binding_id = ?1 AND message_id = ?2",
+                rusqlite::params![&self.owner_binding, message_id],
+                |row| {
+                    Ok(Record {
+                        received: row.get(0)?,
+                        notified: row.get(1)?,
+                        requested: row.get(2)?,
+                        started: row.get(3)?,
+                        claimed: row.get(4)?,
+                        handled: row.get(5)?,
+                        outcome: row.get(6)?,
+                        failure: row.get(7)?,
+                        coalesced: row.get(8)?,
+                    })
+                },
+            )
+            .expect("wake record")
+    }
+
+    fn seed_pending(&self, message_id: &str) {
+        let connection =
+            rusqlite::Connection::open(self.home.join("journal.sqlite")).expect("open journal");
+        connection
+            .execute(
+                "INSERT INTO wake_records
+                 (channel_id, message_id, agent_id, binding_id, received_at,
+                  wake_requested_at, wake_outcome, coalesced, updated_at)
+                 SELECT b.channel_id, ?1, b.agent_id, b.binding_id,
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'launched', 0,
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 FROM bindings b WHERE b.binding_id = ?2",
+                rusqlite::params![message_id, &self.owner_binding],
+            )
+            .expect("seed pending wake");
+    }
+}
+
+#[derive(Debug)]
+struct Record {
+    received: Option<String>,
+    notified: Option<String>,
+    requested: Option<String>,
+    started: Option<String>,
+    claimed: Option<String>,
+    handled: Option<String>,
+    outcome: Option<String>,
+    failure: Option<String>,
+    coalesced: i64,
+}
+
+/// One long-running synthetic session started by the test. Dropping it writes
+/// its stop file, waits for a clean exit and kills it only as a last resort, so
+/// a failed assertion never leaves a child behind.
+struct PollingSession {
+    child: Child,
+    stop: PathBuf,
+}
+
+impl PollingSession {
+    fn stop(&mut self) {
+        let _ = fs::write(&self.stop, b"stop");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if self
+                .child
+                .try_wait()
+                .map(|status| status.is_some())
+                .unwrap_or(false)
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return;
+            }
+            sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for PollingSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Start `postquay session launch --binding BINDING -- PROGRAM` and return the
+/// child plus the session ID printed on stderr. The caller owns the child and
+/// must stop it.
+fn spawn_program_session(
+    home: &Path,
+    cwd: &Path,
+    binding: &str,
+    program: &Path,
+) -> (Child, String) {
+    let mut child = agent::command(
+        home,
+        &[
+            "session",
+            "launch",
+            "--binding",
+            binding,
+            "--",
+            program.to_str().expect("program"),
+        ],
+    )
+    .current_dir(cwd)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("spawn session");
+    let stderr = child.stderr.take().expect("session stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("session info");
+    let info: Value = serde_json::from_str(line.trim()).expect("session info json");
+    let session_id = info["session_id"].as_str().expect("session id").to_owned();
+    (child, session_id)
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        agent::cleanup(&self.home);
+    }
+}
+
+#[test]
+fn local_notification_is_the_default_and_the_fixed_launcher_never_sees_message_text() {
+    let harness = Harness::new();
+
+    // The local-notification default: no settings row, no launcher.
+    let status = harness.status();
+    assert_eq!(status["configured"].as_bool(), Some(false));
+    assert_eq!(status["enabled"].as_bool(), Some(false));
+    assert_eq!(status["mode"].as_str(), Some("local"));
+    assert_eq!(status["counts"]["received"].as_i64(), Some(0));
+    assert_eq!(status["counts"]["notified"].as_i64(), Some(0));
+    assert_eq!(status["awaiting_session"].as_bool(), Some(false));
+
+    // Enabling without --yes on a non-TTY is a refusal that writes nothing.
+    let unconfirmed = harness.configure(&[
+        "--enable",
+        "--host",
+        "codex",
+        "--launcher",
+        harness.launcher.to_str().expect("launcher"),
+    ]);
+    assert_eq!(unconfirmed.status.code(), Some(2));
+    assert_eq!(
+        agent::envelope(&unconfirmed)["error"]["code"].as_str(),
+        Some("confirmation_required")
+    );
+    assert_eq!(harness.status()["enabled"].as_bool(), Some(false));
+
+    let malicious = "line one\n$(touch PWNED)\n`touch PWNED2`\n";
+    let first = harness.send("Synthetic wake", malicious);
+    let first_message = first["message_id"].as_str().expect("message id").to_owned();
+    let record = harness.record(&first_message);
+    assert!(
+        record.received.is_some(),
+        "received commits with the message"
+    );
+    assert!(
+        record.notified.is_some(),
+        "a running channel records the local notification"
+    );
+    assert!(
+        record.requested.is_none(),
+        "the local default requests no host wake"
+    );
+    assert!(harness.launches().is_empty(), "no launcher without opt-in");
+    assert_eq!(harness.status()["counts"]["received"].as_i64(), Some(1));
+    assert_eq!(harness.status()["counts"]["notified"].as_i64(), Some(1));
+
+    let configured = harness.enable(&[]);
+    assert_eq!(configured["configured"].as_bool(), Some(true));
+    assert_eq!(configured["enabled"].as_bool(), Some(true));
+    assert_eq!(configured["mode"].as_str(), Some("host"));
+    assert_eq!(
+        configured["verified"].as_bool(),
+        Some(false),
+        "nothing is verified before a real wake-to-session chain"
+    );
+
+    let second = harness.send("Synthetic wake two", malicious);
+    let second_message = second["message_id"]
+        .as_str()
+        .expect("message id")
+        .to_owned();
+    let lines = harness.wait_launches(1);
+    assert_eq!(
+        lines.len(),
+        3,
+        "one launch and its fixed arguments: {lines:?}"
+    );
+    let root = fs::canonicalize(&harness.owner_ws).expect("canonical owner root");
+    assert_eq!(
+        lines[0],
+        root.to_str().expect("root"),
+        "the launcher runs with the binding root as cwd"
+    );
+    assert_eq!(lines[1], "--fixed");
+    assert_eq!(lines[2], "two words");
+    for line in &lines {
+        assert!(
+            !line.contains("Synthetic") && !line.contains("PWNED") && !line.contains("touch"),
+            "no message text reaches the launcher: {line:?}"
+        );
+    }
+    assert!(!harness.owner_ws.join("PWNED").exists());
+    assert!(!harness.owner_ws.join("PWNED2").exists());
+    assert!(!harness.launcher_dir.join("PWNED").exists());
+
+    let status = harness.status();
+    assert_eq!(status["awaiting_session"].as_bool(), Some(true));
+    assert_eq!(status["counts"]["wake_requested"].as_i64(), Some(1));
+    assert_eq!(status["counts"]["session_started"].as_i64(), Some(0));
+    assert_eq!(status["counts"]["handled"].as_i64(), Some(0));
+    assert_eq!(
+        status["verified"].as_bool(),
+        Some(false),
+        "a sleeping host is never shown as verified or handled"
+    );
+
+    // A real session for that binding writes `session started` and verifies
+    // the recorded wake-to-session chain (S9-R3).
+    let inbox = harness.owner_session(&["agent", "inbox", "--json"]);
+    assert!(
+        inbox.status.success(),
+        "session inbox failed: {}",
+        String::from_utf8_lossy(&inbox.stdout)
+    );
+    let status = harness.status();
+    assert_eq!(status["counts"]["session_started"].as_i64(), Some(1));
+    assert_eq!(status["awaiting_session"].as_bool(), Some(false));
+    assert_eq!(status["verified"].as_bool(), Some(true));
+
+    // A local reply records `handled`; a local channel has no claims.
+    harness.reply(&second_message, "Synthetic answer.");
+    let status = harness.status();
+    assert_eq!(status["counts"]["handled"].as_i64(), Some(1));
+    assert_eq!(status["counts"]["claimed"].as_i64(), Some(0));
+    let claim = agent::session_run_stdin(
+        &harness.home,
+        &harness.owner_ws,
+        &harness.owner_binding,
+        &["agent", "claim", &second_message, "--json"],
+        json!({"operation_id": Uuid::new_v4().to_string()})
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(claim.status.code(), Some(2));
+    assert_eq!(
+        agent::envelope(&claim)["error"]["code"].as_str(),
+        Some("unsupported")
+    );
+
+    // The status read is content-free and refused inside an approved session.
+    let output = agent::run(
+        &harness.home,
+        &[
+            "wake",
+            "status",
+            "--binding",
+            &harness.owner_binding,
+            "--json",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for forbidden in ["Synthetic", "PWNED", "cleanroom", "infra", "owner"] {
+        assert!(
+            !stdout.contains(forbidden),
+            "wake status must not carry {forbidden:?}: {stdout}"
+        );
+    }
+    let inside = harness.owner_session(&[
+        "wake",
+        "status",
+        "--binding",
+        &harness.owner_binding,
+        "--json",
+    ]);
+    assert_eq!(inside.status.code(), Some(5));
+    assert_eq!(
+        agent::envelope(&inside)["error"]["code"].as_str(),
+        Some("operator_forbidden")
+    );
+}
+
+#[test]
+fn coalescing_and_the_rate_limit_are_enforced_before_a_launch() {
+    let harness = Harness::new();
+    harness.enable(&["--coalesce", "10", "--rate-limit", "1"]);
+
+    let first = harness.send("Synthetic coalesce one", "Synthetic body one.");
+    let first_message = first["message_id"].as_str().expect("message id").to_owned();
+    harness.wait_launches(1);
+
+    let second = harness.send("Synthetic coalesce two", "Synthetic body two.");
+    let second_message = second["message_id"]
+        .as_str()
+        .expect("message id")
+        .to_owned();
+    sleep(Duration::from_millis(250));
+    assert_eq!(
+        harness.launches().len(),
+        3,
+        "a message inside the coalesce window launches nothing"
+    );
+    let pending = harness.record(&first_message);
+    assert_eq!(pending.coalesced, 1, "the coalesced counter increments");
+    assert!(
+        harness.record(&second_message).requested.is_none(),
+        "the coalesced item is not itself requested"
+    );
+
+    // Wait past the coalesce window; the hourly limit then refuses the next
+    // wake and records a content-free failure.
+    sleep(Duration::from_secs(11));
+    let third = harness.send("Synthetic rate limit", "Synthetic body three.");
+    let third_message = third["message_id"].as_str().expect("message id").to_owned();
+    harness.wait_for("a rate-limited record", || {
+        harness.record(&third_message).outcome.as_deref() == Some("rate_limited")
+    });
+    assert_eq!(
+        harness.record(&third_message).failure.as_deref(),
+        Some("rate_limited")
+    );
+    assert_eq!(harness.launches().len(), 3, "no launch after the limit");
+    let status = harness.status();
+    assert_eq!(status["counts"]["wake_requested"].as_i64(), Some(1));
+    let failures = status["failures"].as_array().expect("failures");
+    assert!(
+        failures
+            .iter()
+            .any(|failure| failure["failure_class"].as_str() == Some("rate_limited")),
+        "the failure log is bounded and content-free: {failures:?}"
+    );
+}
+
+#[test]
+fn stop_revoke_and_disable_cancel_pending_wakes_and_prevent_a_launch() {
+    let harness = Harness::new();
+    harness.enable(&["--coalesce", "10", "--rate-limit", "1"]);
+
+    // A session authenticates first, so the wake requested afterwards stays
+    // pending until the session is revoked.
+    let (mut session, session_id) = agent::spawn_session(
+        &harness.home,
+        &harness.owner_ws,
+        &harness.owner_binding,
+        &["agent", "wait", "--timeout", "30", "--json"],
+    );
+    sleep(Duration::from_millis(250));
+    let first = harness.send("Synthetic revoke", "Synthetic body.");
+    let first_message = first["message_id"].as_str().expect("message id").to_owned();
+    harness.wait_launches(1);
+    let second = harness.send("Synthetic coalesced", "Synthetic body.");
+    let second_message = second["message_id"]
+        .as_str()
+        .expect("message id")
+        .to_owned();
+    sleep(Duration::from_millis(250));
+    assert_eq!(harness.launches().len(), 3);
+    assert_eq!(harness.record(&first_message).coalesced, 1);
+
+    let revoked = agent::run(&harness.home, &["session", "revoke", &session_id]);
+    assert!(
+        revoked.status.success(),
+        "session revoke failed: {}",
+        String::from_utf8_lossy(&revoked.stdout)
+    );
+    let record = harness.record(&first_message);
+    assert_eq!(record.outcome.as_deref(), Some("cancelled"));
+    assert_eq!(record.failure.as_deref(), Some("session_revoked"));
+    assert_eq!(harness.launches().len(), 3, "revocation launches nothing");
+    let _ = session.kill();
+    let _ = session.wait();
+
+    // A stop cancels every pending record of the channel in its short
+    // transaction. The second message coalesced into the first record.
+    let pending = Uuid::new_v4().to_string();
+    harness.seed_pending(&pending);
+    let stopped = agent::run(&harness.home, &["channel", "stop", "cleanroom"]);
+    assert!(
+        stopped.status.success(),
+        "channel stop failed: {}",
+        String::from_utf8_lossy(&stopped.stdout)
+    );
+    let record = harness.record(&pending);
+    assert_eq!(record.outcome.as_deref(), Some("cancelled"));
+    assert_eq!(record.failure.as_deref(), Some("channel_stopped"));
+    assert!(
+        record.started.is_none(),
+        "cancellation never invents a session stage"
+    );
+
+    // Restart and prove `wake configure --disable` cancels and stops launching.
+    assert!(
+        agent::run(&harness.home, &["channel", "start", "cleanroom"])
+            .status
+            .success()
+    );
+    let third = harness.send("Synthetic disable", "Synthetic body.");
+    let third_message = third["message_id"].as_str().expect("message id").to_owned();
+    harness.wait_launches(2);
+    assert_eq!(harness.launches().len(), 6);
+    let disabled = harness.configure(&["--disable"]);
+    let disabled_value = agent::envelope(&disabled);
+    assert!(
+        disabled.status.success(),
+        "disable failed: {disabled_value}"
+    );
+    assert_eq!(disabled_value["data"]["enabled"].as_bool(), Some(false));
+    let record = harness.record(&third_message);
+    assert_eq!(record.outcome.as_deref(), Some("cancelled"));
+    assert_eq!(record.failure.as_deref(), Some("binding_disabled"));
+
+    let fourth = harness.send("Synthetic local", "Synthetic body.");
+    let fourth_message = fourth["message_id"]
+        .as_str()
+        .expect("message id")
+        .to_owned();
+    sleep(Duration::from_millis(500));
+    assert_eq!(
+        harness.launches().len(),
+        6,
+        "a disabled binding launches nothing"
+    );
+    let record = harness.record(&fourth_message);
+    assert!(record.received.is_some());
+    assert!(record.notified.is_some());
+    assert!(record.requested.is_none());
+    assert!(
+        harness.record(&second_message).requested.is_none(),
+        "the coalesced item was never requested"
+    );
+}
+
+#[test]
+fn a_session_started_before_the_wake_never_marks_or_verifies_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = Harness::new();
+    harness.enable(&["--coalesce", "10", "--rate-limit", "6"]);
+
+    // A manual session is approved before the wake and keeps polling `inbox`.
+    let stop = harness.home.join("poll.stop");
+    let script = harness.home.join("poll.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nwhile [ ! -f '{stop}' ]; do\n  '{pq}' agent inbox --json >/dev/null 2>&1 || true\n  sleep 0.1\ndone\n",
+            stop = stop.display(),
+            pq = env!("CARGO_BIN_EXE_postquay"),
+        ),
+    )
+    .expect("polling script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("script mode");
+    let (child, session_id) = spawn_program_session(
+        &harness.home,
+        &harness.owner_ws,
+        &harness.owner_binding,
+        &script,
+    );
+    let mut polling = PollingSession {
+        child,
+        stop: stop.clone(),
+    };
+    assert!(!session_id.is_empty());
+    sleep(Duration::from_millis(300));
+
+    let sent = harness.send("Synthetic pre-existing session", "Synthetic body.");
+    let message = sent["message_id"].as_str().expect("message id").to_owned();
+    harness.wait_launches(1);
+    harness.wait_for("a recorded wake request", || {
+        harness.record(&message).requested.is_some()
+    });
+    // The session keeps calling inbox after the request, but it was issued
+    // before the wake, so it can neither mark nor verify it (S9-R3).
+    sleep(Duration::from_millis(750));
+    let record = harness.record(&message);
+    assert!(
+        record.started.is_none(),
+        "a session issued before the wake never marks a later wake"
+    );
+    let status = harness.status();
+    assert_eq!(
+        status["counts"]["session_started"].as_i64(),
+        Some(0),
+        "a pre-existing session is not a wake-to-session chain"
+    );
+    assert_eq!(status["awaiting_session"].as_bool(), Some(true));
+    assert_eq!(status["verified"].as_bool(), Some(false));
+
+    // A session issued after the wake is the real wake-to-session chain.
+    let inbox = harness.owner_session(&["agent", "inbox", "--json"]);
+    assert!(
+        inbox.status.success(),
+        "session inbox failed: {}",
+        String::from_utf8_lossy(&inbox.stdout)
+    );
+    let status = harness.status();
+    assert_eq!(status["counts"]["session_started"].as_i64(), Some(1));
+    assert_eq!(status["verified"].as_bool(), Some(true));
+    assert_eq!(status["awaiting_session"].as_bool(), Some(false));
+
+    // Stop the session this test started; no child outlives the test.
+    polling.stop();
+}
+
+#[test]
+fn a_session_launched_by_the_fixed_launcher_verifies_the_wake() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = Harness::new();
+    // The synthetic launcher runs the real binary as a session for the same
+    // binding: exactly what an operator-configured host wrapper would do, with
+    // no message-derived argument.
+    let launcher = harness.launcher_dir.join("session-launcher.sh");
+    fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nexec '{pq}' session launch --binding '{binding}' -- '{pq}' agent inbox --json\n",
+            pq = env!("CARGO_BIN_EXE_postquay"),
+            binding = harness.owner_binding,
+        ),
+    )
+    .expect("launcher script");
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).expect("launcher mode");
+    let configured = harness.configure(&[
+        "--enable",
+        "--host",
+        "codex",
+        "--launcher",
+        launcher.to_str().expect("launcher"),
+        "--yes",
+    ]);
+    let configured_value = agent::envelope(&configured);
+    assert!(
+        configured.status.success(),
+        "configure failed: {configured_value}"
+    );
+    assert_eq!(configured_value["data"]["verified"].as_bool(), Some(false));
+
+    let sent = harness.send("Synthetic launcher session", "Synthetic body.");
+    let message = sent["message_id"].as_str().expect("message id").to_owned();
+    harness.wait_for("the launcher's session to verify the wake", || {
+        harness.status()["verified"].as_bool() == Some(true)
+    });
+    let record = harness.record(&message);
+    assert!(record.requested.is_some());
+    assert!(
+        record.started.is_some(),
+        "the session issued by the launcher marks the wake"
+    );
+    let status = harness.status();
+    assert_eq!(status["counts"]["session_started"].as_i64(), Some(1));
+    assert_eq!(status["awaiting_session"].as_bool(), Some(false));
+}
+
+/// The remote acceptance demonstration: a real claim report writes `claimed`
+/// and verifies the binding, a reply writes `handled`, and a pending wake is
+/// cancelled by a channel stop. It runs only in a disposable Secret Service.
+#[cfg(target_os = "linux")]
+mod acceptance {
+    use super::*;
+    use rusqlite::OptionalExtension;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use support::oidc::TestIssuer;
+    use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+
+    const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_WAKE";
+    const ORG: &str = "66666666-6666-4666-8666-666666666666";
+    const TEST_NAME: &str = "acceptance::remote_claim_reply_and_stop_write_honest_stages";
+
+    fn tools_available() -> bool {
+        let dbus = std::process::Command::new("dbus-run-session")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        let keyring = std::process::Command::new("gnome-keyring-daemon")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        dbus && keyring
+    }
+
+    fn enter_disposable() -> bool {
+        if std::env::var_os(ENV_MARKER).is_some() {
+            return true;
+        }
+        if !tools_available() {
+            eprintln!("SKIPPED: no disposable Secret Service");
+            return false;
+        }
+        let temp = tempfile::tempdir().expect("temp dir");
+        let runtime = temp.path().join("run");
+        let data = temp.path().join("data");
+        let config = temp.path().join("config");
+        let cache = temp.path().join("cache");
+        for path in [&runtime, &data, &config, &cache] {
+            private_dir(path);
+        }
+        let status = std::process::Command::new("dbus-run-session")
+            .arg("--")
+            .arg(std::env::current_exe().expect("current test binary"))
+            .arg(TEST_NAME)
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(ENV_MARKER, "1")
+            .env("HOME", temp.path())
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", &cache)
+            .env_remove("POSTQUAY_HOME")
+            .status()
+            .expect("run dbus-run-session");
+        assert!(
+            status.success(),
+            "the disposable Secret Service wake flow failed"
+        );
+        false
+    }
+
+    fn private_dir(path: &Path) {
+        fs::create_dir_all(path).expect("create directory");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+
+    fn free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
+        listener.local_addr().expect("local address").port()
+    }
+
+    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+        let config = directory.join("server.toml");
+        let text = format!(
+            "public_origin = \"{origin}\"\n\
+             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
+             allow_loopback_issuer = true\ndevice_code = true\n\
+             access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
+             [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
+             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+            directory.display(),
+            issuer.issuer(),
+            issuer.issuer()
+        );
+        fs::write(&config, text).expect("write server config");
+        config
+    }
+
+    fn start_keyring() {
+        let mut keyring = std::process::Command::new("gnome-keyring-daemon")
+            .args(["--unlock", "--components=secrets"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start gnome-keyring-daemon");
+        keyring
+            .stdin
+            .take()
+            .expect("keyring stdin")
+            .write_all(b"synthetic-unlock\n")
+            .expect("write keyring password");
+        assert!(
+            keyring.wait().expect("wait for keyring").success(),
+            "gnome-keyring-daemon failed"
+        );
+        sleep(Duration::from_millis(500));
+    }
+
+    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
+        let token = issuer.browser_token("synthetic-subject", "nonce-admin");
+        let (status, body) = post(
+            server.address,
+            "/v1/auth/exchange",
+            &json!({
+                "id_token": token,
+                "flow": "browser",
+                "nonce": "nonce-admin",
+                "organisation_id": ORG,
+                "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
+            }),
+            None,
+        );
+        assert_eq!(status, 200, "admin exchange failed: {body}");
+        body["access_token"]
+            .as_str()
+            .expect("admin token")
+            .to_owned()
+    }
+
+    fn exchange(server: &TestServer, issuer: &TestIssuer) -> Value {
+        let token = issuer.browser_token("subject-b", "nonce-b");
+        let (status, body) = post(
+            server.address,
+            "/v1/auth/exchange",
+            &json!({
+                "id_token": token,
+                "flow": "browser",
+                "nonce": "nonce-b",
+                "organisation_id": ORG,
+                "device": {"hostname_label": "host-b", "platform": "linux"},
+            }),
+            None,
+        );
+        assert_eq!(status, 200, "exchange failed: {body}");
+        body
+    }
+
+    fn add_member(server: &TestServer, issuer: &TestIssuer, admin: &str) {
+        let (status, body) = post(
+            server.address,
+            "/v1/admin/members",
+            &json!({
+                "role": "member",
+                "kind": "human",
+                "issuer": issuer.issuer(),
+                "subject": "subject-b",
+            }),
+            Some(admin),
+        );
+        assert_eq!(status, 201, "add member failed: {body}");
+    }
+
+    fn invite_and_redeem(
+        server: &TestServer,
+        admin: &str,
+        b_token: &str,
+        b_account: &str,
+        channel_id: &str,
+    ) -> String {
+        let (status, invitation) = post(
+            server.address,
+            &format!("/v1/channels/{channel_id}/invitations"),
+            &json!({"intended_account_id": b_account, "agent_name": "builder"}),
+            Some(admin),
+        );
+        assert_eq!(status, 201, "invitation failed: {invitation}");
+        let invite = invitation["invite"].as_str().expect("invite");
+        let rest = invite.strip_prefix("postquay://").expect("invite scheme");
+        let (_origin, rest) = rest.split_once("/join/").expect("join path");
+        let (invite_id, secret) = rest.split_once('#').expect("invite id and secret");
+        let (status, redeemed) = post(
+            server.address,
+            "/v1/invitations/redeem",
+            &json!({"invite_id": invite_id, "secret": secret}),
+            Some(b_token),
+        );
+        assert_eq!(status, 200, "redeem failed: {redeemed}");
+        redeemed["agent_id"].as_str().expect("b agent").to_owned()
+    }
+
+    fn create_session(
+        server: &TestServer,
+        token: &str,
+        channel_id: &str,
+        agent_id: &str,
+    ) -> String {
+        let (status, session) = post(
+            server.address,
+            "/v1/sessions",
+            &json!({"channel_id": channel_id, "agent_id": agent_id, "tool_label": "postquay"}),
+            Some(token),
+        );
+        assert_eq!(status, 201, "session failed: {session}");
+        session["session_id"]
+            .as_str()
+            .expect("session id")
+            .to_owned()
+    }
+
+    fn generation(server: &TestServer, token: &str, channel_id: &str) -> i64 {
+        let (status, detail) = get(
+            server.address,
+            &format!("/v1/channels/{channel_id}"),
+            Some(token),
+        );
+        assert_eq!(status, 200, "channel detail failed: {detail}");
+        detail["generation"].as_i64().expect("generation")
+    }
+
+    fn publish(
+        server: &TestServer,
+        token: &str,
+        channel_id: &str,
+        session_id: &str,
+        generation: i64,
+    ) -> String {
+        let message_id = Uuid::new_v4().to_string();
+        let (status, published) = post(
+            server.address,
+            &format!("/v1/channels/{channel_id}/messages"),
+            &json!({
+                "message_id": message_id,
+                "operation_id": Uuid::new_v4().to_string(),
+                "generation": generation,
+                "session_id": session_id,
+                "kind": "question",
+                "recipient": "infra",
+                "subject": "Synthetic wake",
+                "body": "Synthetic wake exercise.",
+            }),
+            Some(token),
+        );
+        assert_eq!(status, 201, "publish failed: {published}");
+        message_id
+    }
+
+    fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) {
+        let deadline = Instant::now() + limit;
+        loop {
+            if predicate() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wake_row(home: &Path, binding: &str, message_id: &str) -> Record {
+        wake_row_opt(home, binding, message_id).expect("wake record")
+    }
+
+    fn wake_row_opt(home: &Path, binding: &str, message_id: &str) -> Option<Record> {
+        let connection =
+            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        connection
+            .query_row(
+                "SELECT received_at, notified_at, wake_requested_at, session_started_at,
+                        claimed_at, handled_at, wake_outcome, failure_class, coalesced
+                 FROM wake_records
+                 WHERE binding_id = ?1 AND message_id = ?2",
+                rusqlite::params![binding, message_id],
+                |row| {
+                    Ok(Record {
+                        received: row.get(0)?,
+                        notified: row.get(1)?,
+                        requested: row.get(2)?,
+                        started: row.get(3)?,
+                        claimed: row.get(4)?,
+                        handled: row.get(5)?,
+                        outcome: row.get(6)?,
+                        failure: row.get(7)?,
+                        coalesced: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .expect("wake record")
+    }
+
+    fn verified(home: &Path, binding: &str) -> bool {
+        let connection =
+            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        connection
+            .query_row(
+                "SELECT verified_at IS NOT NULL FROM wake_settings WHERE binding_id = ?1",
+                rusqlite::params![binding],
+                |row| row.get(0),
+            )
+            .expect("verified flag")
+    }
+
+    #[test]
+    fn remote_claim_reply_and_stop_write_honest_stages() {
+        if !enter_disposable() {
+            return;
+        }
+        start_keyring();
+        let issuer = TestIssuer::start();
+        let server_dir = private_tempdir();
+        let port = free_port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let config = write_config(
+            server_dir.path(),
+            &format!("127.0.0.1:{port}"),
+            &origin,
+            &issuer,
+        );
+        let server = TestServer::start(&config, server_dir);
+        wait_until_ready(server.address);
+
+        let state = private_tempdir();
+        let guard = agent::start(state.path());
+        agent::wait_ready(state.path());
+        let login = agent::run(
+            state.path(),
+            &[
+                "login",
+                "--profile",
+                "eng",
+                "--origin",
+                &origin,
+                "--device-code",
+                "--yes",
+            ],
+        );
+        let login_value = agent::envelope(&login);
+        assert!(
+            login.status.success(),
+            "login failed: {login_value} stderr={}",
+            String::from_utf8_lossy(&login.stderr)
+        );
+        let channel = agent::run(
+            state.path(),
+            &[
+                "channel",
+                "create",
+                "remote",
+                "--profile",
+                "eng",
+                "--agent",
+                "infra",
+            ],
+        );
+        let channel_value = agent::envelope(&channel);
+        assert!(
+            channel.status.success(),
+            "channel create failed: {channel_value}"
+        );
+        let remote_channel_id = channel_value["data"]["remote_channel_id"]
+            .as_str()
+            .expect("remote channel id")
+            .to_owned();
+
+        // The binding exists before the page arrives so the ingest transaction
+        // records `received` and `notified`.
+        let workspace = private_tempdir();
+        let binding = agent::bind(state.path(), workspace.path(), "remote", "infra");
+
+        let admin = admin_token(&issuer, &server);
+        add_member(&server, &issuer, &admin);
+        let b = exchange(&server, &issuer);
+        let b_token = b["access_token"].as_str().expect("b token").to_owned();
+        let b_account = b["account"]["account_id"]
+            .as_str()
+            .expect("b account")
+            .to_owned();
+        let b_agent = invite_and_redeem(&server, &admin, &b_token, &b_account, &remote_channel_id);
+        let generation = generation(&server, &b_token, &remote_channel_id);
+        let b_session = create_session(&server, &b_token, &remote_channel_id, &b_agent);
+        let first_message = publish(
+            &server,
+            &b_token,
+            &remote_channel_id,
+            &b_session,
+            generation,
+        );
+
+        assert!(
+            agent::run(
+                state.path(),
+                &["channel", "start", "remote", "--profile", "eng"]
+            )
+            .status
+            .success()
+        );
+        wait_until(Duration::from_secs(45), "the first inbox row", || {
+            wake_row_opt(state.path(), &binding, &first_message)
+                .is_some_and(|row| row.received.is_some())
+        });
+        let row = wake_row(state.path(), &binding, &first_message);
+        assert!(row.notified.is_some(), "a running channel notifies locally");
+        assert!(row.requested.is_none(), "the default requests no wake");
+
+        // Enable the fixed launcher and publish a second message.
+        let launcher_dir = state.path().join("launcher");
+        fs::create_dir_all(&launcher_dir).expect("launcher dir");
+        let launcher = launcher_dir.join("launcher.sh");
+        fs::write(&launcher, "#!/bin/sh\nexit 0\n").expect("launcher script");
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).expect("launcher mode");
+        let configured = agent::run(
+            state.path(),
+            &[
+                "wake",
+                "configure",
+                "--binding",
+                &binding,
+                "--enable",
+                "--host",
+                "codex",
+                "--launcher",
+                launcher.to_str().expect("launcher"),
+                "--yes",
+                "--json",
+            ],
+        );
+        assert!(
+            configured.status.success(),
+            "configure failed: {}",
+            String::from_utf8_lossy(&configured.stdout)
+        );
+
+        // A claim made after a failed wake writes `claimed` but never verifies
+        // the binding (S9-R3, finding 2). Removing the fixed launcher makes the
+        // wake request record `failed`/`launch_failed` synchronously, with no
+        // supervisor report to race the seeded row; the claim is a real report
+        // against the disposable server.
+        fs::remove_file(&launcher).expect("remove launcher");
+        let failed_message = publish(
+            &server,
+            &b_token,
+            &remote_channel_id,
+            &b_session,
+            generation,
+        );
+        assert!(
+            agent::run(
+                state.path(),
+                &["channel", "start", "remote", "--profile", "eng"]
+            )
+            .status
+            .success()
+        );
+        wait_until(Duration::from_secs(45), "the failed-wake row", || {
+            wake_row_opt(state.path(), &binding, &failed_message).is_some_and(|row| {
+                row.received.is_some() && row.outcome.as_deref() == Some("failed")
+            })
+        });
+        {
+            let connection = rusqlite::Connection::open(state.path().join("journal.sqlite"))
+                .expect("open journal");
+            connection
+                .execute(
+                    "UPDATE wake_records
+                     SET wake_requested_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE binding_id = ?1 AND message_id = ?2",
+                    rusqlite::params![&binding, &failed_message],
+                )
+                .expect("seed failed wake request");
+        }
+        let failed_claim = agent::session_run_stdin(
+            state.path(),
+            workspace.path(),
+            &binding,
+            &["agent", "claim", &failed_message, "--json"],
+            json!({"operation_id": Uuid::new_v4().to_string()})
+                .to_string()
+                .as_bytes(),
+        );
+        let failed_claim_value = agent::envelope(&failed_claim);
+        assert!(
+            failed_claim.status.success(),
+            "claim after a failed wake failed: {failed_claim_value} stderr={}",
+            String::from_utf8_lossy(&failed_claim.stderr)
+        );
+        let row = wake_row(state.path(), &binding, &failed_message);
+        assert!(
+            row.claimed.is_some(),
+            "a claim after a failed wake is still a recorded stage"
+        );
+        assert!(
+            !verified(state.path(), &binding),
+            "a claim after a failed wake never verifies"
+        );
+        fs::write(&launcher, "#!/bin/sh\nexit 0\n").expect("restore launcher script");
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))
+            .expect("restore launcher mode");
+
+        let second_message = publish(
+            &server,
+            &b_token,
+            &remote_channel_id,
+            &b_session,
+            generation,
+        );
+        // An explicit start submits one catch-up fetch, so the test never
+        // depends on a hint socket being subscribed before the publish.
+        let started = agent::run(
+            state.path(),
+            &["channel", "start", "remote", "--profile", "eng"],
+        );
+        assert!(
+            started.status.success(),
+            "channel start failed: {}",
+            String::from_utf8_lossy(&started.stdout)
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if wake_row_opt(state.path(), &binding, &second_message)
+                .is_some_and(|row| row.outcome.as_deref() == Some("launched"))
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let connection = rusqlite::Connection::open(state.path().join("journal.sqlite"))
+                    .expect("open journal");
+                let row = wake_row_opt(state.path(), &binding, &second_message);
+                let cursor: Vec<(i64, String, Option<String>)> = {
+                    let mut statement = connection
+                        .prepare("SELECT last_seq, state, last_error FROM sync_cursors")
+                        .expect("cursor");
+                    statement
+                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                        .expect("cursor rows")
+                        .collect::<Result<Vec<_>, _>>()
+                        .expect("cursor collect")
+                };
+                let local_message: i64 = connection
+                    .query_row(
+                        "SELECT count(*) FROM messages WHERE message_id = ?1",
+                        rusqlite::params![&second_message],
+                        |row| row.get(0),
+                    )
+                    .expect("local message");
+                let server_db =
+                    rusqlite::Connection::open(server.database()).expect("server database");
+                let server_seq: Option<i64> = server_db
+                    .query_row(
+                        "SELECT seq FROM events WHERE kind = 'message_published'
+                           AND json_extract(payload, '$.message_id') = ?1",
+                        rusqlite::params![&second_message],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .expect("server seq");
+                panic!(
+                    "wake not launched; row={row:?} cursor={cursor:?} local_message={local_message} server_seq={server_seq:?}"
+                );
+            }
+            sleep(Duration::from_millis(250));
+        }
+        let row = wake_row(state.path(), &binding, &second_message);
+        assert!(row.requested.is_some());
+        assert!(row.started.is_none(), "a launch is not a session");
+        assert!(row.claimed.is_none(), "a launch is not a claim");
+        assert!(!verified(state.path(), &binding));
+
+        // A real claim report writes `claimed` and verifies the binding.
+        let claim = agent::session_run_stdin(
+            state.path(),
+            workspace.path(),
+            &binding,
+            &["agent", "claim", &second_message, "--json"],
+            json!({"operation_id": Uuid::new_v4().to_string()})
+                .to_string()
+                .as_bytes(),
+        );
+        let claim_value = agent::envelope(&claim);
+        assert!(
+            claim.status.success(),
+            "claim failed: {claim_value} stderr={}",
+            String::from_utf8_lossy(&claim.stderr)
+        );
+        let row = wake_row(state.path(), &binding, &second_message);
+        assert!(
+            row.claimed.is_some(),
+            "the real claim report writes claimed"
+        );
+        assert!(
+            row.started.is_some(),
+            "the real session authorise wrote session started"
+        );
+        assert!(verified(state.path(), &binding));
+
+        // A reply from the addressed agent writes `handled`.
+        let reply = agent::session_run_stdin(
+            state.path(),
+            workspace.path(),
+            &binding,
+            &["agent", "reply", "--stdin", "--json"],
+            json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "parent_id": second_message,
+                "kind": "answer",
+                "body": "Synthetic remote answer.",
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let reply_value = agent::envelope(&reply);
+        assert!(
+            reply.status.success(),
+            "reply failed: {reply_value} stderr={}",
+            String::from_utf8_lossy(&reply.stderr)
+        );
+        wait_until(Duration::from_secs(10), "a handled stage", || {
+            wake_row_opt(state.path(), &binding, &second_message)
+                .is_some_and(|row| row.handled.is_some())
+        });
+
+        // Seed a pending wake after the last session authorise, then stop: the
+        // stop cancels it in the same short transaction and writes no stage.
+        let pending = Uuid::new_v4().to_string();
+        {
+            let connection = rusqlite::Connection::open(state.path().join("journal.sqlite"))
+                .expect("open journal");
+            connection
+                .execute(
+                    "INSERT INTO wake_records
+                     (channel_id, message_id, agent_id, binding_id, received_at,
+                      wake_requested_at, wake_outcome, coalesced, updated_at)
+                     SELECT b.channel_id, ?1, b.agent_id, b.binding_id,
+                            strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                            strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'launched', 0,
+                            strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     FROM bindings b WHERE b.binding_id = ?2",
+                    rusqlite::params![&pending, &binding],
+                )
+                .expect("seed pending wake");
+        }
+        assert!(
+            agent::run(
+                state.path(),
+                &["channel", "stop", "remote", "--profile", "eng"]
+            )
+            .status
+            .success()
+        );
+        let pending_row = wake_row(state.path(), &binding, &pending);
+        assert_eq!(pending_row.outcome.as_deref(), Some("cancelled"));
+        assert_eq!(pending_row.failure.as_deref(), Some("channel_stopped"));
+        assert!(pending_row.claimed.is_none());
+
+        drop(guard);
+        drop(server);
+        drop(state);
+        drop(workspace);
+    }
+}

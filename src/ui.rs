@@ -375,6 +375,10 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
             "  L Free space here   S Trim server history   R Re-run   Esc Close",
             "  Preview only · nothing is removed · content is never rendered",
         ),
+        crate::tui::LiveView::Wake => (
+            "  ↑↓ Binding   D Disable   R Re-read   Esc Close",
+            "  Counts, states and failure classes only · no message content",
+        ),
         crate::tui::LiveView::Channels => ("  ↑↓ Channel   ←→ Thread   R Refresh   Q Detach", ""),
     }
 }
@@ -389,6 +393,7 @@ fn live_view(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         crate::tui::LiveView::Detach => view_detach(f, state, area),
         crate::tui::LiveView::Lifecycle => view_lifecycle(f, state, area),
         crate::tui::LiveView::History => view_history(f, state, area),
+        crate::tui::LiveView::Wake => view_wake(f, state, area),
         crate::tui::LiveView::Channels => {}
     }
 }
@@ -1553,6 +1558,145 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     );
 }
 
+/// The content-free wake activity view (F-051). It renders IDs, state words,
+/// counts, bounds and failure classes from the snapshot's bounded block and
+/// never a launcher path, a body, a subject or a label.
+fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let channel = state.selected_channel();
+    lines.push(Line::from(vec![
+        tag("W · WAKE", MINT),
+        "   ".into(),
+        channel
+            .map(|channel| fit(&channel.name, 32))
+            .unwrap_or_else(|| "no channel".to_owned())
+            .fg(TEXT),
+        "   ".into(),
+        "local notification by default · host wake is opt-in".fg(MUTED),
+    ]));
+    let Some(channel) = channel else {
+        lines.push(Line::from("Select a channel first.".fg(MUTED)));
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(card("W · WAKE".into(), MINT))
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    };
+    match channel.wake.as_ref() {
+        None => lines.push(Line::from(
+            "Wake block unavailable · press R to re-read the snapshot.".fg(GOLD),
+        )),
+        Some(block) if block.bindings.is_empty() => lines.push(Line::from(
+            "No bindings · nothing can be addressed on this channel.".fg(MUTED),
+        )),
+        Some(block) => {
+            lines.push(Line::from(
+                format!(
+                    "{} bindings{}{}",
+                    block.bindings.len(),
+                    if block.truncated { " · truncated" } else { "" },
+                    if block.truncated {
+                        " · only the first ten are shown"
+                    } else {
+                        ""
+                    }
+                )
+                .fg(MUTED),
+            ));
+            for (index, binding) in block.bindings.iter().enumerate() {
+                let selected = index == state.selection;
+                let marker = if selected { "▸ " } else { "  " };
+                let mode = match (&binding.mode[..], &binding.host) {
+                    ("host", Some(host)) => format!("host:{host}"),
+                    _ => "local".to_owned(),
+                };
+                lines.push(Line::from(vec![
+                    marker.to_string().fg(if selected { MINT } else { MUTED }),
+                    format!(
+                        "binding {} · agent {}",
+                        fit(&binding.binding_id, 8),
+                        fit(&binding.agent_id, 8)
+                    )
+                    .fg(if selected { MINT } else { TEXT }),
+                    "   ".into(),
+                    format!(
+                        "{} · {}{}{}",
+                        mode,
+                        if binding.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                        if binding.configured {
+                            ""
+                        } else {
+                            " · unconfigured"
+                        },
+                        if binding.verified {
+                            " · verified"
+                        } else {
+                            " · unverified"
+                        },
+                    )
+                    .fg(if binding.enabled { MINT } else { MUTED }),
+                    if binding.awaiting_session {
+                        " · awaiting session".fg(GOLD)
+                    } else {
+                        "".fg(MUTED)
+                    },
+                ]));
+                lines.push(Line::from(vec![
+                    "    counts  ".fg(MUTED),
+                    format!(
+                        "received {} · notified {} · wake {} · session {} · claimed {} · handled {}",
+                        binding.received,
+                        binding.notified,
+                        binding.wake_requested,
+                        binding.session_started,
+                        binding.claimed,
+                        binding.handled
+                    )
+                    .fg(TEXT),
+                ]));
+                lines.push(Line::from(vec![
+                    "    bounds  ".fg(MUTED),
+                    format!(
+                        "coalesce {}s · {} wakes/hour · max runtime {}s",
+                        binding.coalesce_seconds,
+                        binding.rate_limit_per_hour,
+                        binding.max_runtime_seconds
+                    )
+                    .fg(MUTED),
+                ]));
+                for failure in &binding.failures {
+                    lines.push(Line::from(vec![
+                        "    failure ".fg(ROSE),
+                        format!(
+                            "{} · {} · {}",
+                            fit(&failure.failure_class, 24),
+                            fit(&failure.message_id, 8),
+                            fit(&failure.at, 24)
+                        )
+                        .fg(ROSE),
+                    ]));
+                }
+            }
+        }
+    }
+    lines.push(Line::from(
+        "D disables the selected binding and cancels its pending wakes · W opens from the channel list."
+            .fg(MUTED),
+    ));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("W · WAKE".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
     let width = area.width.clamp(1, 76);
     let desired_height = (form.fields.len() + 3 + usize::from(!form.error.is_empty())) as u16;
@@ -1579,6 +1723,7 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
         },
         crate::tui::CoordFormKind::HistoryTrimConfirm { .. } => "CONFIRM · TRIM",
         crate::tui::CoordFormKind::HistoryPolicy { .. } => "POLICY · RETENTION",
+        crate::tui::CoordFormKind::WakeDisableConfirm { .. } => "CONFIRM · DISABLE",
     };
     let mut lines = Vec::new();
     match &form.kind {

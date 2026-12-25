@@ -421,6 +421,9 @@ pub fn snapshot(
         )?;
         let queue = queue_summary(connection, &channel_id)?;
         let held_drafts = held_drafts(connection, &channel_id)?;
+        // F-051: bounded per-binding wake state, content-free. A binding with
+        // no settings row reports the local-notification default.
+        let wake_block = crate::wake::channel_summary(connection, &channel_id);
         // Coordination is remote-only; a local channel carries no block. A
         // remote channel carries the bounded cache block, `stale` until the
         // operator fetches a fresh read (F-038).
@@ -449,6 +452,7 @@ pub fn snapshot(
             "roster": roster,
             "queue": queue,
             "coordination": coordination_block,
+            "wake": wake_block,
             "held_drafts": held_drafts,
             "sync_state": sync_state,
             "last_seq": last_seq,
@@ -1239,6 +1243,24 @@ fn enforce_wire_budget(value: &mut Value) {
         {
             object.insert("coordination".into(), Value::Null);
             object.insert("coordination_dropped".into(), Value::Bool(true));
+        }
+    }
+    if value.to_string().len() <= limit {
+        return;
+    }
+
+    // Drop the wake block too; the terminal view then says the block is
+    // unavailable rather than showing stale counts (F-051).
+    let Some(channels) = value.get_mut("channels").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for channel in channels.iter_mut() {
+        let Some(object) = channel.as_object_mut() else {
+            continue;
+        };
+        if object.get("wake").is_some_and(|block| !block.is_null()) {
+            object.insert("wake".into(), Value::Null);
+            object.insert("wake_dropped".into(), Value::Bool(true));
         }
     }
     if value.to_string().len() <= limit {

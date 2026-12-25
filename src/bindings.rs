@@ -1990,6 +1990,7 @@ mod tests {
             root: binding["root"].as_str().unwrap().to_owned(),
             actions: vec!["context".into()],
             expires_at: Instant::now() + Duration::from_secs(60),
+            issued_at_millis: 0,
             expires_at_epoch: 0,
             revoked_at: None,
         };

@@ -205,7 +205,7 @@ fn sync_status_and_repair_preserve_receipts_across_a_restart() {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("journal version");
-        assert_eq!(version, 15, "F-048 owns local migration 15");
+        assert_eq!(version, 16, "F-051 owns local migration 16");
         for table in ["channel_lifecycle", "lifecycle_tickets", "lifecycle_audit"] {
             let exists: bool = connection
                 .query_row(
@@ -917,6 +917,27 @@ mod acceptance {
             .expect("remote channel id")
             .to_owned();
 
+        // F-051: the binding exists before the page arrives, so the ingest
+        // transaction records the received and notified stages for it.
+        let workspace = private_tempdir();
+        let bound = ok(
+            home.path(),
+            &[
+                "bind",
+                workspace.path().to_str().expect("workspace"),
+                "--channel",
+                "remote",
+                "--profile",
+                "eng",
+                "--agent",
+                "infra",
+            ],
+        );
+        let binding = bound["data"]["binding"]
+            .as_str()
+            .expect("binding")
+            .to_owned();
+
         // The second synthetic account publishes three messages through the
         // real message route. One body is maximal, so its page exceeds 64 KiB.
         let admin = admin_token(&issuer, &server);
@@ -962,25 +983,23 @@ mod acceptance {
         let daemon = start_daemon(home.path());
         wait_lag_zero(home.path(), Duration::from_secs(20));
         assert_eq!(inbox_count(home.path()), 3);
-
-        let workspace = private_tempdir();
-        let bound = ok(
-            home.path(),
-            &[
-                "bind",
-                workspace.path().to_str().expect("workspace"),
-                "--channel",
-                "remote",
-                "--profile",
-                "eng",
-                "--agent",
-                "infra",
-            ],
-        );
-        let binding = bound["data"]["binding"]
-            .as_str()
-            .expect("binding")
-            .to_owned();
+        {
+            let connection = rusqlite::Connection::open(home.path().join("journal.sqlite"))
+                .expect("open journal");
+            let staged: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM wake_records
+                     WHERE binding_id = ?1 AND received_at IS NOT NULL
+                       AND notified_at IS NOT NULL",
+                    rusqlite::params![&binding],
+                    |row| row.get(0),
+                )
+                .expect("wake stages");
+            assert_eq!(
+                staged, 3,
+                "each addressed message records received and notified at ingest"
+            );
+        }
 
         let inbox = envelope(&session_run(
             home.path(),

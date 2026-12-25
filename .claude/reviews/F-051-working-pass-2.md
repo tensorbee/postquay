@@ -1,0 +1,15 @@
+# F-051 working review, pass 2 (Claude, coordinator microscope)
+
+Reviewed: the uncommitted F-051 working diff on `sprint/s09` over b464b39 (`src/wake.rs`, `src/schema_016.sql`, `tests/wake.rs`, `tests/tui_wake.rs` and edits to `src/service.rs`, `src/sync.rs`, `src/session.rs`, `src/journal.rs`, `src/tui.rs`, `src/ui.rs`, `src/contract.rs`, `src/snapshot.rs`, tests and docs). Checked against `.claude/plans/F-051-design.md` and S9-R1, R2, R3, R5, R6 and R8.
+
+Confirmed in code: local migration 16 only, with server and local 001-015 unchanged; the launcher is spawned with `Command` (no shell), null stdio, the binding root as cwd and its own process group, and is killed with the group at `max_runtime`; the supervisor never opens the journal; stage writes ignore their own errors, so delivery is never rolled back; cancellation on stop, revoke and profile removal; IDs, state words and timestamps only. Verify rc 0 with 1407 passed and 0 failed; both cross-Clippy targets rc 0.
+
+## Findings
+
+1. **Medium: a session started before the wake verifies it (S9-R3).** `authorize_session` calls `wake::record_session_started` on every agent request, not only when a session first authenticates. A manual session that was already running before `wake_requested_at` and keeps calling `inbox` or `wait` sets `session_started_at` and, while the record is `launched` and inside `max_runtime_seconds`, sets `wake_settings.verified_at`. S9-R3 requires a session *for that binding started while its wake was in flight*. Fix: record the grant's issue time (for example an `issued_at_epoch` on `session::Grant`, set when the session is created) and count a session toward `session_started_at` and `verified_at` only when it was issued at or after that record's `wake_requested_at`. A pre-existing session never marks or verifies a later wake. Test: start a manual session, then deliver an item that requests a wake while that session keeps polling; `verified_at` stays NULL and `session_started_at` stays NULL for that record; a session issued after the wake (by the synthetic launcher) verifies it.
+
+2. **Medium: the claim path verifies with no causal window (S9-R3).** `record_claimed` sets `verified_at` whenever the claimed message has any `wake_requested_at`, however old, and whatever the wake outcome (failed, timeout, cancelled, rate_limited or unsupported_host). A claim made by hand hours after a failed wake verifies the binding. Fix: apply the same window as the session path: a claim counts toward `verified_at` only when `wake_outcome = 'launched'`, `claimed_at - wake_requested_at <= max_runtime_seconds`, and the claiming session was issued at or after `wake_requested_at` (finding 1). `claimed_at` itself may still be recorded as a stage. Test: a claim after a failed or timed-out wake, and a claim outside the window, never verify.
+
+Accepted as recorded: Windows kills only the launcher with `Child::kill` (S9-R5 permits it; job objects are F-065 territory); OS desktop notifications are deferred; the remote `handled` stage is taken from outbox acceptance.
+
+Verdict: changes requested

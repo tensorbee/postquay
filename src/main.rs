@@ -35,6 +35,7 @@ mod sync_quarantine;
 mod threads;
 mod tui;
 mod ui;
+mod wake;
 mod work;
 mod workers;
 

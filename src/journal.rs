@@ -20,7 +20,8 @@
 //! and `local_trims` (F-045); schema 14 rebuilds `held_drafts` to accept the
 //! `thread_retired` reason and adds `channels.retirement_applied_revision`
 //! (F-047); schema 15 adds the owner-approved local retention policy and its
-//! content-free audit (F-048).
+//! content-free audit (F-048); schema 16 adds the opt-in per-binding wake
+//! settings and the content-free wake stage records (F-051).
 //! Unknown future versions, nonempty unversioned databases and incomplete
 //! journals are refused before any migration runs. Each migration is one
 //! transaction, so a failure leaves the previous version intact.
@@ -29,7 +30,7 @@ use rusqlite::Connection;
 use std::fmt;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -47,6 +48,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (13, include_str!("schema_013.sql")),
     (14, include_str!("schema_014.sql")),
     (15, include_str!("schema_015.sql")),
+    (16, include_str!("schema_016.sql")),
 ];
 
 #[derive(Debug)]
@@ -275,6 +277,39 @@ const V14_CHANNEL_COLUMNS: &[&str] = &["retirement_applied_revision"];
 const V14_INDEXES: &[&str] = &["held_drafts_by_channel"];
 const V15_TABLES: &[&str] = &["retention_policies", "retention_policy_audit"];
 const V15_INDEXES: &[&str] = &["retention_policy_audit_by_channel"];
+const V16_TABLES: &[&str] = &["wake_settings", "wake_records"];
+const V16_SETTINGS_COLUMNS: &[&str] = &[
+    "binding_id",
+    "channel_id",
+    "agent_id",
+    "enabled",
+    "host",
+    "launcher_program",
+    "launcher_args_json",
+    "coalesce_seconds",
+    "rate_limit_per_hour",
+    "max_runtime_seconds",
+    "verified_at",
+    "last_wake_at",
+    "updated_at",
+];
+const V16_RECORD_COLUMNS: &[&str] = &[
+    "channel_id",
+    "message_id",
+    "agent_id",
+    "binding_id",
+    "received_at",
+    "notified_at",
+    "wake_requested_at",
+    "session_started_at",
+    "claimed_at",
+    "handled_at",
+    "wake_outcome",
+    "failure_class",
+    "coalesced",
+    "updated_at",
+];
+const V16_INDEXES: &[&str] = &["wake_records_by_binding", "wake_records_by_channel"];
 
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
@@ -320,6 +355,9 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     }
     if version >= 15 {
         required.extend_from_slice(V15_TABLES);
+    }
+    if version >= 16 {
+        required.extend_from_slice(V16_TABLES);
     }
     let mut missing = missing_schema_objects(connection, &required)?;
     if version >= 3 {
@@ -462,6 +500,23 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     }
     if version >= 15 {
         for index in V15_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
+        }
+    }
+    if version >= 16 {
+        missing.extend(missing_columns(
+            connection,
+            "wake_settings",
+            V16_SETTINGS_COLUMNS,
+        )?);
+        missing.extend(missing_columns(
+            connection,
+            "wake_records",
+            V16_RECORD_COLUMNS,
+        )?);
+        for index in V16_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(*index);
             }
@@ -732,12 +787,12 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(table_count(journal.connection()), 19);
+            assert_eq!(table_count(journal.connection()), 21);
         }
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen migrated database");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-            assert_eq!(table_count(journal.connection()), 19);
+            assert_eq!(table_count(journal.connection()), 21);
         }
         cleanup(&path);
     }
@@ -1149,7 +1204,7 @@ mod tests {
         }
         let journal = Journal::open(&path).expect("upgrade");
         assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(table_count(journal.connection()), 19);
+        assert_eq!(table_count(journal.connection()), 21);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
         assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());
@@ -1296,22 +1351,53 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_sixteen_journal() {
+    fn refuses_a_version_seventeen_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 16).unwrap();
+            connection.pragma_update(None, "user_version", 17).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 16 must be refused"),
+            Ok(_) => panic!("schema 17 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 16);
+                assert_eq!(found, 17);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_sixteen_migration_leaves_fifteen_intact() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..15] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            assert_eq!(read_schema_version(&connection).unwrap(), 15);
+            // A conflicting table makes the migration's index creation fail
+            // after `CREATE TABLE IF NOT EXISTS` is ignored.
+            connection
+                .execute_batch("CREATE TABLE wake_settings (unrelated INTEGER);")
+                .unwrap();
+        }
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            assert!(
+                apply_migration(&mut connection, 16, MIGRATIONS[15].1).is_err(),
+                "the conflicting table fails schema 16"
+            );
+            assert_eq!(
+                read_schema_version(&connection).unwrap(),
+                15,
+                "a failed migration leaves the previous version intact"
+            );
+            assert!(!object_exists(&connection, "table", "wake_records").unwrap());
         }
         cleanup(&path);
     }

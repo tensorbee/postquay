@@ -376,6 +376,8 @@ Separate local notifications, wake attempts, session start, claim and completion
 
 **Acceptance**  Simulate a sleeping host, revoked grant and duplicate hints. No untrusted message starts a shell or claims a false wake.
 
+**Implemented (S09)** Local schema 16 adds `wake_settings` and `wake_records`; server 016 is unused. Local notification is the default, host wake is opt-in per binding through `wake configure` with a fixed operator launcher, coalescing (60 s), an hourly rate limit (6) and a maximum runtime (300 s), all bounded. Six content-free stages are recorded independently, `session_started` only from a real session approved at or after the wake request and inside the runtime window (a session already running before the wake never marks or verifies it), a claim verifies only a launched wake inside that window, and stopping a channel, revoking a session, grant or membership, detaching or disabling a binding cancels a pending wake. The supervisor is one thread with a bounded queue and never opens the journal; a stage write never rolls back delivery. Evidence: `tests/wake.rs`, `tests/tui_wake.rs`, `tests/sync.rs`, `tests/service.rs`, `tests/journal_schema.rs`, `src/wake.rs` unit tests. OS desktop notifications are deferred, and native macOS and Windows wake acceptance is deferred to F-065.
+
 ### F-052, Five-host compatibility pilot
 
 Exercise Codex, Claude Code, Antigravity, OpenCode and OMP in separate authorised sessions.

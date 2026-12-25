@@ -240,6 +240,29 @@ enum HistoryCommand {
     },
 }
 
+/// The opt-in host wake surface (F-051). Both commands are operator-only.
+enum WakeCommand {
+    /// Read the per-binding wake state and bounded failure log.
+    Status {
+        binding: Option<String>,
+        channel: Option<String>,
+        profile: Option<String>,
+    },
+    /// Enable or disable one binding's fixed launcher.
+    Configure {
+        binding: String,
+        enable: bool,
+        disable: bool,
+        host: Option<String>,
+        launcher: Option<String>,
+        launcher_args: Vec<String>,
+        coalesce_seconds: Option<i64>,
+        rate_limit_per_hour: Option<i64>,
+        max_runtime_seconds: Option<i64>,
+        yes: bool,
+    },
+}
+
 enum Route {
     Demo,
     Tui,
@@ -292,6 +315,7 @@ enum Route {
     },
     Channel(ChannelCommand),
     History(HistoryCommand),
+    Wake(WakeCommand),
     Backup(BackupCommand),
     Job(JobCommand),
     Skills(SkillsCommand),
@@ -440,6 +464,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
         Route::Channel(command) => channel_command(command),
         Route::History(command) => history_command(command),
+        Route::Wake(command) => wake_command(command),
         Route::Backup(command) => backup_command(command),
         Route::Job(command) => job_command(command),
         Route::Skills(command) => skills_command(command),
@@ -527,6 +552,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "history"
                         | "coordination"
                         | "skills"
+                        | "wake"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -538,6 +564,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "serve" => route_serve(rest),
         [first, rest @ ..] if first == "channel" => route_channel(rest),
         [first, rest @ ..] if first == "history" => route_history(rest),
+        [first, rest @ ..] if first == "wake" => route_wake(rest),
         [first, rest @ ..] if first == "backup" => route_backup(rest),
         [first, rest @ ..] if first == "job" => route_job(rest),
         [first, rest @ ..] if first == "skills" => route_skills(rest),
@@ -1728,6 +1755,213 @@ fn route_history(args: &[String]) -> Route {
     }
 }
 
+/// `wake status|configure` (F-051). Both are operator-only, content-free and
+/// require `--json` so the result carries IDs, integers, state words and
+/// timestamps rather than labels.
+fn route_wake(args: &[String]) -> Route {
+    match args {
+        [status, rest @ ..] if status == "status" => {
+            let mut binding: Option<String> = None;
+            let mut channel: Option<String> = None;
+            let mut profile: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--binding" => {
+                        if binding.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => binding = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            if let Some(binding) = &binding
+                && Uuid::parse_str(binding).is_err()
+            {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            if channel.is_some() && binding.is_some() {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::Wake(WakeCommand::Status {
+                binding,
+                channel,
+                profile,
+            })
+        }
+        [configure, rest @ ..] if configure == "configure" => {
+            let mut binding: Option<String> = None;
+            let mut enable = false;
+            let mut disable = false;
+            let mut host: Option<String> = None;
+            let mut launcher: Option<String> = None;
+            let mut launcher_args: Vec<String> = Vec::new();
+            let mut coalesce_seconds: Option<i64> = None;
+            let mut rate_limit_per_hour: Option<i64> = None;
+            let mut max_runtime_seconds: Option<i64> = None;
+            let mut yes = false;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--binding" => {
+                        if binding.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => binding = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--enable" => {
+                        enable = true;
+                        index += 1;
+                    }
+                    "--disable" => {
+                        disable = true;
+                        index += 1;
+                    }
+                    "--host" => {
+                        if host.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => host = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--launcher" => {
+                        if launcher.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => launcher = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--launcher-arg" => {
+                        match rest.get(index + 1) {
+                            Some(value) => launcher_args.push(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--coalesce" => {
+                        if coalesce_seconds.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1).and_then(|value| value.parse().ok()) {
+                            Some(value) => coalesce_seconds = Some(value),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--rate-limit" => {
+                        if rate_limit_per_hour.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1).and_then(|value| value.parse().ok()) {
+                            Some(value) => rate_limit_per_hour = Some(value),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--max-runtime" => {
+                        if max_runtime_seconds.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1).and_then(|value| value.parse().ok()) {
+                            Some(value) => max_runtime_seconds = Some(value),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--yes" => {
+                        yes = true;
+                        index += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let Some(binding) = binding else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            if Uuid::parse_str(&binding).is_err() || enable == disable {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            if disable
+                && (host.is_some()
+                    || launcher.is_some()
+                    || !launcher_args.is_empty()
+                    || coalesce_seconds.is_some()
+                    || rate_limit_per_hour.is_some()
+                    || max_runtime_seconds.is_some())
+            {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            if enable && (host.is_none() || launcher.is_none()) {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::Wake(WakeCommand::Configure {
+                binding,
+                enable,
+                disable,
+                host,
+                launcher,
+                launcher_args,
+                coalesce_seconds,
+                rate_limit_per_hour,
+                max_runtime_seconds,
+                yes,
+            })
+        }
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
 fn route_job(args: &[String]) -> Route {
     match args {
         [status, job_id, rest @ ..] if status == "status" => {
@@ -2470,6 +2704,121 @@ fn history_command(command: HistoryCommand) -> ExitCode {
         )),
         HistoryCommand::PolicyStatus { profile, channel } => {
             service_result(service::history_policy_status(profile.as_deref(), &channel))
+        }
+    }
+}
+
+fn wake_command(command: WakeCommand) -> ExitCode {
+    match command {
+        WakeCommand::Status {
+            binding,
+            channel,
+            profile,
+        } => service_result(service::wake_status(
+            binding.as_deref(),
+            channel.as_deref(),
+            profile.as_deref(),
+        )),
+        WakeCommand::Configure {
+            binding,
+            enable,
+            disable,
+            host,
+            launcher,
+            launcher_args,
+            coalesce_seconds,
+            rate_limit_per_hour,
+            max_runtime_seconds,
+            yes,
+        } => {
+            if !enable || yes {
+                return service_result(service::wake_configure(
+                    &binding,
+                    enable,
+                    disable,
+                    host.as_deref(),
+                    launcher.as_deref(),
+                    &launcher_args,
+                    coalesce_seconds,
+                    rate_limit_per_hour,
+                    max_runtime_seconds,
+                    enable && yes,
+                ));
+            }
+            // Enabling without --yes: the first call writes nothing and returns
+            // the exact launcher, its fixed arguments and the binding's
+            // canonical root as confirmation details.
+            let preview = match service::wake_configure(
+                &binding,
+                enable,
+                disable,
+                host.as_deref(),
+                launcher.as_deref(),
+                &launcher_args,
+                coalesce_seconds,
+                rate_limit_per_hour,
+                max_runtime_seconds,
+                false,
+            ) {
+                Ok(value) => value,
+                Err(error) => return service_failure(error),
+            };
+            if preview.get("ok").and_then(Value::as_bool) == Some(true) {
+                return print_service_value(&preview);
+            }
+            if !io::stdin().is_terminal() {
+                return print_service_value(&preview);
+            }
+            let details = preview
+                .get("error")
+                .and_then(|error| error.get("details"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let show = |name: &str| {
+                details
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let fixed_args = details
+                .get("launcher_args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            eprintln!("Enable host wake for binding {binding}?");
+            eprintln!("  host: {}", show("host"));
+            eprintln!("  launcher: {} {}", show("launcher"), fixed_args);
+            eprintln!("  cwd: {}", show("cwd"));
+            eprint!("Enable this fixed launcher? [y/N] ");
+            if io::stderr().flush().is_err() {
+                return failure(ClientError::ConfirmationRequired.to_error_body());
+            }
+            let mut answer = String::new();
+            if io::stdin().read_line(&mut answer).is_err() {
+                return failure(ClientError::ConfirmationRequired.to_error_body());
+            }
+            if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
+                return failure(ClientError::ConfirmationRequired.to_error_body());
+            }
+            service_result(service::wake_configure(
+                &binding,
+                enable,
+                disable,
+                host.as_deref(),
+                launcher.as_deref(),
+                &launcher_args,
+                coalesce_seconds,
+                rate_limit_per_hour,
+                max_runtime_seconds,
+                true,
+            ))
         }
     }
 }
@@ -3909,7 +4258,9 @@ Usage:
                                 C H T J V L open coordination, handover,
                                 transfer, join, departure and detach; Y opens
                                 the channel lifecycle screen (A archive,
-                                O reopen, P purge, R re-read).
+                                O reopen, P purge, R re-read); Z opens
+                                retention; W opens the content-free wake
+                                activity view (D disable, R re-read).
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
@@ -4116,6 +4467,28 @@ Usage:
                                 (exit 3) and an offline profile is
                                 remote_unavailable (exit 4). It never prints a
                                 body, subject, attachment name or path.
+  postquay wake status [--binding UUID] [--channel NAME] [--profile NAME] --json
+                                Read each binding's local-notification or opt-in
+                                host wake state with counts, bounds, pending
+                                state and the newest content-free failure log.
+                                Operator-only; it never prints a launcher path,
+                                body, subject, name, label or token.
+  postquay wake configure --binding UUID
+                (--enable --host HOST --launcher PROGRAM [--launcher-arg ARG]...
+                 | --disable)
+                [--coalesce SECS] [--rate-limit N] [--max-runtime SECS]
+                [--yes] --json
+                                Enable, update or disable one binding's fixed
+                                launcher. The host is one of codex, claude-code,
+                                antigravity, opencode or omp; the launcher must
+                                be absolute and exist. Enabling shows the exact
+                                launcher and cwd and needs a terminal
+                                confirmation or --yes (confirmation_required,
+                                exit 2 otherwise); --disable needs neither and
+                                cancels pending wakes. Coalescing defaults to
+                                60 s, the rate limit to 6 wakes/hour and the
+                                maximum runtime to 300 s, all within fixed
+                                bounds.
   postquay skills plan [--host HOST|all] [--project PATH] --json
                                 Show each host root's target paths, per-file
                                 state and a bounded diff for managed files that
