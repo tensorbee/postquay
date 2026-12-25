@@ -841,6 +841,15 @@ pub enum TrimStepAction {
 pub struct TrimFileReport {
     pub removed: i64,
     pub bytes: i64,
+    /// Blob IDs whose file was removed or was already absent. Their `blobs`
+    /// rows may be deleted only after this report is committed.
+    #[serde(default)]
+    pub handled: Vec<String>,
+    /// Blob IDs left for the F-030 maintenance sweep because an unexpired
+    /// maintenance lease blocked reclamation (S5-R6). Their `blobs` rows stay,
+    /// so the sweep can still find and reclaim the files.
+    #[serde(default)]
+    pub deferred: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -864,6 +873,7 @@ struct TrimJobRow {
     high_water_seq: i64,
     phase: String,
     checkpoint_json: String,
+    error_class: Option<String>,
 }
 
 type TrimJobValues = (
@@ -877,13 +887,15 @@ type TrimJobValues = (
     i64,
     String,
     String,
+    Option<String>,
 );
 
 fn load_trim_job(transaction: &Transaction<'_>, job_id: &str) -> Result<TrimJobRow, AuthError> {
     let row: Option<TrimJobValues> = transaction
         .query_row(
             "SELECT job_id, channel_id, org_id, source, actor_account_id,
-                    retention_revision, cutoff, high_water_seq, phase, checkpoint_json
+                    retention_revision, cutoff, high_water_seq, phase, checkpoint_json,
+                    error_class
              FROM trim_jobs WHERE job_id = ?1",
             params![job_id],
             |row| {
@@ -898,6 +910,7 @@ fn load_trim_job(transaction: &Transaction<'_>, job_id: &str) -> Result<TrimJobR
                     row.get(7)?,
                     row.get(8)?,
                     row.get(9)?,
+                    row.get(10)?,
                 ))
             },
         )
@@ -914,6 +927,7 @@ fn load_trim_job(transaction: &Transaction<'_>, job_id: &str) -> Result<TrimJobR
         high_water_seq,
         phase,
         checkpoint_json,
+        error_class,
     )) = row
     else {
         return Err(AuthError::NotFound);
@@ -929,6 +943,7 @@ fn load_trim_job(transaction: &Transaction<'_>, job_id: &str) -> Result<TrimJobR
         high_water_seq,
         phase,
         checkpoint_json,
+        error_class,
     })
 }
 
@@ -1844,38 +1859,45 @@ fn retire_batch(
     Ok(TrimStepAction::Continue)
 }
 
+/// The blobs a `reclaiming` job may hand to the file pool: one row per unique
+/// blob that belongs to a retired message through its completed upload and has
+/// no committed attachment reference any more. This is exactly the set the
+/// `reclaiming` delete trigger permits.
+fn reclaimable_blobs(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    limit: usize,
+) -> Result<Vec<(String, i64)>, AuthError> {
+    let mut statement = transaction
+        .prepare(
+            "SELECT DISTINCT b.blob_id, b.size_bytes
+             FROM blobs b
+             JOIN uploads u ON u.channel_id = b.channel_id AND u.blob_id = b.blob_id
+             JOIN message_retirements r ON r.channel_id = u.channel_id
+                                       AND r.message_id = u.message_id
+             WHERE b.channel_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM message_attachments a
+                   WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id
+               )
+             ORDER BY b.blob_id LIMIT ?2",
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let rows = statement
+        .query_map(params![channel_id, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|_| AuthError::Internal)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| AuthError::Internal)
+}
+
 fn reclaim_batch(
     transaction: &Transaction<'_>,
     job: &TrimJobRow,
     now_text: &str,
 ) -> Result<TrimStepAction, AuthError> {
-    // A blob belongs to a retired message through its completed upload row, and
-    // has no committed attachment reference any more. This is exactly the set
-    // the `reclaiming` delete trigger permits.
-    let blobs: Vec<(String, i64)> = {
-        let mut statement = transaction
-            .prepare(
-                "SELECT DISTINCT b.blob_id, b.size_bytes
-                 FROM blobs b
-                 JOIN uploads u ON u.channel_id = b.channel_id AND u.blob_id = b.blob_id
-                 JOIN message_retirements r ON r.channel_id = u.channel_id
-                                           AND r.message_id = u.message_id
-                 WHERE b.channel_id = ?1
-                   AND NOT EXISTS (
-                       SELECT 1 FROM message_attachments a
-                       WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id
-                   )
-                 ORDER BY b.blob_id LIMIT ?2",
-            )
-            .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![&job.channel_id, TRIM_BATCH_BLOBS as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .map_err(|_| AuthError::Internal)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| AuthError::Internal)?
-    };
+    let blobs = reclaimable_blobs(transaction, &job.channel_id, TRIM_BATCH_BLOBS)?;
     if blobs.is_empty() {
         update_trim_job(
             transaction,
@@ -1888,34 +1910,15 @@ fn reclaim_batch(
             channel_id: job.channel_id.clone(),
         });
     }
-    let mut removed = 0i64;
-    for (blob_id, _size) in &blobs {
-        transaction
-            .execute(
-                "UPDATE uploads SET state = 'expired', blob_id = NULL
-                 WHERE channel_id = ?1 AND blob_id = ?2",
-                params![&job.channel_id, blob_id],
-            )
-            .map_err(|_| AuthError::Internal)?;
-        transaction
-            .execute(
-                "DELETE FROM blobs WHERE channel_id = ?1 AND blob_id = ?2",
-                params![&job.channel_id, blob_id],
-            )
-            .map_err(|_| AuthError::Internal)?;
-        removed += 1;
-    }
-    let checkpoint = trim_checkpoint(&job.checkpoint_json);
-    let total = checkpoint
-        .get("blobs_removed")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        + removed;
+    // The rows are deleted only after the worker reports the files gone. If the
+    // process stops between this commit and the file removal, the next run
+    // re-selects the same immutable `blobs` rows and retries, so retired bytes
+    // can never be left without a row pointing at them.
     update_trim_job(
         transaction,
         &job.job_id,
         "reclaiming",
-        &json!({"phase": "reclaiming", "blobs_removed": total}),
+        &json!({"phase": "reclaiming"}),
         now_text,
     )?;
     Ok(TrimStepAction::DeleteFiles {
@@ -2120,6 +2123,11 @@ pub fn trim_step(
     let action = match job.phase.as_str() {
         "completed" | "cancelled" => TrimStepAction::Completed,
         "failed" => {
+            // A restore-superseded job is terminal: the restore record already
+            // applied the retirement and the worker must resume nothing for it.
+            if job.error_class.as_deref() == Some("restore_superseded") {
+                return Ok(TrimStepAction::Failed);
+            }
             let next = trim_checkpoint_phase(&job.checkpoint_json)
                 .filter(|phase| TRIM_RESUME_PHASES.contains(&phase.as_str()))
                 .unwrap_or_else(|| "retiring".to_owned());
@@ -2186,6 +2194,37 @@ pub fn trim_files_done(
         .map_err(|_| AuthError::Internal)?;
     let job = load_trim_job(&transaction, job_id)?;
     if job.phase == "reclaiming" {
+        // A file that is gone (removed now or already absent) no longer needs
+        // its row. Expire the owning upload before deleting the blob, exactly
+        // as the 014 comment requires.
+        for blob_id in &report.handled {
+            transaction
+                .execute(
+                    "UPDATE uploads SET state = 'expired', blob_id = NULL
+                     WHERE channel_id = ?1 AND blob_id = ?2",
+                    params![&job.channel_id, blob_id],
+                )
+                .map_err(|_| AuthError::Internal)?;
+            transaction
+                .execute(
+                    "DELETE FROM blobs WHERE channel_id = ?1 AND blob_id = ?2",
+                    params![&job.channel_id, blob_id],
+                )
+                .map_err(|_| AuthError::Internal)?;
+        }
+        // An unexpired maintenance lease defers the file to the F-030 sweep
+        // (S5-R6). Expire the owning upload so this job stops claiming it, but
+        // keep the `blobs` row so the sweep can still find and reclaim the
+        // file. The sweep deletes files, never rows, so no bytes are orphaned.
+        for blob_id in &report.deferred {
+            transaction
+                .execute(
+                    "UPDATE uploads SET state = 'expired', blob_id = NULL
+                     WHERE channel_id = ?1 AND blob_id = ?2",
+                    params![&job.channel_id, blob_id],
+                )
+                .map_err(|_| AuthError::Internal)?;
+        }
         let checkpoint = trim_checkpoint(&job.checkpoint_json);
         let files = checkpoint
             .get("files_removed")
@@ -2197,14 +2236,29 @@ pub fn trim_files_done(
             .and_then(Value::as_i64)
             .unwrap_or(0)
             + report.bytes;
+        let removed = checkpoint
+            .get("blobs_removed")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            + report.handled.len() as i64;
+        // Stay `reclaiming` while a failed or newly appeared batch remains; a
+        // deferred lease and a completed batch both leave no candidate because
+        // the owning uploads no longer name the blob.
+        let remaining = reclaimable_blobs(&transaction, &job.channel_id, TRIM_BATCH_BLOBS)?;
+        let next = if remaining.is_empty() {
+            "verifying"
+        } else {
+            "reclaiming"
+        };
         update_trim_job(
             &transaction,
             job_id,
-            "reclaiming",
+            next,
             &json!({
-                "phase": "reclaiming",
+                "phase": next,
                 "files_removed": files,
                 "bytes_reclaimed": bytes,
+                "blobs_removed": removed,
             }),
             &now_text,
         )?;
@@ -2415,6 +2469,7 @@ fn pending_trim_jobs(database: &Path, include_failed: bool) -> Result<Vec<String
         .prepare(
             "SELECT job_id FROM trim_jobs
              WHERE phase NOT IN ('completed', 'cancelled')
+               AND NOT (phase = 'failed' AND error_class = 'restore_superseded')
                AND (?1 OR phase <> 'failed')
              ORDER BY created_at, job_id",
         )
@@ -2505,7 +2560,8 @@ async fn record_trim_failure(
 
 /// Delete the listed blob files for one channel on a blocking task. An
 /// unexpired maintenance lease defers every file to the F-030 sweep and reports
-/// the residual honestly. Only paths derived from IDs are touched.
+/// the residual honestly; the `blobs` row stays so the sweep can reclaim it.
+/// Only paths derived from IDs are touched.
 fn delete_trim_files(
     data_dir: &Path,
     channel_id: &str,
@@ -2514,20 +2570,27 @@ fn delete_trim_files(
 ) -> TrimFileReport {
     let mut report = TrimFileReport::default();
     if leases > 0 {
+        report.deferred = blobs.iter().map(|(blob_id, _)| blob_id.clone()).collect();
         return report;
     }
     let directory = crate::server::uploads::blob_dir(data_dir, channel_id);
     for (blob_id, size) in blobs {
         let path = directory.join(blob_id);
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            report.removed += 1;
-            report.bytes += (*size).max(0);
+        match std::fs::symlink_metadata(&path) {
+            // A failed removal leaves the row and is retried on the next run;
+            // the blob row is not deleted before its file.
+            Ok(metadata) if metadata.is_file() => {
+                if std::fs::remove_file(&path).is_ok() {
+                    report.removed += 1;
+                    report.bytes += (*size).max(0);
+                    report.handled.push(blob_id.clone());
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                report.handled.push(blob_id.clone());
+            }
+            Err(_) => {}
         }
     }
     report
@@ -2576,9 +2639,26 @@ async fn run_trim_job(
                 })
                 .await
                 .unwrap_or_default();
+                let progressed =
+                    report.removed > 0 || !report.handled.is_empty() || !report.deferred.is_empty();
                 if let Ok(receiver) = writer.try_trim_files_done(job_id.to_owned(), report)
                     && !matches!(receiver.await, Ok(Ok(())))
                 {
+                    return;
+                }
+                if !progressed {
+                    // Every selected file could not be removed. Record a
+                    // content-free failure so the job resumes from `reclaiming`
+                    // on the next wake instead of spinning in this loop.
+                    record_trim_failure(
+                        state,
+                        &writer,
+                        database,
+                        data_dir,
+                        job_id,
+                        "file_delete_failed",
+                    )
+                    .await;
                     return;
                 }
             }
@@ -2665,12 +2745,114 @@ pub async fn worker(
     }
 }
 
+/// The bound on one retirement feed page (F-047): 100 records or 512 KiB of
+/// serialized records, whichever comes first. A page always finishes the
+/// revision group it started, so `next_after_revision` is a whole-revision
+/// boundary and the client's `retention_revision > next_after_revision` fetch
+/// never skips a record retired by the same job.
+pub const MAX_RETIREMENT_RECORDS: usize = 100;
+pub const MAX_RETIREMENT_PAGE_BYTES: usize = 512 * 1024;
+
+/// One member-only retirement feed page (F-047). It returns IDs and timestamps
+/// only, ordered by `(retention_revision, message_id)`, and never content. A
+/// non-member, another organisation or an unknown channel is the uniform 404.
+pub fn retirements_feed(
+    connection: &rusqlite::Connection,
+    context: &AuthContext,
+    channel_id: &str,
+    after_revision: i64,
+) -> Result<Value, AuthError> {
+    if uuid::Uuid::parse_str(channel_id).is_err() || after_revision < 0 {
+        return Err(if uuid::Uuid::parse_str(channel_id).is_err() {
+            AuthError::NotFound
+        } else {
+            AuthError::InvalidRequest
+        });
+    }
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| AuthError::Internal)?;
+    crate::server::membership::resolve_channel(&transaction, &context.org.org_id, channel_id)?
+        .ok_or(AuthError::NotFound)?;
+    crate::server::membership::require_channel_member_read(&transaction, context, channel_id)?;
+    let retention_revision: i64 = transaction
+        .query_row(
+            "SELECT COALESCE(
+                 (SELECT revision FROM channel_retention WHERE channel_id = ?1), 0)",
+            rusqlite::params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let mut records: Vec<Value> = Vec::new();
+    let mut serialized = 0usize;
+    let mut next_after_revision = after_revision;
+    let mut last_revision: Option<i64> = None;
+    {
+        let mut statement = transaction
+            .prepare(
+                "SELECT message_id, thread_id, retired_at, retention_revision
+                 FROM message_retirements
+                 WHERE channel_id = ?1 AND retention_revision > ?2
+                 ORDER BY retention_revision, message_id",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let rows = statement
+            .query_map(rusqlite::params![channel_id, after_revision], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|_| AuthError::Internal)?;
+        for row in rows {
+            let (message_id, thread_id, retired_at, revision) =
+                row.map_err(|_| AuthError::Internal)?;
+            let over =
+                records.len() >= MAX_RETIREMENT_RECORDS || serialized >= MAX_RETIREMENT_PAGE_BYTES;
+            if over && last_revision != Some(revision) {
+                // Stop only at a revision boundary, so a same-job group is
+                // never split across pages.
+                break;
+            }
+            let record = serde_json::json!({
+                "message_id": message_id,
+                "thread_id": thread_id,
+                "retired_at": retired_at,
+            });
+            serialized += record.to_string().len();
+            next_after_revision = revision;
+            last_revision = Some(revision);
+            records.push(record);
+        }
+    }
+    let has_more: bool = transaction
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM message_retirements
+                 WHERE channel_id = ?1 AND retention_revision > ?2
+             )",
+            rusqlite::params![channel_id, next_after_revision],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(json!({
+        "channel_id": channel_id,
+        "retention_revision": retention_revision,
+        "records": records,
+        "next_after_revision": next_after_revision,
+        "has_more": has_more,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::config::LifecycleConfig;
     use crate::server::context::{OrgContext, OrgKind, OrgRole};
-    use crate::server::test_support::{fixture_channel, migrated_connection};
+    use crate::server::test_support::{fixture_channel, migrated_connection, temp_database};
     use rusqlite::params;
 
     const ACCOUNT: &str = "00000000-0000-4000-8000-0000000000a1";
@@ -2773,13 +2955,15 @@ mod tests {
 
         // A live maintenance lease defers every file to the F-030 sweep.
         let deferred = delete_trim_files(directory.path(), &channel, &blobs, 1);
-        assert_eq!(deferred, TrimFileReport::default());
+        assert_eq!(deferred.removed, 0);
+        assert_eq!(deferred.deferred, vec![blob.clone()]);
         assert!(path.exists(), "the held blob is not removed");
 
         // Without a lease the same batch removes the file and reports bytes.
         let removed = delete_trim_files(directory.path(), &channel, &blobs, 0);
         assert_eq!(removed.removed, 1);
         assert_eq!(removed.bytes, 9);
+        assert_eq!(removed.handled, vec![blob.clone()]);
         assert!(!path.exists());
     }
 
@@ -3029,6 +3213,7 @@ mod tests {
             high_water_seq: 0,
             phase: "retiring".to_owned(),
             checkpoint_json: "{\"phase\":\"retiring\"}".to_owned(),
+            error_class: None,
         };
 
         // Outside a `reclaiming` job the blob trigger still refuses deletion.
@@ -3098,7 +3283,12 @@ mod tests {
         };
         assert_eq!(retirement_revisions, vec![1, 1]);
 
-        // `reclaiming` expires the owning upload before deleting its blob.
+        transaction.commit().expect("commit");
+
+        // `reclaiming` selects the blob and hands its file to the worker. The
+        // rows are deleted only after the file is gone (finding 1), so both
+        // blob rows still exist at this point.
+        let transaction = connection.transaction().expect("transaction");
         transaction
             .execute(
                 "UPDATE trim_jobs SET phase = 'reclaiming', updated_at = ?2 WHERE job_id = ?1",
@@ -3107,7 +3297,22 @@ mod tests {
             .expect("reclaiming phase");
         let action = reclaim_batch(&transaction, &job, &now_text).expect("reclaim");
         assert!(matches!(action, TrimStepAction::DeleteFiles { .. }));
-        let (state, blob_id): (String, Option<String>) = transaction
+        let blobs_before: i64 = transaction
+            .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
+            .expect("blobs");
+        assert_eq!(blobs_before, 2, "no row is deleted before its file");
+        transaction.commit().expect("commit");
+
+        // The worker removes the retired thread's file and reports it handled;
+        // only then is the owning upload expired and its blob row deleted.
+        let report = TrimFileReport {
+            removed: 1,
+            bytes: 1,
+            handled: vec![blob.clone()],
+            deferred: Vec::new(),
+        };
+        trim_files_done(&mut connection, &job_id, &report, now).expect("files done");
+        let (state, blob_id): (String, Option<String>) = connection
             .query_row(
                 "SELECT state, blob_id FROM uploads WHERE channel_id = ?1",
                 params![channel_id],
@@ -3116,10 +3321,378 @@ mod tests {
             .expect("upload");
         assert_eq!(state, "expired");
         assert_eq!(blob_id, None);
-        let blobs: i64 = transaction
+        let blobs: i64 = connection
             .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
             .expect("blobs");
         assert_eq!(blobs, 1, "the unreferenced thread's blob is not reclaimed");
-        transaction.commit().expect("commit");
+    }
+
+    fn retirement(
+        connection: &Connection,
+        channel_id: &str,
+        org_id: &str,
+        revision: i64,
+        message_id: &str,
+    ) {
+        connection
+            .execute(
+                "INSERT INTO message_retirements
+                 (channel_id, org_id, message_id, thread_id, job_id,
+                  retention_revision, retired_at)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, '2026-01-01T00:00:00Z')",
+                params![
+                    channel_id,
+                    org_id,
+                    message_id,
+                    Uuid::new_v4().to_string(),
+                    revision
+                ],
+            )
+            .expect("retirement row");
+    }
+
+    #[test]
+    fn the_retirement_feed_is_member_only_content_free_and_exact() {
+        let (connection, channel_id, org_id, context, _now) = fixture();
+        let first = Uuid::new_v4().to_string();
+        let second = Uuid::new_v4().to_string();
+        let third = Uuid::new_v4().to_string();
+        retirement(&connection, &channel_id, &org_id, 1, &first);
+        retirement(&connection, &channel_id, &org_id, 2, &second);
+        retirement(&connection, &channel_id, &org_id, 2, &third);
+
+        let page = retirements_feed(&connection, &context, &channel_id, 0).expect("feed");
+        assert_eq!(page["channel_id"].as_str(), Some(channel_id.as_str()));
+        assert_eq!(page["retention_revision"].as_i64(), Some(0));
+        assert_eq!(page["next_after_revision"].as_i64(), Some(2));
+        assert_eq!(page["has_more"].as_bool(), Some(false));
+        let records = page["records"].as_array().expect("records");
+        assert_eq!(records.len(), 3);
+        for record in records {
+            let mut keys: Vec<&str> = record
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, vec!["message_id", "retired_at", "thread_id"]);
+            assert!(record.get("body").is_none(), "no content in the feed");
+            assert!(record.get("subject").is_none());
+        }
+        assert_eq!(records[0]["message_id"].as_str(), Some(first.as_str()));
+
+        // A cursor inside the first revision group returns only later rows.
+        let later = retirements_feed(&connection, &context, &channel_id, 1).expect("feed");
+        assert_eq!(later["records"].as_array().unwrap().len(), 2);
+        assert_eq!(later["next_after_revision"].as_i64(), Some(2));
+        let empty = retirements_feed(&connection, &context, &channel_id, 2).expect("feed");
+        assert_eq!(empty["records"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["has_more"].as_bool(), Some(false));
+
+        // A non-member and another organisation get the uniform 404.
+        let mut outsider = context.clone();
+        outsider.account_id = Uuid::new_v4().to_string();
+        assert!(matches!(
+            retirements_feed(&connection, &outsider, &channel_id, 0),
+            Err(AuthError::NotFound)
+        ));
+        let mut foreign = context.clone();
+        foreign.org.org_id = Uuid::new_v4().to_string();
+        assert!(matches!(
+            retirements_feed(&connection, &foreign, &channel_id, 0),
+            Err(AuthError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn the_feed_never_splits_one_revision_group_across_pages() {
+        let (connection, channel_id, org_id, context, _now) = fixture();
+        for _ in 0..(MAX_RETIREMENT_RECORDS + 5) {
+            retirement(
+                &connection,
+                &channel_id,
+                &org_id,
+                1,
+                &Uuid::new_v4().to_string(),
+            );
+        }
+        let next = Uuid::new_v4().to_string();
+        retirement(&connection, &channel_id, &org_id, 2, &next);
+        let page = retirements_feed(&connection, &context, &channel_id, 0).expect("feed");
+        assert_eq!(
+            page["records"].as_array().unwrap().len(),
+            MAX_RETIREMENT_RECORDS + 5,
+            "a same-job group is returned whole so the revision cursor skips nothing"
+        );
+        assert_eq!(page["next_after_revision"].as_i64(), Some(1));
+        assert_eq!(page["has_more"].as_bool(), Some(true));
+        let rest = retirements_feed(&connection, &context, &channel_id, 1).expect("feed");
+        assert_eq!(rest["records"].as_array().unwrap().len(), 1);
+        assert_eq!(rest["has_more"].as_bool(), Some(false));
+    }
+
+    /// A retired thread whose blob and completed upload still exist, ready for
+    /// the reclamation step.
+    fn retired_blob_fixture(
+        connection: &Connection,
+        directory: &Path,
+        channel_id: &str,
+        org_id: &str,
+        job_id: &str,
+        now_text: &str,
+    ) -> String {
+        let message_id = Uuid::new_v4().to_string();
+        let blob_id = Uuid::new_v4().to_string();
+        let digest = "d".repeat(64);
+        connection
+            .execute(
+                "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 4, ?3, ?4)",
+                params![blob_id, channel_id, digest, now_text],
+            )
+            .expect("blob");
+        connection
+            .execute(
+                "INSERT INTO uploads
+                 (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                  message_id, manifest_index, name, size_bytes, sha256, state,
+                  durable_offset, blob_id, created_at, expires_at, completed_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'report.bin', 4, ?6, 'complete',
+                         4, ?7, ?8, ?8, ?8)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    channel_id,
+                    AGENT,
+                    Uuid::new_v4().to_string(),
+                    message_id,
+                    "d".repeat(64),
+                    blob_id,
+                    now_text
+                ],
+            )
+            .expect("upload");
+        connection
+            .execute(
+                "INSERT INTO message_retirements
+                 (channel_id, org_id, message_id, thread_id, job_id,
+                  retention_revision, retired_at)
+                 VALUES (?1, ?2, ?3, ?3, ?4, 1, ?5)",
+                params![channel_id, org_id, message_id, job_id, now_text],
+            )
+            .expect("retirement");
+        let path = crate::server::uploads::blob_path(directory, channel_id, &blob_id);
+        std::fs::create_dir_all(path.parent().expect("blob dir")).expect("blob dir");
+        std::fs::write(&path, b"blob").expect("blob file");
+        blob_id
+    }
+
+    /// Finding 1: a crash after the reclamation plan commits but before the
+    /// worker removes the file must not leave retired bytes without a row. The
+    /// next run re-selects the same blob because the row is deleted only after
+    /// the file is gone.
+    #[test]
+    fn a_crash_between_reclaim_and_file_removal_leaves_no_orphan_blob() {
+        let (mut connection, channel_id, org_id, _context, now) = fixture();
+        let now_text = rfc3339_utc(now);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let job_id = Uuid::new_v4().to_string();
+        insert_trim_job(
+            &connection,
+            &job_id,
+            &channel_id,
+            &org_id,
+            "reclaiming",
+            &now_text,
+        );
+        let blob_id = retired_blob_fixture(
+            &connection,
+            directory.path(),
+            &channel_id,
+            &org_id,
+            &job_id,
+            &now_text,
+        );
+        let path = crate::server::uploads::blob_path(directory.path(), &channel_id, &blob_id);
+
+        // The writer commits the reclaiming plan and hands the file to the
+        // worker.
+        let action = trim_step(&mut connection, &job_id, now, false, None).expect("plan");
+        let TrimStepAction::DeleteFiles { blobs, .. } = action else {
+            panic!("the reclaiming step must select the blob: {action:?}");
+        };
+        assert!(blobs.iter().any(|(id, _)| id == &blob_id));
+        assert!(path.exists(), "the worker has not run yet");
+
+        // Stop here: the process dies before the file is removed and before
+        // `trim_files_done` records the batch.
+        let action = trim_step(&mut connection, &job_id, now, false, None).expect("resume");
+        let TrimStepAction::DeleteFiles { blobs, .. } = action else {
+            panic!("the next run must re-select the blob: {action:?}");
+        };
+        assert!(
+            blobs.iter().any(|(id, _)| id == &blob_id),
+            "the row is deleted only after the file is gone"
+        );
+        let report = delete_trim_files(directory.path(), &channel_id, &blobs, 0);
+        trim_files_done(&mut connection, &job_id, &report, now).expect("files done");
+        assert!(!path.exists(), "the next run removes the retired bytes");
+        let blobs_left: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM blobs WHERE channel_id = ?1 AND blob_id = ?2",
+                params![channel_id, blob_id],
+                |row| row.get(0),
+            )
+            .expect("blobs");
+        assert_eq!(blobs_left, 0, "the blob row is deleted after its file");
+        let phase: String = connection
+            .query_row(
+                "SELECT phase FROM trim_jobs WHERE job_id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .expect("phase");
+        assert_eq!(phase, "verifying");
+        let checkpoint: String = connection
+            .query_row(
+                "SELECT checkpoint_json FROM trim_jobs WHERE job_id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .expect("checkpoint");
+        let checkpoint: Value = serde_json::from_str(&checkpoint).expect("checkpoint json");
+        assert_eq!(checkpoint["files_removed"].as_i64(), Some(1));
+        assert_eq!(checkpoint["bytes_reclaimed"].as_i64(), Some(4));
+    }
+
+    /// Finding 1 and S5-R6: an unexpired maintenance lease defers the file to
+    /// the F-030 sweep. The blob row is kept so the sweep can still find and
+    /// reclaim the file; the trim job advances without claiming the bytes.
+    #[test]
+    fn an_unexpired_lease_hands_the_blob_to_the_sweep_without_orphaning_it() {
+        let (mut connection, channel_id, org_id, _context, now) = fixture();
+        let now_text = rfc3339_utc(now);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let job_id = Uuid::new_v4().to_string();
+        insert_trim_job(
+            &connection,
+            &job_id,
+            &channel_id,
+            &org_id,
+            "reclaiming",
+            &now_text,
+        );
+        let blob_id = retired_blob_fixture(
+            &connection,
+            directory.path(),
+            &channel_id,
+            &org_id,
+            &job_id,
+            &now_text,
+        );
+        let path = crate::server::uploads::blob_path(directory.path(), &channel_id, &blob_id);
+        let action = trim_step(&mut connection, &job_id, now, false, None).expect("plan");
+        let TrimStepAction::DeleteFiles { blobs, .. } = action else {
+            panic!("the reclaiming step must select the blob: {action:?}");
+        };
+        let report = delete_trim_files(directory.path(), &channel_id, &blobs, 1);
+        assert_eq!(report.removed, 0, "the lease blocks the file removal");
+        assert!(path.exists(), "the held blob is preserved");
+        trim_files_done(&mut connection, &job_id, &report, now).expect("files done");
+        assert!(
+            path.exists(),
+            "the sweep, not the trim, reclaims the deferred file"
+        );
+        let blobs_left: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM blobs WHERE channel_id = ?1 AND blob_id = ?2",
+                params![channel_id, blob_id],
+                |row| row.get(0),
+            )
+            .expect("blobs");
+        assert_eq!(
+            blobs_left, 1,
+            "the blob row stays so the F-030 sweep can reclaim the file"
+        );
+        let (state, upload_blob): (String, Option<String>) = connection
+            .query_row(
+                "SELECT state, blob_id FROM uploads WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("upload");
+        assert_eq!(state, "expired");
+        assert_eq!(upload_blob, None, "the trim job no longer claims the blob");
+        let phase: String = connection
+            .query_row(
+                "SELECT phase FROM trim_jobs WHERE job_id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .expect("phase");
+        assert_eq!(phase, "verifying", "the job does not block on the lease");
+        let checkpoint: String = connection
+            .query_row(
+                "SELECT checkpoint_json FROM trim_jobs WHERE job_id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .expect("checkpoint");
+        let checkpoint: Value = serde_json::from_str(&checkpoint).expect("checkpoint json");
+        assert_eq!(
+            checkpoint["bytes_reclaimed"].as_i64(),
+            Some(0),
+            "deferred bytes are never claimed as reclaimed"
+        );
+    }
+
+    /// Finding 2: a restore-superseded job is terminal and never appears in the
+    /// worker's resume list, with or without failed jobs included.
+    #[test]
+    fn a_restore_superseded_job_is_not_resumed() {
+        let (directory, path, connection) = temp_database();
+        let channel_id = fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("org");
+        let job_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO trim_jobs
+                 (job_id, channel_id, org_id, source, actor_account_id, generation,
+                  retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+                  checkpoint_json, counts_json, report_json, created_at, updated_at,
+                  completed_at, outcome, error_class)
+                 VALUES (?1, ?2, ?3, 'operator', NULL, 1, 0, '2030-01-01T00:00:00Z',
+                         0, ?4, 'retiring', '{\"phase\":\"retiring\"}', '{}', '{}',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                         NULL, NULL, NULL)",
+                params![job_id, channel_id, org_id, "a".repeat(64)],
+            )
+            .expect("trim job");
+        connection
+            .execute(
+                "UPDATE trim_jobs
+                 SET phase = 'failed', outcome = 'failed',
+                     error_class = 'restore_superseded',
+                     completed_at = '2026-01-01T00:00:00Z',
+                     updated_at = '2026-01-01T00:00:00Z'
+                 WHERE job_id = ?1",
+                params![job_id],
+            )
+            .expect("superseded");
+        assert!(
+            pending_trim_jobs(&path, true).expect("list").is_empty(),
+            "the worker must not resume a superseded job"
+        );
+        assert!(
+            pending_trim_jobs(&path, false).expect("list").is_empty(),
+            "a superseded job is never retried"
+        );
+        drop(directory);
     }
 }

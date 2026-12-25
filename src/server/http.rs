@@ -120,6 +120,8 @@ pub enum Handler {
     HistoryTrim,
     /// One trim job cancellation (F-046).
     JobCancel,
+    /// One member-only retirement feed page (F-047).
+    Retirements,
     PurgeApprove,
     PurgeRequest,
     JobStatus,
@@ -261,6 +263,12 @@ pub const ROUTES: &[RouteSpec] = &[
         path: "/v1/channels/{channel_id}/tombstone",
         auth: AuthClass::Tenant,
         handler: Handler::ChannelTombstone,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/channels/{channel_id}/retirements",
+        auth: AuthClass::Tenant,
+        handler: Handler::Retirements,
     },
     RouteSpec {
         method: Method::POST,
@@ -629,6 +637,7 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::GET, Handler::ChannelEvents) => get(routes::channels::events),
         (Method::GET, Handler::ChannelSnapshot) => get(routes::channels::snapshot),
         (Method::GET, Handler::ChannelTombstone) => get(routes::channels::tombstone),
+        (Method::GET, Handler::Retirements) => get(routes::retention::retirements),
         (Method::POST, Handler::ChannelJoin) => post(routes::channels::join),
         (Method::POST, Handler::CreateInvitation) => post(routes::invitations::create_invitation),
         (Method::GET, Handler::ListChannelInvitations) => {
@@ -1259,7 +1268,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 68);
+        assert_eq!(ROUTES.len(), 69);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1279,6 +1288,7 @@ mod tests {
                 | "/v1/channels/{channel_id}/events"
                 | "/v1/channels/{channel_id}/snapshot"
                 | "/v1/channels/{channel_id}/tombstone"
+                | "/v1/channels/{channel_id}/retirements"
                 | "/v1/channels/{channel_id}/join"
                 | "/v1/channels/{channel_id}/invitations"
                 | "/v1/join-preview"

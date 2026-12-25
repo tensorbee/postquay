@@ -386,6 +386,12 @@ pub enum WorkerRequest {
     FetchTombstone {
         channel_id: String,
     },
+    /// Read one bounded retirement feed page before any replay or ingest
+    /// (F-047).
+    FetchRetirements {
+        channel_id: String,
+        after_revision: i64,
+    },
     /// Open (or retry) the profile's hint socket. The worker keeps reconnecting
     /// itself after the first request, so the service sends this once.
     OpenStream,
@@ -687,6 +693,11 @@ pub enum WorkerOutcome {
     /// One tombstone probe result (F-042). The page status distinguishes a
     /// confirmed tombstone (200), a uniform 404 and an inconclusive answer.
     Tombstone {
+        channel_id: String,
+        page: RemotePage,
+    },
+    /// One retirement feed page result (F-047).
+    Retirements {
         channel_id: String,
         page: RemotePage,
     },
@@ -2384,6 +2395,17 @@ fn run_job(
                 Err(failure) => WorkerReport::failed(failure),
             }
         }
+        WorkerRequest::FetchRetirements {
+            channel_id,
+            after_revision,
+        } => match fetch_retirements(cache, identity, store, remote, &channel_id, after_revision) {
+            Ok(page) => WorkerReport {
+                outcome: WorkerOutcome::Retirements { channel_id, page },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         // `OpenStream` is handled by the worker loop, which owns the socket.
         WorkerRequest::OpenStream => WorkerReport {
             outcome: WorkerOutcome::SessionActive,
@@ -2467,6 +2489,27 @@ fn fetch_tombstone(
 ) -> Result<RemotePage, WorkerFailure> {
     let response = call_with_token(cache, identity, store, remote, |token| {
         remote.fetch_tombstone(&identity.origin, token, channel_id)
+    })?;
+    Ok(RemotePage {
+        status: response.status,
+        body: response.body.to_string(),
+        retry_after: response.retry_after,
+    })
+}
+
+/// Read one retirement feed page (F-047). Every status is returned to the
+/// service so only a 200 page advances the applied cursor; a uniform 404 holds
+/// replay without cleanup and an inconclusive answer is retried.
+fn fetch_retirements(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    after_revision: i64,
+) -> Result<RemotePage, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_retirements(&identity.origin, token, channel_id, after_revision)
     })?;
     Ok(RemotePage {
         status: response.status,

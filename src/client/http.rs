@@ -510,6 +510,17 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Read one bounded retirement feed page (F-047). The route is member-only
+    /// and returns IDs and timestamps only.
+    fn fetch_retirements(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _after_revision: i64,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn claim_message(
         &self,
         _origin: &str,
@@ -1209,6 +1220,22 @@ impl RemoteApi for UreqRemoteApi {
         bearer_get(
             &format!("{origin}/v1/channels/{channel_id}/tombstone"),
             access_token,
+        )
+    }
+
+    fn fetch_retirements(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        after_revision: i64,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get_with_limit(
+            &format!(
+                "{origin}/v1/channels/{channel_id}/retirements?after_revision={after_revision}"
+            ),
+            access_token,
+            MAX_PAGE_RESPONSE_BYTES,
         )
     }
 

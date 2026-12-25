@@ -100,6 +100,38 @@ pub struct SnapshotPage {
     pub retention_revision: i64,
 }
 
+/// One content-free retirement record from the member-only feed (F-047). IDs
+/// and a timestamp only: no body, subject, name or path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetirementRecord {
+    pub message_id: String,
+    pub thread_id: String,
+    pub retired_at: String,
+}
+
+/// One bounded retirement feed page (F-047). `next_after_revision` is the
+/// highest retention revision in the page, or the requested cursor when the
+/// page is empty. The device advances its applied cursor only when the last
+/// page reports `has_more:false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetirementFeed {
+    pub channel_id: String,
+    pub retention_revision: i64,
+    pub records: Vec<RetirementRecord>,
+    pub next_after_revision: i64,
+    pub has_more: bool,
+}
+
+/// What one applied retirement feed page cleared. Counts are content-free; the
+/// cache files are handed to the file pool after the journal commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetirementResult {
+    pub messages: i64,
+    pub attachments: i64,
+    pub held: i64,
+    pub cache_files: Vec<std::path::PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
     pub last_seq: i64,
@@ -260,6 +292,22 @@ pub struct SyncRuntime {
     /// Channels with a tombstone probe in flight. It is separate from `inflight`
     /// so a probe never blocks a catch-up sync; only queue replay waits for it.
     pub purge_inflight: std::collections::HashSet<String>,
+    /// Channels that must apply the retirement feed before any replay or ingest
+    /// (F-047). Filled at start, reconnect and re-login after the tombstone
+    /// probe, and again when a page reports a higher retention revision.
+    pub retirement_due: std::collections::HashSet<String>,
+    /// Channels whose retirement feed is applied up to the server revision.
+    /// Only these may replay queued rows and ingest a page.
+    pub retirement_applied: std::collections::HashSet<String>,
+    /// Channels with a retirement feed fetch in flight.
+    pub retirement_inflight: std::collections::HashSet<String>,
+    /// The in-run feed cursor for a channel whose last page was partial. It is
+    /// process-local: a restart refetches from the persisted applied revision
+    /// and re-applies idempotently. It never advances the persisted cursor
+    /// until the last page lands (F-047).
+    pub retirement_cursor: HashMap<String, i64>,
+    /// The earliest time an inconclusive feed fetch may retry.
+    pub retirement_retry_at: HashMap<String, std::time::Instant>,
     /// The daemon's process-local local-retention previews (F-044). One per
     /// profile and channel, fifteen minutes, lost on restart.
     pub history_previews: crate::retention::HistoryPreviewStore,
@@ -292,6 +340,11 @@ impl Default for SyncRuntime {
             purge_held: std::collections::HashSet::new(),
             purge_retry_at: HashMap::new(),
             purge_inflight: std::collections::HashSet::new(),
+            retirement_due: std::collections::HashSet::new(),
+            retirement_applied: std::collections::HashSet::new(),
+            retirement_inflight: std::collections::HashSet::new(),
+            retirement_cursor: HashMap::new(),
+            retirement_retry_at: HashMap::new(),
             history_previews: crate::retention::HistoryPreviewStore::default(),
         }
     }
@@ -435,6 +488,93 @@ impl SyncRuntime {
         self.purge_held.remove(channel_id);
         self.purge_retry_at.remove(channel_id);
         self.purge_inflight.remove(channel_id);
+    }
+
+    /// Mark one channel as owing the retirement feed before any replay or
+    /// ingest (F-047). A new trigger (start, reconnect, re-login, or a page
+    /// with a higher retention revision) invalidates an earlier application.
+    pub fn require_retirement_check(&mut self, channel_id: &str) {
+        self.retirement_applied.remove(channel_id);
+        self.retirement_retry_at.remove(channel_id);
+        self.retirement_due.insert(channel_id.to_owned());
+    }
+
+    pub fn retirement_applied(&self, channel_id: &str) -> bool {
+        self.retirement_applied.contains(channel_id)
+    }
+
+    /// The cursor the next feed page asks from: the in-run partial progress if
+    /// it is ahead of the persisted applied revision, else the persisted value.
+    pub fn retirement_after_revision(&self, channel_id: &str, persisted: i64) -> i64 {
+        self.retirement_cursor
+            .get(channel_id)
+            .copied()
+            .unwrap_or(persisted)
+            .max(persisted)
+    }
+
+    /// Record one applied page's cursor. It is kept in memory until the last
+    /// page lands, so a partial page is applied and the remainder refetched.
+    pub fn note_retirement_page(&mut self, channel_id: &str, next_after_revision: i64) {
+        self.retirement_cursor
+            .insert(channel_id.to_owned(), next_after_revision);
+    }
+
+    pub fn mark_retirement_applied(&mut self, channel_id: &str) {
+        self.retirement_due.remove(channel_id);
+        self.retirement_retry_at.remove(channel_id);
+        self.retirement_applied.insert(channel_id.to_owned());
+    }
+
+    /// A page that reports a higher retention revision was fetched before the
+    /// feed landed. It is discarded and the channel is due again; the feed
+    /// applies first and the caller refetches from the same cursor.
+    pub fn retirement_page_discarded(&mut self, channel_id: &str) {
+        self.stop_follow_up(channel_id);
+        self.require_retirement_check(channel_id);
+        // The feed runs after the tombstone probe, so a channel that was never
+        // probed in this daemon owes one now.
+        if !self.purge_checked(channel_id) && !self.purge_held(channel_id) {
+            self.purge_due.insert(channel_id.to_owned());
+        }
+    }
+
+    pub fn schedule_retirement_retry(&mut self, channel_id: &str, delay: std::time::Duration) {
+        self.retirement_retry_at
+            .insert(channel_id.to_owned(), std::time::Instant::now() + delay);
+        self.retirement_due.insert(channel_id.to_owned());
+    }
+
+    pub fn retirement_retry_ready(&self, channel_id: &str) -> bool {
+        self.retirement_retry_at
+            .get(channel_id)
+            .is_none_or(|at| std::time::Instant::now() >= *at)
+    }
+
+    pub fn take_retirement_due(&mut self, channel_id: &str) -> bool {
+        self.retirement_due.remove(channel_id)
+    }
+
+    pub fn retirement_inflight(&self, channel_id: &str) -> bool {
+        self.retirement_inflight.contains(channel_id)
+    }
+
+    pub fn begin_retirement_fetch(&mut self, channel_id: &str) {
+        self.retirement_inflight.insert(channel_id.to_owned());
+    }
+
+    pub fn finish_retirement_fetch(&mut self, channel_id: &str) {
+        self.retirement_inflight.remove(channel_id);
+    }
+
+    /// Drop all process-local retirement state for one channel. A confirmed
+    /// purge never restarts, so the channel leaves every queue.
+    pub fn clear_retirement(&mut self, channel_id: &str) {
+        self.retirement_due.remove(channel_id);
+        self.retirement_applied.remove(channel_id);
+        self.retirement_cursor.remove(channel_id);
+        self.retirement_retry_at.remove(channel_id);
+        self.retirement_inflight.remove(channel_id);
     }
 
     /// Keep the channel scheduled and wait before the next attempt. The flag
@@ -655,6 +795,194 @@ fn retention_revision(value: &Value) -> Result<i64, ErrorBody> {
             _ => Err(invalid_remote_response()),
         },
     }
+}
+
+/// Parse one bounded retirement feed page (F-047). The server returns IDs and
+/// timestamps only; every ID is validated before anything is applied.
+pub fn parse_retirement_feed(value: &Value) -> Result<RetirementFeed, ErrorBody> {
+    let records = value
+        .get("records")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid_remote_response)?;
+    if records.len() > MAX_PAGE_ROWS {
+        return Err(invalid_remote_response());
+    }
+    let mut parsed = Vec::with_capacity(records.len());
+    for record in records {
+        let message_id = string(record, "message_id")?;
+        let thread_id = string(record, "thread_id")?;
+        let retired_at = string(record, "retired_at")?;
+        if Uuid::parse_str(&message_id).is_err()
+            || Uuid::parse_str(&thread_id).is_err()
+            || retired_at.is_empty()
+        {
+            return Err(invalid_remote_response());
+        }
+        parsed.push(RetirementRecord {
+            message_id,
+            thread_id,
+            retired_at,
+        });
+    }
+    let retention_revision = integer(value, "retention_revision")?;
+    let next_after_revision = integer(value, "next_after_revision")?;
+    if retention_revision < 0 || next_after_revision < 0 {
+        return Err(invalid_remote_response());
+    }
+    Ok(RetirementFeed {
+        channel_id: string(value, "channel_id")?,
+        retention_revision,
+        records: parsed,
+        next_after_revision,
+        has_more: boolean(value, "has_more")?,
+    })
+}
+
+/// The highest server retention revision whose retirement records this device
+/// has fully applied. The ingest barrier compares a page against this cursor,
+/// not the mirrored revision, so a partial feed page cannot let a page be
+/// ingested before the rest of its retirement group has been applied (F-047).
+pub fn local_retirement_applied_revision(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<i64, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT retirement_applied_revision FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
+
+/// Apply one retirement feed page in one journal transaction (F-047). The
+/// caller has already matched the page's server channel ID to the channel's
+/// remote ID. For each retired message that exists locally, the cached subject,
+/// body, digest and attachments are cleared into a `server_retirement`
+/// placeholder; queued, uncertain and held replies to a retired parent or
+/// thread are held `thread_retired` without being failed. Events, the cursor,
+/// receipts, actor columns and the thread shape stay, and the generation does
+/// not change. The applied cursor advances only when `complete` is true, so a
+/// partial page is applied but the remainder is refetched.
+pub fn apply_retirements(
+    connection: &mut Connection,
+    channel_id: &str,
+    feed: &RetirementFeed,
+    complete: bool,
+) -> Result<RetirementResult, ErrorBody> {
+    let retired_threads: std::collections::BTreeSet<String> = feed
+        .records
+        .iter()
+        .map(|record| record.thread_id.clone())
+        .collect();
+    let retired_messages: std::collections::BTreeSet<String> = feed
+        .records
+        .iter()
+        .map(|record| record.message_id.clone())
+        .collect();
+    let now = now_text();
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    let exists: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if !exists {
+        return Err(journal_error());
+    }
+    let mut result = RetirementResult::default();
+    let mut cache_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for record in &feed.records {
+        // A message this device never cached has no row: nothing to clear.
+        let present: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE channel_id = ?1 AND message_id = ?2)",
+                params![channel_id, record.message_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| journal_error())?;
+        if !present {
+            continue;
+        }
+        {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT cache_path FROM message_attachments
+                     WHERE channel_id = ?1 AND message_id = ?2 AND cache_path IS NOT NULL",
+                )
+                .map_err(|_| journal_error())?;
+            let rows = statement
+                .query_map(params![channel_id, record.message_id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|_| journal_error())?;
+            for row in rows {
+                cache_paths.insert(row.map_err(|_| journal_error())?);
+            }
+        }
+        let cleared = transaction
+            .execute(
+                "UPDATE messages
+                 SET subject = '', body = '', manifest_digest = NULL,
+                     evicted_at = ?3, eviction_reason = 'server_retirement'
+                 WHERE channel_id = ?1 AND message_id = ?2
+                   AND (subject <> '' OR body <> '' OR manifest_digest IS NOT NULL
+                        OR evicted_at IS NULL
+                        OR COALESCE(eviction_reason, '') <> 'server_retirement')",
+                params![channel_id, record.message_id, now],
+            )
+            .map_err(|_| journal_error())?;
+        if cleared > 0 {
+            result.messages += 1;
+        }
+        result.attachments += transaction
+            .execute(
+                "DELETE FROM message_attachments WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, record.message_id],
+            )
+            .map_err(|_| journal_error())? as i64;
+    }
+    result.held = crate::messages::hold_retired_in_transaction(
+        &transaction,
+        channel_id,
+        &retired_threads,
+        &retired_messages,
+    )? as i64;
+    if complete {
+        transaction
+            .execute(
+                "UPDATE channels
+                 SET retirement_applied_revision = MAX(retirement_applied_revision, ?2)
+                 WHERE channel_id = ?1",
+                params![channel_id, feed.next_after_revision],
+            )
+            .map_err(|_| journal_error())?;
+    }
+    transaction
+        .execute(
+            "UPDATE channels SET retention_revision = MAX(retention_revision, ?2)
+             WHERE channel_id = ?1",
+            params![channel_id, feed.retention_revision],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())?;
+    // A cache file still referenced by another message is never deleted.
+    for path in cache_paths {
+        let still_referenced: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM message_attachments
+                 WHERE channel_id = ?1 AND cache_path = ?2)",
+                params![channel_id, path],
+                |row| row.get(0),
+            )
+            .map_err(|_| journal_error())?;
+        if !still_referenced {
+            result.cache_files.push(std::path::PathBuf::from(path));
+        }
+    }
+    Ok(result)
 }
 
 fn lifecycle_phase(value: &Value) -> Result<String, ErrorBody> {
@@ -1808,7 +2136,11 @@ pub fn status(
         .prepare(
             "SELECT c.channel_id, c.name, p.name, p.device_id, p.profile_id,
                     COALESCE(s.state, 'idle'), COALESCE(s.last_seq, 0),
-                    s.snapshot_head, s.last_error
+                    s.snapshot_head, s.last_error, c.retention_revision,
+                    c.retirement_applied_revision,
+                    (SELECT COUNT(DISTINCT thread_id) FROM messages m
+                     WHERE m.channel_id = c.channel_id
+                       AND m.eviction_reason = 'server_retirement')
              FROM channels c
              JOIN profiles p ON p.profile_id = c.profile_id
              LEFT JOIN sync_cursors s ON s.channel_id = c.channel_id
@@ -1830,6 +2162,9 @@ pub fn status(
                 row.get::<_, i64>(6)?,
                 row.get::<_, Option<i64>>(7)?,
                 row.get::<_, Option<String>>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, i64>(11)?,
             ))
         })
         .map_err(|_| journal_error())?;
@@ -1845,6 +2180,9 @@ pub fn status(
             last_seq,
             snapshot_head,
             last_error,
+            retention_revision,
+            retirement_applied_revision,
+            retired_threads,
         ) = row.map_err(|_| journal_error())?;
         let head = runtime.heads.get(&channel_id);
         let lag = head.map(|info| (info.head_seq - last_seq).max(0));
@@ -1872,6 +2210,9 @@ pub fn status(
             "backoff_ms": stream.map(|info| info.backoff_ms).unwrap_or(0),
             "next_poll": next_poll,
             "last_hint_at": stream.and_then(|info| info.last_hint_at.clone()),
+            "retention_revision": retention_revision,
+            "retirement_applied_revision": retirement_applied_revision,
+            "retired_threads": retired_threads,
         }));
     }
     if channels.is_empty() && channel.is_some() {
@@ -3656,5 +3997,259 @@ mod tests {
         assert!(again.already_present);
         assert_eq!(again.updated, 0);
         assert_eq!(again.inserted, 0);
+    }
+
+    /// One cached thread root with a cached attachment and one queued reply.
+    fn retirement_fixture(journal: &mut Journal) -> (String, String, String, String) {
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let agent: String = journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships
+                 WHERE channel_id = ?1 AND origin = 'remote_self'",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let message_id = Uuid::new_v4().to_string();
+        let cache_path = format!("/tmp/synthetic-cache/{}", Uuid::new_v4());
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body,
+                  manifest_digest, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, ?3, 'question', 1,
+                         'retired subject', 'retired body', ?4, '2026-01-01T00:00:00Z')",
+                params![channel_id, message_id, agent, "a".repeat(64)],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name,
+                  size_bytes, sha256, blob_id, cache_path, verification_state,
+                  created_at)
+                 VALUES (?1, ?2, 1, 'remote', 'report.bin', 4, ?3, ?4, ?5,
+                         'remote', '2026-01-01T00:00:00Z')",
+                params![
+                    channel_id,
+                    message_id,
+                    "b".repeat(64),
+                    Uuid::new_v4().to_string(),
+                    cache_path
+                ],
+            )
+            .unwrap();
+        let operation_id = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, allow_queue, queued_at, expires_at,
+                  payload, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'queued', 1,
+                         '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', ?5,
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![
+                    channel_id,
+                    agent,
+                    operation_id,
+                    Uuid::new_v4().to_string(),
+                    json!({
+                        "kind": "question",
+                        "recipient": "infra",
+                        "reply_to": message_id,
+                        "subject": "re: retired subject",
+                        "body": "reply body",
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        (channel_id, message_id, cache_path, operation_id)
+    }
+
+    fn retirement_feed(
+        channel_id: &str,
+        message_id: &str,
+        retention_revision: i64,
+        next_after_revision: i64,
+        has_more: bool,
+    ) -> RetirementFeed {
+        RetirementFeed {
+            channel_id: channel_id.to_owned(),
+            retention_revision,
+            records: vec![RetirementRecord {
+                message_id: message_id.to_owned(),
+                thread_id: message_id.to_owned(),
+                retired_at: "2026-01-01T00:00:00Z".to_owned(),
+            }],
+            next_after_revision,
+            has_more,
+        }
+    }
+
+    #[test]
+    fn apply_retirements_clears_content_holds_replies_and_keeps_events() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let (channel_id, message_id, cache_path, operation_id) = retirement_fixture(&mut journal);
+        let feed = retirement_feed(&channel_id, &message_id, 5, 5, false);
+        let result = apply_retirements(journal.connection_mut(), &channel_id, &feed, true).unwrap();
+        assert_eq!(result.messages, 1);
+        assert_eq!(result.attachments, 1);
+        assert_eq!(result.held, 1);
+        assert_eq!(
+            result.cache_files,
+            vec![std::path::PathBuf::from(&cache_path)]
+        );
+        let (subject, body, digest, evicted, reason): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = journal
+            .connection()
+            .query_row(
+                "SELECT subject, body, manifest_digest, evicted_at, eviction_reason
+                 FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, message_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(subject, "");
+        assert_eq!(body, "");
+        assert_eq!(digest, None);
+        assert!(evicted.is_some());
+        assert_eq!(reason.as_deref(), Some("server_retirement"));
+        let attachments: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM message_attachments
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, message_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attachments, 0, "retired cache rows leave with the content");
+        let queued: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued, 0, "a reply to a retired parent never replays");
+        let (held_reason, held_payload): (String, String) = journal
+            .connection()
+            .query_row(
+                "SELECT reason, payload FROM held_drafts
+                 WHERE channel_id = ?1 AND operation_id = ?2",
+                params![channel_id, operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(held_reason, "thread_retired");
+        assert!(held_payload.contains(&message_id), "the payload is kept");
+        let (applied, revision, generation): (i64, i64, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT retirement_applied_revision, retention_revision, generation
+                 FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(applied, 5, "a complete page advances the applied cursor");
+        assert_eq!(revision, 5);
+        assert_eq!(generation, 1, "a retirement never changes the generation");
+        let events: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 0, "no event is invented or rewritten");
+
+        // Re-applying the same page is idempotent.
+        let again = apply_retirements(journal.connection_mut(), &channel_id, &feed, true).unwrap();
+        assert_eq!(again.messages, 0);
+        assert_eq!(again.attachments, 0);
+        assert_eq!(again.held, 0);
+        assert_eq!(again.cache_files.len(), 0);
+    }
+
+    #[test]
+    fn a_partial_page_is_applied_without_advancing_the_cursor() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let (channel_id, message_id, _cache, _operation) = retirement_fixture(&mut journal);
+        let feed = retirement_feed(&channel_id, &message_id, 9, 9, true);
+        let result =
+            apply_retirements(journal.connection_mut(), &channel_id, &feed, false).unwrap();
+        assert_eq!(result.messages, 1);
+        let (applied, revision): (i64, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT retirement_applied_revision, retention_revision
+                 FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(applied, 0, "a partial page leaves the applied cursor");
+        assert_eq!(
+            revision, 9,
+            "the channel's revision still follows the server"
+        );
+        let mut runtime = SyncRuntime::default();
+        runtime.require_retirement_check(&channel_id);
+        runtime.note_retirement_page(&channel_id, 9);
+        assert_eq!(runtime.retirement_after_revision(&channel_id, applied), 9);
+        runtime.mark_retirement_applied(&channel_id);
+        assert!(runtime.retirement_applied(&channel_id));
+        assert!(!runtime.retirement_applied("other"));
+    }
+
+    #[test]
+    fn a_malformed_retirement_feed_is_refused() {
+        let valid = json!({
+            "channel_id": Uuid::new_v4().to_string(),
+            "retention_revision": 2,
+            "records": [{
+                "message_id": Uuid::new_v4().to_string(),
+                "thread_id": Uuid::new_v4().to_string(),
+                "retired_at": "2026-01-01T00:00:00Z"
+            }],
+            "next_after_revision": 2,
+            "has_more": false
+        });
+        assert!(parse_retirement_feed(&valid).is_ok());
+        let mut bad_id = valid.clone();
+        bad_id["records"][0]["message_id"] = json!("not-a-uuid");
+        assert!(parse_retirement_feed(&bad_id).is_err());
+        let mut empty_time = valid.clone();
+        empty_time["records"][0]["retired_at"] = json!("");
+        assert!(parse_retirement_feed(&empty_time).is_err());
+        let mut negative = valid.clone();
+        negative["next_after_revision"] = json!(-1);
+        assert!(parse_retirement_feed(&negative).is_err());
+        let mut missing = valid;
+        missing.as_object_mut().unwrap().remove("has_more");
+        assert!(parse_retirement_feed(&missing).is_err());
     }
 }

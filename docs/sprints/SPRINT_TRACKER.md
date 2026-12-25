@@ -52,3 +52,4 @@ Generated from done stories and completion records.
 | F-044 | Retention eligibility and preview | S08 | M | not measured | 2026-12-24 |
 | F-045 | Local cache trimming | S08 | M | not measured | 2026-12-24 |
 | F-046 | Authorised server history trim | S08 | M | not measured | 2026-12-25 |
+| F-047 | Offline and backup convergence | S08 | M | not measured | 2026-12-25 |

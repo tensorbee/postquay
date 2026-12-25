@@ -13,9 +13,10 @@ use crate::server::http::writer_error_response;
 use crate::server::retention::{HistoryPreviewInput, TrimCancelInput, TrimRequest};
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 fn parse_preview(value: &Value, channel_id: String) -> Result<HistoryPreviewInput, AuthError> {
     let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
@@ -110,6 +111,59 @@ async fn merge_backup_observations(
     object.insert("held_backups".into(), json!(leases.0));
     object.insert("backup_expiry".into(), Value::Null);
     object.insert("backup_expiry_known".into(), json!(false));
+}
+
+/// `GET /v1/channels/{channel_id}/retirements?after_revision=N` (F-047). A
+/// member-only, bounded, content-free feed of retirement records. Another
+/// organisation, a revoked membership or an unknown channel is the uniform 404.
+pub async fn retirements(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let after_revision = match parse_retirements_query(&query) {
+        Ok(after_revision) => after_revision,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let database = runtime.database.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        crate::server::retention::retirements_feed(
+            &connection,
+            &context,
+            &channel_id,
+            after_revision,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+fn parse_retirements_query(query: &HashMap<String, String>) -> Result<i64, AuthError> {
+    for key in query.keys() {
+        if key != "after_revision" {
+            return Err(AuthError::InvalidRequest);
+        }
+    }
+    match query.get("after_revision") {
+        None => Ok(0),
+        Some(value) => {
+            let revision: i64 = value.parse().map_err(|_| AuthError::InvalidRequest)?;
+            if revision < 0 {
+                return Err(AuthError::InvalidRequest);
+            }
+            Ok(revision)
+        }
+    }
 }
 
 /// `GET /v1/admin/channels/{channel_id}/retention`.

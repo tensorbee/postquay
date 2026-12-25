@@ -21,16 +21,30 @@ use support::server::{
 const ORG: &str = "77777777-7777-4777-8777-777777777777";
 
 fn start(issuer: &TestIssuer) -> (TestServer, PathBuf) {
+    start_with_orgs(
+        issuer,
+        &[OrganisationSeed {
+            id: ORG,
+            name: "Synthetic",
+            bootstrap_subject: "subject-a",
+        }],
+    )
+}
+
+fn start_with_orgs(
+    issuer: &TestIssuer,
+    organisations: &[OrganisationSeed<'_>],
+) -> (TestServer, PathBuf) {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
-    let seeds = [OrganisationSeed {
-        id: ORG,
-        name: "Synthetic",
-        bootstrap_subject: "subject-a",
-    }];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(
+            directory.path(),
+            "127.0.0.1:0",
+            issuer.issuer(),
+            organisations,
+        ),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -477,5 +491,275 @@ fn purge_tombstone_reaches_the_backup_and_restore_reconciles_before_serving() {
         ),
         1,
         "the new channel has its own membership"
+    );
+}
+
+const SECOND_ORG: &str = "88888888-8888-4888-8888-888888888888";
+
+fn exchange_as(
+    server: &TestServer,
+    issuer: &TestIssuer,
+    subject: &str,
+    nonce: &str,
+    organisation: &str,
+) -> Value {
+    let token = issuer.browser_token(subject, nonce);
+    let (status, value) = post(
+        server.address,
+        "/v1/auth/exchange",
+        &json!({
+            "id_token": token,
+            "flow": "browser",
+            "nonce": nonce,
+            "organisation_id": organisation,
+            "device": {"hostname_label": "synthetic-deletions", "platform": "linux"},
+        }),
+        None,
+    );
+    assert_eq!(status, 200, "exchange {subject} failed: {value}");
+    value
+}
+
+fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+    let (status, body) = post(
+        server.address,
+        "/v1/admin/members",
+        &json!({
+            "role": "member",
+            "kind": "human",
+            "issuer": issuer.issuer(),
+            "subject": subject,
+        }),
+        Some(admin_token),
+    );
+    assert_eq!(status, 201, "add member failed: {body}");
+}
+
+fn history_preview(server: &TestServer, token: &str, channel_id: &str) -> (u16, Value) {
+    post(
+        server.address,
+        &format!("/v1/admin/channels/{channel_id}/history/preview"),
+        &json!({"scope": "server", "before": "2030-01-01T00:00:00Z"}),
+        Some(token),
+    )
+}
+
+fn trim_request(server: &TestServer, token: &str, channel_id: &str, body: &Value) -> (u16, Value) {
+    post(
+        server.address,
+        &format!("/v1/admin/channels/{channel_id}/history/trim"),
+        body,
+        Some(token),
+    )
+}
+
+fn wait_for_trim(server: &TestServer, token: &str, job_id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = get(
+            server.address,
+            &format!("/v1/admin/jobs/{job_id}"),
+            Some(token),
+        );
+        assert_eq!(status, 200, "{body}");
+        if matches!(body["phase"].as_str(), Some("completed") | Some("failed")) {
+            assert_eq!(body["phase"].as_str(), Some("completed"), "{body}");
+            return body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the trim job did not finish: {body}"
+        );
+        sleep(Duration::from_millis(25));
+    }
+}
+
+fn retirement_feed(
+    server: &TestServer,
+    token: &str,
+    channel_id: &str,
+    after_revision: i64,
+) -> (u16, Value) {
+    get(
+        server.address,
+        &format!("/v1/channels/{channel_id}/retirements?after_revision={after_revision}"),
+        Some(token),
+    )
+}
+
+#[test]
+fn the_retirement_feed_is_member_only_and_restore_reconciles_it_before_serving() {
+    let issuer = TestIssuer::start();
+    let (server, config) = start_with_orgs(
+        &issuer,
+        &[
+            OrganisationSeed {
+                id: ORG,
+                name: "Synthetic",
+                bootstrap_subject: "subject-a",
+            },
+            OrganisationSeed {
+                id: SECOND_ORG,
+                name: "Other",
+                bootstrap_subject: "subject-c",
+            },
+        ],
+    );
+    let admin = exchange_as(&server, &issuer, "subject-a", "nonce-feed", ORG);
+    let token = access(&admin);
+    let channel = create_channel(&server, &token, "pilot");
+    let channel_id = channel["channel_id"]
+        .as_str()
+        .expect("channel id")
+        .to_owned();
+    let agent_id = channel["agent_id"].as_str().expect("agent id").to_owned();
+    let session = create_session(&server, &token, &channel_id, &agent_id);
+    publish_status(&server, &token, &channel_id, 1, &session);
+
+    // A pre-trim backup still carries the message.
+    let pre_output_dir = private_tempdir();
+    let pre_set = created_set(&backup_create(&config, pre_output_dir.path()));
+    let pre_manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(pre_set.join("manifest.json")).expect("pre manifest"),
+    )
+    .expect("parse pre manifest");
+    assert_eq!(pre_manifest["deletions_count"].as_u64(), Some(0));
+
+    // Trim through the real preview/apply routes.
+    let (status, preview) = history_preview(&server, &token, &channel_id);
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["counts"]["threads"].as_i64(), Some(1));
+    let preview_id = preview["preview_id"]
+        .as_str()
+        .expect("preview id")
+        .to_owned();
+    let phrase = preview["phrase"].as_str().expect("phrase").to_owned();
+    let (status, request) = trim_request(
+        &server,
+        &token,
+        &channel_id,
+        &json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "preview_id": preview_id,
+            "confirm": phrase,
+        }),
+    );
+    assert_eq!(status, 200, "{request}");
+    let job_id = request["job_id"].as_str().expect("job id").to_owned();
+    wait_for_trim(&server, &token, &job_id);
+
+    // The feed is content-free and ordered.
+    let (status, feed) = retirement_feed(&server, &token, &channel_id, 0);
+    assert_eq!(status, 200, "{feed}");
+    assert_eq!(feed["channel_id"].as_str(), Some(channel_id.as_str()));
+    assert_eq!(feed["retention_revision"].as_i64(), Some(1));
+    assert_eq!(feed["has_more"].as_bool(), Some(false));
+    let records = feed["records"].as_array().expect("records");
+    assert_eq!(records.len(), 1, "{feed}");
+    assert_eq!(feed["next_after_revision"].as_i64(), Some(1));
+    for key in ["body", "subject", "name", "sender", "recipient"] {
+        assert!(records[0].get(key).is_none(), "the feed carries no {key}");
+    }
+    assert!(!feed.to_string().contains("synthetic status"), "no content");
+    let (status, empty) = retirement_feed(&server, &token, &channel_id, 1);
+    assert_eq!(status, 200, "{empty}");
+    assert_eq!(empty["records"].as_array().unwrap().len(), 0);
+    assert_eq!(empty["has_more"].as_bool(), Some(false));
+
+    // A member of the organisation who is not a channel member, and another
+    // organisation's administrator, both get the uniform 404.
+    add_member(&server, &issuer, &token, "subject-b");
+    let outsider = exchange_as(&server, &issuer, "subject-b", "nonce-outsider", ORG);
+    let (status, body) = retirement_feed(&server, &access(&outsider), &channel_id, 0);
+    assert_eq!(status, 404, "a non-member is the uniform 404: {body}");
+    let foreign = exchange_as(&server, &issuer, "subject-c", "nonce-foreign", SECOND_ORG);
+    let (status, body) = retirement_feed(&server, &access(&foreign), &channel_id, 0);
+    assert_eq!(
+        status, 404,
+        "another organisation is the uniform 404: {body}"
+    );
+
+    // A post-trim backup carries the content-free retirement record.
+    let post_output_dir = private_tempdir();
+    let post_set = created_set(&backup_create(&config, post_output_dir.path()));
+    let post_manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(post_set.join("manifest.json")).expect("post manifest"),
+    )
+    .expect("parse post manifest");
+    assert_eq!(post_manifest["deletions_count"].as_u64(), Some(1));
+    let deletions_text =
+        std::fs::read_to_string(post_set.join("deletions.jsonl")).expect("deletions log");
+    assert!(
+        deletions_text.contains("\"message_retired\""),
+        "{deletions_text}"
+    );
+    assert!(
+        !deletions_text.contains("synthetic status"),
+        "no body content"
+    );
+
+    // Restore the pre-trim set with the post-trim log. The restored server
+    // applies the retirement before readiness and serves no retired content.
+    let (replacement_dir, restored_config, restored_data) = replacement_host(&issuer);
+    let restored = backup_restore(
+        &restored_config,
+        &pre_set,
+        &post_set.join("deletions.jsonl"),
+    );
+    assert_eq!(
+        restored.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&restored.stdout)
+    );
+    let report = envelope(&restored)["data"].clone();
+    assert_eq!(report["deletions"].as_u64(), Some(1));
+    assert_eq!(report["deletions_pending"].as_u64(), Some(1));
+    let restored_server = TestServer::start(&restored_config, replacement_dir);
+    wait_until_ready(restored_server.address);
+    assert_eq!(
+        restored_server.readiness["deletions_applied"].as_u64(),
+        Some(1),
+        "readiness reports the applied retirement: {}",
+        restored_server.readiness
+    );
+    let database = restored_data.join("server.sqlite3");
+    assert_eq!(
+        count(
+            &database,
+            &format!("SELECT COUNT(*) FROM messages WHERE channel_id = '{channel_id}'")
+        ),
+        0,
+        "no retired message survives the restore"
+    );
+    assert_eq!(
+        count(
+            &database,
+            &format!("SELECT COUNT(*) FROM message_retirements WHERE channel_id = '{channel_id}'")
+        ),
+        1,
+        "the retirement record is the durable proof"
+    );
+    assert_eq!(
+        count(
+            &database,
+            &format!("SELECT COUNT(*) FROM trim_jobs WHERE channel_id = '{channel_id}'")
+        ),
+        0,
+        "the synthetic restore job leaves no trace"
+    );
+    let revision: i64 = {
+        let connection = rusqlite::Connection::open(&database).expect("open restored database");
+        connection
+            .query_row(
+                "SELECT revision FROM channel_retention WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("revision")
+    };
+    assert_eq!(
+        revision, 1,
+        "the restored server's revision follows the record"
     );
 }

@@ -3524,8 +3524,10 @@ Usage:
                                 channel roster and merge local binding counts.
   postquay sync status [--profile NAME] [--channel NAME] --json
                                 Show each remote channel's cursor, state and
-                                lag, plus its stream state, backoff, next poll
-                                and last hint from the running daemon.
+                                lag, plus its stream state, backoff, next poll,
+                                last hint and its server retention revision,
+                                applied retirement cursor and retired-thread
+                                count from the running daemon.
   postquay sync repair --channel NAME [--profile NAME] --json
                                 Force a snapshot rebuild on the next connection;
                                 receipts and read state are preserved.
@@ -3730,7 +3732,18 @@ with `grant_revoked`, `membership_revoked`, `profile_logged_out` or
 fetched page plus this daemon's process-local stream state (`connected`,
 `reconnecting` or `polling`), the current reconnect `backoff_ms`, the next
 `next_poll` time and `last_hint_at`; none of it is persisted, so it reads
-`polling` until the first hint after a restart. Each signed-in profile opens
+`polling` until the first hint after a restart. It also reports the channel's
+`retention_revision`, `retirement_applied_revision` and the number of retired
+threads this device has applied, never content. On start, reconnect and re-login
+the daemon probes the channel tombstone, then fetches
+`GET /v1/channels/{channel_id}/retirements?after_revision=N` before any replay
+or ingest, and again when a page reports a higher `retention_revision` (the page
+is discarded and refetched). A retired message loses its cached subject, body,
+digest and attachments and becomes a content-free `server_retirement`
+placeholder; a queued, uncertain or held reply to it is held `thread_retired`
+with its payload, staged files, upload progress and spool copy, never failed or
+dropped. `queue resubmit` refuses it with `thread_retired` (exit 2) and
+`queue discard` removes it with its `upload_progress`. Each signed-in profile opens
 one authenticated `GET /v1/events` WebSocket that carries only content-free
 `{channel_id, head_seq, generation}` hints, and the daemon fetches the durable
 events page from the cursor; a hint never carries a body, subject or token.

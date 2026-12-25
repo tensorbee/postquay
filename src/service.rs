@@ -443,6 +443,19 @@ fn run_daemon(
             deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
         });
     }
+    for deferred in background_retirement_checks(
+        &journal,
+        &profiles,
+        &mut workers,
+        &mut sync_runtime,
+        MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+    ) {
+        pending.push(PendingRemote {
+            deferred,
+            connection: None,
+            deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+        });
+    }
     for deferred in background_queue_reconcile(
         &mut journal,
         &profiles,
@@ -646,6 +659,7 @@ fn daemon_loop(
                     store,
                     sync_runtime,
                     coordination,
+                    files,
                 );
                 if let Some(mut connection) = entry.connection {
                     let _ = connection.send(limit_response(envelope).to_string().as_bytes());
@@ -663,6 +677,15 @@ fn daemon_loop(
                         // A timed-out probe is inconclusive; keep it due.
                         sync_runtime.finish_purge_probe(channel_id);
                         sync_runtime.purge_due.insert(channel_id.clone());
+                    }
+                    DeferredKind::Retirements { channel_id, .. } => {
+                        // A timed-out feed fetch is inconclusive; replay and
+                        // ingest stay gated until it answers (F-047).
+                        sync_runtime.finish_retirement_fetch(channel_id);
+                        sync_runtime.schedule_retirement_retry(
+                            channel_id,
+                            std::time::Duration::from_secs(30),
+                        );
                     }
                     _ => {}
                 }
@@ -696,6 +719,22 @@ fn daemon_loop(
         // Probe purges before any replay. It runs on the worker so the accept
         // loop keeps serving.
         for deferred in background_purge_checks(
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
+            MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+        ) {
+            pending.push(PendingRemote {
+                deferred,
+                connection: None,
+                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+            });
+        }
+
+        // Apply the retirement feed after the tombstone probe and before any
+        // replay or ingest (F-047).
+        for deferred in background_retirement_checks(
             journal,
             profiles,
             workers,
@@ -2385,6 +2424,12 @@ enum DeferredKind {
     Tombstone {
         channel_id: String,
         device_id: String,
+    },
+    /// One retirement feed fetch before replay or ingest (F-047).
+    Retirements {
+        channel_id: String,
+        remote_channel_id: String,
+        after_revision: i64,
     },
     Session,
     Sync {
@@ -5006,6 +5051,10 @@ fn dispatch_async(
                 Ok(data) => {
                     let mut background = Vec::new();
                     if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str) {
+                        // An explicit start owes a tombstone probe and the
+                        // retirement feed before its first replay (F-042/F-047).
+                        sync_runtime.require_purge_check(channel_id);
+                        sync_runtime.require_retirement_check(channel_id);
                         if let Some(deferred) =
                             session_background(journal, profiles, workers, channel_id, true)
                         {
@@ -6426,6 +6475,7 @@ fn dispatch_with(
                 store,
                 sync_runtime,
                 coordination,
+                files,
             );
             (envelope, false)
         }
@@ -6478,6 +6528,7 @@ fn dispatch_with(
                     store,
                     sync_runtime,
                     coordination,
+                    files,
                 );
             }
             (envelope, stop)
@@ -8225,6 +8276,11 @@ fn queue_resubmit_command(
         let source = messages::resubmit_source(journal.connection(), operation_id)?;
         if messages::source_expired(journal.connection(), &source)? {
             return Err(ErrorBody::queue_expired());
+        }
+        // A reply to a thread the server retired is never sent. It stays held
+        // until the operator discards it (F-047, S8-R9).
+        if source.held && source.reason.as_deref() == Some("thread_retired") {
+            return Err(ErrorBody::thread_retired());
         }
         if let Some(reason) = messages::barrier_for(
             journal.connection(),
@@ -10509,6 +10565,7 @@ fn apply_reconcile(
 
 /// Turn the worker reports for one deferred command into a response envelope.
 /// Every journal write happens here, on the service thread.
+#[allow(clippy::too_many_arguments)] // The deferred command needs every runtime and the file pool.
 fn resolve_deferred(
     mut deferred: DeferredRemote,
     journal: &mut Journal,
@@ -10517,6 +10574,7 @@ fn resolve_deferred(
     store: &dyn CredentialStore,
     sync_runtime: &mut SyncRuntime,
     coordination: &mut snapshot::CoordinationCache,
+    files: &FilePool,
 ) -> Envelope {
     for pending in &mut deferred.replies {
         if pending.report.is_none() {
@@ -12461,6 +12519,54 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
+        DeferredKind::Retirements {
+            channel_id,
+            remote_channel_id,
+            after_revision,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if !matches!(report.status, WorkerStatus::Offline { .. }) {
+                let _ = apply_worker_status_guarded(
+                    journal,
+                    profiles,
+                    sync_runtime,
+                    &profile_id,
+                    &report.status,
+                    report.last_sync.as_deref(),
+                );
+            }
+            sync_runtime.finish_retirement_fetch(&channel_id);
+            match report.outcome {
+                WorkerOutcome::Retirements {
+                    channel_id: returned,
+                    page,
+                } => {
+                    if returned != remote_channel_id {
+                        return failure(request_id, invalid_remote_response());
+                    }
+                    match apply_retirements_page(
+                        journal,
+                        sync_runtime,
+                        files,
+                        &channel_id,
+                        &remote_channel_id,
+                        after_revision,
+                        &page,
+                    ) {
+                        Ok(outcome) => success(request_id, json!({"retirements": outcome})),
+                        Err(error) => failure(request_id, error),
+                    }
+                }
+                WorkerOutcome::Failed(_) | WorkerOutcome::Panicked => {
+                    // An inconclusive feed fetch never counts as "nothing was
+                    // retired": replay and ingest stay gated (F-047).
+                    sync_runtime
+                        .schedule_retirement_retry(&channel_id, std::time::Duration::from_secs(30));
+                    success(request_id, json!({"retirements": "inconclusive"}))
+                }
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
         DeferredKind::Sync {
             channel_id,
             device_id,
@@ -13387,6 +13493,62 @@ fn apply_regression(
     Ok(())
 }
 
+/// Apply one raw retirement feed page on the journal thread (F-047). A 200
+/// page is applied; the cursor advances only when the last page is reached, so
+/// a partial page is applied and the remainder refetched. A uniform 404 or an
+/// inconclusive answer never counts as "nothing was retired": replay and ingest
+/// stay gated until a complete page lands.
+fn apply_retirements_page(
+    journal: &mut Journal,
+    sync_runtime: &mut SyncRuntime,
+    files: &FilePool,
+    channel_id: &str,
+    remote_channel_id: &str,
+    after_revision: i64,
+    page: &crate::workers::RemotePage,
+) -> Result<&'static str, ErrorBody> {
+    match page.status {
+        200 => {
+            let value: Value =
+                serde_json::from_str(&page.body).map_err(|_| invalid_remote_response())?;
+            let feed = sync::parse_retirement_feed(&value)?;
+            if feed.channel_id != remote_channel_id || feed.next_after_revision < after_revision {
+                return Err(invalid_remote_response());
+            }
+            let complete = !feed.has_more;
+            let applied =
+                sync::apply_retirements(journal.connection_mut(), channel_id, &feed, complete)?;
+            // The in-run cursor follows every applied page; the persisted
+            // applied revision advances only on the last page.
+            sync_runtime.note_retirement_page(channel_id, feed.next_after_revision);
+            // Cache files are handed to the file pool only after the journal
+            // transaction committed (S5-R3).
+            for path in &applied.cache_files {
+                files.remove(path);
+            }
+            if complete {
+                sync_runtime.mark_retirement_applied(channel_id);
+                // A page discarded for a higher retention revision is refetched
+                // from the same cursor now that the feed is applied.
+                sync_runtime.continue_with(channel_id);
+                Ok("applied")
+            } else {
+                // Keep the channel due so the next page is fetched from the
+                // same cursor; re-applying a record is idempotent.
+                sync_runtime.schedule_retirement_retry(channel_id, std::time::Duration::ZERO);
+                Ok("partial")
+            }
+        }
+        _ => {
+            // 404 (revoked membership, another organisation or an unknown
+            // channel) and 401/403/429/5xx are inconclusive. Retry with a
+            // backoff; nothing replays or ingests in the meantime (F-047).
+            sync_runtime.schedule_retirement_retry(channel_id, std::time::Duration::from_secs(30));
+            Ok("inconclusive")
+        }
+    }
+}
+
 /// Apply one tombstone probe result. Only a 200 tombstone proves a purge and
 /// stops the channel for good; a 404 is `membership_revoked`, which holds
 /// replay without cleanup; any other answer is inconclusive and retried
@@ -13418,6 +13580,7 @@ fn apply_tombstone(
             }
             bindings::apply_purged(journal.connection_mut(), channel_id, generation)?;
             sync_runtime.clear_purge(channel_id);
+            sync_runtime.clear_retirement(channel_id);
             sync_runtime.stop_follow_up(channel_id);
             sync_runtime.clear_gap(channel_id);
             sync_runtime.clear_refusal(channel_id);
@@ -13486,6 +13649,16 @@ fn apply_events_page(
     match page.status {
         200 => {
             let parsed = sync::parse_events_page(&value)?;
+            // A page that reports a retention revision above the fully applied
+            // retirement cursor was fetched before the feed landed (or between
+            // partial pages). It is discarded and the feed applies before any
+            // ingest (F-047).
+            let applied =
+                sync::local_retirement_applied_revision(journal.connection(), channel_id)?;
+            if parsed.retention_revision > applied {
+                sync_runtime.retirement_page_discarded(channel_id);
+                return Ok(());
+            }
             // A catch-up page that carries a coordination change invalidates the
             // cached read: the terminal must re-fetch before it mutates (F-038).
             if parsed.events.iter().any(|event| {
@@ -13596,6 +13769,15 @@ fn apply_snapshot_page(
     match page.status {
         200 => {
             let parsed = sync::parse_snapshot_page(&value)?;
+            let applied =
+                sync::local_retirement_applied_revision(journal.connection(), channel_id)?;
+            if parsed.retention_revision > applied {
+                // A snapshot fetched before the retirement feed landed must
+                // not resurrect content; discard it and apply the feed first
+                // (F-047).
+                sync_runtime.retirement_page_discarded(channel_id);
+                return Ok(());
+            }
             coordination.invalidate_generation(channel_id, parsed.generation);
             sync_runtime.record_head(channel_id, parsed.snapshot_head, last_sync.to_owned());
             // A successful snapshot page does not clear a refusal count: only a
@@ -14112,16 +14294,19 @@ fn prepare_queue_entries(
 }
 
 /// Mark every running channel and every channel with pending rows as owing a
-/// purge tombstone probe. Called at start, reconnect and re-login (S7-R8).
+/// purge tombstone probe. Called at start, reconnect and re-login (S7-R8). The
+/// same channels owe the retirement feed before replay (F-047).
 fn mark_purge_checks(journal: &Journal, sync_runtime: &mut SyncRuntime) {
     if let Ok(targets) = sync::running_targets(journal.connection()) {
         for target in targets {
             sync_runtime.require_purge_check(&target.channel_id);
+            sync_runtime.require_retirement_check(&target.channel_id);
         }
     }
     if let Ok(channels) = messages::channels_with_pending(journal.connection()) {
         for channel_id in channels {
             sync_runtime.require_purge_check(&channel_id);
+            sync_runtime.require_retirement_check(&channel_id);
         }
     }
 }
@@ -14198,6 +14383,95 @@ fn background_purge_checks(
     jobs
 }
 
+/// Submit one retirement feed fetch per due channel (F-047). The fetch runs
+/// after the channel's tombstone probe answered and before any replay or
+/// ingest. A fetch is single-flight per channel and waits out a backoff.
+fn background_retirement_checks(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+    limit: usize,
+) -> Vec<DeferredRemote> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let due: Vec<String> = sync_runtime.retirement_due.iter().cloned().collect();
+    let mut jobs = Vec::new();
+    for channel_id in due {
+        if jobs.len() >= limit {
+            break;
+        }
+        if sync_runtime.retirement_inflight(&channel_id)
+            || !sync_runtime.retirement_retry_ready(&channel_id)
+        {
+            continue;
+        }
+        // The retirement feed runs after the tombstone probe. A channel whose
+        // probe is inconclusive or held is not fetched yet (F-047).
+        if !sync_runtime.purge_checked(&channel_id) {
+            continue;
+        }
+        let Ok(Some(target)) = sync::target(journal.connection(), &channel_id) else {
+            // Not a running remote target: nothing can replay or ingest from
+            // it, so no feed exists to apply.
+            sync_runtime.mark_retirement_applied(&channel_id);
+            continue;
+        };
+        let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &target.profile_id) else {
+            continue;
+        };
+        if row.desired_state != profiles::SIGNED_IN {
+            continue;
+        }
+        if let Some(entry) = profiles.by_id(&target.profile_id)
+            && matches!(
+                entry.status.as_str(),
+                profiles::REAUTH_REQUIRED | profiles::LOCKED
+            )
+        {
+            continue;
+        }
+        if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+            continue;
+        }
+        let persisted: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT retirement_applied_revision FROM channels WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let after_revision = sync_runtime.retirement_after_revision(&channel_id, persisted);
+        let Some(receiver) = workers.submit(
+            &target.profile_id,
+            WorkerRequest::FetchRetirements {
+                channel_id: target.remote_channel_id.clone(),
+                after_revision,
+            },
+        ) else {
+            continue;
+        };
+        sync_runtime.take_retirement_due(&channel_id);
+        sync_runtime.begin_retirement_fetch(&channel_id);
+        jobs.push(DeferredRemote {
+            request_id: domain::request_id(),
+            kind: DeferredKind::Retirements {
+                channel_id: channel_id.clone(),
+                remote_channel_id: target.remote_channel_id.clone(),
+                after_revision,
+            },
+            replies: vec![PendingReply {
+                profile_id: target.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        });
+    }
+    jobs
+}
+
 /// Submit one reconciliation pass per profile in `reconcile_due`. The due flag
 /// is cleared before submission so a failed submit waits for the next trigger
 /// instead of spinning. A paused profile is skipped until re-login. Barriers are
@@ -14246,17 +14520,23 @@ fn background_queue_reconcile(
             // the profile perpetually due (F-042 purge gate).
             continue;
         }
-        // A channel must be probed for a purge tombstone before its rows may
-        // replay. An unchecked channel is marked due and skipped; the probe
-        // schedules itself on the next tick.
+        // A channel must be probed for a purge tombstone and have applied the
+        // retirement feed before its rows may replay (F-042/F-047). An
+        // unchecked channel is marked due and skipped; the probe and feed
+        // schedule themselves on the next tick.
         let mut checked = Vec::new();
         for entry in entries {
-            if sync_runtime.purge_checked(&entry.channel_id) {
+            let channel_id = &entry.channel_id;
+            if sync_runtime.purge_checked(channel_id) && sync_runtime.retirement_applied(channel_id)
+            {
                 checked.push(entry);
-            } else if !sync_runtime.purge_held(&entry.channel_id) {
+            } else if !sync_runtime.purge_held(channel_id) {
                 // A held channel (membership_revoked) stays held until a new
                 // reconnect or re-login probes it again.
-                sync_runtime.require_purge_check(&entry.channel_id);
+                if !sync_runtime.purge_checked(channel_id) {
+                    sync_runtime.require_purge_check(channel_id);
+                }
+                sync_runtime.require_retirement_check(channel_id);
             }
         }
         if checked.is_empty() {
@@ -16019,8 +16299,10 @@ mod tests {
             last_error: None,
         });
         let mut sync_runtime = SyncRuntime::default();
-        // F-042: replay waits for a completed tombstone probe.
+        // F-042/F-047: replay waits for a completed tombstone probe and an
+        // applied retirement feed.
         sync_runtime.mark_purge_checked(&channel_id);
+        sync_runtime.mark_retirement_applied(&channel_id);
         sync_runtime.reconcile_due.insert(profile_id.clone());
         let store = Arc::new(MemoryStore::new());
         store
@@ -16047,6 +16329,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
             let mut coordination = snapshot::CoordinationCache::default();
+            let files = test_files();
             let _ = resolve_deferred(
                 job,
                 &mut journal,
@@ -16055,6 +16338,7 @@ mod tests {
                 store.as_ref(),
                 &mut sync_runtime,
                 &mut coordination,
+                &files,
             );
         }
         workers.stop_all();
@@ -16218,8 +16502,10 @@ mod tests {
             last_error: None,
         });
         let mut sync_runtime = SyncRuntime::default();
-        // F-042: replay waits for a completed tombstone probe.
+        // F-042/F-047: replay waits for a completed tombstone probe and an
+        // applied retirement feed.
         sync_runtime.mark_purge_checked(&channel_id);
+        sync_runtime.mark_retirement_applied(&channel_id);
         sync_runtime.reconcile_due.insert(profile_id.clone());
         let store = Arc::new(MemoryStore::new());
         store
@@ -16245,6 +16531,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
             let mut coordination = snapshot::CoordinationCache::default();
+            let files = test_files();
             let _ = resolve_deferred(
                 job,
                 &mut journal,
@@ -16253,6 +16540,7 @@ mod tests {
                 store.as_ref(),
                 &mut sync_runtime,
                 &mut coordination,
+                &files,
             );
         }
         workers.stop_all();

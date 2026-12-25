@@ -507,6 +507,15 @@ impl ErrorBody {
         )
     }
 
+    /// A reply to a thread the server retired is held, never sent (F-047).
+    pub fn thread_retired() -> Self {
+        Self::new(
+            "thread_retired",
+            false,
+            "The thread was retired by a trim; start a new topic instead.",
+        )
+    }
+
     /// The export destination could not be written (F-039).
     pub fn export_failed() -> Self {
         Self::new(
