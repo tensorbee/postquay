@@ -343,7 +343,9 @@ pub fn publish_with_hints(
     // authoritative.
     let duplicate_message: bool = transaction
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE channel_id = ?1 AND message_id = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE channel_id = ?1 AND message_id = ?2)
+                 OR EXISTS(SELECT 1 FROM message_retirements
+                           WHERE channel_id = ?1 AND message_id = ?2)",
             params![channel.channel_id, input.message_id],
             |row| row.get(0),
         )
@@ -373,7 +375,22 @@ pub fn publish_with_hints(
             .optional()
             .map_err(|_| AuthError::Internal)?;
         let Some(parent_thread) = parent_thread else {
-            return Err(AuthError::InvalidParent);
+            // A parent that has no message row but a retirement record was
+            // retired by a trim: the reply is a content-free refusal and
+            // writes nothing (F-046).
+            let retired: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM message_retirements
+                                   WHERE channel_id = ?1 AND message_id = ?2)",
+                    params![channel.channel_id, parent_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| AuthError::Internal)?;
+            return Err(if retired {
+                AuthError::ThreadRetired
+            } else {
+                AuthError::InvalidParent
+            });
         };
         let thread = load_thread(
             &transaction,

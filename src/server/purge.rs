@@ -761,6 +761,7 @@ pub fn job_status(
     let counts: Value = inventory_counts(connection, &job_id)?;
     Ok(json!({
         "job_id": job_id,
+        "kind": "purge",
         "channel_id": channel_id,
         "generation": generation,
         "phase": phase,
@@ -831,6 +832,11 @@ const DELETE_TABLES: &[&str] = &[
     "channel_agent_names",
     "mutation_receipts",
     "channel_agents",
+    // F-046 content-free trim records are removed before the channel row so the
+    // verified-zero gate stays honest. `trim_items` is scoped through its job.
+    "trim_items",
+    "trim_jobs",
+    "message_retirements",
     "channel_lifecycle",
     "channels",
 ];
@@ -1070,6 +1076,14 @@ fn delete_batch(
              (SELECT rowid FROM messages WHERE channel_id = ?1
               ORDER BY rowid DESC LIMIT {DELETE_BATCH})"
         )
+    } else if table == "trim_items" {
+        // `trim_items` carries no channel ID; its job does.
+        format!(
+            "DELETE FROM trim_items WHERE rowid IN
+             (SELECT i.rowid FROM trim_items i
+              JOIN trim_jobs j ON j.job_id = i.job_id
+              WHERE j.channel_id = ?1 LIMIT {DELETE_BATCH})"
+        )
     } else {
         format!(
             "DELETE FROM {table} WHERE rowid IN
@@ -1086,7 +1100,14 @@ fn remaining(
     table: &str,
     channel_id: &str,
 ) -> Result<i64, AuthError> {
-    let sql = format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1");
+    let sql = if table == "trim_items" {
+        "SELECT COUNT(*) FROM trim_items i
+         JOIN trim_jobs j ON j.job_id = i.job_id
+         WHERE j.channel_id = ?1"
+            .to_owned()
+    } else {
+        format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1")
+    };
     transaction
         .query_row(&sql, params![channel_id], |row| row.get(0))
         .map_err(|_| AuthError::Internal)
@@ -1856,7 +1877,7 @@ fn failure_report(
 }
 
 /// The content-free F-030 sweep checkpoint timestamp, if one exists.
-fn sweep_checkpoint(data_dir: &Path) -> Option<String> {
+pub(crate) fn sweep_checkpoint(data_dir: &Path) -> Option<String> {
     let path = data_dir
         .join(crate::server::uploads::MAINTENANCE_DIR)
         .join(crate::server::uploads::SWEEP_CHECKPOINT);
@@ -2467,6 +2488,20 @@ mod reference_tests {
     use crate::server::test_support::{fixture_channel, migrated_connection};
     use rusqlite::params;
 
+    fn channel_rows(connection: &Connection, table: &str, channel: &str) -> i64 {
+        let sql = if table == "trim_items" {
+            "SELECT COUNT(*) FROM trim_items i
+             JOIN trim_jobs j ON j.job_id = i.job_id
+             WHERE j.channel_id = ?1"
+                .to_owned()
+        } else {
+            format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1")
+        };
+        connection
+            .query_row(&sql, params![channel], |row| row.get(0))
+            .unwrap()
+    }
+
     #[test]
     fn deletion_removes_agent_rows_with_every_reference() {
         let mut connection = migrated_connection();
@@ -2570,6 +2605,38 @@ mod reference_tests {
                 ],
             )
             .unwrap();
+        // F-046 content-free trim records are removed before the channel row so
+        // the verified-zero gate stays honest.
+        let trim_job = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO trim_jobs
+                 (job_id, channel_id, org_id, source, actor_account_id, generation,
+                  retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+                  checkpoint_json, counts_json, report_json, created_at, updated_at,
+                  completed_at, outcome, error_class)
+                 VALUES (?1, ?2, ?3, 'policy', NULL, 1, 0, '2030-01-01T00:00:00Z', 1,
+                         ?4, 'completed', '{}', '{}', '{}', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'completed', NULL)",
+                params![trim_job, channel, org, "a".repeat(64)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO trim_items (job_id, thread_id, size_bytes, state, reason)
+                 VALUES (?1, ?2, 0, 'retired', NULL)",
+                params![trim_job, message],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_retirements
+                 (channel_id, org_id, message_id, thread_id, job_id,
+                  retention_revision, retired_at)
+                 VALUES (?1, ?2, ?3, ?3, ?4, 0, '2026-01-01T00:00:00Z')",
+                params![channel, org, message, trim_job],
+            )
+            .unwrap();
         connection
             .execute(
                 "INSERT INTO channel_lifecycle (channel_id, phase, updated_at)
@@ -2591,14 +2658,11 @@ mod reference_tests {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         delete_channel_rows(&mut connection, &channel, &job, now).expect("deletion");
         for table in DELETE_TABLES {
-            let count: i64 = connection
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1"),
-                    params![channel],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 0, "{table} must be empty");
+            assert_eq!(
+                channel_rows(&connection, table, &channel),
+                0,
+                "{table} must be empty"
+            );
         }
     }
 
@@ -2770,14 +2834,11 @@ mod reference_tests {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         delete_channel_rows(&mut connection, &channel, &job, now).expect("deletion");
         for table in DELETE_TABLES {
-            let count: i64 = connection
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1"),
-                    params![channel],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 0, "{table} must be empty");
+            assert_eq!(
+                channel_rows(&connection, table, &channel),
+                0,
+                "{table} must be empty"
+            );
         }
     }
 }
@@ -2839,6 +2900,20 @@ mod failure_tests {
     use super::*;
     use crate::server::test_support::{fixture_channel, migrated_connection};
     use rusqlite::params;
+
+    fn channel_rows(connection: &Connection, table: &str, channel: &str) -> i64 {
+        let sql = if table == "trim_items" {
+            "SELECT COUNT(*) FROM trim_items i
+             JOIN trim_jobs j ON j.job_id = i.job_id
+             WHERE j.channel_id = ?1"
+                .to_owned()
+        } else {
+            format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1")
+        };
+        connection
+            .query_row(&sql, params![channel], |row| row.get(0))
+            .unwrap()
+    }
 
     fn now() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_000)
@@ -2996,14 +3071,11 @@ mod failure_tests {
             }
         }
         for table in DELETE_TABLES {
-            let count: i64 = connection
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1"),
-                    params![channel],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 0, "{table} must be empty");
+            assert_eq!(
+                channel_rows(&connection, table, &channel),
+                0,
+                "{table} must be empty"
+            );
         }
     }
 

@@ -171,13 +171,29 @@ enum HistoryCommand {
         older_than_seconds: Option<u64>,
         attachments_only: bool,
     },
-    /// Apply one unexpired local preview (F-045).
-    Apply { preview_id: String },
+    /// Apply one unexpired local preview (F-045), or request one authorised
+    /// server trim from an unexpired server preview (F-046).
+    Apply {
+        preview_id: String,
+        channel: Option<String>,
+        profile: Option<String>,
+        confirm: Option<String>,
+    },
     /// Rehydrate one evicted thread from the server (F-045).
     Retrieve {
         profile: Option<String>,
         channel: String,
         thread: String,
+    },
+    /// Read one trim or purge job's durable status (F-046).
+    Status {
+        profile: Option<String>,
+        job_id: String,
+    },
+    /// Cancel one trim job (F-046).
+    Cancel {
+        profile: Option<String>,
+        job_id: String,
     },
 }
 
@@ -1243,6 +1259,9 @@ fn route_history(args: &[String]) -> Route {
         }
         [apply, rest @ ..] if apply == "apply" => {
             let mut preview: Option<String> = None;
+            let mut channel: Option<String> = None;
+            let mut profile: Option<String> = None;
+            let mut confirm: Option<String> = None;
             let mut json = false;
             let mut index = 0;
             while index < rest.len() {
@@ -1253,6 +1272,36 @@ fn route_history(args: &[String]) -> Route {
                         }
                         match rest.get(index + 1) {
                             Some(value) => preview = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--confirm" => {
+                        if confirm.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => confirm = Some(value.clone()),
                             None => return Route::Failure(ErrorBody::unsupported()),
                         }
                         index += 2;
@@ -1273,7 +1322,18 @@ fn route_history(args: &[String]) -> Route {
             if Uuid::parse_str(&preview_id).is_err() {
                 return Route::Failure(ErrorBody::invalid_request());
             }
-            Route::History(HistoryCommand::Apply { preview_id })
+            // A server trim names the channel, profile and phrase; a local apply
+            // names only the preview (F-045/F-046).
+            let server = channel.is_some() || profile.is_some() || confirm.is_some();
+            if server && (channel.is_none() || profile.is_none() || confirm.is_none()) {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::History(HistoryCommand::Apply {
+                preview_id,
+                channel,
+                profile,
+                confirm,
+            })
         }
         [retrieve, rest @ ..] if retrieve == "retrieve" => {
             let mut profile: Option<String> = None;
@@ -1333,6 +1393,68 @@ fn route_history(args: &[String]) -> Route {
                 profile,
                 channel,
                 thread,
+            })
+        }
+        [status, job_id, rest @ ..] if status == "status" => {
+            let mut profile: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json || Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            Route::History(HistoryCommand::Status {
+                profile,
+                job_id: job_id.clone(),
+            })
+        }
+        [cancel, job_id, rest @ ..] if cancel == "cancel" => {
+            let mut profile: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json || Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            Route::History(HistoryCommand::Cancel {
+                profile,
+                job_id: job_id.clone(),
             })
         }
         _ => Route::Failure(ErrorBody::unsupported()),
@@ -1783,7 +1905,23 @@ fn history_command(command: HistoryCommand) -> ExitCode {
             older_than_seconds,
             attachments_only,
         )),
-        HistoryCommand::Apply { preview_id } => service_result(service::history_apply(&preview_id)),
+        HistoryCommand::Apply {
+            preview_id,
+            channel,
+            profile,
+            confirm,
+        } => {
+            if let (Some(channel), Some(profile), Some(confirm)) = (channel, profile, confirm) {
+                service_result(service::history_trim(
+                    &profile,
+                    &channel,
+                    &preview_id,
+                    &confirm,
+                ))
+            } else {
+                service_result(service::history_apply(&preview_id))
+            }
+        }
         HistoryCommand::Retrieve {
             profile,
             channel,
@@ -1793,6 +1931,12 @@ fn history_command(command: HistoryCommand) -> ExitCode {
             &channel,
             &thread,
         )),
+        HistoryCommand::Status { profile, job_id } => {
+            service_result(service::job_status(profile.as_deref(), &job_id))
+        }
+        HistoryCommand::Cancel { profile, job_id } => {
+            service_result(service::history_cancel(profile.as_deref(), &job_id))
+        }
     }
 }
 
@@ -3304,8 +3448,9 @@ Usage:
                                 latest purge job and the honest residual
                                 retention.
   postquay job status JOB_ID [--profile NAME] --json
-                                Show one purge job's phase, checkpoint, counts,
-                                honest residual report and terminal outcome.
+                                Show one purge or trim job's phase, checkpoint,
+                                counts, honest residual report and terminal
+                                outcome (kind is purge or trim).
   postquay history preview --channel NAME_OR_ID --scope local|server
                 (--before UTC | --older-than AGE) [--profile NAME]
                 [--attachments-only] --json
@@ -3335,6 +3480,29 @@ Usage:
                                 unsupported (exit 2), a purged channel
                                 channel_purged (exit 3) and a revoked membership
                                 membership_revoked (exit 5).
+  postquay history apply --profile NAME --channel NAME_OR_ID
+                --preview PREVIEW_ID --confirm \"TRIM NAME ID8 COUNT\" --json
+                                Request one authorised server trim from an
+                                unexpired server preview. It requires a fresh
+                                sign-in and a human administrator role, records a
+                                checkpointed job distinct from a purge and
+                                returns its job ID. A stale, consumed or changed
+                                preview is stale_preview (exit 6), a second job
+                                trim_in_progress (exit 6) and a legal hold
+                                retention_blocked (exit 2). It never prints a
+                                body, subject, name, label, path or token.
+  postquay history status JOB_ID [--profile NAME] --json
+                                Show one trim or purge job's phase, checkpoint,
+                                committed counts, honest residual report and
+                                terminal outcome. A trim job reports kind trim,
+                                the retention revision and no content.
+  postquay history cancel JOB_ID [--profile NAME] --json
+                                Cancel a running trim job and report the
+                                committed threads, messages and bytes with no
+                                undo. A terminal job or a purge job answers
+                                job_not_cancellable (exit 2); an unknown job is
+                                the uniform 404 (exit 3). It requires a fresh
+                                sign-in and a human administrator role.
   postquay history retrieve --channel NAME_OR_ID --thread THREAD_ID
                 [--profile NAME] --json
                                 Rehydrate one evicted thread while the server
@@ -3899,6 +4067,67 @@ mod tests {
             Route::Failure(error) if error.code == "operator_forbidden"
         ));
         assert!(help().contains("postquay job status JOB_ID [--profile NAME] --json"));
+    }
+
+    #[test]
+    fn routes_history_status_cancel_and_server_apply() {
+        let id = Uuid::new_v4().to_string();
+        match route(&args(&["history", "status", &id, "--json"]), false) {
+            Route::History(HistoryCommand::Status { profile, job_id }) => {
+                assert_eq!(profile, None);
+                assert_eq!(job_id, id);
+            }
+            _ => panic!("expected the history status route"),
+        }
+        match route(
+            &args(&["history", "cancel", &id, "--profile", "eng", "--json"]),
+            false,
+        ) {
+            Route::History(HistoryCommand::Cancel { profile, job_id }) => {
+                assert_eq!(profile.as_deref(), Some("eng"));
+                assert_eq!(job_id, id);
+            }
+            _ => panic!("expected the history cancel route"),
+        }
+        match route(
+            &args(&[
+                "history",
+                "apply",
+                "--profile",
+                "eng",
+                "--channel",
+                "pilot",
+                "--preview",
+                &id,
+                "--confirm",
+                "TRIM pilot 12345678 1",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::History(HistoryCommand::Apply {
+                preview_id,
+                channel,
+                profile,
+                confirm,
+            }) => {
+                assert_eq!(preview_id, id);
+                assert_eq!(channel.as_deref(), Some("pilot"));
+                assert_eq!(profile.as_deref(), Some("eng"));
+                assert_eq!(confirm.as_deref(), Some("TRIM pilot 12345678 1"));
+            }
+            _ => panic!("expected the server history apply route"),
+        }
+        // A partial server apply is refused before dispatch.
+        assert!(matches!(
+            route(
+                &args(&["history", "apply", "--channel", "pilot", "--preview", &id, "--json"]),
+                false
+            ),
+            Route::Failure(error) if error.code == "invalid_request"
+        ));
+        assert!(help().contains("postquay history status JOB_ID"));
+        assert!(help().contains("postquay history cancel JOB_ID"));
     }
 
     #[test]

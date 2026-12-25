@@ -632,6 +632,26 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Request one authorised server history trim (F-046).
+    fn history_trim(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Cancel one trim job (F-046).
+    fn history_cancel(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _job_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     /// Archive one channel (F-040).
     fn lifecycle_archive(
         &self,
@@ -1359,6 +1379,34 @@ impl RemoteApi for UreqRemoteApi {
     ) -> Result<HttpResponse, ClientError> {
         bearer_post(
             &format!("{origin}/v1/admin/channels/{channel_id}/history/preview"),
+            access_token,
+            body,
+        )
+    }
+
+    fn history_trim(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/history/trim"),
+            access_token,
+            body,
+        )
+    }
+
+    fn history_cancel(
+        &self,
+        origin: &str,
+        access_token: &str,
+        job_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/jobs/{job_id}/cancel"),
             access_token,
             body,
         )

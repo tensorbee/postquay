@@ -116,6 +116,10 @@ pub enum Handler {
     HistoryPreview,
     /// One retention status read (F-044).
     RetentionStatus,
+    /// One authorised server history trim request (F-046).
+    HistoryTrim,
+    /// One trim job cancellation (F-046).
+    JobCancel,
     PurgeApprove,
     PurgeRequest,
     JobStatus,
@@ -470,6 +474,18 @@ pub const ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: Method::POST,
+        path: "/v1/admin/channels/{channel_id}/history/trim",
+        auth: AuthClass::Tenant,
+        handler: Handler::HistoryTrim,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/admin/jobs/{job_id}/cancel",
+        auth: AuthClass::Tenant,
+        handler: Handler::JobCancel,
+    },
+    RouteSpec {
+        method: Method::POST,
         path: "/v1/admin/channels/{channel_id}/purge/approve",
         auth: AuthClass::Tenant,
         handler: Handler::PurgeApprove,
@@ -653,6 +669,8 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::GET, Handler::LifecycleStatus) => get(routes::lifecycle::status),
         (Method::POST, Handler::HistoryPreview) => post(routes::retention::preview),
         (Method::GET, Handler::RetentionStatus) => get(routes::retention::status),
+        (Method::POST, Handler::HistoryTrim) => post(routes::retention::trim),
+        (Method::POST, Handler::JobCancel) => post(routes::retention::cancel),
         (Method::POST, Handler::PurgeApprove) => post(routes::lifecycle::purge_approve),
         (Method::POST, Handler::PurgeRequest) => post(routes::lifecycle::purge),
         (Method::GET, Handler::JobStatus) => get(routes::lifecycle::job_status),
@@ -1241,7 +1259,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 66);
+        assert_eq!(ROUTES.len(), 68);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1297,7 +1315,9 @@ mod tests {
                 | "/v1/admin/jobs/{job_id}"
                 | "/v1/admin/channels/{channel_id}/lifecycle"
                 | "/v1/admin/channels/{channel_id}/history/preview"
+                | "/v1/admin/channels/{channel_id}/history/trim"
                 | "/v1/admin/channels/{channel_id}/retention"
+                | "/v1/admin/jobs/{job_id}/cancel"
                 | "/v1/channels/{channel_id}/duties"
                 | "/v1/channels/{channel_id}/uploads"
                 | "/v1/uploads/{upload_id}"

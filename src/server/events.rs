@@ -34,6 +34,8 @@ pub const ACCOUNT_LEFT: &str = "account_left";
 pub const CHANNEL_ARCHIVED: &str = "channel_archived";
 /// F-040: one committed restore of a channel, with its invalidation counts.
 pub const CHANNEL_RESTORED: &str = "channel_restored";
+/// F-046: one committed server history trim, with IDs, integers and a cutoff.
+pub const HISTORY_RETIRED: &str = "history_retired";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributionSnapshot {

@@ -304,6 +304,7 @@ mod acceptance {
     const ORG: &str = "33333333-3333-4333-8333-333333333333";
     const TEST_A: &str = "acceptance::three_messages_ingest_once_across_a_restart";
     const TEST_B: &str = "acceptance::repair_rebuilds_a_multipage_snapshot_across_a_restart";
+    const TEST_C: &str = "acceptance::a_retired_marker_without_a_local_copy_becomes_a_placeholder";
 
     fn tools_available() -> bool {
         let dbus = Command::new("dbus-run-session")
@@ -635,6 +636,103 @@ mod acceptance {
         assert_eq!(status, 201, "publish failed: {published}");
         assert_eq!(published["message_id"].as_str(), Some(message_id.as_str()));
         message_id
+    }
+
+    /// Publish one standalone status message: a status thread is resolved by
+    /// definition and so eligible for a server trim (F-046).
+    fn publish_status(
+        server: &TestServer,
+        token: &str,
+        channel_id: &str,
+        session_id: &str,
+        generation: i64,
+        body: &str,
+    ) -> String {
+        let message_id = Uuid::new_v4().to_string();
+        let (status, published) = post(
+            server.address,
+            &format!("/v1/channels/{channel_id}/messages"),
+            &json!({
+                "message_id": message_id,
+                "operation_id": Uuid::new_v4().to_string(),
+                "generation": generation,
+                "session_id": session_id,
+                "kind": "status",
+                "subject": "synthetic retired subject",
+                "body": body,
+            }),
+            Some(token),
+        );
+        assert_eq!(status, 201, "publish failed: {published}");
+        message_id
+    }
+
+    fn history_preview(server: &TestServer, token: &str, channel_id: &str) -> (u16, Value) {
+        post(
+            server.address,
+            &format!("/v1/admin/channels/{channel_id}/history/preview"),
+            &json!({"scope": "server", "before": "2030-01-01T00:00:00Z"}),
+            Some(token),
+        )
+    }
+
+    fn trim_request(
+        server: &TestServer,
+        token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> (u16, Value) {
+        post(
+            server.address,
+            &format!("/v1/admin/channels/{channel_id}/history/trim"),
+            body,
+            Some(token),
+        )
+    }
+
+    fn wait_for_trim(server: &TestServer, token: &str, job_id: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let (status, body) = get(
+                server.address,
+                &format!("/v1/admin/jobs/{job_id}"),
+                Some(token),
+            );
+            assert_eq!(status, 200, "{body}");
+            let phase = body["phase"].as_str().unwrap_or_default();
+            if matches!(phase, "completed" | "failed" | "cancelled") {
+                return body;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the trim job did not reach a terminal phase: {body}"
+            );
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn message_placeholder(
+        home: &Path,
+        message_id: &str,
+    ) -> (String, String, Option<String>, Option<String>, Option<i64>) {
+        let connection =
+            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        connection
+            .query_row(
+                "SELECT subject, body, evicted_at, eviction_reason, remote_seq
+                 FROM messages WHERE message_id = ?1",
+                rusqlite::params![message_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("message row")
     }
 
     fn cursor_detail(home: &Path) -> (i64, Option<i64>, Option<i64>, String, Option<String>) {
@@ -1182,6 +1280,169 @@ mod acceptance {
             resumed.is_some(),
             "the restarted daemon resumed the pinned snapshot: {requests:?}"
         );
+
+        stop_daemon(home.path(), daemon);
+        let _ = server.stop_gracefully();
+    }
+
+    /// S8-R8/F-046: a device that never cached a message ingests the server's
+    /// content-free retired marker, keeps a placeholder (never a blank live
+    /// row), advances the cursor and refuses an explicit retrieval.
+    #[test]
+    fn a_retired_marker_without_a_local_copy_becomes_a_placeholder() {
+        if !enter_disposable(TEST_C) {
+            return;
+        }
+        start_gnome_keyring();
+        let issuer = TestIssuer::start();
+        let server_dir = private_tempdir();
+        let config = write_config(
+            server_dir.path(),
+            "127.0.0.1:0",
+            "https://comms.example.test",
+            &issuer,
+        );
+        let server = TestServer::start(&config, server_dir);
+        wait_until_ready(server.address);
+        let origin = format!("http://{}", server.address);
+
+        let home = private_tempdir();
+        let daemon = start_daemon(home.path());
+        let login = run(
+            home.path(),
+            &[
+                "login",
+                "--profile",
+                "eng",
+                "--origin",
+                &origin,
+                "--device-code",
+                "--yes",
+            ],
+        );
+        assert!(login.status.success(), "login failed: {}", envelope(&login));
+        // The daemon creates the channel but does not start syncing yet, so
+        // this device has no local copy when the server retires the thread.
+        let channel = ok(
+            home.path(),
+            &[
+                "channel",
+                "create",
+                "remote",
+                "--profile",
+                "eng",
+                "--agent",
+                "infra",
+            ],
+        );
+        let remote_channel_id = channel["data"]["remote_channel_id"]
+            .as_str()
+            .expect("remote channel id")
+            .to_owned();
+        let agent_id = channel["data"]["agent_id"]
+            .as_str()
+            .expect("agent id")
+            .to_owned();
+
+        // A fresh admin sign-in for the same synthetic account publishes one
+        // status thread and retires it through the real preview/trim routes.
+        let admin = admin_token(&issuer, &server);
+        let generation = channel_generation(&server, &admin, &remote_channel_id);
+        let session = create_session(&server, &admin, &remote_channel_id, &agent_id);
+        let message_id = publish_status(
+            &server,
+            &admin,
+            &remote_channel_id,
+            &session,
+            generation,
+            "synthetic retired body",
+        );
+        let (status, preview) = history_preview(&server, &admin, &remote_channel_id);
+        assert_eq!(status, 200, "{preview}");
+        assert_eq!(preview["counts"]["threads"].as_i64(), Some(1));
+        let preview_id = preview["preview_id"]
+            .as_str()
+            .expect("preview id")
+            .to_owned();
+        let phrase = preview["phrase"].as_str().expect("phrase").to_owned();
+        assert_eq!(phrase, format!("TRIM remote {} 1", &remote_channel_id[..8]));
+        let (status, request) = trim_request(
+            &server,
+            &admin,
+            &remote_channel_id,
+            &json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "preview_id": preview_id,
+                "confirm": phrase,
+            }),
+        );
+        assert_eq!(status, 200, "{request}");
+        let job_id = request["job_id"].as_str().expect("job id").to_owned();
+        let terminal = wait_for_trim(&server, &admin, &job_id);
+        assert_eq!(terminal["phase"].as_str(), Some("completed"), "{terminal}");
+
+        // The device now ingests the retired marker as its first view of the
+        // thread. The cursor advances; the row is a content-free placeholder.
+        ok(
+            home.path(),
+            &["channel", "start", "remote", "--profile", "eng"],
+        );
+        wait_lag_zero(home.path(), Duration::from_secs(20));
+        let (last_seq, _head, _generation, state, _error) = cursor_detail(home.path());
+        assert!(last_seq >= 1, "the cursor advanced past the marker");
+        assert_eq!(state, "idle");
+        let (subject, body, evicted, reason, remote_seq) =
+            message_placeholder(home.path(), &message_id);
+        assert_eq!(subject, "", "the marker carries no subject");
+        assert_eq!(body, "", "the marker carries no body");
+        assert!(
+            evicted.is_some(),
+            "a retired marker without a local copy is a placeholder"
+        );
+        assert_eq!(reason.as_deref(), Some("server_retirement"));
+        assert!(
+            remote_seq.is_some(),
+            "the placeholder records the message's server sequence"
+        );
+        let attachments: i64 = {
+            let connection =
+                rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM message_attachments WHERE message_id = ?1",
+                    rusqlite::params![message_id],
+                    |row| row.get(0),
+                )
+                .expect("attachments")
+        };
+        assert_eq!(attachments, 0, "no attachment rows are invented");
+
+        // Explicit retrieval cannot restore content the server no longer has.
+        let retrieved = run(
+            home.path(),
+            &[
+                "history",
+                "retrieve",
+                "--channel",
+                "remote",
+                "--thread",
+                &message_id,
+                "--profile",
+                "eng",
+                "--json",
+            ],
+        );
+        assert_eq!(retrieved.status.code(), Some(3), "{retrieved:?}");
+        assert_eq!(
+            envelope(&retrieved)["error"]["code"].as_str(),
+            Some("content_unavailable")
+        );
+        // The refused retrieval leaves the placeholder untouched.
+        let (subject, body, evicted, reason, _) = message_placeholder(home.path(), &message_id);
+        assert_eq!(subject, "");
+        assert_eq!(body, "");
+        assert!(evicted.is_some());
+        assert_eq!(reason.as_deref(), Some("server_retirement"));
 
         stop_daemon(home.path(), daemon);
         let _ = server.stop_gracefully();

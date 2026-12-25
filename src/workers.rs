@@ -269,6 +269,18 @@ pub enum WorkerRequest {
         channel_id: String,
         body: Value,
     },
+    /// Request one authorised server history trim (F-046).
+    HistoryTrim {
+        channel_id: String,
+        body: Value,
+        operation_id: String,
+    },
+    /// Cancel one trim job (F-046).
+    HistoryCancel {
+        job_id: String,
+        body: Value,
+        operation_id: String,
+    },
     /// Fetch one evicted thread's events for explicit retrieval (F-045).
     HistoryRetrieve {
         channel_id: String,
@@ -658,6 +670,10 @@ pub enum WorkerOutcome {
     LifecyclePreview(Value),
     /// One server retention preview (F-044).
     HistoryPreview(Value),
+    /// One committed server history trim request (F-046).
+    HistoryTrimmed(Value),
+    /// One cancelled trim job (F-046).
+    HistoryCancelled(Value),
     /// One explicit retrieval page set (F-045).
     HistoryRetrieved(Value),
     /// One committed archive, restore or purge request (F-040, F-043).
@@ -1983,6 +1999,34 @@ fn run_job(
                 Err(failure) => WorkerReport::failed(failure),
             }
         }
+        WorkerRequest::HistoryTrim {
+            channel_id,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            remote.history_trim(&identity.origin, token, &channel_id, &body)
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::HistoryTrimmed(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::HistoryCancel {
+            job_id,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            remote.history_cancel(&identity.origin, token, &job_id, &body)
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::HistoryCancelled(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         WorkerRequest::HistoryRetrieve {
             channel_id,
             thread_id,

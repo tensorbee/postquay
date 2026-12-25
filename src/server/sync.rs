@@ -119,6 +119,10 @@ pub fn message_json(message: &MessageRecord, seq: Option<i64>) -> Value {
             })
             .collect::<Vec<_>>(),
     });
+    if message.retired {
+        // Content-free marker: IDs, kind, timestamps and attribution only.
+        value["retired"] = json!(true);
+    }
     if let Some(seq) = seq {
         value["seq"] = json!(seq);
     }
@@ -209,6 +213,30 @@ pub fn events_page(
         if !exists {
             return Err(AuthError::ContentUnavailable);
         }
+        // A thread whose messages were all retired has no retrievable content;
+        // an explicit retrieval answers 410 rather than a marker-only page
+        // (F-045/F-046).
+        let live: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages
+                               WHERE channel_id = ?1 AND thread_id = ?2)",
+                params![channel_id, thread_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        if !live {
+            let retired: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM message_retirements
+                                   WHERE channel_id = ?1 AND thread_id = ?2)",
+                    params![channel_id, thread_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| AuthError::Internal)?;
+            if retired {
+                return Err(AuthError::ContentUnavailable);
+            }
+        }
     }
     let retention_revision = retention_revision(&transaction, channel_id)?;
     let mut events: Vec<ChannelEvent> = Vec::new();
@@ -230,11 +258,15 @@ pub fn events_page(
                         (SELECT n.name FROM channel_agent_names n
                          WHERE n.channel_id = m.channel_id
                            AND n.agent_id = m.recipient_agent_id AND n.retired_at IS NULL
-                         LIMIT 1)
+                         LIMIT 1),
+                        r.message_id
                  FROM events e
                  LEFT JOIN messages m ON m.channel_id = e.channel_id
                                     AND e.kind = 'message_published'
                                     AND m.message_id = json_extract(e.payload, '$.message_id')
+                 LEFT JOIN message_retirements r ON r.channel_id = e.channel_id
+                                    AND e.kind = 'message_published'
+                                    AND r.message_id = json_extract(e.payload, '$.message_id')
                  WHERE e.channel_id = ?1 AND e.seq >= ?2
                    AND (?3 IS NULL OR json_extract(e.payload, '$.thread_id') = ?3)
                  ORDER BY e.seq
@@ -352,14 +384,17 @@ pub fn snapshot_page(
                          WHERE n.channel_id = m.channel_id
                            AND n.agent_id = m.recipient_agent_id AND n.retired_at IS NULL
                          LIMIT 1),
+                        e.payload, r.message_id,
                         e.actor_account_id, e.actor_device_id, e.actor_agent_id,
                         e.actor_session_id, e.actor_username, e.actor_hostname,
-                        e.actor_agent_name
-                 FROM messages m
-                 JOIN events e ON e.channel_id = m.channel_id
-                             AND e.kind = 'message_published'
-                             AND json_extract(e.payload, '$.message_id') = m.message_id
-                 WHERE m.channel_id = ?1 AND e.seq >= ?2 AND e.seq <= ?3
+                        e.actor_agent_name, e.created_at
+                 FROM events e
+                 LEFT JOIN messages m ON m.channel_id = e.channel_id
+                                    AND m.message_id = json_extract(e.payload, '$.message_id')
+                 LEFT JOIN message_retirements r ON r.channel_id = e.channel_id
+                                    AND r.message_id = json_extract(e.payload, '$.message_id')
+                 WHERE e.channel_id = ?1 AND e.kind = 'message_published'
+                   AND e.seq >= ?2 AND e.seq <= ?3
                  ORDER BY e.seq
                  LIMIT ?4",
             )
@@ -368,42 +403,93 @@ pub fn snapshot_page(
             .query_map(
                 params![channel_id, first, head, MAX_EVENT_PAGE as i64],
                 |row| {
-                    Ok(MessageRecord {
-                        seq: row.get(0)?,
-                        message_id: row.get(1)?,
-                        thread_id: row.get(2)?,
-                        parent_id: row.get(3)?,
-                        sender_agent_id: row.get(4)?,
-                        recipient_agent_id: row.get(5)?,
-                        kind: row.get(6)?,
-                        requires_response: row.get::<_, i64>(7)? != 0,
-                        subject: row.get(8)?,
-                        body: row.get(9)?,
-                        created_at: row.get(10)?,
-                        sender: row
-                            .get::<_, Option<String>>(11)?
-                            .unwrap_or_else(|| "unknown".into()),
-                        recipient: row.get(12)?,
-                        actor_account_id: row.get(13)?,
-                        actor_device_id: row.get(14)?,
-                        actor_agent_id: row.get(15)?,
-                        actor_session_id: row.get(16)?,
-                        actor_username: row.get(17)?,
-                        actor_hostname: row.get(18)?,
-                        actor_agent_name: row.get(19)?,
-                        attachments: Vec::new(),
-                    })
+                    let present: Option<String> = row.get(1)?;
+                    let retired: Option<String> = row.get(14)?;
+                    let message = match present {
+                        Some(message_id) => Some(MessageRecord {
+                            seq: row.get(0)?,
+                            message_id,
+                            thread_id: row.get(2)?,
+                            parent_id: row.get(3)?,
+                            sender_agent_id: row.get(4)?,
+                            recipient_agent_id: row.get(5)?,
+                            kind: row.get(6)?,
+                            requires_response: row.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0,
+                            subject: row.get(8)?,
+                            body: row.get(9)?,
+                            created_at: row.get(10)?,
+                            sender: row
+                                .get::<_, Option<String>>(11)?
+                                .unwrap_or_else(|| "unknown".into()),
+                            recipient: row.get(12)?,
+                            actor_account_id: row.get(15)?,
+                            actor_device_id: row.get(16)?,
+                            actor_agent_id: row.get(17)?,
+                            actor_session_id: row.get(18)?,
+                            actor_username: row.get(19)?,
+                            actor_hostname: row.get(20)?,
+                            actor_agent_name: row.get(21)?,
+                            attachments: Vec::new(),
+                            retired: false,
+                        }),
+                        None => retired.map(|message_id| {
+                            let payload: String = row.get(13).unwrap_or_default();
+                            let value: Value =
+                                serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+                            let text = |key: &str| {
+                                value.get(key).and_then(Value::as_str).map(str::to_owned)
+                            };
+                            let kind = text("kind").unwrap_or_else(|| "status".to_owned());
+                            MessageRecord {
+                                seq: row.get(0).unwrap_or(0),
+                                thread_id: text("thread_id").unwrap_or_else(|| message_id.clone()),
+                                parent_id: text("parent_id"),
+                                sender_agent_id: row
+                                    .get::<_, Option<String>>(17)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| "unknown".to_owned()),
+                                recipient_agent_id: text("recipient"),
+                                sender: row
+                                    .get::<_, Option<String>>(21)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| "unknown".into()),
+                                recipient: None,
+                                requires_response: kind == crate::threads::QUESTION,
+                                kind,
+                                subject: String::new(),
+                                body: String::new(),
+                                created_at: row.get(22).unwrap_or_default(),
+                                message_id,
+                                actor_account_id: row.get(15).ok(),
+                                actor_device_id: row.get(16).ok(),
+                                actor_agent_id: row.get(17).ok(),
+                                actor_session_id: row.get(18).ok(),
+                                actor_username: row.get(19).ok(),
+                                actor_hostname: row.get(20).ok(),
+                                actor_agent_name: row.get(21).ok(),
+                                attachments: Vec::new(),
+                                retired: true,
+                            }
+                        }),
+                    };
+                    Ok(message)
                 },
             )
             .map_err(|_| AuthError::Internal)?;
         for row in rows {
-            let mut message = row.map_err(|_| AuthError::Internal)?;
-            message.attachments = crate::server::uploads::attachments_for_message(
-                &transaction,
-                channel_id,
-                &message.message_id,
-            )
-            .unwrap_or_default();
+            let Some(mut message) = row.map_err(|_| AuthError::Internal)? else {
+                continue;
+            };
+            if !message.retired {
+                message.attachments = crate::server::uploads::attachments_for_message(
+                    &transaction,
+                    channel_id,
+                    &message.message_id,
+                )
+                .unwrap_or_default();
+            }
             let bytes = serialized_len(&message_json(&message, Some(message.seq)));
             if !messages.is_empty() && serialized + bytes > MAX_PAGE_SERIALIZED_BYTES {
                 break;
@@ -422,11 +508,14 @@ pub fn snapshot_page(
         transaction
             .query_row(
                 "SELECT EXISTS(
-                     SELECT 1 FROM messages m
-                     JOIN events e ON e.channel_id = m.channel_id
-                                 AND e.kind = 'message_published'
-                                 AND json_extract(e.payload, '$.message_id') = m.message_id
-                     WHERE m.channel_id = ?1 AND e.seq > ?2 AND e.seq <= ?3
+                     SELECT 1 FROM events e
+                     LEFT JOIN messages m ON m.channel_id = e.channel_id
+                                        AND m.message_id = json_extract(e.payload, '$.message_id')
+                     LEFT JOIN message_retirements r ON r.channel_id = e.channel_id
+                                        AND r.message_id = json_extract(e.payload, '$.message_id')
+                     WHERE e.channel_id = ?1 AND e.kind = 'message_published'
+                       AND e.seq > ?2 AND e.seq <= ?3
+                       AND (m.message_id IS NOT NULL OR r.message_id IS NOT NULL)
                  )",
                 params![channel_id, next_after_seq, head],
                 |row| row.get::<_, bool>(0),
@@ -457,6 +546,8 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelEvent> {
     let actor_hostname: Option<String> = row.get(10)?;
     let actor_agent_name: Option<String> = row.get(11)?;
     let message_id: Option<String> = row.get(12)?;
+    let retired_message_id: Option<String> = row.get(24)?;
+    let payload: String = row.get(3)?;
     let message = match message_id {
         Some(message_id) => Some(MessageRecord {
             seq: row.get(0)?,
@@ -482,14 +573,16 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelEvent> {
             actor_hostname: actor_hostname.clone(),
             actor_agent_name: actor_agent_name.clone(),
             attachments: Vec::new(),
+            retired: false,
         }),
-        None => None,
+        None => retired_message_id
+            .map(|message_id| retired_message(&payload, message_id, row, actor_agent_id.clone())),
     };
     Ok(ChannelEvent {
         seq: row.get(0)?,
         event_id: row.get(1)?,
         kind: row.get(2)?,
-        payload: row.get(3)?,
+        payload,
         created_at: row.get(4)?,
         actor_account_id,
         actor_device_id,
@@ -500,6 +593,48 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelEvent> {
         actor_agent_name,
         message,
     })
+}
+
+/// A content-free record for a message retired by a trim. It is built from the
+/// immutable `message_published` payload and the event's attribution snapshot,
+/// so a page never carries an error or drops the sequence (S8-R8).
+fn retired_message(
+    payload: &str,
+    message_id: String,
+    row: &rusqlite::Row<'_>,
+    actor_agent_id: Option<String>,
+) -> MessageRecord {
+    let value: Value = serde_json::from_str(payload).unwrap_or_else(|_| json!({}));
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    let kind = text("kind").unwrap_or_else(|| "status".to_owned());
+    MessageRecord {
+        seq: row.get(0).unwrap_or(0),
+        thread_id: text("thread_id").unwrap_or_else(|| message_id.clone()),
+        parent_id: text("parent_id"),
+        sender_agent_id: actor_agent_id.unwrap_or_else(|| "unknown".to_owned()),
+        recipient_agent_id: text("recipient"),
+        sender: row
+            .get::<_, Option<String>>(11)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".into()),
+        recipient: None,
+        requires_response: kind == crate::threads::QUESTION,
+        kind,
+        subject: String::new(),
+        body: String::new(),
+        created_at: row.get(4).unwrap_or_default(),
+        message_id,
+        actor_account_id: row.get(5).ok(),
+        actor_device_id: row.get(6).ok(),
+        actor_agent_id: row.get(7).ok(),
+        actor_session_id: row.get(8).ok(),
+        actor_username: row.get(9).ok(),
+        actor_hostname: row.get(10).ok(),
+        actor_agent_name: row.get(11).ok(),
+        attachments: Vec::new(),
+        retired: true,
+    }
 }
 
 #[cfg(test)]

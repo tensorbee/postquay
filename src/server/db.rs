@@ -355,6 +355,42 @@ pub enum WriteRequest {
         report: serde_json::Value,
         reply: oneshot::Sender<Result<(), AuthError>>,
     },
+    /// Request one authorised server history trim (F-046).
+    TrimRequest {
+        context: AuthContext,
+        input: crate::server::retention::TrimRequest,
+        reply: oneshot::Sender<Result<crate::server::retention::TrimOutcome, AuthError>>,
+    },
+    /// Cancel one trim job (F-046).
+    TrimCancel {
+        context: AuthContext,
+        input: crate::server::retention::TrimCancelInput,
+        reply: oneshot::Sender<Result<crate::server::retention::TrimCancelOutcome, AuthError>>,
+    },
+    /// Advance one trim job step inside a short writer transaction (F-046).
+    TrimStep {
+        job_id: String,
+        reply: oneshot::Sender<Result<crate::server::retention::TrimStepAction, AuthError>>,
+    },
+    /// Record the file deletion counts of one trim batch (F-046).
+    TrimFilesDone {
+        job_id: String,
+        report: crate::server::retention::TrimFileReport,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    /// Record the post-reclamation observation (F-046).
+    TrimScanDone {
+        job_id: String,
+        report: crate::server::retention::TrimScanReport,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
+    /// Record a content-free failure for a trim job (F-046).
+    TrimFail {
+        job_id: String,
+        error_class: String,
+        report: serde_json::Value,
+        reply: oneshot::Sender<Result<(), AuthError>>,
+    },
     /// Create one named duty (F-035).
     DutyCreate {
         context: AuthContext,
@@ -1147,6 +1183,85 @@ impl Writer {
                             reply,
                         } => {
                             let result = crate::server::purge::fail(
+                                &mut connection,
+                                &job_id,
+                                &error_class,
+                                &report,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::TrimRequest {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::retention::trim_request(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                &lifecycle,
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::TrimCancel {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::retention::trim_cancel(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::TrimStep { job_id, reply } => {
+                            let result = crate::server::retention::trim_step(
+                                &mut connection,
+                                &job_id,
+                                clock.now(),
+                                lifecycle.legal_hold,
+                                hints.as_deref(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::TrimFilesDone {
+                            job_id,
+                            report,
+                            reply,
+                        } => {
+                            let result = crate::server::retention::trim_files_done(
+                                &mut connection,
+                                &job_id,
+                                &report,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::TrimScanDone {
+                            job_id,
+                            report,
+                            reply,
+                        } => {
+                            let result = crate::server::retention::trim_scan_done(
+                                &mut connection,
+                                &job_id,
+                                &report,
+                                clock.now(),
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::TrimFail {
+                            job_id,
+                            error_class,
+                            report,
+                            reply,
+                        } => {
+                            let result = crate::server::retention::trim_fail(
                                 &mut connection,
                                 &job_id,
                                 &error_class,
@@ -2387,6 +2502,129 @@ impl WriterClient {
         send_request(
             &self.sender,
             WriteRequest::PurgeFail {
+                job_id,
+                error_class,
+                report,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_trim_request(
+        &self,
+        context: AuthContext,
+        input: crate::server::retention::TrimRequest,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::retention::TrimOutcome, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::TrimRequest {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_trim_cancel(
+        &self,
+        context: AuthContext,
+        input: crate::server::retention::TrimCancelInput,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::retention::TrimCancelOutcome, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::TrimCancel {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_trim_step(
+        &self,
+        job_id: String,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::retention::TrimStepAction, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(&self.sender, WriteRequest::TrimStep { job_id, reply })?;
+        Ok(receiver)
+    }
+
+    pub fn try_trim_files_done(
+        &self,
+        job_id: String,
+        report: crate::server::retention::TrimFileReport,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::TrimFilesDone {
+                job_id,
+                report,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_trim_scan_done(
+        &self,
+        job_id: String,
+        report: crate::server::retention::TrimScanReport,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::TrimScanDone {
+                job_id,
+                report,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_trim_fail(
+        &self,
+        job_id: String,
+        error_class: String,
+        report: serde_json::Value,
+    ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::TrimFail {
                 job_id,
                 error_class,
                 report,

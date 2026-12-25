@@ -215,18 +215,15 @@ pub enum AuthError {
         reason: &'static str,
     },
     /// A trim job is already running on this channel (F-044/F-046).
-    #[allow(dead_code)] // Produced by the F-046 trim job.
     TrimInProgress {
         job_id: String,
     },
     /// A reply targets a thread that was retired by a trim (F-044/F-046).
-    #[allow(dead_code)] // Produced by the F-046 retirement path.
     ThreadRetired,
     /// The requested content was retired and is no longer available (F-044).
     #[allow(dead_code)] // Produced by the F-046 retrieval path.
     ContentUnavailable,
     /// The named job cannot be cancelled in its current phase (F-044/F-046).
-    #[allow(dead_code)] // Produced by the F-046 cancellation path.
     JobNotCancellable,
     /// A duty name is empty, over 64 characters or contains control characters.
     InvalidDutyName,

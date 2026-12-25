@@ -972,6 +972,166 @@ fn an_events_page_marks_only_the_callers_notices_delivered() {
     let _ = server.stop_gracefully();
 }
 
+fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) -> TestServer {
+    let (status, _stderr, directory) = server.stop_keep_directory();
+    assert_eq!(status.and_then(|status| status.code()), Some(0));
+    {
+        let connection =
+            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("database");
+        edit(&connection);
+    }
+    let config = directory.path().join("server.toml");
+    let restarted = TestServer::start(&config, directory);
+    wait_until_ready(restarted.address);
+    restarted
+}
+
+#[test]
+fn a_retired_message_refuses_a_reply_but_replays_and_rejects_a_reused_id() {
+    let issuer = TestIssuer::start();
+    let server = start(&issuer);
+    let a = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let a_token = access(&a);
+    let channel = create_channel(&server, &a_token);
+    let channel_id = channel["channel_id"]
+        .as_str()
+        .expect("channel id")
+        .to_owned();
+    let a_agent = channel["agent_id"].as_str().expect("agent id").to_owned();
+    let session = create_session(&server, &a_token, &channel_id, &a_agent);
+    let session_id = session["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let body = json!({
+        "message_id": message_id,
+        "operation_id": operation_id,
+        "generation": 1,
+        "session_id": session_id,
+        "kind": "status",
+        "subject": "retired subject",
+        "body": "retired body",
+    });
+    let (status, published) = publish(&server, &a_token, &channel_id, &body);
+    assert_eq!(status, 201, "{published}");
+
+    // A stopped-server fixture seeds a retirement exactly as a committed trim
+    // would leave it: the message row is gone, the receipt and event remain,
+    // and a `retiring` item scopes the delete through the recreated trigger.
+    let orphan = uuid::Uuid::new_v4().to_string();
+    let retired = message_id.clone();
+    let channel = channel_id.clone();
+    let retire_orphan = orphan.clone();
+    let server = restart_with(server, move |connection| {
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                rusqlite::params![channel],
+                |row| row.get(0),
+            )
+            .expect("org");
+        let job_id = uuid::Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO trim_jobs
+                 (job_id, channel_id, org_id, source, actor_account_id, generation,
+                  retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+                  checkpoint_json, counts_json, report_json, created_at, updated_at,
+                  completed_at, outcome, error_class)
+                 VALUES (?1, ?2, ?3, 'policy', NULL, 1, 0,
+                         '2030-01-01T00:00:00Z', 0,
+                         'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                         'retiring', '{\"phase\":\"retiring\"}', '{}', '{}',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                         NULL, NULL, NULL)",
+                rusqlite::params![job_id, channel, org_id],
+            )
+            .expect("trim job");
+        connection
+            .execute(
+                "INSERT INTO trim_items (job_id, thread_id, size_bytes, state, reason)
+                 VALUES (?1, ?2, 0, 'pending', NULL)",
+                rusqlite::params![job_id, retired],
+            )
+            .expect("trim item");
+        connection
+            .execute(
+                "DELETE FROM work_assignments WHERE channel_id = ?1 AND work_id = ?2",
+                rusqlite::params![channel, retired],
+            )
+            .expect("work assignment");
+        connection
+            .execute(
+                "DELETE FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                rusqlite::params![channel, retired],
+            )
+            .expect("retire message");
+        for id in [retired.clone(), retire_orphan] {
+            connection
+                .execute(
+                    "INSERT INTO message_retirements
+                     (channel_id, org_id, message_id, thread_id, job_id,
+                      retention_revision, retired_at)
+                     VALUES (?1, ?2, ?3, ?3, ?4, 0, '2026-01-01T00:00:00Z')",
+                    rusqlite::params![channel, org_id, id, job_id],
+                )
+                .expect("retirement");
+        }
+        connection
+            .execute(
+                "UPDATE trim_jobs SET phase = 'completed', outcome = 'completed',
+                        completed_at = '2026-01-01T00:00:00Z',
+                        updated_at = '2026-01-01T00:00:00Z'
+                 WHERE job_id = ?1",
+                rusqlite::params![job_id],
+            )
+            .expect("terminal job");
+    });
+
+    // A reply to a retired parent is `thread_retired` and writes nothing.
+    for parent in [message_id.clone(), orphan.clone()] {
+        let (status, reply) = publish(
+            &server,
+            &a_token,
+            &channel_id,
+            &json!({
+                "message_id": uuid::Uuid::new_v4().to_string(),
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "generation": 1,
+                "session_id": session_id,
+                "kind": "answer",
+                "reply_to": parent,
+                "body": "late reply",
+            }),
+        );
+        assert_eq!(status, 409, "{reply}");
+        assert_eq!(reply["error"]["code"].as_str(), Some("thread_retired"));
+    }
+    assert_eq!(count(&server, "messages", &channel_id), 0);
+
+    // A byte-identical replay settles from the surviving receipt.
+    let (status, replay) = publish(&server, &a_token, &channel_id, &body);
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["replayed"].as_bool(), Some(true));
+    assert_eq!(replay["message_id"].as_str(), Some(message_id.as_str()));
+
+    // A new operation reusing the retired message ID is a conflict.
+    let mut reused = body.clone();
+    reused["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    let (status, conflict) = publish(&server, &a_token, &channel_id, &reused);
+    assert_eq!(status, 409, "{conflict}");
+    assert_eq!(
+        conflict["error"]["code"].as_str(),
+        Some("operation_conflict")
+    );
+    assert_eq!(count(&server, "messages", &channel_id), 0);
+
+    let _ = server.stop_gracefully();
+}
+
 /// The real-server acceptance demonstration for ruling S4-R1: a real `postquay
 /// serve` behind a TCP proxy that drops the first publish response (or the
 /// request), driven through the production daemon, client and worker path. It

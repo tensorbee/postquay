@@ -10,7 +10,7 @@ use crate::server::AppState;
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
 use crate::server::http::writer_error_response;
-use crate::server::retention::HistoryPreviewInput;
+use crate::server::retention::{HistoryPreviewInput, TrimCancelInput, TrimRequest};
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
@@ -130,6 +130,127 @@ pub async fn status(
     .await;
     match result {
         Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+fn parse_trim(value: &Value, channel_id: String) -> Result<TrimRequest, AuthError> {
+    let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
+    if object.contains_key("session_id") {
+        return Err(AuthError::OperatorForbidden);
+    }
+    if object.contains_key("account_id") || object.contains_key("agent_id") {
+        return Err(AuthError::InvalidPayload);
+    }
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "operation_id" | "preview_id" | "confirm"))
+    {
+        return Err(AuthError::InvalidPayload);
+    }
+    let operation_id = object
+        .get("operation_id")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?
+        .to_owned();
+    let preview_id = object
+        .get("preview_id")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?
+        .to_owned();
+    let confirm = object
+        .get("confirm")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?
+        .to_owned();
+    Ok(TrimRequest {
+        channel_id,
+        operation_id,
+        preview_id,
+        confirm,
+    })
+}
+
+fn parse_cancel(value: &Value, job_id: String) -> Result<TrimCancelInput, AuthError> {
+    let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
+    if object.contains_key("session_id") {
+        return Err(AuthError::OperatorForbidden);
+    }
+    if object.contains_key("account_id") || object.contains_key("agent_id") {
+        return Err(AuthError::InvalidPayload);
+    }
+    if object.keys().any(|key| key != "operation_id") {
+        return Err(AuthError::InvalidPayload);
+    }
+    let operation_id = object
+        .get("operation_id")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?
+        .to_owned();
+    Ok(TrimCancelInput {
+        job_id,
+        operation_id,
+    })
+}
+
+/// `POST /v1/admin/channels/{channel_id}/history/trim` (F-046).
+pub async fn trim(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let value = match payload {
+        Ok(Json(value)) => value,
+        Err(_) => return AuthError::InvalidPayload.into_response(),
+    };
+    let input = match parse_trim(&value, channel_id) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let receiver = match runtime.writer.try_trim_request(context, input) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(result)) => {
+            state.trim_notify().notify_one();
+            Json(result).into_response()
+        }
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+/// `POST /v1/admin/jobs/{job_id}/cancel` (F-046). Trim jobs only; a purge job
+/// answers `job_not_cancellable` (S8-R10).
+pub async fn cancel(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(job_id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let value = match payload {
+        Ok(Json(value)) => value,
+        Err(_) => return AuthError::InvalidPayload.into_response(),
+    };
+    let input = match parse_cancel(&value, job_id) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let receiver = match runtime.writer.try_trim_cancel(context, input) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(error)) => error.into_response(),
         Err(_) => AuthError::Internal.into_response(),
     }

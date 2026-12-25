@@ -1176,6 +1176,33 @@ pub fn history_retrieve(
     )
 }
 
+/// Request one authorised server history trim (F-046). The worker submits the
+/// trim route with a freshly generated operation ID.
+pub fn history_trim(
+    profile: &str,
+    channel: &str,
+    preview_id: &str,
+    confirm: &str,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("profile".into(), json!(profile));
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("preview_id".into(), json!(preview_id));
+    fields.insert("confirm".into(), json!(confirm));
+    request_with("history_trim", Value::Object(fields), false)
+}
+
+/// Cancel one trim job (F-046). It is a server mutation and requires a signed-in
+/// profile; the server enforces admin and a fresh sign-in.
+pub fn history_cancel(profile: Option<&str>, job_id: &str) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    fields.insert("job_id".into(), json!(job_id));
+    request_with("history_cancel", Value::Object(fields), false)
+}
+
 pub fn channel_archive(
     profile: &str,
     channel: &str,
@@ -1913,6 +1940,8 @@ fn client_read_timeout(command: &str) -> Duration {
         | "channel_lifecycle_preview"
         | "history_preview"
         | "history_retrieve"
+        | "history_trim"
+        | "history_cancel"
         | "channel_archive"
         | "channel_restore"
         | "channel_purge"
@@ -2280,6 +2309,22 @@ enum DeferredKind {
         channel_id: String,
         channel: String,
         thread_id: String,
+    },
+    /// One authorised server history trim request (F-046).
+    HistoryTrim {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        preview_id: String,
+        operation_id: String,
+    },
+    /// One trim job cancellation (F-046).
+    HistoryCancel {
+        profile: String,
+        profile_id: String,
+        job_id: String,
+        operation_id: String,
     },
     /// One archive or restore (F-040).
     LifecycleAction {
@@ -6270,6 +6315,12 @@ fn remote_command(
         "job_status" => Some(job_status_command(
             value, request_id, journal, profiles, workers,
         )),
+        "history_trim" => Some(history_trim_command(
+            value, request_id, journal, profiles, workers,
+        )),
+        "history_cancel" => Some(history_cancel_command(
+            value, request_id, journal, profiles, workers,
+        )),
         "channel_list" => Some(channel_list_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -7838,7 +7889,148 @@ fn channel_status_command(
     }
 }
 
-/// Read one purge job's durable status (F-041).
+/// Request one authorised server history trim (F-046). The worker generates an
+/// operation ID, submits the trim route and settles an uncertain outcome with
+/// the account-keyed receipt.
+fn history_trim_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "preview_id",
+                "confirm",
+            ],
+        )?;
+        let profile = field(value, "profile")?;
+        let channel = field(value, "channel")?;
+        let preview_id = field(value, "preview_id")?;
+        let confirm = field(value, "confirm")?;
+        if Uuid::parse_str(preview_id).is_err() {
+            return Err(invalid_request());
+        }
+        let resolved = resolve_history_channel(journal.connection(), channel, Some(profile))?;
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_history)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let body = json!({
+            "operation_id": operation_id,
+            "preview_id": preview_id,
+            "confirm": confirm,
+        });
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::HistoryTrim {
+                    channel_id: remote_channel_id,
+                    body,
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::HistoryTrim {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                preview_id: preview_id.to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Cancel one trim job (F-046). Trim jobs only; a purge job answers
+/// `job_not_cancellable` on the server.
+fn history_cancel_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "profile", "job_id"],
+        )?;
+        let profile = match value.get("profile").and_then(Value::as_str) {
+            Some(profile) => profile.to_owned(),
+            None => {
+                let rows = profiles::list(journal.connection()).map_err(profile_error_body)?;
+                let mut signed_in = rows
+                    .into_iter()
+                    .filter(|row| row.desired_state == profiles::SIGNED_IN);
+                let first = signed_in.next().ok_or_else(ErrorBody::profile_offline)?;
+                if signed_in.next().is_some() {
+                    return Err(ErrorBody::ambiguous_profile());
+                }
+                first.name
+            }
+        };
+        let job_id = field(value, "job_id")?;
+        if Uuid::parse_str(job_id).is_err() {
+            return Err(ErrorBody::invalid_payload());
+        }
+        let row = profile_access(journal, profiles, workers, &profile)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let body = json!({ "operation_id": operation_id });
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::HistoryCancel {
+                    job_id: job_id.to_owned(),
+                    body,
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::HistoryCancel {
+                profile: profile.to_owned(),
+                profile_id: row.profile_id.clone(),
+                job_id: job_id.to_owned(),
+                operation_id,
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Read one purge or trim job's durable status (F-041/F-046).
 fn job_status_command(
     value: &Value,
     request_id: &str,
@@ -11769,6 +11961,88 @@ fn resolve_deferred(
                         Err(error) => failure(request_id, error),
                     }
                 }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::HistoryTrim {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            preview_id,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::HistoryTrimmed(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("preview_id".into(), json!(preview_id));
+                        object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::HistoryCancel {
+            profile,
+            profile_id: deferred_profile_id,
+            job_id,
+            operation_id,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::HistoryCancelled(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("job_id".into(), json!(job_id));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("operation_id".into(), json!(operation_id));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
@@ -20171,6 +20445,8 @@ mod tests {
             for command in [
                 "history_preview",
                 "history_retrieve",
+                "history_trim",
+                "history_cancel",
                 "channel_create_remote",
                 "channel_join_preview",
                 "channel_join",

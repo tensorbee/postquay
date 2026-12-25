@@ -54,6 +54,9 @@ pub struct RemoteMessage {
     /// The immutable attribution snapshot carried by a snapshot page. Events
     /// pages use the event-level attribution instead.
     pub attribution: Option<Attribution>,
+    /// True when the server retired this message (F-046). The record is a
+    /// content-free marker: IDs, kind, timestamps and attribution only.
+    pub retired: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,6 +719,10 @@ fn parse_message(value: &Value) -> Result<RemoteMessage, ErrorBody> {
             hostname: label(attribution, "hostname"),
             session_id: label(attribution, "session_id"),
         }),
+        retired: value
+            .get("retired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -1269,6 +1276,12 @@ fn insert_message(
     seq: Option<i64>,
     generation: i64,
 ) -> Result<(), ErrorBody> {
+    // A retired marker carries IDs only. When it has no usable sender ID, the
+    // event is still stored and the sequence advances; no content row is
+    // invented (S8-R8).
+    if message.retired && Uuid::parse_str(&message.sender_agent_id).is_err() {
+        return Ok(());
+    }
     // S4-R2: a peer's local name comes from the immutable attribution snapshot
     // (`actor_agent_name`), never from a later rename of the channel name.
     let sender_label = attribution
@@ -1338,6 +1351,11 @@ fn insert_message(
             )
             .map_err(|_| journal_error())?;
     }
+    // A retired marker is stored as a content-free placeholder, never as an
+    // ordinary row with an empty body (F-046, S8-R8).
+    if message.retired {
+        return insert_retired_placeholder(connection, channel_id, message, attribution, seq);
+    }
     let (agent, account, username, device, hostname, session) = match attribution {
         Some(attribution) => (
             attribution.agent_name.as_str(),
@@ -1393,6 +1411,65 @@ fn insert_message(
             )
             .map_err(|_| journal_error())?;
     }
+    Ok(())
+}
+
+/// Store the server's content-free retired marker (F-046, S8-R8). A message
+/// this device never cached becomes a placeholder with no subject, body or
+/// attachment row, so the inbox never shows a blank live message and an
+/// explicit retrieval still asks the server. `INSERT OR IGNORE` never
+/// overwrites an existing row: clearing an existing full local copy stays
+/// F-047's job.
+fn insert_retired_placeholder(
+    connection: &Connection,
+    channel_id: &str,
+    message: &RemoteMessage,
+    attribution: Option<&Attribution>,
+    seq: Option<i64>,
+) -> Result<(), ErrorBody> {
+    let (agent, account, username, device, hostname, session) = match attribution {
+        Some(attribution) => (
+            attribution.agent_name.as_str(),
+            attribution.account_id.as_str(),
+            attribution.username.as_str(),
+            attribution.device_id.as_str(),
+            attribution.hostname.as_str(),
+            attribution.session_id.as_str(),
+        ),
+        None => (
+            "unknown", "unknown", "unknown", "unknown", "unknown", "unknown",
+        ),
+    };
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO messages
+             (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+              recipient_agent_id, kind, requires_response, subject, body, created_at,
+              actor_agent_name, actor_account_id, actor_username, actor_device_id,
+              actor_hostname, actor_session_id, remote_seq, evicted_at, eviction_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', '', ?9,
+                     ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'server_retirement')",
+            params![
+                channel_id,
+                message.message_id,
+                message.thread_id,
+                message.parent_id,
+                message.sender_agent_id,
+                message.recipient_agent_id,
+                message.kind,
+                message.requires_response as i64,
+                message.created_at,
+                agent,
+                account,
+                username,
+                device,
+                hostname,
+                session,
+                seq,
+                now_text(),
+            ],
+        )
+        .map_err(|_| journal_error())?;
     Ok(())
 }
 
@@ -2269,6 +2346,7 @@ mod tests {
                     hostname: "peer-host".to_owned(),
                     session_id: "peer-session".to_owned(),
                 }),
+                retired: false,
             }],
             next_after_seq: 2,
             has_more: false,
@@ -2434,6 +2512,7 @@ mod tests {
                 body: "must not be stored".to_owned(),
                 created_at: "2026-01-01T00:00:00Z".to_owned(),
                 attribution: None,
+                retired: false,
             }],
             next_after_seq: 4,
             has_more: false,
@@ -2554,6 +2633,7 @@ mod tests {
             body: "orphan".to_owned(),
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             attribution: None,
+            retired: false,
         });
         ingest_events(
             journal.connection_mut(),
@@ -2611,6 +2691,7 @@ mod tests {
             body: "hi".to_owned(),
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             attribution: None,
+            retired: false,
         };
         let snapshot = SnapshotPage {
             channel_id: channel_id.clone(),
@@ -3247,6 +3328,7 @@ mod tests {
                 hostname: "host".to_owned(),
                 session_id: "session".to_owned(),
             }),
+            retired: false,
         }
     }
 
@@ -3310,6 +3392,143 @@ mod tests {
             )
             .unwrap();
         assert_eq!(events, 1, "the event is not duplicated");
+    }
+
+    #[test]
+    fn a_retired_marker_without_a_local_copy_becomes_a_placeholder() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection_mut();
+        let channel_id = remote_channel(connection, 1);
+        let message_id = "00000000-0000-4000-8000-0000000000e3";
+        let mut retired = remote_message(1, message_id, message_id, None, "");
+        retired.subject = String::new();
+        retired.retired = true;
+        let events = page(
+            vec![RemoteEvent {
+                seq: 1,
+                event_id: Uuid::new_v4().to_string(),
+                kind: "message_published".to_owned(),
+                payload: json!({
+                    "message_id": message_id,
+                    "thread_id": message_id,
+                    "kind": "status",
+                })
+                .to_string(),
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+                attribution: Attribution {
+                    account_id: "account".to_owned(),
+                    device_id: "device".to_owned(),
+                    agent_id: "00000000-0000-4000-8000-0000000000a1".to_owned(),
+                    agent_name: "infra".to_owned(),
+                    username: "user".to_owned(),
+                    hostname: "host".to_owned(),
+                    session_id: "session".to_owned(),
+                },
+                message: Some(retired),
+            }],
+            1,
+            false,
+        );
+        let result = ingest_events(connection, &channel_id, DEVICE, &events).unwrap();
+        assert!(matches!(result, IngestResult::Advanced { .. }));
+        let stored = cursor(connection, &channel_id, DEVICE).unwrap().unwrap();
+        assert_eq!(stored.last_seq, 1, "the cursor advances past the marker");
+        let (subject, body, evicted, reason, seq): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        ) = connection
+            .query_row(
+                "SELECT subject, body, evicted_at, eviction_reason, remote_seq
+                 FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, message_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(subject, "");
+        assert_eq!(body, "");
+        assert!(
+            evicted.is_some(),
+            "the marker is a content-free placeholder"
+        );
+        assert_eq!(reason.as_deref(), Some("server_retirement"));
+        assert_eq!(seq, Some(1));
+        let attachments: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM message_attachments
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, message_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attachments, 0, "no attachment rows are invented");
+        // A later full-content page for the same message never overwrites the
+        // placeholder; clearing an existing full copy stays F-047's job.
+        let own = own_agents(connection, &channel_id).unwrap();
+        let full = remote_message(1, message_id, message_id, None, "late content");
+        insert_message(
+            connection,
+            &channel_id,
+            &own,
+            &full,
+            full.attribution.as_ref(),
+            Some(1),
+            1,
+        )
+        .unwrap();
+        let (body, evicted, reason): (String, Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT body, evicted_at, eviction_reason FROM messages
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(body, "");
+        assert!(evicted.is_some());
+        assert_eq!(reason.as_deref(), Some("server_retirement"));
+        // A snapshot rebuild stores the same content-free placeholder, so an
+        // explicit retrieval still asks the server (S8-R8).
+        let snapshot_id = "00000000-0000-4000-8000-0000000000e4";
+        let mut snapshot_marker = remote_message(2, snapshot_id, snapshot_id, None, "");
+        snapshot_marker.subject = String::new();
+        snapshot_marker.retired = true;
+        let snapshot = SnapshotPage {
+            channel_id: channel_id.clone(),
+            phase: "open".to_owned(),
+            generation: 1,
+            snapshot_head: 2,
+            visible_from_seq: 1,
+            messages: vec![snapshot_marker],
+            next_after_seq: 2,
+            has_more: false,
+            retention_revision: 1,
+        };
+        let result = ingest_snapshot(connection, &channel_id, DEVICE, &snapshot).unwrap();
+        assert!(matches!(result, SnapshotResult::Complete));
+        let (subject, body, evicted, reason): (String, String, Option<String>, Option<String>) =
+            connection
+                .query_row(
+                    "SELECT subject, body, evicted_at, eviction_reason FROM messages
+                     WHERE channel_id = ?1 AND message_id = ?2",
+                    params![channel_id, snapshot_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+        assert_eq!(subject, "");
+        assert_eq!(body, "");
+        assert!(evicted.is_some());
+        assert_eq!(reason.as_deref(), Some("server_retirement"));
     }
 
     #[test]

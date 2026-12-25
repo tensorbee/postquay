@@ -171,6 +171,8 @@ struct StateInner {
     downloads: Arc<DownloadTracker>,
     /// Wakes the purge worker after a request or at startup.
     purge_notify: Arc<Notify>,
+    /// Wakes the trim worker after a committed trim request or at startup.
+    trim_notify: Arc<Notify>,
 }
 
 impl AppState {
@@ -187,6 +189,7 @@ impl AppState {
                 upload_locks: Arc::new(uploads::UploadLocks::new()),
                 downloads: Arc::new(DownloadTracker::default()),
                 purge_notify: Arc::new(Notify::new()),
+                trim_notify: Arc::new(Notify::new()),
             }),
         }
     }
@@ -260,6 +263,11 @@ impl AppState {
     /// Wake the purge worker after a committed purge request.
     pub fn purge_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.inner.purge_notify)
+    }
+
+    /// Wake the trim worker after a committed trim request or at startup.
+    pub fn trim_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.inner.trim_notify)
     }
 
     pub fn schema_version(&self) -> i64 {
@@ -465,6 +473,17 @@ async fn serve_async(
             purge::worker(worker_state, worker_database, worker_data).await;
         });
         state.purge_notify().notify_one();
+    }
+    // Resume every non-completed trim job (including a resumable failure) from
+    // its checkpoint before readiness (F-046).
+    {
+        let worker_state = state.clone();
+        let worker_database = database.clone();
+        let worker_data = config.data_dir.clone();
+        tokio::spawn(async move {
+            retention::worker(worker_state, worker_database, worker_data).await;
+        });
+        state.trim_notify().notify_one();
     }
     state.set_ready();
     if state.readiness() != Readiness::Ready {

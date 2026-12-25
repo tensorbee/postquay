@@ -309,7 +309,15 @@ pub async fn job_status(
     let result = tokio::task::spawn_blocking(move || {
         let connection =
             crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
-        crate::server::purge::job_status(&connection, &context, &job_id)
+        // A purge job is read first; an unknown ID falls through to the trim
+        // jobs and the response carries `kind` (F-046).
+        match crate::server::purge::job_status(&connection, &context, &job_id) {
+            Ok(status) => Ok(status),
+            Err(AuthError::NotFound) => {
+                crate::server::retention::trim_job_status(&connection, &context, &job_id)
+            }
+            Err(error) => Err(error),
+        }
     })
     .await;
     match result {

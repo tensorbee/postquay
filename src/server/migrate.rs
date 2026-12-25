@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -27,6 +27,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (11, include_str!("schema/011_lifecycle.sql")),
     (12, include_str!("schema/012_purge.sql")),
     (13, include_str!("schema/013_retention.sql")),
+    (14, include_str!("schema/014_retention_jobs.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -175,6 +176,21 @@ const V13_INDEXES: &[&str] = &[
     "messages_by_thread",
 ];
 const V13_TRIGGERS: &[&str] = &["channels_retention_row"];
+
+const V14_TABLES: &[&str] = &["trim_jobs", "trim_items", "message_retirements"];
+const V14_INDEXES: &[&str] = &[
+    "trim_jobs_one_active",
+    "trim_jobs_by_phase",
+    "trim_items_by_state",
+    "message_retirements_by_thread",
+    "message_retirements_by_revision",
+];
+const V14_DELETE_TRIGGERS: &[&str] = &[
+    "messages_immutable_delete",
+    "message_attachments_immutable_delete",
+    "blobs_immutable_delete",
+];
+const V14_REBUILT_TABLES: &[&str] = &["message_receipts", "claim_fencing_counters"];
 
 #[derive(Debug)]
 #[allow(dead_code)] // Fields are diagnostics for tests and logs; public descriptions stay generic.
@@ -351,7 +367,10 @@ fn validate(connection: &Connection, version: i64) -> Result<i64, MigrationError
 /// transfer proposals, side-specific approvals, named duties and override
 /// audit; version 11 requires F-040's channel lifecycle, one-use action tickets,
 /// lifecycle audit and the credential sign-in time; version 12 requires F-041's
-/// purge job, inventory, approvals, tombstones and purge-aware delete triggers.
+/// purge job, inventory, approvals, tombstones and purge-aware delete triggers;
+/// version 13 requires F-044's retention revision, preview tickets, audit and
+/// message index; version 14 requires F-046's trim job, items, retirement
+/// records, scoped delete triggers and the receipts/fencing rebuild.
 fn validate_objects(connection: &Connection, version: i64) -> Result<(), MigrationError> {
     if version == 0 {
         return Ok(());
@@ -552,6 +571,48 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             missing.push("column retention_previews.eligible_digest".to_owned());
         }
     }
+    if version >= 14 {
+        for table in V14_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V14_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        for trigger in V14_DELETE_TRIGGERS {
+            let valid = match trigger_sql(connection, trigger)? {
+                Some(sql) if sql.contains("phase = 'purging'") => {
+                    if *trigger == "blobs_immutable_delete" {
+                        sql.contains("'reclaiming'") && sql.contains("message_attachments")
+                    } else {
+                        sql.contains("trim_items")
+                    }
+                }
+                _ => false,
+            };
+            if !valid {
+                missing.push(format!("trim-aware trigger {trigger}"));
+            }
+        }
+        // The rebuilt content-free tables must no longer reference `messages`,
+        // so a receipt or fencing number survives retirement.
+        for table in V14_REBUILT_TABLES {
+            for (referenced, _from) in foreign_keys(connection, table)? {
+                if referenced == "messages" {
+                    missing.push(format!("rebuilt table {table} still references messages"));
+                }
+            }
+        }
+        if !column_exists(connection, "message_receipts", "seq")? {
+            missing.push("column message_receipts.seq".to_owned());
+        }
+        if !column_exists(connection, "claim_fencing_counters", "last_fencing")? {
+            missing.push("column claim_fencing_counters.last_fencing".to_owned());
+        }
+    }
     if !missing.is_empty() {
         return Err(MigrationError::InvalidSchema { missing });
     }
@@ -576,6 +637,18 @@ fn trigger_sql(connection: &Connection, name: &str) -> Result<Option<String>, Mi
         )
         .optional()?;
     Ok(sql)
+}
+
+/// Every foreign key of one table as `(referenced table, from column)`.
+fn foreign_keys(
+    connection: &Connection,
+    table: &str,
+) -> Result<Vec<(String, String)>, MigrationError> {
+    let mut statement = connection.prepare(&format!("PRAGMA foreign_key_list({table})"))?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
 fn column_exists(
@@ -2124,7 +2197,7 @@ mod tests {
             .expect("existing channel");
 
         let version = run(&mut connection).expect("upgrade");
-        assert_eq!(version, 13);
+        assert_eq!(version, SCHEMA_VERSION);
         for table in V13_TABLES {
             assert!(
                 object_exists(&connection, "table", table).expect("lookup"),
@@ -2211,6 +2284,223 @@ mod tests {
                     missing
                         .iter()
                         .any(|item| item.contains("messages_by_thread"))
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn migrates_a_version_thirteen_database_and_rebuilds_content_free_tables() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..13] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        assert_eq!(read_user_version(&connection).unwrap(), 13);
+        let digest = "a".repeat(64);
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01T00:00:00Z');
+                 INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000040',
+                         'https://id.example.test', 'subject-1', 'alex',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO channels (channel_id, org_id, name, display_name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000010',
+                         'infra', 'Infra', '2026-01-01T00:00:00Z');
+                 INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000030',
+                         '00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000040',
+                         'active', '2026-01-01T00:00:00Z');
+                 INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000050',
+                         '00000000-0000-4000-8000-000000000050', NULL,
+                         '00000000-0000-4000-8000-000000000030', NULL, 'status', 0,
+                         '', 'kept', '2026-01-01T00:00:00Z');
+                 INSERT INTO message_receipts
+                 (channel_id, sender_agent_id, operation_id, digest, message_id, seq, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000030',
+                         '00000000-0000-4000-8000-000000000060', '{digest}',
+                         '00000000-0000-4000-8000-000000000050', 1,
+                         '2026-01-01T00:00:00Z');
+                 INSERT INTO claim_fencing_counters (channel_id, message_id, last_fencing)
+                 VALUES ('00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000050', 7);"
+            ))
+            .expect("pre-014 rows");
+        let receipts_before: i64 = connection
+            .query_row("SELECT count(*) FROM message_receipts", [], |row| {
+                row.get(0)
+            })
+            .expect("receipt count");
+        let fencing_before: i64 = connection
+            .query_row("SELECT count(*) FROM claim_fencing_counters", [], |row| {
+                row.get(0)
+            })
+            .expect("fencing count");
+        assert_eq!(receipts_before, 1);
+        assert_eq!(fencing_before, 1);
+
+        let version = run(&mut connection).expect("upgrade");
+        assert_eq!(version, SCHEMA_VERSION);
+        let receipts_after: i64 = connection
+            .query_row("SELECT count(*) FROM message_receipts", [], |row| {
+                row.get(0)
+            })
+            .expect("receipt count");
+        let fencing_after: i64 = connection
+            .query_row("SELECT count(*) FROM claim_fencing_counters", [], |row| {
+                row.get(0)
+            })
+            .expect("fencing count");
+        assert_eq!(receipts_after, receipts_before, "receipt rows preserved");
+        assert_eq!(fencing_after, fencing_before, "fencing rows preserved");
+        for table in V14_TABLES {
+            assert!(
+                object_exists(&connection, "table", table).expect("lookup"),
+                "missing {table}"
+            );
+        }
+        for index in V14_INDEXES {
+            assert!(
+                object_exists(&connection, "index", index).expect("lookup"),
+                "missing {index}"
+            );
+        }
+        for trigger in V14_DELETE_TRIGGERS {
+            assert!(
+                object_exists(&connection, "trigger", trigger).expect("lookup"),
+                "missing {trigger}"
+            );
+        }
+        // The rebuilt tables keep their rows and no longer reference `messages`.
+        let receipt: (String, i64) = connection
+            .query_row(
+                "SELECT message_id, seq FROM message_receipts
+                 WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("receipt kept");
+        assert_eq!(
+            receipt,
+            ("00000000-0000-4000-8000-000000000050".to_owned(), 1)
+        );
+        let fencing: i64 = connection
+            .query_row(
+                "SELECT last_fencing FROM claim_fencing_counters
+                 WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fencing kept");
+        assert_eq!(fencing, 7);
+        for table in V14_REBUILT_TABLES {
+            for (referenced, _from) in foreign_keys(&connection, table).expect("fk list") {
+                assert_ne!(
+                    referenced, "messages",
+                    "{table} must not reference messages after 014"
+                );
+            }
+        }
+        // Outside a trim or purge, the recreated trigger still refuses deletion.
+        let error = connection
+            .execute(
+                "DELETE FROM messages
+                 WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                [],
+            )
+            .expect_err("immutable");
+        assert!(error.to_string().contains("immutable"));
+        // A `retiring` trim item scoped to this thread permits the delete, so a
+        // receipt and fencing row survive while the message row is removed.
+        connection
+            .execute_batch(
+                "INSERT INTO trim_jobs
+                 (job_id, channel_id, org_id, source, actor_account_id, generation,
+                  retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+                  checkpoint_json, counts_json, report_json, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000070',
+                         '00000000-0000-4000-8000-000000000020',
+                         '00000000-0000-4000-8000-000000000010', 'operator',
+                         '00000000-0000-4000-8000-000000000040', 1, 0,
+                         '2026-01-01T00:00:00Z', 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                         'retiring', '{}', '{}', '{}',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO trim_items (job_id, thread_id, size_bytes, state, reason)
+                 VALUES ('00000000-0000-4000-8000-000000000070',
+                         '00000000-0000-4000-8000-000000000050', 0, 'pending', NULL);",
+            )
+            .expect("trim job");
+        connection
+            .execute(
+                "DELETE FROM messages
+                 WHERE channel_id = '00000000-0000-4000-8000-000000000020'",
+                [],
+            )
+            .expect("trim-scoped delete");
+        let messages: i64 = connection
+            .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(messages, 0, "the message row is retired");
+        let receipts: i64 = connection
+            .query_row("SELECT count(*) FROM message_receipts", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(receipts, 1, "the receipt survives retirement");
+        let fencing: i64 = connection
+            .query_row("SELECT count(*) FROM claim_fencing_counters", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(fencing, 1, "the fencing counter survives retirement");
+    }
+
+    #[test]
+    fn a_failed_version_fourteen_migration_leaves_version_thirteen_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..13] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            14,
+            "CREATE TABLE partial_trim (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 13);
+        assert!(!object_exists(&connection, "table", "partial_trim").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "trim_jobs").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "message_retirements").expect("lookup"));
+    }
+
+    #[test]
+    fn refuses_an_incomplete_version_fourteen_schema() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        connection
+            .execute_batch("DROP INDEX trim_jobs_one_active")
+            .expect("drop");
+        let error = run(&mut connection).expect_err("refused");
+        assert_eq!(error.code(), "invalid_schema");
+        match error {
+            MigrationError::InvalidSchema { missing } => {
+                assert!(
+                    missing
+                        .iter()
+                        .any(|item| item.contains("trim_jobs_one_active"))
                 );
             }
             other => panic!("unexpected error: {other:?}"),

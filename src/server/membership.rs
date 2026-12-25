@@ -264,6 +264,10 @@ pub struct MessageRecord {
     /// The committed attachment manifest (F-029), in index order. Empty for a
     /// message without attachments.
     pub attachments: Vec<crate::server::uploads::AttachmentRecord>,
+    /// True when the message was retired by a server trim (F-046). The record
+    /// carries IDs, kind, timestamps and attribution only: no body, subject or
+    /// attachment. A page never drops the sequence (S8-R8).
+    pub retired: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
