@@ -73,6 +73,11 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("--deletions PATH"));
     assert!(help.contains("--no-independent-deletions"));
     assert!(help.contains("postquay channel account-leave"));
+    assert!(help.contains("postquay history preview --channel NAME_OR_ID"));
+    assert!(help.contains("postquay history apply --preview PREVIEW_ID --json"));
+    assert!(help.contains("postquay history retrieve --channel NAME_OR_ID --thread THREAD_ID"));
+    assert!(help.contains("--scope local|server"));
+    assert!(help.contains("--older-than AGE"));
     assert!(help.contains("--transfer-admin-to AGENT_ID"));
     assert!(help.contains("--encrypt-to RECIPIENT"));
     assert!(help.contains("--decrypt-with IDENTITY"));
@@ -604,4 +609,228 @@ fn serve_check_config_accepts_the_flag_in_either_order() {
             "{arguments:?}"
         );
     }
+}
+
+#[test]
+fn history_preview_requires_json_and_exactly_one_time_selector() {
+    // The CLI validates the documented surface before any IPC request, so a
+    // disposable home and no daemon are enough.
+    let home = std::env::temp_dir().join(format!("pq-cli-history-{}", Uuid::new_v4()));
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(args)
+            .env("POSTQUAY_HOME", &home)
+            .output()
+            .expect("run postquay")
+    };
+
+    let output = run(&[
+        "history",
+        "preview",
+        "--channel",
+        "pilot",
+        "--scope",
+        "local",
+        "--older-than",
+        "90d",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("json_required")
+    );
+
+    for args in [
+        &[
+            "history",
+            "preview",
+            "--channel",
+            "pilot",
+            "--scope",
+            "local",
+            "--json",
+        ][..],
+        &[
+            "history",
+            "preview",
+            "--channel",
+            "pilot",
+            "--scope",
+            "local",
+            "--before",
+            "2026-01-01T00:00:00Z",
+            "--older-than",
+            "90d",
+            "--json",
+        ][..],
+        &[
+            "history",
+            "preview",
+            "--channel",
+            "pilot",
+            "--scope",
+            "everywhere",
+            "--older-than",
+            "90d",
+            "--json",
+        ][..],
+        &[
+            "history",
+            "preview",
+            "--channel",
+            "pilot",
+            "--scope",
+            "server",
+            "--older-than",
+            "90d",
+            "--attachments-only",
+            "--profile",
+            "work",
+            "--json",
+        ][..],
+        &[
+            "history",
+            "preview",
+            "--channel",
+            "pilot",
+            "--scope",
+            "server",
+            "--older-than",
+            "90d",
+            "--json",
+        ][..],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some("invalid_request"),
+            "{args:?}"
+        );
+    }
+
+    let output = run(&[
+        "history",
+        "preview",
+        "--channel",
+        "pilot",
+        "--scope",
+        "local",
+        "--older-than",
+        "90d",
+        "--json",
+    ]);
+    // A valid spelling reaches IPC; without a daemon the service is
+    // unavailable rather than an argument error.
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("service_unavailable")
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn history_apply_and_retrieve_validate_their_exact_spellings() {
+    let home = std::env::temp_dir().join(format!("pq-cli-history-{}", Uuid::new_v4()));
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(args)
+            .env("POSTQUAY_HOME", &home)
+            .output()
+            .expect("run postquay")
+    };
+    let thread = Uuid::new_v4().to_string();
+    let preview = Uuid::new_v4().to_string();
+
+    for args in [
+        &["history", "apply", "--preview", preview.as_str()][..],
+        &["history", "apply", "--json"][..],
+        &["history", "apply", "--preview", "not-a-uuid", "--json"][..],
+        &[
+            "history",
+            "apply",
+            "--preview",
+            preview.as_str(),
+            "--yes",
+            "--json",
+        ][..],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let code = envelope(&output)["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            code == "json_required" || code == "invalid_request" || code == "unsupported_command",
+            "{args:?} gave {code}"
+        );
+    }
+
+    for args in [
+        &[
+            "history",
+            "retrieve",
+            "--channel",
+            "pilot",
+            "--thread",
+            thread.as_str(),
+        ][..],
+        &[
+            "history",
+            "retrieve",
+            "--channel",
+            "pilot",
+            "--thread",
+            thread.as_str(),
+            "--json",
+            "--before",
+            "2026-01-01T00:00:00Z",
+        ][..],
+        &["history", "retrieve", "--channel", "pilot", "--json"][..],
+        &[
+            "history",
+            "retrieve",
+            "--channel",
+            "pilot",
+            "--thread",
+            "not-a-uuid",
+            "--json",
+        ][..],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let code = envelope(&output)["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            code == "json_required" || code == "invalid_request" || code == "unsupported_command",
+            "{args:?} gave {code}"
+        );
+    }
+
+    // Valid spellings reach IPC; without a daemon the service is unavailable.
+    for args in [
+        &["history", "apply", "--preview", preview.as_str(), "--json"][..],
+        &[
+            "history",
+            "retrieve",
+            "--channel",
+            "pilot",
+            "--thread",
+            thread.as_str(),
+            "--json",
+        ][..],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(4), "{args:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some("service_unavailable"),
+            "{args:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&home);
 }

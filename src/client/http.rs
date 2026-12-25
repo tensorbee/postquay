@@ -470,6 +470,17 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Read one thread's events through the optional `thread_id` filter (F-045).
+    fn fetch_thread_events(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _after_seq: i64,
+        _thread_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     fn fetch_snapshot(
         &self,
         _origin: &str,
@@ -496,6 +507,19 @@ pub trait RemoteApi: Send + Sync {
         _origin: &str,
         _access_token: &str,
         _channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Read one bounded retirement feed page (F-047). The route is member-only
+    /// and returns IDs and timestamps only. `after_message_id` continues a
+    /// revision group that is larger than one page.
+    fn fetch_retirements(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _after_revision: i64,
+        _after_message_id: Option<&str>,
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
@@ -608,6 +632,55 @@ pub trait RemoteApi: Send + Sync {
         _access_token: &str,
         _channel_id: &str,
         _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Mint one server retention preview ticket (F-044).
+    fn history_preview(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Request one authorised server history trim (F-046).
+    fn history_trim(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Cancel one trim job (F-046).
+    fn history_cancel(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _job_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Grant, update or revoke one standing server policy (F-048).
+    fn history_policy(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Read one standing server policy and its estimate (F-048).
+    fn history_policy_status(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
@@ -1111,6 +1184,23 @@ impl RemoteApi for UreqRemoteApi {
         )
     }
 
+    fn fetch_thread_events(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        after_seq: i64,
+        thread_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get_with_limit(
+            &format!(
+                "{origin}/v1/channels/{channel_id}/events?after_seq={after_seq}&thread_id={thread_id}"
+            ),
+            access_token,
+            MAX_PAGE_RESPONSE_BYTES,
+        )
+    }
+
     fn fetch_snapshot(
         &self,
         origin: &str,
@@ -1152,6 +1242,23 @@ impl RemoteApi for UreqRemoteApi {
             &format!("{origin}/v1/channels/{channel_id}/tombstone"),
             access_token,
         )
+    }
+
+    fn fetch_retirements(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        after_revision: i64,
+        after_message_id: Option<&str>,
+    ) -> Result<HttpResponse, ClientError> {
+        let mut url = format!(
+            "{origin}/v1/channels/{channel_id}/retirements?after_revision={after_revision}"
+        );
+        if let Some(message_id) = after_message_id {
+            url.push_str(&format!("&after_message_id={message_id}"));
+        }
+        bearer_get_with_limit(&url, access_token, MAX_PAGE_RESPONSE_BYTES)
     }
 
     fn claim_message(
@@ -1309,6 +1416,74 @@ impl RemoteApi for UreqRemoteApi {
             &format!("{origin}/v1/admin/channels/{channel_id}/preview"),
             access_token,
             body,
+        )
+    }
+
+    fn history_preview(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/history/preview"),
+            access_token,
+            body,
+        )
+    }
+
+    fn history_trim(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/history/trim"),
+            access_token,
+            body,
+        )
+    }
+
+    fn history_cancel(
+        &self,
+        origin: &str,
+        access_token: &str,
+        job_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/jobs/{job_id}/cancel"),
+            access_token,
+            body,
+        )
+    }
+
+    fn history_policy(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/retention/policy"),
+            access_token,
+            body,
+        )
+    }
+
+    fn history_policy_status(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/admin/channels/{channel_id}/retention/policy"),
+            access_token,
         )
     }
 

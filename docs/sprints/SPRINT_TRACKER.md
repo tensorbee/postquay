@@ -49,3 +49,8 @@ Generated from done stories and completion records.
 | F-041 | Resumable purge job | S07 | M | not measured | 2026-12-24 |
 | F-042 | Deletion records and backup reconciliation | S07 | M | not measured | 2026-12-24 |
 | F-043 | Lifecycle CLI and terminal | S07 | S | not measured | 2026-12-24 |
+| F-044 | Retention eligibility and preview | S08 | M | not measured | 2026-12-24 |
+| F-045 | Local cache trimming | S08 | M | not measured | 2026-12-24 |
+| F-046 | Authorised server history trim | S08 | M | not measured | 2026-12-25 |
+| F-047 | Offline and backup convergence | S08 | M | not measured | 2026-12-25 |
+| F-048 | Retention controls and automation | S08 | S | not measured | 2026-12-25 |

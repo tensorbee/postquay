@@ -371,6 +371,10 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
             "  A Archive   O Reopen   P Purge   Enter Confirm   R Re-read   Esc Close",
             "  Every action needs the exact server phrase · no global purge shortcut",
         ),
+        crate::tui::LiveView::History => (
+            "  L Free space here   S Trim server history   R Re-run   Esc Close",
+            "  Preview only · nothing is removed · content is never rendered",
+        ),
         crate::tui::LiveView::Channels => ("  ↑↓ Channel   ←→ Thread   R Refresh   Q Detach", ""),
     }
 }
@@ -384,6 +388,7 @@ fn live_view(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         crate::tui::LiveView::Departure => view_departure(f, state, area),
         crate::tui::LiveView::Detach => view_detach(f, state, area),
         crate::tui::LiveView::Lifecycle => view_lifecycle(f, state, area),
+        crate::tui::LiveView::History => view_history(f, state, area),
         crate::tui::LiveView::Channels => {}
     }
 }
@@ -1228,6 +1233,326 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     );
 }
 
+fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        tag("Z · HISTORY", MINT),
+        "   ".into(),
+        match &state.history {
+            Some(preview) => format!("# {}", fit(&preview.channel, 32)).fg(TEXT),
+            None => "no preview yet".fg(MUTED),
+        },
+        "   ".into(),
+        format!(
+            "{} · {}",
+            fit(&state.history_scope, 8),
+            if state.history_scope == "server" {
+                "Trim server history"
+            } else {
+                "Free space here"
+            }
+        )
+        .fg(MUTED),
+    ]));
+    if state.history_loading {
+        lines.push(Line::from("Reading retention preview…".fg(MUTED)));
+    }
+    if let Some(error) = &state.history_error {
+        lines.push(Line::from(format!("Preview failed · {error}").fg(ROSE)));
+    }
+    if let Some(error) = &state.history_policy_error {
+        lines.push(Line::from(format!("Policy failed · {error}").fg(ROSE)));
+    }
+    if state.history_is_stale() {
+        lines.push(Line::from(
+            "STALE · press R to re-read before trimming, editing a policy or cancelling.".fg(GOLD),
+        ));
+    }
+    if state.history_policy_loading {
+        lines.push(Line::from("Reading retention policy…".fg(MUTED)));
+    }
+    if let Some(policy) = &state.history_policy {
+        let interval = match policy.interval_seconds {
+            86_400 => "daily",
+            604_800 => "weekly",
+            0 => "off",
+            _ => "custom",
+        };
+        lines.push(Line::from(vec![
+            "Policy  ".fg(MUTED),
+            format!(
+                "{} · {} · older than {}d · {} · max {} threads · {}",
+                policy.scope,
+                if policy.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                policy.older_than_seconds.max(0) / 86_400,
+                interval,
+                policy.max_batch_threads,
+                size_label(policy.max_batch_bytes.max(0) as u64)
+            )
+            .fg(if policy.enabled { MINT } else { TEXT }),
+        ]));
+        lines.push(Line::from(vec![
+            "Schedule  ".fg(MUTED),
+            format!(
+                "granted {} · expires {} · next due {} · last run {} · outcome {}",
+                policy.granted_at.clone().unwrap_or_else(|| "—".to_owned()),
+                policy.expires_at.clone().unwrap_or_else(|| "—".to_owned()),
+                policy.next_due_at.clone().unwrap_or_else(|| "—".to_owned()),
+                policy.last_run_at.clone().unwrap_or_else(|| "—".to_owned()),
+                policy
+                    .last_outcome
+                    .clone()
+                    .unwrap_or_else(|| "—".to_owned()),
+            )
+            .fg(TEXT),
+        ]));
+        if let Some(reason) = &policy.pause_reason {
+            lines.push(Line::from(format!("Paused · {reason}").fg(GOLD)));
+        }
+        if let Some(revoked) = &policy.revoked_at {
+            lines.push(Line::from(format!("Revoked · {revoked}").fg(GOLD)));
+        }
+        lines.push(Line::from(vec![
+            "Estimate  ".fg(MUTED),
+            format!(
+                "{} threads · {} messages · {} attachments · {}",
+                policy.estimate_threads,
+                policy.estimate_messages,
+                policy.estimate_attachments,
+                size_label(policy.estimate_bytes)
+            )
+            .fg(TEXT),
+            "   Last job  ".fg(MUTED),
+            policy
+                .last_job_id
+                .clone()
+                .or_else(|| policy.last_trim_id.clone())
+                .unwrap_or_else(|| "—".to_owned())
+                .fg(TEXT),
+        ]));
+        if let Some(report) = &policy.last_report {
+            let number = |keys: &[&str]| {
+                keys.iter()
+                    .find_map(|key| report.get(*key).and_then(|value| value.as_i64()))
+            };
+            let threads = number(&["retired_threads"])
+                .or_else(|| {
+                    report
+                        .pointer("/committed/threads")
+                        .and_then(|v| v.as_i64())
+                })
+                .or_else(|| number(&["threads"]));
+            let messages = number(&["retired_messages"])
+                .or_else(|| {
+                    report
+                        .pointer("/committed/messages")
+                        .and_then(|v| v.as_i64())
+                })
+                .or_else(|| number(&["messages"]));
+            let bytes = number(&["bytes_reclaimed"])
+                .or_else(|| report.pointer("/committed/bytes").and_then(|v| v.as_i64()))
+                .or_else(|| number(&["bytes"]));
+            let live = number(&["live_rows"]);
+            if threads.is_some() || messages.is_some() || bytes.is_some() || live.is_some() {
+                lines.push(
+                    Line::from(format!(
+                        "Last report · {} threads · {} messages · {} · live rows {}",
+                        threads.unwrap_or(0),
+                        messages.unwrap_or(0),
+                        size_label(bytes.unwrap_or(0).max(0) as u64),
+                        live.unwrap_or(0),
+                    ))
+                    .fg(TEXT),
+                );
+            }
+        }
+    } else {
+        lines.push(Line::from(
+            "G edits the local or server standing policy and schedule · C cancels a running job."
+                .fg(MUTED),
+        ));
+    }
+    match &state.history {
+        Some(preview) => {
+            lines.push(Line::from(vec![
+                "Cutoff  ".fg(MUTED),
+                fit(&preview.cutoff, 20).fg(TEXT),
+                "   Local  ".fg(MUTED),
+                preview
+                    .cutoff_local
+                    .clone()
+                    .unwrap_or_else(|| "—".to_owned())
+                    .fg(TEXT),
+                "   High-water  ".fg(MUTED),
+                preview.high_water_seq.to_string().fg(TEXT),
+                "   Revision  ".fg(MUTED),
+                preview.retention_revision.to_string().fg(TEXT),
+            ]));
+            lines.push(Line::from(vec![
+                "Candidates  ".fg(MUTED),
+                format!(
+                    "{} threads · {} messages · {} attachments · {}",
+                    preview.threads,
+                    preview.messages,
+                    preview.attachments,
+                    size_label(preview.bytes)
+                )
+                .fg(if preview.empty { MUTED } else { TEXT }),
+                "   Delay  ".fg(MUTED),
+                format!("~{}s", preview.estimated_delay_seconds).fg(MUTED),
+            ]));
+            lines.push(Line::from(vec![
+                "Barriers  ".fg(MUTED),
+                format!(
+                    "legal hold {} · held backups {} · backup expiry {}",
+                    if preview.legal_hold { "on" } else { "off" },
+                    preview.held_backups,
+                    if preview.backup_expiry_known {
+                        "known"
+                    } else {
+                        "unknown"
+                    }
+                )
+                .fg(if preview.legal_hold { GOLD } else { MUTED }),
+            ]));
+            let active: Vec<String> = preview
+                .reasons
+                .iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(reason, count)| format!("{reason} {count}"))
+                .collect();
+            lines.push(Line::from(vec![
+                "Reasons  ".fg(MUTED),
+                if active.is_empty() {
+                    "—".to_owned().fg(MUTED)
+                } else {
+                    active.join(" · ").fg(GOLD)
+                },
+            ]));
+            let unconfirmed = preview
+                .devices
+                .iter()
+                .filter(|device| device.unconfirmed)
+                .count();
+            lines.push(Line::from(vec![
+                "Devices  ".fg(MUTED),
+                preview.devices.len().to_string().fg(TEXT),
+                "   Unconfirmed  ".fg(MUTED),
+                unconfirmed
+                    .to_string()
+                    .fg(if unconfirmed > 0 { GOLD } else { TEXT }),
+            ]));
+            for device in preview.devices.iter().take(4) {
+                lines.push(Line::from(
+                    format!(
+                        "  {} · last seen {} · {}",
+                        fit(&device.device_id, 40),
+                        fit(&device.last_seen_at, 20),
+                        if device.unconfirmed {
+                            "unconfirmed"
+                        } else {
+                            "confirmed"
+                        }
+                    )
+                    .fg(if device.unconfirmed { GOLD } else { MUTED }),
+                ));
+            }
+            lines.push(Line::from(vec![
+                "Local  ".fg(MUTED),
+                format!(
+                    "{} queued · {} uncertain · {} held · spool {}",
+                    preview.local.queued,
+                    preview.local.uncertain,
+                    preview.local.held,
+                    size_label(preview.local.spool_bytes)
+                )
+                .fg(
+                    if preview.local.queued + preview.local.uncertain + preview.local.held > 0 {
+                        GOLD
+                    } else {
+                        TEXT
+                    },
+                ),
+                if preview.local.barriers.is_empty() {
+                    "   barrier —".to_owned().fg(MUTED)
+                } else {
+                    format!("   barrier {}", preview.local.barriers.join(",")).fg(GOLD)
+                },
+            ]));
+            if preview.empty {
+                lines.push(Line::from(
+                    "Empty · no eligible thread · no ticket · nothing to trim.".fg(MUTED),
+                ));
+            } else if let Some(ticket) = &preview.preview_id {
+                lines.push(Line::from(vec![
+                    "Ticket  ".fg(MUTED),
+                    fit(ticket, 36).fg(TEXT),
+                    "   Expires  ".fg(MUTED),
+                    preview
+                        .expires_at
+                        .clone()
+                        .unwrap_or_else(|| "—".to_owned())
+                        .fg(TEXT),
+                ]));
+                if let Some(phrase) = &preview.phrase {
+                    lines.push(Line::from(vec![
+                        "Phrase  ".fg(MUTED),
+                        phrase.clone().fg(MINT),
+                    ]));
+                }
+            }
+            if let Some(applied) = &state.history_apply_result {
+                lines.push(Line::from(vec![
+                    "Applied  ".fg(MUTED),
+                    format!(
+                        "{} · {} threads · {} messages · {} attachments · {} files · {}",
+                        applied.state,
+                        applied.threads,
+                        applied.messages,
+                        applied.attachments,
+                        applied.files,
+                        size_label(applied.bytes)
+                    )
+                    .fg(if applied.state == "completed" {
+                        MINT
+                    } else {
+                        MUTED
+                    }),
+                ]));
+                lines.push(Line::from(vec![
+                    "Cache  ".fg(MUTED),
+                    format!(
+                        "{} remaining · {} free pages · {} WAL",
+                        size_label(applied.cache_bytes_remaining),
+                        applied.sqlite_free_pages,
+                        size_label(applied.wal_bytes as u64)
+                    )
+                    .fg(TEXT),
+                ]));
+            }
+            lines.push(Line::from(
+                "F previews local and applies it · T previews server and applies the TRIM phrase · no body, subject, name, label, path or token is shown."
+                    .fg(MUTED),
+            ));
+        }
+        None => lines.push(Line::from(
+            "No retention preview yet · L previews local free space · F previews and applies it · S previews server trimming."
+                .fg(MUTED),
+        )),
+    }
+
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("Z · HISTORY".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
     let width = area.width.clamp(1, 76);
     let desired_height = (form.fields.len() + 3 + usize::from(!form.error.is_empty())) as u16;
@@ -1252,13 +1577,24 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
             "purge" => "CONFIRM · PURGE",
             _ => "CONFIRM · LIFECYCLE",
         },
+        crate::tui::CoordFormKind::HistoryTrimConfirm { .. } => "CONFIRM · TRIM",
+        crate::tui::CoordFormKind::HistoryPolicy { .. } => "POLICY · RETENTION",
     };
     let mut lines = Vec::new();
-    if let crate::tui::CoordFormKind::LifecycleConfirm { phrase, .. } = &form.kind {
-        lines.push(Line::from(vec![
-            "Phrase  ".fg(MUTED),
-            phrase.clone().fg(MINT),
-        ]));
+    match &form.kind {
+        crate::tui::CoordFormKind::LifecycleConfirm { phrase, .. }
+        | crate::tui::CoordFormKind::HistoryTrimConfirm { phrase, .. } => {
+            lines.push(Line::from(vec![
+                "Phrase  ".fg(MUTED),
+                phrase.clone().fg(MINT),
+            ]));
+        }
+        crate::tui::CoordFormKind::HistoryPolicy { .. } => {
+            if let Some(phrase) = form.history_policy_phrase() {
+                lines.push(Line::from(vec!["Phrase  ".fg(MUTED), phrase.fg(MINT)]));
+            }
+        }
+        _ => {}
     }
     for (index, field) in form.fields.iter().enumerate() {
         lines.push(form_field(

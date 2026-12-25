@@ -1,7 +1,7 @@
-//! Local journal schema 12 migration through the real `postquay service start`
+//! Local journal schema 15 migration through the real `postquay service start`
 //! binary. The detailed migration unit tests live in `src/journal.rs`; this
-//! test proves the checked-in schema-1 fixture upgrades in place to schema 12,
-//! stays at version 12 across restarts and creates no plaintext profile sidecar.
+//! test proves the checked-in schema-1 fixture upgrades in place to schema 15,
+//! stays at version 15 across restarts and creates no plaintext profile sidecar.
 
 use serde_json::Value;
 use std::fs;
@@ -124,7 +124,7 @@ fn profiles_empty(database: &Path) -> bool {
 }
 
 #[test]
-fn upgrades_the_schema_one_fixture_and_keeps_version_twelve_across_restarts() {
+fn upgrades_the_schema_one_fixture_and_keeps_version_fifteen_across_restarts() {
     let home = home();
     let database = home.join("journal.sqlite");
     fs::copy(fixture(), &database).expect("copy fixture");
@@ -134,7 +134,7 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_twelve_across_restarts() {
     wait_ready(&home);
     stop(&home, guard);
 
-    assert_eq!(version(&database), 12);
+    assert_eq!(version(&database), 15);
     assert!(profiles_empty(&database));
     {
         let connection = rusqlite::Connection::open(&database).expect("open database");
@@ -303,6 +303,70 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_twelve_across_restarts() {
             )
             .expect("sync_quarantine index");
         assert!(quarantine_index);
+        let trims: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                 AND name='local_trims')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("local_trims table");
+        assert!(trims, "local_trims must exist after the schema 13 upgrade");
+        for (table, columns) in [
+            (
+                "messages",
+                &["remote_seq", "evicted_at", "eviction_reason"][..],
+            ),
+            ("channels", &["retention_revision"][..]),
+        ] {
+            for column in columns {
+                let present: i64 = connection
+                    .query_row(
+                        &format!(
+                            "SELECT count(*) FROM pragma_table_info('{table}') WHERE name = ?1"
+                        ),
+                        [column],
+                        |row| row.get(0),
+                    )
+                    .expect("schema 13 column");
+                assert_eq!(
+                    present, 1,
+                    "{table}.{column} must exist after the schema 13 upgrade"
+                );
+            }
+        }
+        let trim_index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+                 AND name='local_trims_by_channel')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("local_trims index");
+        assert!(trim_index);
+        let held_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='held_drafts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("held_drafts sql");
+        assert!(
+            held_sql.contains("thread_retired"),
+            "schema 14 rebuilds held_drafts with the retirement reason"
+        );
+        let applied_revision: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('channels')
+                 WHERE name = 'retirement_applied_revision'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema 14 column");
+        assert_eq!(
+            applied_revision, 1,
+            "channels.retirement_applied_revision must exist after the schema 14 upgrade"
+        );
         let snapshot: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
@@ -312,13 +376,32 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_twelve_across_restarts() {
             )
             .expect("snapshot table");
         assert!(!snapshot, "F-038 adds no local table");
+        for table in ["retention_policies", "retention_policy_audit"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("schema 15 table");
+            assert!(exists, "{table} must exist after the schema 15 upgrade");
+        }
+        let audit_index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+                 AND name='retention_policy_audit_by_channel')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema 15 index");
+        assert!(audit_index);
     }
 
     for _ in 0..2 {
         let guard = start(&home);
         wait_ready(&home);
         stop(&home, guard);
-        assert_eq!(version(&database), 12);
+        assert_eq!(version(&database), 15);
         assert!(profiles_empty(&database));
     }
 
@@ -352,7 +435,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     {
         let connection = rusqlite::Connection::open(&database).expect("open");
         connection
-            .execute_batch("PRAGMA user_version = 12;")
+            .execute_batch("PRAGMA user_version = 16;")
             .expect("version");
     }
     let output = run(&newer, &["service", "start"]);
@@ -363,7 +446,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     );
     assert_eq!(
         version(&database),
-        12,
+        16,
         "the refusal must not modify the database"
     );
     let _ = fs::remove_dir_all(&newer);

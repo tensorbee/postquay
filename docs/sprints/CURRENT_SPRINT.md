@@ -1,26 +1,26 @@
-# Current Sprint, S07
+# Current Sprint, S08
 
-Branch: `sprint/s07`
+Branch: `sprint/s08`
 
-## S07, Channel lifecycle and remote removal
+## S08, Trim old messages locally and remotely
 
 Milestone: Operations
 
-Goal: Make local detach, reversible archive and irreversible purge distinct and recoverable.
+Goal: Reclaim storage for one channel while preserving its membership and current work.
 
-Exit: Archive with a laptop offline, restore once, then purge a test channel and prove the laptop cannot recreate it.
+Exit: Trim only a laptop, then trim the server with another device offline. Reconnect and restore a backup without resurrecting deleted content.
 
-Design: [docs/removal.md](../removal.md)
+Design: [docs/retention.md](../retention.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-039 | [plan](../../.claude/plans/F-039-design.md) | Local detach and membership management | S | done | - | F-022, F-037 |
-| F-040 | [plan](../../.claude/plans/F-040-design.md) | Archive, restore and generation fencing | M | done | - | F-026, F-037 |
-| F-041 | [plan](../../.claude/plans/F-041-design.md) | Resumable purge job | M | done | - | F-030, F-040 |
-| F-042 | [plan](../../.claude/plans/F-042-design.md) | Deletion records and backup reconciliation | M | done | - | F-032, F-041 |
-| F-043 | [plan](../../.claude/plans/F-043-design.md) | Lifecycle CLI and terminal | S | done | - | F-039, F-042 |
+| F-044 | [plan](../../.claude/plans/F-044-design.md) | Retention eligibility and preview | M | done | - | F-027, F-033 |
+| F-045 | [plan](../../.claude/plans/F-045-design.md) | Local cache trimming | M | done | - | F-044 |
+| F-046 | [plan](../../.claude/plans/F-046-design.md) | Authorised server history trim | M | done | - | F-041, F-044 |
+| F-047 | [plan](../../.claude/plans/F-047-design.md) | Offline and backup convergence | M | done | - | F-042, F-045, F-046 |
+| F-048 | [plan](../../.claude/plans/F-048-design.md) | Retention controls and automation | S | done | - | F-043, F-047 |
 
 Ready to start: none
 

@@ -453,6 +453,42 @@ pub fn channel_cache_files(state_dir: &Path, channel_id: &str) -> Vec<PathBuf> {
     files
 }
 
+/// The startup cache sweep (F-045). A cache or quarantine file whose row is
+/// missing, evicted or no longer names it is unreferenced; the caller hands the
+/// returned paths to the file pool. A restart mid-trim therefore leaves no
+/// orphan. The walk reads directory entries, never file content.
+pub fn orphan_cache_files(
+    connection: &Connection,
+    state_dir: &Path,
+) -> Result<Vec<PathBuf>, ErrorBody> {
+    let mut referenced = HashSet::new();
+    {
+        let mut statement = connection
+            .prepare(
+                "SELECT ma.cache_path
+                 FROM message_attachments ma
+                 JOIN messages m ON m.channel_id = ma.channel_id
+                               AND m.message_id = ma.message_id
+                 WHERE ma.cache_path IS NOT NULL AND m.evicted_at IS NULL",
+            )
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| journal_error())?;
+        for row in rows {
+            referenced.insert(row.map_err(|_| journal_error())?);
+        }
+    }
+    let mut files = Vec::new();
+    for root in [ATTACHMENTS_DIR, QUARANTINE_DIR] {
+        collect_files(&state_dir.join(CACHE_DIR).join(root), &mut files);
+    }
+    Ok(files
+        .into_iter()
+        .filter(|path| !referenced.contains(&path.to_string_lossy().to_string()))
+        .collect())
+}
+
 fn collect_files(directory: &Path, files: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
@@ -1240,6 +1276,49 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_startup_sweep_removes_unreferenced_cache_and_quarantine_files() {
+        let directory = tempfile::tempdir().expect("state");
+        prepare_cache(directory.path()).expect("cache");
+        let (journal, channel_id, message_id, timestamp) = synthetic_journal();
+        insert_remote_attachment(&journal, &channel_id, &message_id, &timestamp);
+        let cache = cache_file(directory.path(), &channel_id, &message_id, 1);
+        std::fs::create_dir_all(cache.parent().unwrap()).expect("cache dir");
+        std::fs::write(&cache, b"cached").expect("cache file");
+        let quarantine = quarantine_file(directory.path(), &channel_id, &message_id, 1, "nonce");
+        std::fs::create_dir_all(quarantine.parent().unwrap()).expect("quarantine dir");
+        std::fs::write(&quarantine, b"quarantined").expect("quarantine file");
+        let orphan = cache_file(directory.path(), &channel_id, &message_id, 2);
+        std::fs::create_dir_all(orphan.parent().unwrap()).expect("orphan dir");
+        std::fs::write(&orphan, b"orphan").expect("orphan file");
+
+        journal
+            .connection()
+            .execute(
+                "UPDATE message_attachments SET cache_path = ?4
+                 WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = ?3",
+                params![channel_id, message_id, 1, cache.to_string_lossy()],
+            )
+            .expect("cache path");
+        let files = orphan_cache_files(journal.connection(), directory.path()).expect("sweep");
+        assert_eq!(files.len(), 2);
+        assert!(files.contains(&quarantine));
+        assert!(files.contains(&orphan));
+        assert!(!files.contains(&cache));
+
+        // An evicted message no longer references its file.
+        journal
+            .connection()
+            .execute(
+                "UPDATE messages SET evicted_at = ?2, eviction_reason = 'local_trim'
+                 WHERE channel_id = ?1 AND message_id = ?3",
+                params![channel_id, timestamp, message_id],
+            )
+            .expect("evicted");
+        let files = orphan_cache_files(journal.connection(), directory.path()).expect("sweep");
+        assert!(files.contains(&cache));
     }
 
     #[test]

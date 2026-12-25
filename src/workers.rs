@@ -264,6 +264,39 @@ pub enum WorkerRequest {
         channel_id: String,
         action: String,
     },
+    /// Mint one server retention preview ticket (F-044).
+    HistoryPreview {
+        channel_id: String,
+        body: Value,
+    },
+    /// Request one authorised server history trim (F-046).
+    HistoryTrim {
+        channel_id: String,
+        body: Value,
+        operation_id: String,
+    },
+    /// Cancel one trim job (F-046).
+    HistoryCancel {
+        job_id: String,
+        body: Value,
+        operation_id: String,
+    },
+    /// Grant, update or revoke one standing server policy (F-048).
+    HistoryPolicy {
+        channel_id: String,
+        body: Value,
+        operation_id: String,
+    },
+    /// Read one standing server policy and its on-demand estimate (F-048).
+    HistoryPolicyStatus {
+        channel_id: String,
+    },
+    /// Fetch one evicted thread's events for explicit retrieval (F-045).
+    HistoryRetrieve {
+        channel_id: String,
+        thread_id: String,
+        after_seq: i64,
+    },
     /// Archive or restore one channel (F-040).
     LifecycleAction {
         channel_id: String,
@@ -362,6 +395,13 @@ pub enum WorkerRequest {
     /// Read one channel's purge tombstone before any queue replay (F-042).
     FetchTombstone {
         channel_id: String,
+    },
+    /// Read one bounded retirement feed page before any replay or ingest
+    /// (F-047). `after_message_id` continues a revision group split across pages.
+    FetchRetirements {
+        channel_id: String,
+        after_revision: i64,
+        after_message_id: Option<String>,
     },
     /// Open (or retry) the profile's hint socket. The worker keeps reconnecting
     /// itself after the first request, so the service sends this once.
@@ -645,6 +685,18 @@ pub enum WorkerOutcome {
     AccountLeft(Value),
     /// One lifecycle preview ticket (F-040).
     LifecyclePreview(Value),
+    /// One server retention preview (F-044).
+    HistoryPreview(Value),
+    /// One committed server history trim request (F-046).
+    HistoryTrimmed(Value),
+    /// One cancelled trim job (F-046).
+    HistoryCancelled(Value),
+    /// One committed server policy change (F-048).
+    HistoryPolicy(Value),
+    /// One server policy status read (F-048).
+    HistoryPolicyStatus(Value),
+    /// One explicit retrieval page set (F-045).
+    HistoryRetrieved(Value),
     /// One committed archive, restore or purge request (F-040, F-043).
     LifecycleAction(Value),
     /// One approved purge ticket (F-043).
@@ -656,6 +708,11 @@ pub enum WorkerOutcome {
     /// One tombstone probe result (F-042). The page status distinguishes a
     /// confirmed tombstone (200), a uniform 404 and an inconclusive answer.
     Tombstone {
+        channel_id: String,
+        page: RemotePage,
+    },
+    /// One retirement feed page result (F-047).
+    Retirements {
         channel_id: String,
         page: RemotePage,
     },
@@ -717,6 +774,7 @@ pub struct ErrorDetails {
     pub reason: Option<String>,
     pub earliest_purge_at: Option<String>,
     pub phase: Option<String>,
+    pub job_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1955,6 +2013,126 @@ fn run_job(
                 Err(failure) => WorkerReport::failed(failure),
             }
         }
+        WorkerRequest::HistoryPreview { channel_id, body } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.history_preview(&identity.origin, token, &channel_id, &body)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::HistoryPreview(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::HistoryTrim {
+            channel_id,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            remote.history_trim(&identity.origin, token, &channel_id, &body)
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::HistoryTrimmed(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::HistoryCancel {
+            job_id,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            remote.history_cancel(&identity.origin, token, &job_id, &body)
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::HistoryCancelled(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::HistoryPolicy {
+            channel_id,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            remote.history_policy(&identity.origin, token, &channel_id, &body)
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::HistoryPolicy(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::HistoryPolicyStatus { channel_id } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.history_policy_status(&identity.origin, token, &channel_id)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::HistoryPolicyStatus(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
+        WorkerRequest::HistoryRetrieve {
+            channel_id,
+            thread_id,
+            after_seq,
+        } => {
+            // Bounded pages through the optional `thread_id` filter. A 410 is a
+            // definite answer, never an empty page.
+            let mut events: Vec<Value> = Vec::new();
+            let mut after = after_seq;
+            let mut outcome = Ok(());
+            for _page in 0..32 {
+                match remote_body(cache, identity, store, remote, |token| {
+                    remote.fetch_thread_events(
+                        &identity.origin,
+                        token,
+                        &channel_id,
+                        after,
+                        &thread_id,
+                    )
+                }) {
+                    Ok(body) => {
+                        if let Some(items) = body.get("events").and_then(Value::as_array) {
+                            events.extend(items.iter().cloned());
+                        }
+                        let has_more = body
+                            .get("has_more")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let next = body
+                            .get("next_after_seq")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(after);
+                        if !has_more || next <= after {
+                            break;
+                        }
+                        after = next;
+                    }
+                    Err(failure) => {
+                        outcome = Err(failure);
+                        break;
+                    }
+                }
+            }
+            match outcome {
+                Ok(()) => WorkerReport {
+                    outcome: WorkerOutcome::HistoryRetrieved(serde_json::json!({
+                        "events": events,
+                    })),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::LifecycleAction {
             channel_id,
             action,
@@ -2258,6 +2436,26 @@ fn run_job(
                 Err(failure) => WorkerReport::failed(failure),
             }
         }
+        WorkerRequest::FetchRetirements {
+            channel_id,
+            after_revision,
+            after_message_id,
+        } => match fetch_retirements(
+            cache,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            after_revision,
+            after_message_id.as_deref(),
+        ) {
+            Ok(page) => WorkerReport {
+                outcome: WorkerOutcome::Retirements { channel_id, page },
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         // `OpenStream` is handled by the worker loop, which owns the socket.
         WorkerRequest::OpenStream => WorkerReport {
             outcome: WorkerOutcome::SessionActive,
@@ -2341,6 +2539,34 @@ fn fetch_tombstone(
 ) -> Result<RemotePage, WorkerFailure> {
     let response = call_with_token(cache, identity, store, remote, |token| {
         remote.fetch_tombstone(&identity.origin, token, channel_id)
+    })?;
+    Ok(RemotePage {
+        status: response.status,
+        body: response.body.to_string(),
+        retry_after: response.retry_after,
+    })
+}
+
+/// Read one retirement feed page (F-047). Every status is returned to the
+/// service so only a 200 page advances the applied cursor; a uniform 404 holds
+/// replay without cleanup and an inconclusive answer is retried.
+fn fetch_retirements(
+    cache: &mut TokenCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    after_revision: i64,
+    after_message_id: Option<&str>,
+) -> Result<RemotePage, WorkerFailure> {
+    let response = call_with_token(cache, identity, store, remote, |token| {
+        remote.fetch_retirements(
+            &identity.origin,
+            token,
+            channel_id,
+            after_revision,
+            after_message_id,
+        )
     })?;
     Ok(RemotePage {
         status: response.status,
@@ -2464,6 +2690,7 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
                 reason: field("reason"),
                 earliest_purge_at: field("earliest_purge_at"),
                 phase: field("phase"),
+                job_id: field("job_id"),
             };
             if details == ErrorDetails::default() {
                 WorkerFailure::Remote(other.to_owned())
@@ -3872,14 +4099,34 @@ pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool
     match failure {
         WorkerFailure::GrantRevoked => Some(("grant_revoked", true)),
         WorkerFailure::Remote(code)
-            if matches!(code.as_str(), "membership_revoked" | "not_found") =>
+            if matches!(
+                code.as_str(),
+                "membership_revoked" | "not_found" | "thread_retired"
+            ) =>
         {
-            Some(("membership_revoked", false))
+            Some((
+                if code == "thread_retired" {
+                    "thread_retired"
+                } else {
+                    "membership_revoked"
+                },
+                false,
+            ))
         }
         WorkerFailure::RemoteDetailed { code, .. }
-            if matches!(code.as_str(), "membership_revoked" | "not_found") =>
+            if matches!(
+                code.as_str(),
+                "membership_revoked" | "not_found" | "thread_retired"
+            ) =>
         {
-            Some(("membership_revoked", false))
+            Some((
+                if code == "thread_retired" {
+                    "thread_retired"
+                } else {
+                    "membership_revoked"
+                },
+                false,
+            ))
         }
         WorkerFailure::Remote(code)
             if matches!(code.as_str(), "stale_generation" | "channel_not_open") =>

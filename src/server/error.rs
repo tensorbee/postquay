@@ -210,6 +210,21 @@ pub enum AuthError {
         reason: &'static str,
         earliest_purge_at: Option<String>,
     },
+    /// A trim preview is refused by a legal hold (F-044).
+    RetentionBlocked {
+        reason: &'static str,
+    },
+    /// A trim job is already running on this channel (F-044/F-046).
+    TrimInProgress {
+        job_id: String,
+    },
+    /// A reply targets a thread that was retired by a trim (F-044/F-046).
+    ThreadRetired,
+    /// The requested content was retired and is no longer available (F-044).
+    #[allow(dead_code)] // Produced by the F-046 retrieval path.
+    ContentUnavailable,
+    /// The named job cannot be cancelled in its current phase (F-044/F-046).
+    JobNotCancellable,
     /// A duty name is empty, over 64 characters or contains control characters.
     InvalidDutyName,
     Internal,
@@ -299,6 +314,11 @@ impl AuthError {
             Self::ReauthRequired => "reauth_required",
             Self::LifecycleConflict { .. } => "lifecycle_conflict",
             Self::PurgeBlocked { .. } => "purge_blocked",
+            Self::RetentionBlocked { .. } => "retention_blocked",
+            Self::TrimInProgress { .. } => "trim_in_progress",
+            Self::ThreadRetired => "thread_retired",
+            Self::ContentUnavailable => "content_unavailable",
+            Self::JobNotCancellable => "job_not_cancellable",
             Self::Internal => "internal_error",
         }
     }
@@ -366,6 +386,10 @@ impl AuthError {
             | Self::SuccessorRevoked
             | Self::LifecycleConflict { .. }
             | Self::PurgeBlocked { .. }
+            | Self::RetentionBlocked { .. }
+            | Self::TrimInProgress { .. }
+            | Self::ThreadRetired
+            | Self::JobNotCancellable
             | Self::CoordinatorVacant => StatusCode::CONFLICT,
             Self::UploadSizeMismatch | Self::UploadDigestMismatch | Self::InvalidAttachmentName => {
                 StatusCode::BAD_REQUEST
@@ -378,6 +402,7 @@ impl AuthError {
             Self::UploadExpired
             | Self::InviteExpired
             | Self::InviteConsumed
+            | Self::ContentUnavailable
             | Self::CursorExpired { .. } => StatusCode::GONE,
             Self::PayloadTooLarge | Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ConfirmationRequired | Self::InvalidDutyName => StatusCode::BAD_REQUEST,
@@ -576,6 +601,15 @@ impl AuthError {
             Self::PurgeBlocked { .. } => {
                 "The purge is blocked by policy, retention or a missing second approval."
             }
+            Self::RetentionBlocked { .. } => {
+                "The trim preview is blocked by a legal hold or retention policy."
+            }
+            Self::TrimInProgress { .. } => "A trim job is already running on this channel.",
+            Self::ThreadRetired => "The thread was retired by a trim; start a new topic instead.",
+            Self::ContentUnavailable => {
+                "The requested content was retired and is no longer available."
+            }
+            Self::JobNotCancellable => "The job cannot be cancelled in its current phase.",
             Self::Internal => "The server could not complete the request.",
         }
     }
@@ -649,6 +683,12 @@ impl IntoResponse for AuthError {
             } => {
                 body["reason"] = json!(reason);
                 body["earliest_purge_at"] = json!(earliest_purge_at);
+            }
+            Self::RetentionBlocked { reason } => {
+                body["reason"] = json!(reason);
+            }
+            Self::TrimInProgress { job_id } => {
+                body["job_id"] = json!(job_id);
             }
             _ => {}
         }

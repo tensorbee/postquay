@@ -1747,7 +1747,10 @@ fn no_local_migration_is_added_for_lifecycle() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 12, "F-040 owns server 011; F-041 owns server 012");
+    assert_eq!(
+        version, 15,
+        "F-040 owns server 011; F-041 owns server 012; F-044 owns server 013; F-046 owns server 014; F-048 owns server 015"
+    );
     for table in [
         "channel_lifecycle",
         "lifecycle_tickets",

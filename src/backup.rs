@@ -133,8 +133,9 @@ pub struct AuditEntry {
     pub created_at: String,
 }
 
-/// One content-free deletion record (F-042, S7-R2). A `channel_purge` proves
-/// the channel's content was removed. It carries IDs, a generation and
+/// One content-free deletion record (F-042, S7-R2; F-047). A `channel_purge`
+/// proves the channel's content was removed; a `message_retired` proves one
+/// message was retired by a server trim. Both carry IDs, integers and
 /// timestamps only: no body, subject, name, path, token or member identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -150,12 +151,27 @@ pub enum DeletionRecord {
         outcome: String,
         audit_ref: String,
     },
+    /// One retired message (F-047). `retention_revision` is the revision the
+    /// job published, so a device at revision N applies exactly the rows above
+    /// N.
+    MessageRetired {
+        channel_id: String,
+        org_id: String,
+        message_id: String,
+        thread_id: String,
+        retention_revision: i64,
+        retired_at: String,
+        job_id: String,
+    },
 }
 
 impl DeletionRecord {
+    #[cfg(test)]
     fn channel_id(&self) -> &str {
         match self {
-            Self::ChannelPurge { channel_id, .. } => channel_id,
+            Self::ChannelPurge { channel_id, .. } | Self::MessageRetired { channel_id, .. } => {
+                channel_id
+            }
         }
     }
 
@@ -180,6 +196,31 @@ impl DeletionRecord {
                     || purged_at.is_empty()
                     || outcome != "removed"
                     || uuid::Uuid::parse_str(audit_ref).is_err()
+                {
+                    return Err(BackupError::new(
+                        "deletions_invalid",
+                        false,
+                        "A deletion record is malformed.",
+                    ));
+                }
+                Ok(())
+            }
+            Self::MessageRetired {
+                channel_id,
+                org_id,
+                message_id,
+                thread_id,
+                retention_revision,
+                retired_at,
+                job_id,
+            } => {
+                if uuid::Uuid::parse_str(channel_id).is_err()
+                    || uuid::Uuid::parse_str(org_id).is_err()
+                    || uuid::Uuid::parse_str(message_id).is_err()
+                    || uuid::Uuid::parse_str(thread_id).is_err()
+                    || uuid::Uuid::parse_str(job_id).is_err()
+                    || *retention_revision < 1
+                    || retired_at.is_empty()
                 {
                     return Err(BackupError::new(
                         "deletions_invalid",
@@ -1662,20 +1703,33 @@ fn read_audit(path: &Path) -> Result<Vec<AuditEntry>, BackupError> {
 }
 
 /// Merge an independent deletion log over the set's log. A record for the same
-/// channel replaces the set's copy; records only in the independent log are
-/// appended. The independent log is the fresher proof after a purge that landed
-/// after the backup snapshot was taken.
+/// kind and IDs replaces the set's copy; records only in the independent log
+/// are appended. The independent log is the fresher proof after a purge or
+/// retirement that landed after the backup snapshot was taken.
 fn merge_deletions(records: &mut Vec<DeletionRecord>, independent: Vec<DeletionRecord>) {
     for record in independent {
-        let channel_id = record.channel_id().to_owned();
+        let key = deletion_identity(&record);
         if let Some(existing) = records
             .iter_mut()
-            .find(|existing| existing.channel_id() == channel_id)
+            .find(|existing| deletion_identity(existing) == key)
         {
             *existing = record;
         } else {
             records.push(record);
         }
+    }
+}
+
+/// The identity of one deletion record: its kind plus the IDs it names. A
+/// purge is keyed by channel; a retirement by channel and message.
+fn deletion_identity(record: &DeletionRecord) -> (&'static str, &str, Option<&str>) {
+    match record {
+        DeletionRecord::ChannelPurge { channel_id, .. } => ("channel_purge", channel_id, None),
+        DeletionRecord::MessageRetired {
+            channel_id,
+            message_id,
+            ..
+        } => ("message_retired", channel_id, Some(message_id)),
     }
 }
 
@@ -1716,7 +1770,9 @@ fn read_independent_deletions(path: &Path) -> Result<Vec<DeletionRecord>, Backup
     Ok(records)
 }
 
-/// Read every tombstone from a server database read-only, oldest first.
+/// Read every tombstone from a server database read-only, oldest first. Purge
+/// tombstones come first, then retirement records when schema 014 carries
+/// `message_retirements` (F-047). Both are content-free.
 fn read_tombstones(connection: &Connection) -> Result<Vec<DeletionRecord>, BackupError> {
     let mut statement = connection
         .prepare(
@@ -1739,9 +1795,36 @@ fn read_tombstones(connection: &Connection) -> Result<Vec<DeletionRecord>, Backu
             })
         })
         .map_err(|_| BackupError::source_corrupt())?;
-    let records = rows
+    let mut records = rows
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| BackupError::source_corrupt())?;
+    if table_exists(connection, "message_retirements") {
+        let mut statement = connection
+            .prepare(
+                "SELECT channel_id, org_id, message_id, thread_id, job_id,
+                        retention_revision, retired_at
+                 FROM message_retirements
+                 ORDER BY retired_at, channel_id, message_id",
+            )
+            .map_err(|_| BackupError::source_corrupt())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(DeletionRecord::MessageRetired {
+                    channel_id: row.get(0)?,
+                    org_id: row.get(1)?,
+                    message_id: row.get(2)?,
+                    thread_id: row.get(3)?,
+                    job_id: row.get(4)?,
+                    retention_revision: row.get(5)?,
+                    retired_at: row.get(6)?,
+                })
+            })
+            .map_err(|_| BackupError::source_corrupt())?;
+        records.extend(
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|_| BackupError::source_corrupt())?,
+        );
+    }
     for record in &records {
         record
             .validate()
@@ -3552,6 +3635,188 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "deletions_invalid");
         assert!(!restored_dir.exists());
+    }
+
+    fn retirement_for(fixture: &Fixture, message_id: &str, revision: i64) -> DeletionRecord {
+        DeletionRecord::MessageRetired {
+            channel_id: fixture.channel_id.clone(),
+            org_id: fixture.org_id.clone(),
+            message_id: message_id.to_owned(),
+            thread_id: message_id.to_owned(),
+            retention_revision: revision,
+            retired_at: "2026-01-01T00:00:00Z".to_owned(),
+            job_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    fn insert_retirement(fixture: &Fixture, message_id: &str, revision: i64) {
+        let connection = Connection::open(fixture.data_dir.join(server_fs::DATABASE_FILE)).unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_retirements
+                 (channel_id, org_id, message_id, thread_id, job_id,
+                  retention_revision, retired_at)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, '2026-01-01T00:00:00Z')",
+                params![
+                    fixture.channel_id,
+                    fixture.org_id,
+                    message_id,
+                    uuid::Uuid::new_v4().to_string(),
+                    revision
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn backup_deletions_exports_purge_and_retirement_records() {
+        let fixture = fixture();
+        let connection = Connection::open(fixture.data_dir.join(server_fs::DATABASE_FILE)).unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_tombstones
+                 (channel_id, org_id, generation, archived_at, purge_requested_at,
+                  purged_at, outcome, audit_ref)
+                 VALUES (?1, ?2, 1, NULL, ?3, ?3, 'removed', ?4)",
+                params![
+                    fixture.channel_id,
+                    fixture.org_id,
+                    "2026-01-01T00:00:00Z",
+                    uuid::Uuid::new_v4().to_string()
+                ],
+            )
+            .unwrap();
+        drop(connection);
+        insert_retirement(&fixture, &uuid::Uuid::new_v4().to_string(), 2);
+
+        let out = fixture.root.path().join("deletions.jsonl");
+        let report = run_deletions(&fixture.config, &out).expect("export");
+        assert_eq!(report.deletions, 2, "both variants are exported");
+        let text = std::fs::read_to_string(&out).unwrap();
+        let mut kinds = Vec::new();
+        for line in text.lines().skip(1) {
+            let value: Value = serde_json::from_str(line).unwrap();
+            kinds.push(value["kind"].as_str().unwrap().to_owned());
+            assert!(value.get("body").is_none(), "no content");
+            assert!(value.get("subject").is_none());
+            assert!(value.get("name").is_none());
+        }
+        kinds.sort();
+        assert_eq!(kinds, vec!["channel_purge", "message_retired"]);
+        assert!(!text.contains("synthetic status"), "no body content");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_backup_set_counts_and_restores_a_retirement_record() {
+        let fixture = fixture();
+        let message_id = uuid::Uuid::new_v4().to_string();
+        insert_retirement(&fixture, &message_id, 2);
+        let (_, set, _) = create_set(&fixture);
+        let manifest = read_manifest(&set).expect("manifest");
+        assert!(
+            manifest.deletions_available,
+            "schema 012 carries tombstones"
+        );
+        assert_eq!(manifest.deletions_count, 1, "the retirement is counted");
+        let text = std::fs::read_to_string(set.join(DELETIONS_FILE)).unwrap();
+        assert!(text.contains("\"message_retired\""), "{text}");
+        assert!(
+            !text.contains("synthetic status"),
+            "the log carries no body"
+        );
+
+        // The set carries its own log, so no `--deletions` is required; the
+        // restore writes the record into `pending-deletions.jsonl`.
+        let restored_dir = fixture.root.path().join("restored-data");
+        let config = restored_config(fixture.root.path(), &restored_dir);
+        let report = restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::AcceptedUnverified),
+            &NoopTool,
+            &FixedClock::at(NOW as u64),
+        )
+        .expect("restore");
+        assert_eq!(report.deletions, 1);
+        let pending = std::fs::read_to_string(restored_dir.join(PENDING_DELETIONS_FILE)).unwrap();
+        assert!(pending.contains("\"message_retired\""), "{pending}");
+    }
+
+    #[test]
+    fn restore_refuses_a_malformed_retirement_record() {
+        let fixture = fixture();
+        let (_, set, _) = create_set(&fixture);
+        let independent = fixture.root.path().join("independent-deletions.jsonl");
+        let record = json!({
+            "kind": "message_retired",
+            "channel_id": uuid::Uuid::new_v4().to_string(),
+            "org_id": fixture.org_id,
+            "message_id": uuid::Uuid::new_v4().to_string(),
+            "thread_id": uuid::Uuid::new_v4().to_string(),
+            "retention_revision": 0,
+            "retired_at": "2026-01-01T00:00:00Z",
+            "job_id": uuid::Uuid::new_v4().to_string(),
+        });
+        std::fs::write(&independent, format!("{{\"version\":1}}\n{record}\n")).unwrap();
+        let restored_dir = fixture.root.path().join("restored-data");
+        let config = restored_config(fixture.root.path(), &restored_dir);
+        let error = restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::Independent(&independent)),
+            &NoopTool,
+            &FixedClock::at(NOW as u64),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "deletions_invalid");
+        assert!(!restored_dir.exists());
+    }
+
+    #[test]
+    fn merge_deletions_keys_by_kind_and_ids() {
+        let fixture = fixture();
+        let message_a = uuid::Uuid::new_v4().to_string();
+        let message_b = uuid::Uuid::new_v4().to_string();
+        let mut records = vec![
+            tombstone_for(&fixture),
+            retirement_for(&fixture, &message_a, 1),
+        ];
+        merge_deletions(
+            &mut records,
+            vec![
+                retirement_for(&fixture, &message_a, 2),
+                retirement_for(&fixture, &message_b, 1),
+                tombstone_for(&fixture),
+            ],
+        );
+        assert_eq!(records.len(), 3, "one purge and two distinct retirements");
+        let replacement = records
+            .iter()
+            .find(|record| {
+                matches!(
+                    record,
+                    DeletionRecord::MessageRetired { message_id, .. } if message_id == &message_a
+                )
+            })
+            .expect("message a");
+        assert_eq!(
+            match replacement {
+                DeletionRecord::MessageRetired {
+                    retention_revision, ..
+                } => *retention_revision,
+                _ => unreachable!(),
+            },
+            2,
+            "the independent record replaces the set's copy"
+        );
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub mod membership;
 pub mod messages;
 pub mod migrate;
 pub mod purge;
+pub mod retention;
 pub mod roster;
 pub mod routes;
 pub mod sessions;
@@ -96,6 +97,8 @@ pub struct AuthRuntime {
     /// Read-only tenant queries (organisation, member, channel and roster
     /// reads) open their own connection to this database.
     pub database: std::path::PathBuf,
+    /// The lifecycle settings needed by read-only policy estimates.
+    pub lifecycle: crate::server::config::LifecycleConfig,
     /// Public origin used in invitation links. Required for invite creation
     /// and preview; unset is reported as `unavailable`.
     pub public_origin: Option<String>,
@@ -170,6 +173,8 @@ struct StateInner {
     downloads: Arc<DownloadTracker>,
     /// Wakes the purge worker after a request or at startup.
     purge_notify: Arc<Notify>,
+    /// Wakes the trim worker after a committed trim request or at startup.
+    trim_notify: Arc<Notify>,
 }
 
 impl AppState {
@@ -186,6 +191,7 @@ impl AppState {
                 upload_locks: Arc::new(uploads::UploadLocks::new()),
                 downloads: Arc::new(DownloadTracker::default()),
                 purge_notify: Arc::new(Notify::new()),
+                trim_notify: Arc::new(Notify::new()),
             }),
         }
     }
@@ -259,6 +265,11 @@ impl AppState {
     /// Wake the purge worker after a committed purge request.
     pub fn purge_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.inner.purge_notify)
+    }
+
+    /// Wake the trim worker after a committed trim request or at startup.
+    pub fn trim_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.inner.trim_notify)
     }
 
     pub fn schema_version(&self) -> i64 {
@@ -453,6 +464,7 @@ async fn serve_async(
         reader: Arc::new(DbAccessTokenReader::new(database.clone())),
         database: database.clone(),
         public_origin: config.public_origin.clone(),
+        lifecycle: config.lifecycle.clone(),
     });
     // Resume every non-completed purge job before readiness. The worker lists
     // jobs on a read connection and never blocks startup on a draining wait.
@@ -464,6 +476,26 @@ async fn serve_async(
             purge::worker(worker_state, worker_database, worker_data).await;
         });
         state.purge_notify().notify_one();
+    }
+    // Resume every non-completed trim job (including a resumable failure) from
+    // its checkpoint before readiness (F-046).
+    {
+        let worker_state = state.clone();
+        let worker_database = database.clone();
+        let worker_data = config.data_dir.clone();
+        tokio::spawn(async move {
+            retention::worker(worker_state, worker_database, worker_data).await;
+        });
+        state.trim_notify().notify_one();
+    }
+    // Evaluate every due standing retention policy at start and then hourly
+    // (F-048). A created job wakes the trim worker.
+    {
+        let policy_state = state.clone();
+        let policy_database = database.clone();
+        tokio::spawn(async move {
+            retention::policy_scheduler(policy_state, policy_database).await;
+        });
     }
     state.set_ready();
     if state.readiness() != Readiness::Ready {

@@ -161,6 +161,60 @@ enum JobCommand {
     },
 }
 
+enum HistoryCommand {
+    /// Preview retention eligibility for one channel (F-044).
+    Preview {
+        profile: Option<String>,
+        channel: String,
+        scope: String,
+        before: Option<String>,
+        older_than_seconds: Option<u64>,
+        attachments_only: bool,
+    },
+    /// Apply one unexpired local preview (F-045), or request one authorised
+    /// server trim from an unexpired server preview (F-046).
+    Apply {
+        preview_id: String,
+        channel: Option<String>,
+        profile: Option<String>,
+        confirm: Option<String>,
+    },
+    /// Rehydrate one evicted thread from the server (F-045).
+    Retrieve {
+        profile: Option<String>,
+        channel: String,
+        thread: String,
+    },
+    /// Read one trim or purge job's durable status (F-046).
+    Status {
+        profile: Option<String>,
+        job_id: String,
+    },
+    /// Cancel one trim job (F-046).
+    Cancel {
+        profile: Option<String>,
+        job_id: String,
+    },
+    /// Enable, update or disable one local or server retention policy (F-048).
+    Policy {
+        profile: Option<String>,
+        channel: String,
+        scope: String,
+        enabled: bool,
+        older_than_seconds: Option<u64>,
+        interval_seconds: Option<u64>,
+        max_batch_threads: Option<i64>,
+        max_batch_bytes: Option<i64>,
+        expires_in_seconds: Option<i64>,
+        confirm: Option<String>,
+    },
+    /// Read one local or server retention policy and its estimate (F-048).
+    PolicyStatus {
+        profile: Option<String>,
+        channel: String,
+    },
+}
+
 enum Route {
     Demo,
     Tui,
@@ -205,6 +259,7 @@ enum Route {
         check: bool,
     },
     Channel(ChannelCommand),
+    History(HistoryCommand),
     Backup(BackupCommand),
     Job(JobCommand),
     Bind {
@@ -344,6 +399,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             }
         }
         Route::Channel(command) => channel_command(command),
+        Route::History(command) => history_command(command),
         Route::Backup(command) => backup_command(command),
         Route::Job(command) => job_command(command),
         Route::Bind {
@@ -427,6 +483,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "queue"
                         | "backup"
                         | "job"
+                        | "history"
                         | "coordination"
                 ) =>
         {
@@ -438,6 +495,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "service" => route_service(rest),
         [first, rest @ ..] if first == "serve" => route_serve(rest),
         [first, rest @ ..] if first == "channel" => route_channel(rest),
+        [first, rest @ ..] if first == "history" => route_history(rest),
         [first, rest @ ..] if first == "backup" => route_backup(rest),
         [first, rest @ ..] if first == "job" => route_job(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
@@ -1110,6 +1168,523 @@ fn backup_arguments_error() -> ErrorBody {
     crate::backup::BackupError::invalid_arguments().to_error_body()
 }
 
+fn route_history(args: &[String]) -> Route {
+    match args {
+        [policy, status, rest @ ..] if policy == "policy" && status == "status" => {
+            let mut profile: Option<String> = None;
+            let mut channel: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let Some(channel) = channel else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            Route::History(HistoryCommand::PolicyStatus { profile, channel })
+        }
+        [policy, rest @ ..] if policy == "policy" => {
+            let mut profile: Option<String> = None;
+            let mut channel: Option<String> = None;
+            let mut scope: Option<String> = None;
+            let mut enable = false;
+            let mut disable = false;
+            let mut older_than: Option<u64> = None;
+            let mut interval: Option<u64> = None;
+            let mut max_batch: Option<i64> = None;
+            let mut expires_in: Option<i64> = None;
+            let mut confirm: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--scope" => {
+                        if scope.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => scope = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--enable" => {
+                        if enable {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        enable = true;
+                        index += 1;
+                    }
+                    "--disable" => {
+                        if disable {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        disable = true;
+                        index += 1;
+                    }
+                    "--older-than" => {
+                        if older_than.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest
+                            .get(index + 1)
+                            .and_then(|value| crate::retention::parse_age_seconds(value))
+                        {
+                            Some(value) => older_than = Some(value),
+                            None => return Route::Failure(ErrorBody::invalid_request()),
+                        }
+                        index += 2;
+                    }
+                    "--interval" => {
+                        if interval.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1).map(String::as_str) {
+                            Some("daily") => interval = Some(86_400),
+                            Some("weekly") => interval = Some(604_800),
+                            Some("off") => interval = Some(0),
+                            Some(_) => return Route::Failure(ErrorBody::invalid_request()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--max-batch" => {
+                        if max_batch.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest
+                            .get(index + 1)
+                            .and_then(|value| value.parse::<i64>().ok())
+                        {
+                            Some(value) if value > 0 => max_batch = Some(value),
+                            _ => return Route::Failure(ErrorBody::invalid_request()),
+                        }
+                        index += 2;
+                    }
+                    "--expires-in" => {
+                        if expires_in.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest
+                            .get(index + 1)
+                            .and_then(|value| value.parse::<i64>().ok())
+                        {
+                            Some(value) if value > 0 => {
+                                expires_in = value.checked_mul(86_400);
+                                if expires_in.is_none() {
+                                    return Route::Failure(ErrorBody::invalid_request());
+                                }
+                            }
+                            _ => return Route::Failure(ErrorBody::invalid_request()),
+                        }
+                        index += 2;
+                    }
+                    "--confirm" => {
+                        if confirm.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => confirm = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            if enable == disable {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            let (Some(channel), Some(scope)) = (channel, scope) else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            if !matches!(scope.as_str(), "local" | "server") {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            if scope == "server" && profile.is_none() {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            // `--interval off` disables the policy; `--enable` cannot be paired
+            // with `off`.
+            let enabled = enable && interval != Some(0);
+            Route::History(HistoryCommand::Policy {
+                profile,
+                channel,
+                scope,
+                enabled,
+                older_than_seconds: older_than,
+                interval_seconds: interval,
+                max_batch_threads: max_batch,
+                max_batch_bytes: None,
+                expires_in_seconds: expires_in,
+                confirm,
+            })
+        }
+        [preview, rest @ ..] if preview == "preview" => {
+            let mut profile: Option<String> = None;
+            let mut channel: Option<String> = None;
+            let mut scope: Option<String> = None;
+            let mut before: Option<String> = None;
+            let mut older_than: Option<u64> = None;
+            let mut attachments_only = false;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--scope" => {
+                        if scope.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => scope = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--before" => {
+                        if before.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => before = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--older-than" => {
+                        if older_than.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest
+                            .get(index + 1)
+                            .and_then(|value| crate::retention::parse_age_seconds(value))
+                        {
+                            Some(value) => older_than = Some(value),
+                            None => return Route::Failure(ErrorBody::invalid_request()),
+                        }
+                        index += 2;
+                    }
+                    "--attachments-only" => {
+                        if attachments_only {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        attachments_only = true;
+                        index += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let (Some(channel), Some(scope)) = (channel, scope) else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            if !matches!(scope.as_str(), "local" | "server") {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            if before.is_some() == older_than.is_some() {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            if attachments_only && scope != "local" {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            if scope == "server" && profile.is_none() {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::History(HistoryCommand::Preview {
+                profile,
+                channel,
+                scope,
+                before,
+                older_than_seconds: older_than,
+                attachments_only,
+            })
+        }
+        [apply, rest @ ..] if apply == "apply" => {
+            let mut preview: Option<String> = None;
+            let mut channel: Option<String> = None;
+            let mut profile: Option<String> = None;
+            let mut confirm: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--preview" => {
+                        if preview.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => preview = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--confirm" => {
+                        if confirm.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => confirm = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let Some(preview_id) = preview else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            if Uuid::parse_str(&preview_id).is_err() {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            // A server trim names the channel, profile and phrase; a local apply
+            // names only the preview (F-045/F-046).
+            let server = channel.is_some() || profile.is_some() || confirm.is_some();
+            if server && (channel.is_none() || profile.is_none() || confirm.is_none()) {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::History(HistoryCommand::Apply {
+                preview_id,
+                channel,
+                profile,
+                confirm,
+            })
+        }
+        [retrieve, rest @ ..] if retrieve == "retrieve" => {
+            let mut profile: Option<String> = None;
+            let mut channel: Option<String> = None;
+            let mut thread: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--thread" => {
+                        if thread.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => thread = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let (Some(channel), Some(thread)) = (channel, thread) else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            if Uuid::parse_str(&thread).is_err() {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::History(HistoryCommand::Retrieve {
+                profile,
+                channel,
+                thread,
+            })
+        }
+        [status, job_id, rest @ ..] if status == "status" => {
+            let mut profile: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json || Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            Route::History(HistoryCommand::Status {
+                profile,
+                job_id: job_id.clone(),
+            })
+        }
+        [cancel, job_id, rest @ ..] if cancel == "cancel" => {
+            let mut profile: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json || Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            Route::History(HistoryCommand::Cancel {
+                profile,
+                job_id: job_id.clone(),
+            })
+        }
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
 fn route_job(args: &[String]) -> Route {
     match args {
         [status, job_id, rest @ ..] if status == "status" => {
@@ -1535,6 +2110,85 @@ fn parse_message_args(args: &[String]) -> Result<Vec<String>, ErrorBody> {
 fn validate_attachment_path(path: &str) -> Result<(), ErrorBody> {
     crate::attachments::validate_relative_path(path)
         .map_err(|_| ErrorBody::invalid_attachment_name())
+}
+
+fn history_command(command: HistoryCommand) -> ExitCode {
+    match command {
+        HistoryCommand::Preview {
+            profile,
+            channel,
+            scope,
+            before,
+            older_than_seconds,
+            attachments_only,
+        } => service_result(service::history_preview(
+            profile.as_deref(),
+            &channel,
+            &scope,
+            before.as_deref(),
+            older_than_seconds,
+            attachments_only,
+        )),
+        HistoryCommand::Apply {
+            preview_id,
+            channel,
+            profile,
+            confirm,
+        } => {
+            if let (Some(channel), Some(profile), Some(confirm)) = (channel, profile, confirm) {
+                service_result(service::history_trim(
+                    &profile,
+                    &channel,
+                    &preview_id,
+                    &confirm,
+                ))
+            } else {
+                service_result(service::history_apply(&preview_id))
+            }
+        }
+        HistoryCommand::Retrieve {
+            profile,
+            channel,
+            thread,
+        } => service_result(service::history_retrieve(
+            profile.as_deref(),
+            &channel,
+            &thread,
+        )),
+        HistoryCommand::Status { profile, job_id } => {
+            service_result(service::job_status(profile.as_deref(), &job_id))
+        }
+        HistoryCommand::Cancel { profile, job_id } => {
+            service_result(service::history_cancel(profile.as_deref(), &job_id))
+        }
+        HistoryCommand::Policy {
+            profile,
+            channel,
+            scope,
+            enabled,
+            older_than_seconds,
+            interval_seconds,
+            max_batch_threads,
+            max_batch_bytes,
+            expires_in_seconds,
+            confirm,
+        } => service_result(service::history_policy(
+            profile.as_deref(),
+            &channel,
+            &scope,
+            Some(enabled),
+            older_than_seconds,
+            interval_seconds,
+            max_batch_threads,
+            max_batch_bytes,
+            expires_in_seconds,
+            confirm.as_deref(),
+            None,
+        )),
+        HistoryCommand::PolicyStatus { profile, channel } => {
+            service_result(service::history_policy_status(profile.as_deref(), &channel))
+        }
+    }
 }
 
 fn exact(args: &[String], expected: &[&str]) -> bool {
@@ -2718,7 +3372,9 @@ fn service_exit_code(code: &str) -> u8 {
         | "ambiguous_remote_channel"
         | "unknown_agent"
         | "invite_not_found"
+        | "attachment_not_found"
         | "channel_purged"
+        | "content_unavailable"
         | "not_found" => 3,
         "session_required"
         | "session_invalid"
@@ -3043,8 +3699,94 @@ Usage:
                                 latest purge job and the honest residual
                                 retention.
   postquay job status JOB_ID [--profile NAME] --json
-                                Show one purge job's phase, checkpoint, counts,
-                                honest residual report and terminal outcome.
+                                Show one purge or trim job's phase, checkpoint,
+                                counts, honest residual report and terminal
+                                outcome (kind is purge or trim).
+  postquay history preview --channel NAME_OR_ID --scope local|server
+                (--before UTC | --older-than AGE) [--profile NAME]
+                [--attachments-only] --json
+                                Preview retention eligibility without removing
+                                anything. It reports the cutoff in UTC and local
+                                time, candidate thread and message counts, unique
+                                reclaimable bytes, every named exclusion reason,
+                                disconnected devices and the active backup
+                                retention (unknown). Local scope reads the local
+                                journal and stays within the 2 s budget; server
+                                scope needs a profile, a fresh sign-in and a
+                                human administrator role and returns a one-use
+                                ticket with the phrase TRIM NAME ID8 COUNT. It
+                                never prints a body, subject, name, label, path
+                                or token.
+  postquay history apply --preview PREVIEW_ID --json
+                                Apply an unexpired local preview. It recomputes
+                                eligibility at the preview's cutoff and
+                                high-water mark, refuses a changed preview with
+                                stale_preview (exit 6), clears eligible cached
+                                bodies and subjects into content-free placeholder
+                                rows, evicts their downloaded files and reports
+                                threads, messages, attachments, files, bytes
+                                reclaimed, cache bytes remaining, SQLite free
+                                pages and WAL bytes. It makes no server call and
+                                works offline; a local-only channel is
+                                unsupported (exit 2), a purged channel
+                                channel_purged (exit 3) and a revoked membership
+                                membership_revoked (exit 5).
+  postquay history apply --profile NAME --channel NAME_OR_ID
+                --preview PREVIEW_ID --confirm \"TRIM NAME ID8 COUNT\" --json
+                                Request one authorised server trim from an
+                                unexpired server preview. It requires a fresh
+                                sign-in and a human administrator role, records a
+                                checkpointed job distinct from a purge and
+                                returns its job ID. A stale, consumed or changed
+                                preview is stale_preview (exit 6), a second job
+                                trim_in_progress (exit 6) and a legal hold
+                                retention_blocked (exit 2). It never prints a
+                                body, subject, name, label, path or token.
+  postquay history status JOB_ID [--profile NAME] --json
+                                Show one trim or purge job's phase, checkpoint,
+                                committed counts, honest residual report and
+                                terminal outcome. A trim job reports kind trim,
+                                the retention revision and no content.
+  postquay history cancel JOB_ID [--profile NAME] --json
+                                Cancel a running trim job and report the
+                                committed threads, messages and bytes with no
+                                undo. A terminal job or a purge job answers
+                                job_not_cancellable (exit 2); an unknown job is
+                                the uniform 404 (exit 3). It requires a fresh
+                                sign-in and a human administrator role.
+  postquay history policy --channel NAME_OR_ID [--profile NAME]
+                --scope local|server (--enable|--disable) [--older-than AGE]
+                [--interval daily|weekly|off] [--max-batch N]
+                [--expires-in DAYS] [--confirm PHRASE] --json
+                                Enable, update or disable one local or server
+                                standing retention policy. Both scopes default
+                                off and a local rule is never promoted to server
+                                scope. Local scope stays within the 2 s budget
+                                and reads the local journal; server scope is
+                                deferred to the worker and needs a profile, a
+                                human channel or organisation administrator, a
+                                fresh sign-in and the exact POLICY phrase. A
+                                server policy records its grantor, expiry, next
+                                due and last content-free outcome; a volume spike,
+                                an expired grant or a revoked grantor pauses it
+                                visibly rather than trimming.
+  postquay history policy status --channel NAME_OR_ID [--profile NAME] --json
+                                Read one local or server policy with its enabled
+                                state, minimum age, interval, maximum batch,
+                                grant and expiry, next due, last run and outcome,
+                                pause reason, last content-free report and the
+                                current estimate. A server status read is
+                                deferred; another organisation is the uniform
+                                404.
+  postquay history retrieve --channel NAME_OR_ID --thread THREAD_ID
+                [--profile NAME] --json
+                                Rehydrate one evicted thread while the server
+                                still holds it. A thread that was never evicted
+                                answers already_present:true with no write; an
+                                absent or retired thread is content_unavailable
+                                (exit 3) and an offline profile is
+                                remote_unavailable (exit 4). It never prints a
+                                body, subject, attachment name or path.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -3057,8 +3799,10 @@ Usage:
                                 channel roster and merge local binding counts.
   postquay sync status [--profile NAME] [--channel NAME] --json
                                 Show each remote channel's cursor, state and
-                                lag, plus its stream state, backoff, next poll
-                                and last hint from the running daemon.
+                                lag, plus its stream state, backoff, next poll,
+                                last hint and its server retention revision,
+                                applied retirement cursor and retired-thread
+                                count from the running daemon.
   postquay sync repair --channel NAME [--profile NAME] --json
                                 Force a snapshot rebuild on the next connection;
                                 receipts and read state are preserved.
@@ -3263,7 +4007,18 @@ with `grant_revoked`, `membership_revoked`, `profile_logged_out` or
 fetched page plus this daemon's process-local stream state (`connected`,
 `reconnecting` or `polling`), the current reconnect `backoff_ms`, the next
 `next_poll` time and `last_hint_at`; none of it is persisted, so it reads
-`polling` until the first hint after a restart. Each signed-in profile opens
+`polling` until the first hint after a restart. It also reports the channel's
+`retention_revision`, `retirement_applied_revision` and the number of retired
+threads this device has applied, never content. On start, reconnect and re-login
+the daemon probes the channel tombstone, then fetches
+`GET /v1/channels/{channel_id}/retirements?after_revision=N` before any replay
+or ingest, and again when a page reports a higher `retention_revision` (the page
+is discarded and refetched). A retired message loses its cached subject, body,
+digest and attachments and becomes a content-free `server_retirement`
+placeholder; a queued, uncertain or held reply to it is held `thread_retired`
+with its payload, staged files, upload progress and spool copy, never failed or
+dropped. `queue resubmit` refuses it with `thread_retired` (exit 2) and
+`queue discard` removes it with its `upload_progress`. Each signed-in profile opens
 one authenticated `GET /v1/events` WebSocket that carries only content-free
 `{channel_id, head_seq, generation}` hints, and the daemon fetches the durable
 events page from the cursor; a hint never carries a body, subject or token.
@@ -3368,6 +4123,8 @@ mod tests {
         assert_eq!(service_exit_code("stale_generation"), 6);
         assert_eq!(service_exit_code("operation_conflict"), 6);
         assert_eq!(service_exit_code("stale_preview"), 6);
+        assert_eq!(service_exit_code("content_unavailable"), 3);
+        assert_eq!(service_exit_code("attachment_not_found"), 3);
         assert_eq!(service_exit_code("lifecycle_conflict"), 6);
         assert_eq!(service_exit_code("purge_blocked"), 2);
         assert_eq!(service_exit_code("reauth_required"), 5);
@@ -3517,6 +4274,29 @@ mod tests {
     }
 
     #[test]
+    fn history_is_forbidden_inside_an_agent_session() {
+        for values in [
+            &[
+                "history",
+                "preview",
+                "--channel",
+                "pilot",
+                "--scope",
+                "local",
+                "--older-than",
+                "90d",
+                "--json",
+            ][..],
+            &["history", "preview", "--help"][..],
+        ] {
+            match route(&args(values), true) {
+                Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
+                _ => panic!("expected operator_forbidden for {values:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_client_timeout_explains_background_completion_and_how_to_check() {
         let create = service_error_body(service::ServiceError::ClientTimeout(
             "channel_create_remote".into(),
@@ -3575,6 +4355,67 @@ mod tests {
             Route::Failure(error) if error.code == "operator_forbidden"
         ));
         assert!(help().contains("postquay job status JOB_ID [--profile NAME] --json"));
+    }
+
+    #[test]
+    fn routes_history_status_cancel_and_server_apply() {
+        let id = Uuid::new_v4().to_string();
+        match route(&args(&["history", "status", &id, "--json"]), false) {
+            Route::History(HistoryCommand::Status { profile, job_id }) => {
+                assert_eq!(profile, None);
+                assert_eq!(job_id, id);
+            }
+            _ => panic!("expected the history status route"),
+        }
+        match route(
+            &args(&["history", "cancel", &id, "--profile", "eng", "--json"]),
+            false,
+        ) {
+            Route::History(HistoryCommand::Cancel { profile, job_id }) => {
+                assert_eq!(profile.as_deref(), Some("eng"));
+                assert_eq!(job_id, id);
+            }
+            _ => panic!("expected the history cancel route"),
+        }
+        match route(
+            &args(&[
+                "history",
+                "apply",
+                "--profile",
+                "eng",
+                "--channel",
+                "pilot",
+                "--preview",
+                &id,
+                "--confirm",
+                "TRIM pilot 12345678 1",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::History(HistoryCommand::Apply {
+                preview_id,
+                channel,
+                profile,
+                confirm,
+            }) => {
+                assert_eq!(preview_id, id);
+                assert_eq!(channel.as_deref(), Some("pilot"));
+                assert_eq!(profile.as_deref(), Some("eng"));
+                assert_eq!(confirm.as_deref(), Some("TRIM pilot 12345678 1"));
+            }
+            _ => panic!("expected the server history apply route"),
+        }
+        // A partial server apply is refused before dispatch.
+        assert!(matches!(
+            route(
+                &args(&["history", "apply", "--channel", "pilot", "--preview", &id, "--json"]),
+                false
+            ),
+            Route::Failure(error) if error.code == "invalid_request"
+        ));
+        assert!(help().contains("postquay history status JOB_ID"));
+        assert!(help().contains("postquay history cancel JOB_ID"));
     }
 
     #[test]

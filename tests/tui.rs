@@ -149,7 +149,7 @@ fn start(home: &Path) -> ServiceGuard {
         command(home, &["service", "start"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn service"),
     )
@@ -1487,6 +1487,224 @@ fn live_coordination_views_keep_no_color_and_narrow_resize() {
 
     view.send(b"q");
     assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn history_key_refuses_a_local_channel_without_opening_a_preview() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+
+    let mut view = Pty::spawn(&home, 100, 30, false);
+    assert!(
+        view.wait_text("cleanroom", Duration::from_secs(5)),
+        "live view did not start: {:?}",
+        view.text()
+    );
+    view.send(b"z");
+    assert!(
+        view.wait_text(
+            "History is available only on remote profile channels.",
+            Duration::from_secs(5)
+        ),
+        "Z did not refuse a local channel: {:?}",
+        view.text()
+    );
+    // No History screen, ticket or cutoff is rendered for a local-only channel.
+    assert!(!view.text().contains("Z · HISTORY"), "{:?}", view.text());
+    assert!(!view.text().contains("Cutoff"), "{:?}", view.text());
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+/// Seed one synthetic remote profile, channel, thread and cached attachment
+/// directly into the journal. No credential, identity provider or server is
+/// contacted; the profile is offline and every local command works without it.
+fn seed_remote_journal(home: &Path) {
+    let timestamp = "2020-01-01T00:00:00Z";
+    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+    connection
+        .execute(
+            "INSERT INTO profiles
+             (profile_id, name, origin, account_id, device_id, credential_ref,
+              desired_state, observed_state, created_at, updated_at)
+             VALUES ('00000000-0000-4000-8000-0000000000f1', 'ops',
+                     'https://comms.example.test', '00000000-0000-4000-8000-0000000000e9',
+                     '00000000-0000-4000-8000-0000000000d1', 'postquay/synthetic',
+                     'signed_in', 'offline', ?1, ?1)",
+            rusqlite::params![timestamp],
+        )
+        .expect("profile");
+    connection
+        .execute(
+            "INSERT INTO channels
+             (channel_id, generation, name, desired_state, observed_state,
+              created_at, updated_at, profile_id, remote_channel_id)
+             VALUES ('00000000-0000-4000-8000-0000000000c1', 1, 'pilot', 'running',
+                     'offline', ?1, ?1, '00000000-0000-4000-8000-0000000000f1',
+                     'remote-channel')",
+            rusqlite::params![timestamp],
+        )
+        .expect("channel");
+    connection
+        .execute(
+            "INSERT INTO agents (agent_id, display_name, created_at)
+             VALUES ('00000000-0000-4000-8000-0000000000a1', 'infra', ?1)",
+            rusqlite::params![timestamp],
+        )
+        .expect("agent");
+    connection
+        .execute(
+            "INSERT INTO memberships
+             (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+             VALUES ('00000000-0000-4000-8000-0000000000c1',
+                     '00000000-0000-4000-8000-0000000000a1', 'infra', ?1, 1, 'remote_self')",
+            rusqlite::params![timestamp],
+        )
+        .expect("membership");
+    let messages = [
+        (
+            "00000000-0000-4000-8000-0000000000e1",
+            "question",
+            None,
+            1,
+            true,
+            "synthetic question",
+        ),
+        (
+            "00000000-0000-4000-8000-0000000000e2",
+            "answer",
+            Some("00000000-0000-4000-8000-0000000000e1"),
+            2,
+            false,
+            "synthetic answer",
+        ),
+        (
+            "00000000-0000-4000-8000-0000000000e3",
+            "resolution",
+            Some("00000000-0000-4000-8000-0000000000e1"),
+            3,
+            false,
+            "synthetic resolution",
+        ),
+    ];
+    for (message_id, kind, parent, sequence, requires_response, body) in messages {
+        connection
+            .execute(
+                "INSERT INTO events
+                 (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                  created_at, payload)
+                 VALUES ('00000000-0000-4000-8000-0000000000c1', ?1, ?2,
+                         'message_published', '00000000-0000-4000-8000-0000000000a1', 1,
+                         ?3, ?4)",
+                rusqlite::params![
+                    sequence,
+                    Uuid::new_v4().to_string(),
+                    timestamp,
+                    json!({"message_id": message_id, "thread_id": "00000000-0000-4000-8000-0000000000e1"})
+                        .to_string()
+                ],
+            )
+            .expect("event");
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, requires_response, subject, body, created_at)
+                 VALUES ('00000000-0000-4000-8000-0000000000c1', ?1,
+                         '00000000-0000-4000-8000-0000000000e1', ?2,
+                         '00000000-0000-4000-8000-0000000000a1', ?3, ?4, 'subject', ?5, ?6)",
+                rusqlite::params![
+                    message_id,
+                    parent,
+                    kind,
+                    if requires_response { 1 } else { 0 },
+                    body,
+                    timestamp
+                ],
+            )
+            .expect("message");
+    }
+    let cache = home
+        .join("cache")
+        .join("attachments")
+        .join("00000000-0000-4000-8000-0000000000c1")
+        .join("00000000-0000-4000-8000-0000000000e1")
+        .join("1");
+    fs::create_dir_all(cache.parent().expect("cache parent")).expect("cache dir");
+    fs::write(&cache, b"cached attachment").expect("cache file");
+    connection
+        .execute(
+            "INSERT INTO message_attachments
+             (channel_id, message_id, attachment_index, origin, name, size_bytes,
+              sha256, blob_id, cache_path, verification_state, created_at)
+             VALUES ('00000000-0000-4000-8000-0000000000c1',
+                     '00000000-0000-4000-8000-0000000000e1', 1, 'remote',
+                     'evidence.bin', 17, ?1, ?2, ?3, 'verified', ?4)",
+            rusqlite::params![
+                "a".repeat(64),
+                Uuid::new_v4().to_string(),
+                cache.to_string_lossy(),
+                timestamp
+            ],
+        )
+        .expect("attachment");
+}
+
+fn migrate(home: &Path) {
+    let mut service = start(home);
+    wait_ready(home);
+    assert!(run(home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+}
+
+#[test]
+fn history_f_previews_and_applies_a_local_trim_without_rendering_content() {
+    let home = home();
+    migrate(&home);
+    seed_remote_journal(&home);
+    let mut service = start(&home);
+    wait_ready(&home);
+
+    let mut tui = Pty::spawn(&home, 120, 40, false);
+    assert!(
+        tui.wait_text("pilot", Duration::from_secs(5)),
+        "the remote channel was not shown: {:?}",
+        tui.text()
+    );
+    tui.send(b"z");
+    assert!(
+        tui.wait_text("Z · HISTORY", Duration::from_secs(5)),
+        "the History screen did not open: {:?}",
+        tui.text()
+    );
+    tui.send(b"f");
+    assert!(
+        tui.wait_text("Applied", Duration::from_secs(10)),
+        "the local trim was not applied: {:?}",
+        tui.text()
+    );
+    let screen = tui.text();
+    assert!(screen.contains("1 threads"), "{screen}");
+    assert!(screen.contains("3 messages"), "{screen}");
+    assert!(screen.contains("Cache"), "{screen}");
+    assert!(screen.contains("F previews local"), "{screen}");
+    // No body, subject, attachment name or path is rendered.
+    assert!(!screen.contains("synthetic question"), "{screen}");
+    assert!(!screen.contains("synthetic answer"), "{screen}");
+    assert!(!screen.contains("evidence.bin"), "{screen}");
+    assert!(!screen.contains("/cache/"), "{screen}");
+
+    tui.send(b"q");
+    assert!(tui.wait_exit(Duration::from_secs(5)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);

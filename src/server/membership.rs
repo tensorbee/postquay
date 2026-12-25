@@ -264,6 +264,10 @@ pub struct MessageRecord {
     /// The committed attachment manifest (F-029), in index order. Empty for a
     /// message without attachments.
     pub attachments: Vec<crate::server::uploads::AttachmentRecord>,
+    /// True when the message was retired by a server trim (F-046). The record
+    /// carries IDs, kind, timestamps and attribution only: no body, subject or
+    /// attachment. A page never drops the sequence (S8-R8).
+    pub retired: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1327,6 +1331,7 @@ pub fn channel_events(
         channel_id,
         after_seq,
         crate::server::sync::DEFAULT_RETAINED_FROM_SEQ,
+        None,
     )
     .map(|page| page.events)
 }
@@ -1362,6 +1367,28 @@ pub(crate) fn require_active_member(
     match state.as_deref() {
         Some("active") => Ok(()),
         _ => Err(AuthError::AccountDisabled),
+    }
+}
+
+/// Refuse a workload account on an operator-only route (S8-R4). The caller
+/// checks `require_active_member` first, so a missing or inactive membership is
+/// already refused; this adds the `kind='human'` requirement.
+pub(crate) fn require_human_member(
+    transaction: &Transaction<'_>,
+    context: &AuthContext,
+) -> Result<(), AuthError> {
+    let kind: Option<String> = transaction
+        .query_row(
+            "SELECT kind FROM org_memberships
+             WHERE org_id = ?1 AND account_id = ?2 AND state = 'active'",
+            params![context.org.org_id, context.account_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    match kind.as_deref() {
+        Some("human") => Ok(()),
+        _ => Err(AuthError::OperatorForbidden),
     }
 }
 

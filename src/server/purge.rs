@@ -761,6 +761,7 @@ pub fn job_status(
     let counts: Value = inventory_counts(connection, &job_id)?;
     Ok(json!({
         "job_id": job_id,
+        "kind": "purge",
         "channel_id": channel_id,
         "generation": generation,
         "phase": phase,
@@ -831,6 +832,11 @@ const DELETE_TABLES: &[&str] = &[
     "channel_agent_names",
     "mutation_receipts",
     "channel_agents",
+    // F-046 content-free trim records are removed before the channel row so the
+    // verified-zero gate stays honest. `trim_items` is scoped through its job.
+    "trim_items",
+    "trim_jobs",
+    "message_retirements",
     "channel_lifecycle",
     "channels",
 ];
@@ -1070,6 +1076,14 @@ fn delete_batch(
              (SELECT rowid FROM messages WHERE channel_id = ?1
               ORDER BY rowid DESC LIMIT {DELETE_BATCH})"
         )
+    } else if table == "trim_items" {
+        // `trim_items` carries no channel ID; its job does.
+        format!(
+            "DELETE FROM trim_items WHERE rowid IN
+             (SELECT i.rowid FROM trim_items i
+              JOIN trim_jobs j ON j.job_id = i.job_id
+              WHERE j.channel_id = ?1 LIMIT {DELETE_BATCH})"
+        )
     } else {
         format!(
             "DELETE FROM {table} WHERE rowid IN
@@ -1086,7 +1100,14 @@ fn remaining(
     table: &str,
     channel_id: &str,
 ) -> Result<i64, AuthError> {
-    let sql = format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1");
+    let sql = if table == "trim_items" {
+        "SELECT COUNT(*) FROM trim_items i
+         JOIN trim_jobs j ON j.job_id = i.job_id
+         WHERE j.channel_id = ?1"
+            .to_owned()
+    } else {
+        format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1")
+    };
     transaction
         .query_row(&sql, params![channel_id], |row| row.get(0))
         .map_err(|_| AuthError::Internal)
@@ -1571,31 +1592,80 @@ pub fn fail(
     Ok(())
 }
 
-/// The deletion routine F-042's startup reconciliation calls: revoke, record
-/// the content-free inventory and delete every channel row in FK-safe batches.
 /// Apply one restored deletion record before the server serves anything
-/// (F-042, S7-R9). It reuses the F-041 delete routine without a purge job or
-/// inventory: revoke and delete every channel row in bounded batches, remove
-/// the channel's files, verify nothing remains, then insert the tombstone from
-/// the record. A leftover row or file is an error, never a served tree.
+/// (F-042, S7-R9; F-047). A `ChannelPurge` reuses the F-041 delete routine
+/// without a purge job or inventory; a `MessageRetired` deletes the retired
+/// thread through a synthetic `source='restore'` trim job so the 014 scoped
+/// delete triggers permit it (S8-R7). A leftover row or file is an error,
+/// never a served tree.
 pub fn reconcile_deletion(
     connection: &mut Connection,
     data_dir: &Path,
     record: &crate::backup::DeletionRecord,
 ) -> Result<(), AuthError> {
-    let crate::backup::DeletionRecord::ChannelPurge {
-        channel_id,
-        org_id,
-        generation,
-        archived_at,
-        purge_requested_at,
-        purged_at,
-        outcome,
-        audit_ref,
-    } = record;
-    if outcome != "removed" {
-        return Err(AuthError::Internal);
+    match record {
+        crate::backup::DeletionRecord::ChannelPurge {
+            channel_id,
+            org_id,
+            generation,
+            archived_at,
+            purge_requested_at,
+            purged_at,
+            outcome,
+            audit_ref,
+        } => {
+            if outcome != "removed" {
+                return Err(AuthError::Internal);
+            }
+            reconcile_channel_purge(
+                connection,
+                data_dir,
+                channel_id,
+                org_id,
+                *generation,
+                archived_at.as_deref(),
+                purge_requested_at,
+                purged_at,
+                audit_ref,
+            )
+        }
+        crate::backup::DeletionRecord::MessageRetired {
+            channel_id,
+            org_id,
+            message_id,
+            thread_id,
+            retention_revision,
+            retired_at,
+            job_id,
+        } => reconcile_message_retired(
+            connection,
+            data_dir,
+            channel_id,
+            org_id,
+            message_id,
+            thread_id,
+            *retention_revision,
+            retired_at,
+            job_id,
+        ),
     }
+}
+
+/// Revoke, record the content-free inventory and delete every channel row in
+/// FK-safe batches, remove the channel's files, verify nothing remains, then
+/// insert the tombstone from the record.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_channel_purge(
+    connection: &mut Connection,
+    data_dir: &Path,
+    channel_id: &str,
+    org_id: &str,
+    generation: i64,
+    archived_at: Option<&str>,
+    purge_requested_at: &str,
+    purged_at: &str,
+    audit_ref: &str,
+) -> Result<(), AuthError> {
     let exists: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
@@ -1666,6 +1736,378 @@ pub fn reconcile_deletion(
         )
         .map_err(|_| AuthError::Internal)?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
+/// Apply one restored retirement record through a synthetic `source='restore'`
+/// trim job (F-047, S8-R7). One short transaction retires the thread and records
+/// the proof; the synthetic job and its `trim_items` row stay in place across
+/// the file work so the 014 scoped delete triggers permit deleting the retired
+/// thread and its blobs, and are removed only after every file is gone. The
+/// retirement rows, the bumped channel revision and the deleted rows persist. A
+/// message this restored copy never held still gains a retirement row so a
+/// connected device that cached it learns it is gone. A channel that does not
+/// exist is a no-op: a purged channel's tombstone is applied first and its
+/// retirements add nothing.
+/// The blobs a restored retirement may reclaim: one row per unique blob that
+/// belongs to a retired message through its completed upload and has no
+/// committed attachment reference. The `reclaiming` delete trigger permits
+/// exactly this set.
+fn restored_reclaimable_blobs(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    limit: usize,
+) -> Result<Vec<String>, AuthError> {
+    let mut statement = transaction
+        .prepare(
+            "SELECT DISTINCT b.blob_id
+             FROM blobs b
+             JOIN uploads u ON u.channel_id = b.channel_id AND u.blob_id = b.blob_id
+             JOIN message_retirements r ON r.channel_id = u.channel_id
+                                       AND r.message_id = u.message_id
+             WHERE b.channel_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM message_attachments a
+                   WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id
+               )
+             ORDER BY b.blob_id LIMIT ?2",
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let rows = statement
+        .query_map(params![channel_id, limit as i64], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|_| AuthError::Internal)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| AuthError::Internal)
+}
+
+/// Resolve a restored database that already carries an active trim job. A
+/// leftover synthetic `restore` job from a stopped restore attempt is discarded
+/// and restarted. A real `operator` or `policy` job cannot be reused safely: its
+/// items may not cover the restored thread and widening them would change the
+/// job the operator approved. It is marked `failed` with the content-free
+/// `restore_superseded` class, which frees the one-active-job index; the worker
+/// resumes nothing for it. The retirement record is applied by a fresh
+/// synthetic job instead.
+fn supersede_restored_active_job(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    retired_at: &str,
+) -> Result<(), AuthError> {
+    let active: Option<(String, String)> = transaction
+        .query_row(
+            "SELECT job_id, source FROM trim_jobs
+             WHERE channel_id = ?1 AND phase NOT IN ('completed', 'failed', 'cancelled')
+             ORDER BY created_at, job_id LIMIT 1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some((active_job_id, source)) = active else {
+        return Ok(());
+    };
+    if source == "restore" {
+        transaction
+            .execute(
+                "DELETE FROM trim_jobs WHERE job_id = ?1",
+                params![active_job_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    } else {
+        transaction
+            .execute(
+                "UPDATE trim_jobs
+                 SET phase = 'failed', outcome = 'failed',
+                     error_class = 'restore_superseded',
+                     completed_at = ?2, updated_at = ?2
+                 WHERE job_id = ?1",
+                params![active_job_id, retired_at],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_message_retired(
+    connection: &mut Connection,
+    data_dir: &Path,
+    channel_id: &str,
+    org_id: &str,
+    message_id: &str,
+    thread_id: &str,
+    retention_revision: i64,
+    retired_at: &str,
+    record_job_id: &str,
+) -> Result<(), AuthError> {
+    if retention_revision < 1
+        || Uuid::parse_str(message_id).is_err()
+        || Uuid::parse_str(thread_id).is_err()
+        || Uuid::parse_str(record_job_id).is_err()
+    {
+        return Err(AuthError::Internal);
+    }
+    let channel: Option<i64> = connection
+        .query_row(
+            "SELECT generation FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some(generation) = channel else {
+        return Ok(());
+    };
+    let synthetic_job_id = Uuid::new_v4().to_string();
+    let zero_digest = "0".repeat(64);
+
+    // One short transaction retires the thread and records the proof. The
+    // synthetic job carries the record's published revision and the channel's
+    // generation; it is `restore`, so no actor is required.
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    supersede_restored_active_job(&transaction, channel_id, retired_at)?;
+    transaction
+        .execute(
+            "INSERT INTO trim_jobs
+             (job_id, channel_id, org_id, source, actor_account_id, generation,
+              retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+              checkpoint_json, counts_json, report_json, created_at, updated_at,
+              completed_at, outcome, error_class)
+             VALUES (?1, ?2, ?3, 'restore', NULL, ?4, ?5, '', 0, ?6, 'retiring',
+                     '{}', '{}', '{}', ?7, ?7, NULL, NULL, NULL)",
+            params![
+                synthetic_job_id,
+                channel_id,
+                org_id,
+                generation,
+                retention_revision,
+                zero_digest,
+                retired_at
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    // The scoped trigger requires a `retired` or `pending` item for the thread.
+    transaction
+        .execute(
+            "INSERT INTO trim_items (job_id, thread_id, size_bytes, state, reason)
+             VALUES (?1, ?2, 0, 'retired', NULL)",
+            params![synthetic_job_id, thread_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    // FK-safe order: effects, claims, the root's work assignment, attachments,
+    // then replies before the root (the trim routine's order).
+    transaction
+        .execute(
+            "DELETE FROM claim_effects
+             WHERE channel_id = ?1 AND message_id IN (
+                 SELECT message_id FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2
+             )",
+            params![channel_id, thread_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction
+        .execute(
+            "DELETE FROM claims
+             WHERE channel_id = ?1 AND message_id IN (
+                 SELECT message_id FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2
+             )",
+            params![channel_id, thread_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction
+        .execute(
+            "DELETE FROM work_assignments
+             WHERE channel_id = ?1 AND work_id IN (
+                 SELECT message_id FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2
+             )",
+            params![channel_id, thread_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction
+        .execute(
+            "DELETE FROM message_attachments
+             WHERE channel_id = ?1 AND message_id IN (
+                 SELECT message_id FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2
+             )",
+            params![channel_id, thread_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let message_ids: Vec<String> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT message_id FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2 ORDER BY rowid DESC",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let rows = statement
+            .query_map(params![channel_id, thread_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|_| AuthError::Internal)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| AuthError::Internal)?
+    };
+    for local_message_id in &message_ids {
+        transaction
+            .execute(
+                "DELETE FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, local_message_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO message_retirements
+                 (channel_id, org_id, message_id, thread_id, job_id,
+                  retention_revision, retired_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    channel_id,
+                    org_id,
+                    local_message_id,
+                    thread_id,
+                    record_job_id,
+                    retention_revision,
+                    retired_at
+                ],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
+    // The record's own message is recorded even when this copy never held it.
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO message_retirements
+             (channel_id, org_id, message_id, thread_id, job_id,
+              retention_revision, retired_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                channel_id,
+                org_id,
+                message_id,
+                thread_id,
+                record_job_id,
+                retention_revision,
+                retired_at
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    // One revision bump per record, never a rollback of a higher revision.
+    transaction
+        .execute(
+            "UPDATE channel_retention
+             SET revision = MAX(revision, ?2), updated_at = ?3
+             WHERE channel_id = ?1",
+            params![channel_id, retention_revision, retired_at],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+
+    // Reclaim the retired blobs in bounded batches. The synthetic job stays
+    // `reclaiming` across the file work so the 014 delete trigger permits the
+    // row deletion. A crash before the file is removed leaves the rows in
+    // place, so the next start re-applies the record and re-selects the same
+    // blobs; a `blobs` row is deleted only after its file is gone.
+    loop {
+        let blobs = {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| AuthError::Internal)?;
+            transaction
+                .execute(
+                    "UPDATE trim_jobs SET phase = 'reclaiming',
+                         checkpoint_json = '{\"phase\":\"reclaiming\"}',
+                         updated_at = ?2
+                     WHERE job_id = ?1",
+                    params![synthetic_job_id, retired_at],
+                )
+                .map_err(|_| AuthError::Internal)?;
+            let blobs = restored_reclaimable_blobs(
+                &transaction,
+                channel_id,
+                crate::server::retention::TRIM_BATCH_BLOBS,
+            )?;
+            transaction.commit().map_err(|_| AuthError::Internal)?;
+            blobs
+        };
+        if blobs.is_empty() {
+            break;
+        }
+        for blob_id in &blobs {
+            let path = crate::server::uploads::blob_path(data_dir, channel_id, blob_id);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {
+                    std::fs::remove_file(&path).map_err(|_| AuthError::Internal)?;
+                }
+                Ok(_) => return Err(AuthError::Internal),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(AuthError::Internal),
+            }
+            if std::fs::symlink_metadata(&path).is_ok() {
+                return Err(AuthError::Internal);
+            }
+        }
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AuthError::Internal)?;
+        for blob_id in &blobs {
+            transaction
+                .execute(
+                    "UPDATE uploads SET state = 'expired', blob_id = NULL
+                     WHERE channel_id = ?1 AND blob_id = ?2",
+                    params![channel_id, blob_id],
+                )
+                .map_err(|_| AuthError::Internal)?;
+            transaction
+                .execute(
+                    "DELETE FROM blobs WHERE channel_id = ?1 AND blob_id = ?2",
+                    params![channel_id, blob_id],
+                )
+                .map_err(|_| AuthError::Internal)?;
+        }
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+    }
+
+    // The synthetic job leaves no durable trace; its items cascade.
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    transaction
+        .execute(
+            "DELETE FROM trim_jobs WHERE job_id = ?1",
+            params![synthetic_job_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+
+    // A leftover retired row or file refuses to serve (S7-R9).
+    let leftover: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND thread_id = ?2",
+            params![channel_id, thread_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if leftover != 0 {
+        return Err(AuthError::Internal);
+    }
+    let retired: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM message_retirements
+             WHERE channel_id = ?1 AND message_id = ?2",
+            params![channel_id, message_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if retired != 1 {
+        return Err(AuthError::Internal);
+    }
     Ok(())
 }
 
@@ -1856,7 +2298,7 @@ fn failure_report(
 }
 
 /// The content-free F-030 sweep checkpoint timestamp, if one exists.
-fn sweep_checkpoint(data_dir: &Path) -> Option<String> {
+pub(crate) fn sweep_checkpoint(data_dir: &Path) -> Option<String> {
     let path = data_dir
         .join(crate::server::uploads::MAINTENANCE_DIR)
         .join(crate::server::uploads::SWEEP_CHECKPOINT);
@@ -2467,6 +2909,20 @@ mod reference_tests {
     use crate::server::test_support::{fixture_channel, migrated_connection};
     use rusqlite::params;
 
+    fn channel_rows(connection: &Connection, table: &str, channel: &str) -> i64 {
+        let sql = if table == "trim_items" {
+            "SELECT COUNT(*) FROM trim_items i
+             JOIN trim_jobs j ON j.job_id = i.job_id
+             WHERE j.channel_id = ?1"
+                .to_owned()
+        } else {
+            format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1")
+        };
+        connection
+            .query_row(&sql, params![channel], |row| row.get(0))
+            .unwrap()
+    }
+
     #[test]
     fn deletion_removes_agent_rows_with_every_reference() {
         let mut connection = migrated_connection();
@@ -2570,6 +3026,38 @@ mod reference_tests {
                 ],
             )
             .unwrap();
+        // F-046 content-free trim records are removed before the channel row so
+        // the verified-zero gate stays honest.
+        let trim_job = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO trim_jobs
+                 (job_id, channel_id, org_id, source, actor_account_id, generation,
+                  retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+                  checkpoint_json, counts_json, report_json, created_at, updated_at,
+                  completed_at, outcome, error_class)
+                 VALUES (?1, ?2, ?3, 'policy', NULL, 1, 0, '2030-01-01T00:00:00Z', 1,
+                         ?4, 'completed', '{}', '{}', '{}', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'completed', NULL)",
+                params![trim_job, channel, org, "a".repeat(64)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO trim_items (job_id, thread_id, size_bytes, state, reason)
+                 VALUES (?1, ?2, 0, 'retired', NULL)",
+                params![trim_job, message],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_retirements
+                 (channel_id, org_id, message_id, thread_id, job_id,
+                  retention_revision, retired_at)
+                 VALUES (?1, ?2, ?3, ?3, ?4, 0, '2026-01-01T00:00:00Z')",
+                params![channel, org, message, trim_job],
+            )
+            .unwrap();
         connection
             .execute(
                 "INSERT INTO channel_lifecycle (channel_id, phase, updated_at)
@@ -2591,14 +3079,11 @@ mod reference_tests {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         delete_channel_rows(&mut connection, &channel, &job, now).expect("deletion");
         for table in DELETE_TABLES {
-            let count: i64 = connection
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1"),
-                    params![channel],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 0, "{table} must be empty");
+            assert_eq!(
+                channel_rows(&connection, table, &channel),
+                0,
+                "{table} must be empty"
+            );
         }
     }
 
@@ -2770,14 +3255,11 @@ mod reference_tests {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         delete_channel_rows(&mut connection, &channel, &job, now).expect("deletion");
         for table in DELETE_TABLES {
-            let count: i64 = connection
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1"),
-                    params![channel],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 0, "{table} must be empty");
+            assert_eq!(
+                channel_rows(&connection, table, &channel),
+                0,
+                "{table} must be empty"
+            );
         }
     }
 }
@@ -2839,6 +3321,20 @@ mod failure_tests {
     use super::*;
     use crate::server::test_support::{fixture_channel, migrated_connection};
     use rusqlite::params;
+
+    fn channel_rows(connection: &Connection, table: &str, channel: &str) -> i64 {
+        let sql = if table == "trim_items" {
+            "SELECT COUNT(*) FROM trim_items i
+             JOIN trim_jobs j ON j.job_id = i.job_id
+             WHERE j.channel_id = ?1"
+                .to_owned()
+        } else {
+            format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1")
+        };
+        connection
+            .query_row(&sql, params![channel], |row| row.get(0))
+            .unwrap()
+    }
 
     fn now() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_000)
@@ -2996,14 +3492,11 @@ mod failure_tests {
             }
         }
         for table in DELETE_TABLES {
-            let count: i64 = connection
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1"),
-                    params![channel],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 0, "{table} must be empty");
+            assert_eq!(
+                channel_rows(&connection, table, &channel),
+                0,
+                "{table} must be empty"
+            );
         }
     }
 
@@ -3157,6 +3650,7 @@ mod failure_tests {
 #[cfg(test)]
 mod scan_tests {
     use super::*;
+    use crate::server::test_support::{fixture_channel, migrated_connection};
 
     #[test]
     fn a_late_file_is_removed_and_the_post_cleanup_scan_is_zero() {
@@ -3181,5 +3675,523 @@ mod scan_tests {
         assert_eq!(staged_bytes, 0);
         assert!(!crate::server::uploads::stage_dir(directory.path(), &channel).exists());
         assert!(!crate::server::uploads::blob_dir(directory.path(), &channel).exists());
+    }
+
+    /// One message with a committed attachment and upload, ready for a trim or
+    /// a restore retirement.
+    fn message_with_blob(
+        connection: &Connection,
+        directory: &Path,
+        channel_id: &str,
+        agent_id: &str,
+        thread_id: &str,
+        message_id: &str,
+    ) -> String {
+        let blob_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?3, NULL, ?4, 'question', 1, 'subject', 'body',
+                         '2026-01-01T00:00:00Z')",
+                params![channel_id, message_id, thread_id, agent_id],
+            )
+            .expect("message");
+        connection
+            .execute(
+                "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 4, ?3, '2026-01-01T00:00:00Z')",
+                params![blob_id, channel_id, "c".repeat(64)],
+            )
+            .expect("blob");
+        connection
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, blob_id, name,
+                  size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 1, ?3, 'report.bin', 4, ?4,
+                         '2026-01-01T00:00:00Z')",
+                params![channel_id, message_id, blob_id, "c".repeat(64)],
+            )
+            .expect("attachment");
+        connection
+            .execute(
+                "INSERT INTO uploads
+                 (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                  message_id, manifest_index, name, size_bytes, sha256, state,
+                  durable_offset, blob_id, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'report.bin', 4, ?6, 'complete',
+                         4, ?7, '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')",
+                params![
+                    Uuid::new_v4().to_string(),
+                    channel_id,
+                    agent_id,
+                    Uuid::new_v4().to_string(),
+                    message_id,
+                    "c".repeat(64),
+                    blob_id
+                ],
+            )
+            .expect("upload");
+        let path = crate::server::uploads::blob_path(directory, channel_id, &blob_id);
+        std::fs::create_dir_all(path.parent().expect("blob dir")).expect("blob dir");
+        std::fs::write(&path, b"blob").expect("blob file");
+        blob_id
+    }
+
+    fn channel_agent(connection: &Connection, channel_id: &str, org_id: &str) -> String {
+        let account = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', ?1, '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z')",
+                params![account],
+            )
+            .expect("account");
+        connection
+            .execute(
+                "INSERT INTO org_memberships
+                 (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'admin', 'human', 'active',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![org_id, account],
+            )
+            .expect("org membership");
+        let agent = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO channel_agents
+                 (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', '2026-01-01T00:00:00Z')",
+                params![agent, channel_id, account],
+            )
+            .expect("channel agent");
+        agent
+    }
+
+    #[test]
+    fn a_restore_retirement_deletes_through_a_synthetic_job_and_bumps_the_revision() {
+        let mut connection = migrated_connection();
+        let channel_id = fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let agent = channel_agent(&connection, &channel_id, &org_id);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let message_id = Uuid::new_v4().to_string();
+        let blob_id = message_with_blob(
+            &connection,
+            directory.path(),
+            &channel_id,
+            &agent,
+            &message_id,
+            &message_id,
+        );
+        let record = crate::backup::DeletionRecord::MessageRetired {
+            channel_id: channel_id.clone(),
+            org_id: org_id.clone(),
+            message_id: message_id.clone(),
+            thread_id: message_id.clone(),
+            retention_revision: 3,
+            retired_at: "2026-01-01T00:00:00Z".to_owned(),
+            job_id: Uuid::new_v4().to_string(),
+        };
+        reconcile_deletion(&mut connection, directory.path(), &record).unwrap();
+        assert_eq!(
+            count_rows(&connection, "messages", &channel_id),
+            0,
+            "the retired message is gone"
+        );
+        assert_eq!(
+            count_rows(&connection, "message_attachments", &channel_id),
+            0
+        );
+        assert_eq!(count_rows(&connection, "blobs", &channel_id), 0);
+        assert_eq!(count_rows(&connection, "trim_jobs", &channel_id), 0);
+        let trim_items: i64 = connection
+            .query_row("SELECT COUNT(*) FROM trim_items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(trim_items, 0, "the synthetic items cascade with the job");
+        let (state, blob): (String, Option<String>) = connection
+            .query_row(
+                "SELECT state, blob_id FROM uploads WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "expired");
+        assert_eq!(blob, None, "an expired upload no longer names the blob");
+        let revision: i64 = connection
+            .query_row(
+                "SELECT revision FROM channel_retention WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            revision, 3,
+            "the published revision is applied, never rolled back"
+        );
+        let retired: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM message_retirements
+                 WHERE channel_id = ?1 AND message_id = ?2 AND retention_revision = 3",
+                params![channel_id, message_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retired, 1, "the retirement row survives the synthetic job");
+        let path = crate::server::uploads::blob_path(directory.path(), &channel_id, &blob_id);
+        assert!(!path.exists(), "the retired blob file is gone");
+        // Re-applying the record is idempotent.
+        reconcile_deletion(&mut connection, directory.path(), &record).unwrap();
+        assert_eq!(count_rows(&connection, "messages", &channel_id), 0);
+    }
+
+    #[test]
+    fn a_restore_retirement_for_an_absent_channel_is_a_no_op() {
+        let mut connection = migrated_connection();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let record = crate::backup::DeletionRecord::MessageRetired {
+            channel_id: Uuid::new_v4().to_string(),
+            org_id: Uuid::new_v4().to_string(),
+            message_id: Uuid::new_v4().to_string(),
+            thread_id: Uuid::new_v4().to_string(),
+            retention_revision: 1,
+            retired_at: "2026-01-01T00:00:00Z".to_owned(),
+            job_id: Uuid::new_v4().to_string(),
+        };
+        reconcile_deletion(&mut connection, directory.path(), &record).unwrap();
+    }
+
+    /// S8-R7: an active job never unlocks deletion of a row outside its items.
+    #[test]
+    fn a_non_item_message_still_raises_the_immutable_error_during_a_job() {
+        let connection = migrated_connection();
+        let channel_id = fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let agent = channel_agent(&connection, &channel_id, &org_id);
+        let item = Uuid::new_v4().to_string();
+        let other = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'question', 1, 's', 'b',
+                         '2026-01-01T00:00:00Z')",
+                params![channel_id, item, agent],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'question', 1, 's', 'b',
+                         '2026-01-01T00:00:00Z')",
+                params![channel_id, other, agent],
+            )
+            .unwrap();
+        let job_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO trim_jobs
+                 (job_id, channel_id, org_id, source, actor_account_id, generation,
+                  retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+                  checkpoint_json, counts_json, report_json, created_at, updated_at,
+                  completed_at, outcome, error_class)
+                 VALUES (?1, ?2, ?3, 'restore', NULL, 1, 0, '', 0, ?4, 'retiring',
+                         '{}', '{}', '{}', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z', NULL, NULL, NULL)",
+                params![job_id, channel_id, org_id, "0".repeat(64)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO trim_items (job_id, thread_id, size_bytes, state, reason)
+                 VALUES (?1, ?2, 0, 'retired', NULL)",
+                params![job_id, item],
+            )
+            .unwrap();
+        assert!(
+            connection
+                .execute(
+                    "DELETE FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                    params![channel_id, other],
+                )
+                .is_err(),
+            "a non-item message stays immutable"
+        );
+    }
+
+    fn count_rows(connection: &Connection, table: &str, channel_id: &str) -> i64 {
+        connection
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1"),
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn retirement_record(
+        channel_id: &str,
+        org_id: &str,
+        message_id: &str,
+        retention_revision: i64,
+        job_id: &str,
+    ) -> crate::backup::DeletionRecord {
+        crate::backup::DeletionRecord::MessageRetired {
+            channel_id: channel_id.to_owned(),
+            org_id: org_id.to_owned(),
+            message_id: message_id.to_owned(),
+            thread_id: message_id.to_owned(),
+            retention_revision,
+            retired_at: "2026-01-01T00:00:00Z".to_owned(),
+            job_id: job_id.to_owned(),
+        }
+    }
+
+    fn insert_synthetic_restore_job(
+        connection: &Connection,
+        job_id: &str,
+        channel_id: &str,
+        org_id: &str,
+        thread_id: &str,
+        phase: &str,
+    ) {
+        connection
+            .execute(
+                "INSERT INTO trim_jobs
+                 (job_id, channel_id, org_id, source, actor_account_id, generation,
+                  retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+                  checkpoint_json, counts_json, report_json, created_at, updated_at,
+                  completed_at, outcome, error_class)
+                 VALUES (?1, ?2, ?3, 'restore', NULL, 1, 3, '', 0, ?4, ?5,
+                         ?6, '{}', '{}', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z', NULL, NULL, NULL)",
+                params![
+                    job_id,
+                    channel_id,
+                    org_id,
+                    "0".repeat(64),
+                    phase,
+                    json!({"phase": phase}).to_string()
+                ],
+            )
+            .expect("synthetic restore job");
+        connection
+            .execute(
+                "INSERT INTO trim_items (job_id, thread_id, size_bytes, state, reason)
+                 VALUES (?1, ?2, 0, 'retired', NULL)",
+                params![job_id, thread_id],
+            )
+            .expect("synthetic item");
+    }
+
+    /// Finding 1: a crash after the restored retirement transaction and the
+    /// reclaiming plan commit, before the worker removes the blob file, is
+    /// resumed by the next start and removes the bytes.
+    #[test]
+    fn a_crash_between_restore_reclaim_and_file_removal_resumes_and_removes_the_blob() {
+        let mut connection = migrated_connection();
+        let channel_id = fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let agent = channel_agent(&connection, &channel_id, &org_id);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let message_id = Uuid::new_v4().to_string();
+        let blob_id = message_with_blob(
+            &connection,
+            directory.path(),
+            &channel_id,
+            &agent,
+            &message_id,
+            &message_id,
+        );
+        let record_job_id = Uuid::new_v4().to_string();
+        let record = retirement_record(&channel_id, &org_id, &message_id, 3, &record_job_id);
+
+        // The state left by a crash after the retirement transaction and the
+        // reclaiming plan: the synthetic job is still `reclaiming`, the thread
+        // rows are gone, the retirement row exists, and the blob row and file
+        // remain.
+        let synthetic = Uuid::new_v4().to_string();
+        insert_synthetic_restore_job(
+            &connection,
+            &synthetic,
+            &channel_id,
+            &org_id,
+            &message_id,
+            "retiring",
+        );
+        connection
+            .execute(
+                "DELETE FROM message_attachments WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, message_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "DELETE FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, message_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_retirements
+                 (channel_id, org_id, message_id, thread_id, job_id,
+                  retention_revision, retired_at)
+                 VALUES (?1, ?2, ?3, ?3, ?4, 3, '2026-01-01T00:00:00Z')",
+                params![channel_id, org_id, message_id, record_job_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE channel_retention SET revision = MAX(revision, 3)
+                 WHERE channel_id = ?1",
+                params![channel_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE trim_jobs SET phase = 'reclaiming',
+                     checkpoint_json = '{\"phase\":\"reclaiming\"}',
+                     updated_at = '2026-01-01T00:00:00Z'
+                 WHERE job_id = ?1",
+                params![synthetic],
+            )
+            .unwrap();
+        let path = crate::server::uploads::blob_path(directory.path(), &channel_id, &blob_id);
+        assert!(path.exists(), "the worker has not removed the file yet");
+
+        // The next start re-applies the same pending record.
+        reconcile_deletion(&mut connection, directory.path(), &record).unwrap();
+        assert!(!path.exists(), "the resumed run removes the retired bytes");
+        assert_eq!(count_rows(&connection, "blobs", &channel_id), 0);
+        assert_eq!(
+            count_rows(&connection, "trim_jobs", &channel_id),
+            0,
+            "the synthetic job leaves no trace"
+        );
+        assert_eq!(
+            count_rows(&connection, "message_retirements", &channel_id),
+            1
+        );
+    }
+
+    /// Finding 2: a backup taken while a trim job was running restores with an
+    /// active job. The restore marks it `restore_superseded` and applies the
+    /// record; the worker resumes nothing for it.
+    #[test]
+    fn a_restore_supersedes_a_restored_active_trim_job_and_never_resumes_it() {
+        let mut connection = migrated_connection();
+        let channel_id = fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let agent = channel_agent(&connection, &channel_id, &org_id);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let message_id = Uuid::new_v4().to_string();
+        let blob_id = message_with_blob(
+            &connection,
+            directory.path(),
+            &channel_id,
+            &agent,
+            &message_id,
+            &message_id,
+        );
+        let restored_job = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO trim_jobs
+                 (job_id, channel_id, org_id, source, actor_account_id, generation,
+                  retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+                  checkpoint_json, counts_json, report_json, created_at, updated_at,
+                  completed_at, outcome, error_class)
+                 VALUES (?1, ?2, ?3, 'operator', NULL, 1, 0, '2030-01-01T00:00:00Z', 0,
+                         ?4, 'retiring', '{\"phase\":\"retiring\"}', '{}', '{}',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                         NULL, NULL, NULL)",
+                params![restored_job, channel_id, org_id, "a".repeat(64)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO trim_items (job_id, thread_id, size_bytes, state, reason)
+                 VALUES (?1, ?2, 0, 'pending', NULL)",
+                params![restored_job, message_id],
+            )
+            .unwrap();
+        let record_job_id = Uuid::new_v4().to_string();
+        let record = retirement_record(&channel_id, &org_id, &message_id, 3, &record_job_id);
+
+        reconcile_deletion(&mut connection, directory.path(), &record)
+            .expect("a restored active job must not block the retirement");
+
+        let (phase, outcome, error_class): (String, Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT phase, outcome, error_class FROM trim_jobs WHERE job_id = ?1",
+                params![restored_job],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(phase, "failed");
+        assert_eq!(outcome.as_deref(), Some("failed"));
+        assert_eq!(
+            error_class.as_deref(),
+            Some("restore_superseded"),
+            "the failure class is content-free"
+        );
+        assert_eq!(
+            count_rows(&connection, "messages", &channel_id),
+            0,
+            "the retired thread is gone"
+        );
+        assert_eq!(count_rows(&connection, "blobs", &channel_id), 0);
+        let path = crate::server::uploads::blob_path(directory.path(), &channel_id, &blob_id);
+        assert!(!path.exists(), "the retired blob file is gone");
+        assert_eq!(
+            count_rows(&connection, "message_retirements", &channel_id),
+            1
+        );
+        let revision: i64 = connection
+            .query_row(
+                "SELECT revision FROM channel_retention WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revision, 3);
+
+        // The worker must not resume a superseded job.
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert_eq!(
+            crate::server::retention::trim_step(&mut connection, &restored_job, now, false, None)
+                .unwrap(),
+            crate::server::retention::TrimStepAction::Failed
+        );
     }
 }

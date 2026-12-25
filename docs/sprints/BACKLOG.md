@@ -51,11 +51,11 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-041 | Resumable purge job | S07 | M | done | - | F-030, F-040 |
 | F-042 | Deletion records and backup reconciliation | S07 | M | done | - | F-032, F-041 |
 | F-043 | Lifecycle CLI and terminal | S07 | S | done | - | F-039, F-042 |
-| F-044 | Retention eligibility and preview | S08 | M | pending | - | F-027, F-033 |
-| F-045 | Local cache trimming | S08 | M | pending | - | F-044 |
-| F-046 | Authorised server history trim | S08 | M | pending | - | F-041, F-044 |
-| F-047 | Offline and backup convergence | S08 | M | pending | - | F-042, F-045, F-046 |
-| F-048 | Retention controls and automation | S08 | S | pending | - | F-043, F-047 |
+| F-044 | Retention eligibility and preview | S08 | M | done | - | F-027, F-033 |
+| F-045 | Local cache trimming | S08 | M | done | - | F-044 |
+| F-046 | Authorised server history trim | S08 | M | done | - | F-041, F-044 |
+| F-047 | Offline and backup convergence | S08 | M | done | - | F-042, F-045, F-046 |
+| F-048 | Retention controls and automation | S08 | S | done | - | F-043, F-047 |
 | F-049 | Versioned agent command contract | S09 | M | pending | - | F-015, F-027, F-030, F-038 |
 | F-050 | Install and update runtime skills | S09 | S | pending | - | F-006, F-049 |
 | F-051 | Notifications and wake receipts | S09 | M | pending | - | F-025, F-049 |

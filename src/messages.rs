@@ -1619,6 +1619,123 @@ pub fn hold_channel_in_transaction(
     Ok(entries.len())
 }
 
+/// Hold every queued, uncertain or held reply whose parent or thread the server
+/// retired (F-047, S8-R9). Nothing is failed or dropped: the payload, staged
+/// manifest, `upload_progress` rows and spool copies stay, and the reason is
+/// `thread_retired`. A held draft that was already in the table is re-reasoned
+/// in place instead of being duplicated.
+pub fn hold_retired_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+    retired_threads: &std::collections::BTreeSet<String>,
+    retired_messages: &std::collections::BTreeSet<String>,
+) -> Result<usize, ErrorBody> {
+    let mut held = 0;
+    for entry in channel_queue_entries(transaction, channel_id)? {
+        if row_touches_retirement(
+            transaction,
+            channel_id,
+            &entry,
+            retired_threads,
+            retired_messages,
+        )? {
+            move_to_held(transaction, &entry, "thread_retired")?;
+            held += 1;
+        }
+    }
+    // A row already held for another reason becomes `thread_retired` in place.
+    let existing: Vec<(String, String, String)> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT operation_id, message_id, payload FROM held_drafts
+                 WHERE channel_id = ?1 AND reason <> 'thread_retired'",
+            )
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map(params![channel_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|_| journal_error())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| journal_error())?
+    };
+    for (operation_id, message_id, payload) in existing {
+        if retirement_reference(
+            transaction,
+            channel_id,
+            &message_id,
+            &payload,
+            retired_threads,
+            retired_messages,
+        )? {
+            transaction
+                .execute(
+                    "UPDATE held_drafts SET reason = 'thread_retired'
+                     WHERE channel_id = ?1 AND operation_id = ?2",
+                    params![channel_id, operation_id],
+                )
+                .map_err(|_| journal_error())?;
+            held += 1;
+        }
+    }
+    Ok(held)
+}
+
+fn row_touches_retirement(
+    connection: &Connection,
+    channel_id: &str,
+    entry: &QueueEntry,
+    retired_threads: &std::collections::BTreeSet<String>,
+    retired_messages: &std::collections::BTreeSet<String>,
+) -> Result<bool, ErrorBody> {
+    retirement_reference(
+        connection,
+        channel_id,
+        &entry.message_id,
+        entry.payload.as_deref().unwrap_or("{}"),
+        retired_threads,
+        retired_messages,
+    )
+}
+
+/// True when a stored row belongs to a retired thread: its own message was
+/// retired, its parent was retired, or its parent's local thread was retired.
+fn retirement_reference(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+    payload: &str,
+    retired_threads: &std::collections::BTreeSet<String>,
+    retired_messages: &std::collections::BTreeSet<String>,
+) -> Result<bool, ErrorBody> {
+    if retired_messages.contains(message_id) {
+        return Ok(true);
+    }
+    let reply_to = serde_json::from_str::<Value>(payload)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("reply_to")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let Some(reply_to) = reply_to else {
+        return Ok(false);
+    };
+    if retired_messages.contains(&reply_to) {
+        return Ok(true);
+    }
+    let thread: Option<String> = connection
+        .query_row(
+            "SELECT thread_id FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+            params![channel_id, reply_to],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    Ok(thread.is_some_and(|thread| retired_threads.contains(&thread)))
+}
+
 /// Move every queued or uncertain row of one channel whose stored generation is
 /// older than `generation` to `held_drafts` as `stale_generation` (F-040). Held
 /// drafts, their staged manifest, upload progress and spool copies survive.
@@ -2062,6 +2179,14 @@ pub fn discard(connection: &mut Connection, operation_id: &str) -> Result<Value,
         )
         .map_err(|_| journal_error())?;
     if held > 0 {
+        // A discarded held draft never resumes, so its upload progress rows
+        // leave with it (F-047). Spool copies are reclaimed by the cache sweep.
+        transaction
+            .execute(
+                "DELETE FROM upload_progress WHERE operation_id = ?1",
+                params![operation_id],
+            )
+            .map_err(|_| journal_error())?;
         transaction.commit().map_err(|_| journal_error())?;
         return Ok(json!({
             "operation_id": operation_id,
