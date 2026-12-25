@@ -2546,6 +2546,7 @@ enum DeferredKind {
         channel_id: String,
         remote_channel_id: String,
         after_revision: i64,
+        after_message_id: Option<String>,
     },
     Session,
     Sync {
@@ -13180,6 +13181,7 @@ fn resolve_deferred(
             channel_id,
             remote_channel_id,
             after_revision,
+            after_message_id,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if !matches!(report.status, WorkerStatus::Offline { .. }) {
@@ -13208,6 +13210,7 @@ fn resolve_deferred(
                         &channel_id,
                         &remote_channel_id,
                         after_revision,
+                        after_message_id.as_deref(),
                         &page,
                     ) {
                         Ok(outcome) => success(request_id, json!({"retirements": outcome})),
@@ -14151,10 +14154,13 @@ fn apply_regression(
 }
 
 /// Apply one raw retirement feed page on the journal thread (F-047). A 200
-/// page is applied; the cursor advances only when the last page is reached, so
-/// a partial page is applied and the remainder refetched. A uniform 404 or an
-/// inconclusive answer never counts as "nothing was retired": replay and ingest
-/// stay gated until a complete page lands.
+/// page is applied and the applied cursor advances only to
+/// `complete_through_revision`; a mid-group page therefore never claims a
+/// revision it has not fully seen, and the remainder is fetched with the
+/// secondary cursor. A uniform 404 or an inconclusive answer never counts as
+/// "nothing was retired": replay and ingest stay gated until a complete page
+/// lands.
+#[allow(clippy::too_many_arguments)]
 fn apply_retirements_page(
     journal: &mut Journal,
     sync_runtime: &mut SyncRuntime,
@@ -14162,6 +14168,7 @@ fn apply_retirements_page(
     channel_id: &str,
     remote_channel_id: &str,
     after_revision: i64,
+    after_message_id: Option<&str>,
     page: &crate::workers::RemotePage,
 ) -> Result<&'static str, ErrorBody> {
     match page.status {
@@ -14172,18 +14179,34 @@ fn apply_retirements_page(
             if feed.channel_id != remote_channel_id || feed.next_after_revision < after_revision {
                 return Err(invalid_remote_response());
             }
-            let complete = !feed.has_more;
-            let applied =
-                sync::apply_retirements(journal.connection_mut(), channel_id, &feed, complete)?;
+            // A page that claims more to come without moving either cursor
+            // would loop forever; refuse it as malformed.
+            if feed.has_more
+                && feed.next_after_revision == after_revision
+                && feed.next_after_message_id.as_deref() == after_message_id
+            {
+                return Err(invalid_remote_response());
+            }
+            let applied = sync::apply_retirements(journal.connection_mut(), channel_id, &feed)?;
             // The in-run cursor follows every applied page; the persisted
-            // applied revision advances only on the last page.
-            sync_runtime.note_retirement_page(channel_id, feed.next_after_revision);
+            // applied revision advances only to `complete_through_revision`.
+            sync_runtime.note_retirement_page(
+                channel_id,
+                feed.next_after_revision,
+                feed.next_after_message_id.clone(),
+            );
             // Cache files are handed to the file pool only after the journal
             // transaction committed (S5-R3).
             for path in &applied.cache_files {
                 files.remove(path);
             }
-            if complete {
+            if !feed.has_more {
+                // A compliant server reports every returned record and completes
+                // the published revision on its last page. Anything less would
+                // leave the barrier closed forever, so refuse it.
+                if feed.complete_through_revision < feed.retention_revision {
+                    return Err(invalid_remote_response());
+                }
                 sync_runtime.mark_retirement_applied(channel_id);
                 // A page discarded for a higher retention revision is refetched
                 // from the same cursor now that the feed is applied.
@@ -15100,12 +15123,19 @@ fn background_retirement_checks(
                 |row| row.get(0),
             )
             .unwrap_or(0);
-        let after_revision = sync_runtime.retirement_after_revision(&channel_id, persisted);
+        let after_revision;
+        let after_message_id;
+        {
+            let (revision, message_id) = sync_runtime.retirement_cursor_for(&channel_id, persisted);
+            after_revision = revision;
+            after_message_id = message_id;
+        }
         let Some(receiver) = workers.submit(
             &target.profile_id,
             WorkerRequest::FetchRetirements {
                 channel_id: target.remote_channel_id.clone(),
                 after_revision,
+                after_message_id: after_message_id.clone(),
             },
         ) else {
             continue;
@@ -15118,6 +15148,7 @@ fn background_retirement_checks(
                 channel_id: channel_id.clone(),
                 remote_channel_id: target.remote_channel_id.clone(),
                 after_revision,
+                after_message_id,
             },
             replies: vec![PendingReply {
                 profile_id: target.profile_id.clone(),

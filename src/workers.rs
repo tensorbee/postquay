@@ -397,10 +397,11 @@ pub enum WorkerRequest {
         channel_id: String,
     },
     /// Read one bounded retirement feed page before any replay or ingest
-    /// (F-047).
+    /// (F-047). `after_message_id` continues a revision group split across pages.
     FetchRetirements {
         channel_id: String,
         after_revision: i64,
+        after_message_id: Option<String>,
     },
     /// Open (or retry) the profile's hint socket. The worker keeps reconnecting
     /// itself after the first request, so the service sends this once.
@@ -2438,7 +2439,16 @@ fn run_job(
         WorkerRequest::FetchRetirements {
             channel_id,
             after_revision,
-        } => match fetch_retirements(cache, identity, store, remote, &channel_id, after_revision) {
+            after_message_id,
+        } => match fetch_retirements(
+            cache,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            after_revision,
+            after_message_id.as_deref(),
+        ) {
             Ok(page) => WorkerReport {
                 outcome: WorkerOutcome::Retirements { channel_id, page },
                 status: WorkerStatus::Connected,
@@ -2547,9 +2557,16 @@ fn fetch_retirements(
     remote: &dyn RemoteApi,
     channel_id: &str,
     after_revision: i64,
+    after_message_id: Option<&str>,
 ) -> Result<RemotePage, WorkerFailure> {
     let response = call_with_token(cache, identity, store, remote, |token| {
-        remote.fetch_retirements(&identity.origin, token, channel_id, after_revision)
+        remote.fetch_retirements(
+            &identity.origin,
+            token,
+            channel_id,
+            after_revision,
+            after_message_id,
+        )
     })?;
     Ok(RemotePage {
         status: response.status,

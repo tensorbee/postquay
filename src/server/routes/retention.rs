@@ -228,17 +228,19 @@ pub async fn policy_status(
     }
 }
 
-/// `GET /v1/channels/{channel_id}/retirements?after_revision=N` (F-047). A
-/// member-only, bounded, content-free feed of retirement records. Another
-/// organisation, a revoked membership or an unknown channel is the uniform 404.
+/// `GET /v1/channels/{channel_id}/retirements?after_revision=N[&after_message_id=M]`
+/// (F-047). A member-only, bounded, content-free feed of retirement records. The
+/// secondary `after_message_id` cursor continues inside a revision group that is
+/// larger than one page. Another organisation, a revoked membership or an
+/// unknown channel is the uniform 404.
 pub async fn retirements(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
     Path(channel_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let after_revision = match parse_retirements_query(&query) {
-        Ok(after_revision) => after_revision,
+    let (after_revision, after_message_id) = match parse_retirements_query(&query) {
+        Ok(cursor) => cursor,
         Err(error) => return error.into_response(),
     };
     let Some(runtime) = state.auth() else {
@@ -253,6 +255,7 @@ pub async fn retirements(
             &context,
             &channel_id,
             after_revision,
+            after_message_id.as_deref(),
         )
     })
     .await;
@@ -263,22 +266,34 @@ pub async fn retirements(
     }
 }
 
-fn parse_retirements_query(query: &HashMap<String, String>) -> Result<i64, AuthError> {
+fn parse_retirements_query(
+    query: &HashMap<String, String>,
+) -> Result<(i64, Option<String>), AuthError> {
     for key in query.keys() {
-        if key != "after_revision" {
+        if !matches!(key.as_str(), "after_revision" | "after_message_id") {
             return Err(AuthError::InvalidRequest);
         }
     }
-    match query.get("after_revision") {
-        None => Ok(0),
+    let after_revision = match query.get("after_revision") {
+        None => 0,
         Some(value) => {
             let revision: i64 = value.parse().map_err(|_| AuthError::InvalidRequest)?;
             if revision < 0 {
                 return Err(AuthError::InvalidRequest);
             }
-            Ok(revision)
+            revision
         }
-    }
+    };
+    let after_message_id = match query.get("after_message_id") {
+        None => None,
+        Some(value) => {
+            if uuid::Uuid::parse_str(value).is_err() {
+                return Err(AuthError::InvalidRequest);
+            }
+            Some(value.clone())
+        }
+    };
+    Ok((after_revision, after_message_id))
 }
 
 /// `GET /v1/admin/channels/{channel_id}/retention`.

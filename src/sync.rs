@@ -109,16 +109,19 @@ pub struct RetirementRecord {
     pub retired_at: String,
 }
 
-/// One bounded retirement feed page (F-047). `next_after_revision` is the
-/// highest retention revision in the page, or the requested cursor when the
-/// page is empty. The device advances its applied cursor only when the last
-/// page reports `has_more:false`.
+/// One bounded retirement feed page (F-047). `next_after_revision` and
+/// `next_after_message_id` are the cursor for the next page; the message cursor
+/// is `None` at a revision-group boundary. `complete_through_revision` is the
+/// highest revision every record of which has been returned up to and including
+/// this page, so the device advances its applied cursor only that far.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetirementFeed {
     pub channel_id: String,
     pub retention_revision: i64,
     pub records: Vec<RetirementRecord>,
     pub next_after_revision: i64,
+    pub next_after_message_id: Option<String>,
+    pub complete_through_revision: i64,
     pub has_more: bool,
 }
 
@@ -303,9 +306,10 @@ pub struct SyncRuntime {
     pub retirement_inflight: std::collections::HashSet<String>,
     /// The in-run feed cursor for a channel whose last page was partial. It is
     /// process-local: a restart refetches from the persisted applied revision
-    /// and re-applies idempotently. It never advances the persisted cursor
-    /// until the last page lands (F-047).
-    pub retirement_cursor: HashMap<String, i64>,
+    /// and re-applies idempotently. The secondary message cursor continues a
+    /// revision group split across pages; the persisted applied revision only
+    /// advances to `complete_through_revision` (F-047).
+    pub retirement_cursor: HashMap<String, (i64, Option<String>)>,
     /// The earliest time an inconclusive feed fetch may retry.
     pub retirement_retry_at: HashMap<String, std::time::Instant>,
     /// The daemon's process-local local-retention previews (F-044). One per
@@ -505,19 +509,33 @@ impl SyncRuntime {
 
     /// The cursor the next feed page asks from: the in-run partial progress if
     /// it is ahead of the persisted applied revision, else the persisted value.
-    pub fn retirement_after_revision(&self, channel_id: &str, persisted: i64) -> i64 {
-        self.retirement_cursor
-            .get(channel_id)
-            .copied()
-            .unwrap_or(persisted)
-            .max(persisted)
+    /// The secondary message cursor continues a group split across pages; a
+    /// restart has no in-run cursor and refetches from the persisted revision.
+    pub fn retirement_cursor_for(&self, channel_id: &str, persisted: i64) -> (i64, Option<String>) {
+        match self.retirement_cursor.get(channel_id) {
+            Some((revision, message_id)) if *revision > persisted => {
+                (*revision, message_id.clone())
+            }
+            Some((revision, message_id)) if *revision == persisted => {
+                (persisted, message_id.clone())
+            }
+            _ => (persisted, None),
+        }
     }
 
     /// Record one applied page's cursor. It is kept in memory until the last
-    /// page lands, so a partial page is applied and the remainder refetched.
-    pub fn note_retirement_page(&mut self, channel_id: &str, next_after_revision: i64) {
-        self.retirement_cursor
-            .insert(channel_id.to_owned(), next_after_revision);
+    /// page lands, so a partial page is applied and the remainder refetched with
+    /// the secondary `(revision, message_id)` cursor.
+    pub fn note_retirement_page(
+        &mut self,
+        channel_id: &str,
+        next_after_revision: i64,
+        next_after_message_id: Option<String>,
+    ) {
+        self.retirement_cursor.insert(
+            channel_id.to_owned(),
+            (next_after_revision, next_after_message_id),
+        );
     }
 
     pub fn mark_retirement_applied(&mut self, channel_id: &str) {
@@ -826,14 +844,27 @@ pub fn parse_retirement_feed(value: &Value) -> Result<RetirementFeed, ErrorBody>
     }
     let retention_revision = integer(value, "retention_revision")?;
     let next_after_revision = integer(value, "next_after_revision")?;
-    if retention_revision < 0 || next_after_revision < 0 {
+    let complete_through_revision = integer(value, "complete_through_revision")?;
+    if retention_revision < 0 || next_after_revision < 0 || complete_through_revision < 0 {
         return Err(invalid_remote_response());
     }
+    let next_after_message_id = match value.get("next_after_message_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(message_id)) => {
+            if Uuid::parse_str(message_id).is_err() {
+                return Err(invalid_remote_response());
+            }
+            Some(message_id.clone())
+        }
+        Some(_) => return Err(invalid_remote_response()),
+    };
     Ok(RetirementFeed {
         channel_id: string(value, "channel_id")?,
         retention_revision,
         records: parsed,
         next_after_revision,
+        next_after_message_id,
+        complete_through_revision,
         has_more: boolean(value, "has_more")?,
     })
 }
@@ -862,13 +893,14 @@ pub fn local_retirement_applied_revision(
 /// placeholder; queued, uncertain and held replies to a retired parent or
 /// thread are held `thread_retired` without being failed. Events, the cursor,
 /// receipts, actor columns and the thread shape stay, and the generation does
-/// not change. The applied cursor advances only when `complete` is true, so a
-/// partial page is applied but the remainder is refetched.
+/// not change. The applied cursor advances only to `complete_through_revision`,
+/// so a mid-group page never claims a revision it has not fully seen; the
+/// remainder is fetched with the secondary cursor and re-applying a record is
+/// idempotent.
 pub fn apply_retirements(
     connection: &mut Connection,
     channel_id: &str,
     feed: &RetirementFeed,
-    complete: bool,
 ) -> Result<RetirementResult, ErrorBody> {
     let retired_threads: std::collections::BTreeSet<String> = feed
         .records
@@ -950,16 +982,14 @@ pub fn apply_retirements(
         &retired_threads,
         &retired_messages,
     )? as i64;
-    if complete {
-        transaction
-            .execute(
-                "UPDATE channels
-                 SET retirement_applied_revision = MAX(retirement_applied_revision, ?2)
-                 WHERE channel_id = ?1",
-                params![channel_id, feed.next_after_revision],
-            )
-            .map_err(|_| journal_error())?;
-    }
+    transaction
+        .execute(
+            "UPDATE channels
+             SET retirement_applied_revision = MAX(retirement_applied_revision, ?2)
+             WHERE channel_id = ?1",
+            params![channel_id, feed.complete_through_revision],
+        )
+        .map_err(|_| journal_error())?;
     transaction
         .execute(
             "UPDATE channels SET retention_revision = MAX(retention_revision, ?2)
@@ -4080,15 +4110,41 @@ mod tests {
         next_after_revision: i64,
         has_more: bool,
     ) -> RetirementFeed {
+        retirement_page(
+            channel_id,
+            retention_revision,
+            &[(message_id, message_id)],
+            next_after_revision,
+            None,
+            next_after_revision,
+            has_more,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retirement_page(
+        channel_id: &str,
+        retention_revision: i64,
+        records: &[(&str, &str)],
+        next_after_revision: i64,
+        next_after_message_id: Option<&str>,
+        complete_through_revision: i64,
+        has_more: bool,
+    ) -> RetirementFeed {
         RetirementFeed {
             channel_id: channel_id.to_owned(),
             retention_revision,
-            records: vec![RetirementRecord {
-                message_id: message_id.to_owned(),
-                thread_id: message_id.to_owned(),
-                retired_at: "2026-01-01T00:00:00Z".to_owned(),
-            }],
+            records: records
+                .iter()
+                .map(|(message_id, thread_id)| RetirementRecord {
+                    message_id: (*message_id).to_owned(),
+                    thread_id: (*thread_id).to_owned(),
+                    retired_at: "2026-01-01T00:00:00Z".to_owned(),
+                })
+                .collect(),
             next_after_revision,
+            next_after_message_id: next_after_message_id.map(str::to_owned),
+            complete_through_revision,
             has_more,
         }
     }
@@ -4098,7 +4154,7 @@ mod tests {
         let mut journal = Journal::open_in_memory().unwrap();
         let (channel_id, message_id, cache_path, operation_id) = retirement_fixture(&mut journal);
         let feed = retirement_feed(&channel_id, &message_id, 5, 5, false);
-        let result = apply_retirements(journal.connection_mut(), &channel_id, &feed, true).unwrap();
+        let result = apply_retirements(journal.connection_mut(), &channel_id, &feed).unwrap();
         assert_eq!(result.messages, 1);
         assert_eq!(result.attachments, 1);
         assert_eq!(result.held, 1);
@@ -4187,42 +4243,103 @@ mod tests {
         assert_eq!(events, 0, "no event is invented or rewritten");
 
         // Re-applying the same page is idempotent.
-        let again = apply_retirements(journal.connection_mut(), &channel_id, &feed, true).unwrap();
+        let again = apply_retirements(journal.connection_mut(), &channel_id, &feed).unwrap();
         assert_eq!(again.messages, 0);
         assert_eq!(again.attachments, 0);
         assert_eq!(again.held, 0);
         assert_eq!(again.cache_files.len(), 0);
     }
 
+    /// Finding 1: one revision group split across pages is applied across pages
+    /// and the persisted applied revision does not advance mid-group.
     #[test]
-    fn a_partial_page_is_applied_without_advancing_the_cursor() {
+    fn a_split_group_is_applied_across_pages_and_only_advances_at_a_boundary() {
         let mut journal = Journal::open_in_memory().unwrap();
         let (channel_id, message_id, _cache, _operation) = retirement_fixture(&mut journal);
-        let feed = retirement_feed(&channel_id, &message_id, 9, 9, true);
-        let result =
-            apply_retirements(journal.connection_mut(), &channel_id, &feed, false).unwrap();
-        assert_eq!(result.messages, 1);
-        let (applied, revision): (i64, i64) = journal
-            .connection()
-            .query_row(
-                "SELECT retirement_applied_revision, retention_revision
-                 FROM channels WHERE channel_id = ?1",
-                params![channel_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(applied, 0, "a partial page leaves the applied cursor");
-        assert_eq!(
-            revision, 9,
-            "the channel's revision still follows the server"
+        // Page one ends inside revision 5, so only revisions up to 4 are complete.
+        let first = retirement_page(
+            &channel_id,
+            5,
+            &[(&message_id, &message_id)],
+            5,
+            Some(&message_id),
+            4,
+            true,
         );
+        let applied = apply_retirements(journal.connection_mut(), &channel_id, &first).unwrap();
+        assert_eq!(applied.messages, 1);
         let mut runtime = SyncRuntime::default();
-        runtime.require_retirement_check(&channel_id);
-        runtime.note_retirement_page(&channel_id, 9);
-        assert_eq!(runtime.retirement_after_revision(&channel_id, applied), 9);
-        runtime.mark_retirement_applied(&channel_id);
-        assert!(runtime.retirement_applied(&channel_id));
-        assert!(!runtime.retirement_applied("other"));
+        runtime.note_retirement_page(&channel_id, 5, Some(message_id.clone()));
+        let persisted =
+            local_retirement_applied_revision(journal.connection(), &channel_id).unwrap();
+        assert_eq!(
+            persisted, 4,
+            "a mid-group page advances only to complete_through_revision"
+        );
+        assert_eq!(
+            runtime.retirement_cursor_for(&channel_id, persisted),
+            (5, Some(message_id.clone())),
+            "the in-run cursor continues the split group"
+        );
+
+        // Page two finishes revision 5; only now does the applied cursor reach it.
+        let second = retirement_page(&channel_id, 5, &[], 5, None, 5, false);
+        apply_retirements(journal.connection_mut(), &channel_id, &second).unwrap();
+        let persisted =
+            local_retirement_applied_revision(journal.connection(), &channel_id).unwrap();
+        assert_eq!(persisted, 5);
+        runtime.note_retirement_page(&channel_id, 5, None);
+        assert_eq!(
+            runtime.retirement_cursor_for(&channel_id, persisted),
+            (5, None),
+            "a group boundary clears the secondary cursor"
+        );
+    }
+
+    /// Finding 1: a restart in the middle of a split group refetches from the
+    /// persisted applied revision and converges idempotently.
+    #[test]
+    fn a_restart_mid_group_reapplies_from_the_applied_revision() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let (channel_id, message_id, _cache, _operation) = retirement_fixture(&mut journal);
+        let first = retirement_page(
+            &channel_id,
+            5,
+            &[(&message_id, &message_id)],
+            5,
+            Some(&message_id),
+            4,
+            true,
+        );
+        apply_retirements(journal.connection_mut(), &channel_id, &first).unwrap();
+        let persisted =
+            local_retirement_applied_revision(journal.connection(), &channel_id).unwrap();
+        assert_eq!(persisted, 4);
+
+        // Restart: the in-memory cursor is gone, so the next fetch starts from
+        // the persisted revision with no secondary cursor.
+        let runtime = SyncRuntime::default();
+        assert_eq!(
+            runtime.retirement_cursor_for(&channel_id, persisted),
+            (4, None)
+        );
+        // The group is re-applied from its start; already-cleared rows are
+        // idempotent and nothing advances past complete_through_revision.
+        let again = apply_retirements(journal.connection_mut(), &channel_id, &first).unwrap();
+        assert_eq!(again.messages, 0);
+        assert_eq!(again.attachments, 0);
+        assert_eq!(again.held, 0);
+        assert_eq!(
+            local_retirement_applied_revision(journal.connection(), &channel_id).unwrap(),
+            4
+        );
+        let second = retirement_page(&channel_id, 5, &[], 5, None, 5, false);
+        apply_retirements(journal.connection_mut(), &channel_id, &second).unwrap();
+        assert_eq!(
+            local_retirement_applied_revision(journal.connection(), &channel_id).unwrap(),
+            5,
+            "the restarted pass converges on the server revision"
+        );
     }
 
     #[test]
@@ -4236,6 +4353,8 @@ mod tests {
                 "retired_at": "2026-01-01T00:00:00Z"
             }],
             "next_after_revision": 2,
+            "next_after_message_id": null,
+            "complete_through_revision": 2,
             "has_more": false
         });
         assert!(parse_retirement_feed(&valid).is_ok());
@@ -4248,6 +4367,18 @@ mod tests {
         let mut negative = valid.clone();
         negative["next_after_revision"] = json!(-1);
         assert!(parse_retirement_feed(&negative).is_err());
+        let mut bad_cursor = valid.clone();
+        bad_cursor["next_after_message_id"] = json!("not-a-uuid");
+        assert!(parse_retirement_feed(&bad_cursor).is_err());
+        let mut negative_complete = valid.clone();
+        negative_complete["complete_through_revision"] = json!(-1);
+        assert!(parse_retirement_feed(&negative_complete).is_err());
+        let mut missing_complete = valid.clone();
+        missing_complete
+            .as_object_mut()
+            .unwrap()
+            .remove("complete_through_revision");
+        assert!(parse_retirement_feed(&missing_complete).is_err());
         let mut missing = valid;
         missing.as_object_mut().unwrap().remove("has_more");
         assert!(parse_retirement_feed(&missing).is_err());

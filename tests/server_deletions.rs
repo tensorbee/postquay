@@ -657,6 +657,8 @@ fn the_retirement_feed_is_member_only_and_restore_reconciles_it_before_serving()
     let records = feed["records"].as_array().expect("records");
     assert_eq!(records.len(), 1, "{feed}");
     assert_eq!(feed["next_after_revision"].as_i64(), Some(1));
+    assert_eq!(feed["next_after_message_id"], Value::Null);
+    assert_eq!(feed["complete_through_revision"].as_i64(), Some(1));
     for key in ["body", "subject", "name", "sender", "recipient"] {
         assert!(records[0].get(key).is_none(), "the feed carries no {key}");
     }

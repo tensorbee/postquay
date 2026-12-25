@@ -805,7 +805,6 @@ const TRIM_FAILURE_CLASSES: &[&str] = &[
     "rescan_failed",
     "step_failed",
     "operator_revoked",
-    "policy_revoked",
     "verification_failed",
 ];
 
@@ -1670,7 +1669,7 @@ fn fail_trim_job(
         )
         .map_err(|_| AuthError::Internal)?;
     if job.source == "policy" {
-        let pause_reason = if error_class == "policy_revoked" {
+        let pause_reason = if error_class == "operator_revoked" {
             "operator_revoked"
         } else {
             "run_failed"
@@ -1845,7 +1844,7 @@ fn retire_batch(
             fail_trim_job(
                 transaction,
                 job,
-                "policy_revoked",
+                "operator_revoked",
                 "retiring",
                 &json!({"live_rows": null, "reason": "operator_revoked"}),
                 now_text,
@@ -1856,7 +1855,7 @@ fn retire_batch(
             fail_trim_job(
                 transaction,
                 job,
-                "policy_revoked",
+                "operator_revoked",
                 "retiring",
                 &json!({"live_rows": null, "reason": "operator_revoked"}),
                 now_text,
@@ -2852,21 +2851,26 @@ pub async fn worker(
 }
 
 /// The bound on one retirement feed page (F-047): 100 records or 512 KiB of
-/// serialized records, whichever comes first. A page always finishes the
-/// revision group it started, so `next_after_revision` is a whole-revision
-/// boundary and the client's `retention_revision > next_after_revision` fetch
-/// never skips a record retired by the same job.
+/// serialized records, whichever comes first. A revision group larger than one
+/// page is split by the secondary `(retention_revision, message_id)` cursor, so
+/// a trim job that retires a large backlog never produces an oversized response
+/// or an unbounded in-memory group.
 pub const MAX_RETIREMENT_RECORDS: usize = 100;
 pub const MAX_RETIREMENT_PAGE_BYTES: usize = 512 * 1024;
 
 /// One member-only retirement feed page (F-047). It returns IDs and timestamps
-/// only, ordered by `(retention_revision, message_id)`, and never content. A
-/// non-member, another organisation or an unknown channel is the uniform 404.
+/// only, ordered by `(retention_revision, message_id)`, and never content.
+/// `after_message_id` continues inside a revision group; `next_after_message_id`
+/// is `null` at a group boundary and `complete_through_revision` is the highest
+/// revision every record of which has been returned up to and including this
+/// page. A non-member, another organisation or an unknown channel is the
+/// uniform 404.
 pub fn retirements_feed(
     connection: &rusqlite::Connection,
     context: &AuthContext,
     channel_id: &str,
     after_revision: i64,
+    after_message_id: Option<&str>,
 ) -> Result<Value, AuthError> {
     if uuid::Uuid::parse_str(channel_id).is_err() || after_revision < 0 {
         return Err(if uuid::Uuid::parse_str(channel_id).is_err() {
@@ -2874,6 +2878,11 @@ pub fn retirements_feed(
         } else {
             AuthError::InvalidRequest
         });
+    }
+    if let Some(message_id) = after_message_id
+        && uuid::Uuid::parse_str(message_id).is_err()
+    {
+        return Err(AuthError::InvalidRequest);
     }
     let transaction = connection
         .unchecked_transaction()
@@ -2889,66 +2898,94 @@ pub fn retirements_feed(
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)?;
-    let mut records: Vec<Value> = Vec::new();
-    let mut serialized = 0usize;
-    let mut next_after_revision = after_revision;
-    let mut last_revision: Option<i64> = None;
+    // Fetch one row past the page budget so the first record not returned tells
+    // us whether the page ended mid-group. This bounds the server's memory to
+    // one page plus a single look-ahead row. A request without a secondary
+    // cursor keeps today's `revision > N` meaning.
+    let mut rows: Vec<(String, String, String, i64)> = Vec::new();
     {
         let mut statement = transaction
             .prepare(
                 "SELECT message_id, thread_id, retired_at, retention_revision
                  FROM message_retirements
-                 WHERE channel_id = ?1 AND retention_revision > ?2
-                 ORDER BY retention_revision, message_id",
+                 WHERE channel_id = ?1
+                   AND (retention_revision > ?2
+                        OR (?3 IS NOT NULL AND retention_revision = ?2 AND message_id > ?3))
+                 ORDER BY retention_revision, message_id
+                 LIMIT ?4",
             )
             .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(rusqlite::params![channel_id, after_revision], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
+        let mapped = statement
+            .query_map(
+                rusqlite::params![
+                    channel_id,
+                    after_revision,
+                    after_message_id,
+                    (MAX_RETIREMENT_RECORDS + 1) as i64
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
             .map_err(|_| AuthError::Internal)?;
-        for row in rows {
-            let (message_id, thread_id, retired_at, revision) =
-                row.map_err(|_| AuthError::Internal)?;
-            let over =
-                records.len() >= MAX_RETIREMENT_RECORDS || serialized >= MAX_RETIREMENT_PAGE_BYTES;
-            if over && last_revision != Some(revision) {
-                // Stop only at a revision boundary, so a same-job group is
-                // never split across pages.
-                break;
-            }
-            let record = serde_json::json!({
-                "message_id": message_id,
-                "thread_id": thread_id,
-                "retired_at": retired_at,
-            });
-            serialized += record.to_string().len();
-            next_after_revision = revision;
-            last_revision = Some(revision);
-            records.push(record);
+        for row in mapped {
+            rows.push(row.map_err(|_| AuthError::Internal)?);
         }
     }
-    let has_more: bool = transaction
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM message_retirements
-                 WHERE channel_id = ?1 AND retention_revision > ?2
-             )",
-            rusqlite::params![channel_id, next_after_revision],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(|_| AuthError::Internal)?;
+    let mut records: Vec<Value> = Vec::new();
+    let mut serialized = 0usize;
+    let mut last_revision = after_revision;
+    let mut last_message_id: Option<String> = None;
+    for (message_id, thread_id, retired_at, revision) in &rows {
+        if records.len() >= MAX_RETIREMENT_RECORDS {
+            break;
+        }
+        let record = serde_json::json!({
+            "message_id": message_id,
+            "thread_id": thread_id,
+            "retired_at": retired_at,
+        });
+        let record_len = record.to_string().len();
+        // Keep the serialised records inside the page budget. One UUID record is
+        // far below it, so a page always carries at least one record.
+        if !records.is_empty() && serialized + record_len > MAX_RETIREMENT_PAGE_BYTES {
+            break;
+        }
+        serialized += record_len;
+        last_revision = *revision;
+        last_message_id = Some(message_id.clone());
+        records.push(record);
+    }
+    // The first record not returned decides the next cursor: a shared revision
+    // means the page stopped mid-group; a different revision is a boundary.
+    let (has_more, next_after_message_id, complete_through_revision) = match rows.get(records.len())
+    {
+        Some((_, _, _, revision)) => {
+            if *revision == last_revision {
+                (
+                    true,
+                    last_message_id.clone(),
+                    last_revision.saturating_sub(1),
+                )
+            } else {
+                (true, None, last_revision)
+            }
+        }
+        None => (false, None, retention_revision.max(last_revision)),
+    };
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(json!({
         "channel_id": channel_id,
         "retention_revision": retention_revision,
         "records": records,
-        "next_after_revision": next_after_revision,
+        "next_after_revision": last_revision,
+        "next_after_message_id": next_after_message_id,
+        "complete_through_revision": complete_through_revision,
         "has_more": has_more,
     }))
 }
@@ -4603,10 +4640,12 @@ mod tests {
         retirement(&connection, &channel_id, &org_id, 2, &second);
         retirement(&connection, &channel_id, &org_id, 2, &third);
 
-        let page = retirements_feed(&connection, &context, &channel_id, 0).expect("feed");
+        let page = retirements_feed(&connection, &context, &channel_id, 0, None).expect("feed");
         assert_eq!(page["channel_id"].as_str(), Some(channel_id.as_str()));
         assert_eq!(page["retention_revision"].as_i64(), Some(0));
         assert_eq!(page["next_after_revision"].as_i64(), Some(2));
+        assert_eq!(page["next_after_message_id"], Value::Null);
+        assert_eq!(page["complete_through_revision"].as_i64(), Some(2));
         assert_eq!(page["has_more"].as_bool(), Some(false));
         let records = page["records"].as_array().expect("records");
         assert_eq!(records.len(), 3);
@@ -4625,53 +4664,190 @@ mod tests {
         assert_eq!(records[0]["message_id"].as_str(), Some(first.as_str()));
 
         // A cursor inside the first revision group returns only later rows.
-        let later = retirements_feed(&connection, &context, &channel_id, 1).expect("feed");
+        let later = retirements_feed(&connection, &context, &channel_id, 1, None).expect("feed");
         assert_eq!(later["records"].as_array().unwrap().len(), 2);
         assert_eq!(later["next_after_revision"].as_i64(), Some(2));
-        let empty = retirements_feed(&connection, &context, &channel_id, 2).expect("feed");
+        assert_eq!(later["complete_through_revision"].as_i64(), Some(2));
+        let empty = retirements_feed(&connection, &context, &channel_id, 2, None).expect("feed");
         assert_eq!(empty["records"].as_array().unwrap().len(), 0);
         assert_eq!(empty["has_more"].as_bool(), Some(false));
+        assert_eq!(empty["complete_through_revision"].as_i64(), Some(2));
 
         // A non-member and another organisation get the uniform 404.
         let mut outsider = context.clone();
         outsider.account_id = Uuid::new_v4().to_string();
         assert!(matches!(
-            retirements_feed(&connection, &outsider, &channel_id, 0),
+            retirements_feed(&connection, &outsider, &channel_id, 0, None),
             Err(AuthError::NotFound)
         ));
         let mut foreign = context.clone();
         foreign.org.org_id = Uuid::new_v4().to_string();
         assert!(matches!(
-            retirements_feed(&connection, &foreign, &channel_id, 0),
+            retirements_feed(&connection, &foreign, &channel_id, 0, None),
             Err(AuthError::NotFound)
+        ));
+        // An unusable secondary cursor is refused before any read.
+        assert!(matches!(
+            retirements_feed(&connection, &context, &channel_id, 0, Some("not-a-uuid")),
+            Err(AuthError::InvalidRequest)
         ));
     }
 
-    #[test]
-    fn the_feed_never_splits_one_revision_group_across_pages() {
-        let (connection, channel_id, org_id, context, _now) = fixture();
-        for _ in 0..(MAX_RETIREMENT_RECORDS + 5) {
-            retirement(
-                &connection,
-                &channel_id,
-                &org_id,
-                1,
-                &Uuid::new_v4().to_string(),
-            );
+    /// Insert `count` retirements of one revision in a single transaction and
+    /// return their sorted message IDs, which is the feed's order.
+    fn bulk_retirements(
+        connection: &mut Connection,
+        channel_id: &str,
+        org_id: &str,
+        revision: i64,
+        count: usize,
+    ) -> Vec<String> {
+        let transaction = connection.transaction().expect("bulk transaction");
+        let mut ids = Vec::with_capacity(count);
+        {
+            let mut statement = transaction
+                .prepare(
+                    "INSERT INTO message_retirements
+                     (channel_id, org_id, message_id, thread_id, job_id,
+                      retention_revision, retired_at)
+                     VALUES (?1, ?2, ?3, ?3, ?4, ?5, '2026-01-01T00:00:00Z')",
+                )
+                .expect("prepare");
+            for _ in 0..count {
+                let message_id = Uuid::new_v4().to_string();
+                statement
+                    .execute(params![
+                        channel_id,
+                        org_id,
+                        &message_id,
+                        Uuid::new_v4().to_string(),
+                        revision
+                    ])
+                    .expect("retirement");
+                ids.push(message_id);
+            }
         }
-        let next = Uuid::new_v4().to_string();
-        retirement(&connection, &channel_id, &org_id, 2, &next);
-        let page = retirements_feed(&connection, &context, &channel_id, 0).expect("feed");
-        assert_eq!(
-            page["records"].as_array().unwrap().len(),
-            MAX_RETIREMENT_RECORDS + 5,
-            "a same-job group is returned whole so the revision cursor skips nothing"
+        transaction.commit().expect("commit");
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Finding 1: a revision group larger than one page must be deliverable.
+    /// Pages are bounded, contiguous, skip and duplicate nothing, and report
+    /// `complete_through_revision` correctly.
+    #[test]
+    fn a_revision_group_larger_than_one_page_is_split_contiguously() {
+        let (mut connection, channel_id, org_id, context, _now) = fixture();
+        let expected = bulk_retirements(
+            &mut connection,
+            &channel_id,
+            &org_id,
+            1,
+            MAX_RETIREMENT_RECORDS + 25,
         );
-        assert_eq!(page["next_after_revision"].as_i64(), Some(1));
-        assert_eq!(page["has_more"].as_bool(), Some(true));
-        let rest = retirements_feed(&connection, &context, &channel_id, 1).expect("feed");
-        assert_eq!(rest["records"].as_array().unwrap().len(), 1);
-        assert_eq!(rest["has_more"].as_bool(), Some(false));
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor_revision = 0i64;
+        let mut cursor_message: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let page = retirements_feed(
+                &connection,
+                &context,
+                &channel_id,
+                cursor_revision,
+                cursor_message.as_deref(),
+            )
+            .expect("feed");
+            pages += 1;
+            let records = page["records"].as_array().expect("records");
+            assert!(
+                records.len() <= MAX_RETIREMENT_RECORDS,
+                "a page carries at most {MAX_RETIREMENT_RECORDS} records"
+            );
+            let serialized: usize = records.iter().map(|record| record.to_string().len()).sum();
+            assert!(
+                serialized <= MAX_RETIREMENT_PAGE_BYTES,
+                "a page stays inside the byte budget"
+            );
+            for record in records {
+                seen.push(record["message_id"].as_str().unwrap().to_owned());
+            }
+            let has_more = page["has_more"].as_bool().expect("has_more");
+            let next_revision = page["next_after_revision"].as_i64().expect("revision");
+            let next_message = page["next_after_message_id"].as_str().map(str::to_owned);
+            if has_more {
+                assert_eq!(
+                    page["complete_through_revision"].as_i64(),
+                    Some(0),
+                    "a mid-group page reports only the previous revision"
+                );
+                assert_eq!(next_revision, 1);
+                assert!(
+                    next_message.is_some(),
+                    "a mid-group page returns a secondary cursor"
+                );
+                assert_ne!(next_message, cursor_message);
+            } else {
+                assert_eq!(
+                    page["complete_through_revision"].as_i64(),
+                    Some(1),
+                    "the last page completes the whole revision"
+                );
+                assert!(next_message.is_none(), "a group boundary clears the cursor");
+                break;
+            }
+            cursor_revision = next_revision;
+            cursor_message = next_message;
+        }
+        assert_eq!(pages, 2, "the group needs exactly two pages");
+        assert_eq!(seen, expected, "every record once, in order");
+    }
+
+    /// Finding 1: a group whose serialised size exceeds the client's 1 MiB page
+    /// cap is still delivered in bounded pages instead of one oversized page.
+    #[test]
+    fn a_revision_group_larger_than_one_mib_is_delivered_in_bounded_pages() {
+        let (mut connection, channel_id, org_id, context, _now) = fixture();
+        // Ten thousand records serialise to roughly 1.3 MiB.
+        let expected = bulk_retirements(&mut connection, &channel_id, &org_id, 1, 10_000);
+        let mut seen: Vec<String> = Vec::new();
+        let mut total = 0usize;
+        let mut cursor_revision = 0i64;
+        let mut cursor_message: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let page = retirements_feed(
+                &connection,
+                &context,
+                &channel_id,
+                cursor_revision,
+                cursor_message.as_deref(),
+            )
+            .expect("feed");
+            pages += 1;
+            let records = page["records"].as_array().expect("records");
+            assert!(records.len() <= MAX_RETIREMENT_RECORDS);
+            let serialized: usize = records.iter().map(|record| record.to_string().len()).sum();
+            assert!(serialized <= MAX_RETIREMENT_PAGE_BYTES);
+            total += serialized;
+            for record in records {
+                seen.push(record["message_id"].as_str().unwrap().to_owned());
+            }
+            if !page["has_more"].as_bool().expect("has_more") {
+                assert_eq!(page["complete_through_revision"].as_i64(), Some(1));
+                break;
+            }
+            assert_eq!(page["complete_through_revision"].as_i64(), Some(0));
+            cursor_revision = page["next_after_revision"].as_i64().expect("revision");
+            cursor_message = page["next_after_message_id"].as_str().map(str::to_owned);
+            assert!(cursor_message.is_some());
+        }
+        assert!(pages > 1, "the group spans more than one page");
+        assert!(
+            total > 1024 * 1024,
+            "the whole group exceeds the client's 1 MiB cap"
+        );
+        assert_eq!(seen, expected, "every record once, in order");
     }
 
     /// A retired thread whose blob and completed upload still exist, ready for
@@ -5193,6 +5369,67 @@ mod tests {
             )
             .expect("jobs");
         assert_eq!(jobs, 0, "a revoked grantor creates no job");
+    }
+
+    /// Finding 2: a running policy job whose grantor stops qualifying records
+    /// the documented `operator_revoked` class, and the policy pauses with the
+    /// same documented word.
+    #[test]
+    fn a_running_policy_job_records_the_documented_operator_revoked_class() {
+        let (mut connection, channel_id, org_id, context, now) = fixture();
+        let now_text = rfc3339_utc(now);
+        granted_policy(&mut connection, &channel_id, &context, now);
+        connection
+            .execute(
+                "INSERT INTO channel_lifecycle
+                 (channel_id, phase, preview_revision, updated_at)
+                 VALUES (?1, 'open', 0, ?2)",
+                params![channel_id, now_text],
+            )
+            .expect("channel lifecycle");
+        let job_id = Uuid::new_v4().to_string();
+        insert_trim_job_from(
+            &connection,
+            &job_id,
+            &channel_id,
+            &org_id,
+            "policy",
+            "retiring",
+            &now_text,
+        );
+        connection
+            .execute(
+                "UPDATE retention_policies SET last_job_id = ?2 WHERE channel_id = ?1",
+                params![channel_id, job_id],
+            )
+            .expect("policy job");
+        connection
+            .execute(
+                "UPDATE org_memberships SET state = 'disabled'
+                 WHERE org_id = ?1 AND account_id = ?2",
+                params![org_id, ACCOUNT],
+            )
+            .expect("revoke grantor");
+        let action = trim_step(&mut connection, &job_id, now, false, None).expect("step");
+        assert_eq!(action, TrimStepAction::Failed);
+        let (phase, outcome, error_class): (String, Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT phase, outcome, error_class FROM trim_jobs WHERE job_id = ?1",
+                params![job_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("job");
+        assert_eq!(phase, "failed");
+        assert_eq!(outcome.as_deref(), Some("failed"));
+        assert_eq!(error_class.as_deref(), Some("operator_revoked"));
+        let pause: Option<String> = connection
+            .query_row(
+                "SELECT pause_reason FROM retention_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("policy");
+        assert_eq!(pause.as_deref(), Some("operator_revoked"));
     }
 
     #[test]

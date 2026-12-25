@@ -20,8 +20,10 @@ use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
 use uuid::Uuid;
 
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_RETIREMENT";
+const ENV_MARKER_LARGE: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_RETIREMENT_LARGE";
 const ORG: &str = "55555555-5555-4555-8555-555555555555";
 const TEST: &str = "a_reconnected_client_clears_retired_bodies";
+const TEST_LARGE: &str = "a_large_trim_pages_the_feed_and_clears_every_retired_copy";
 
 fn tools_available() -> bool {
     let dbus = Command::new("dbus-run-session")
@@ -40,7 +42,11 @@ fn tools_available() -> bool {
 /// Re-exec this test inside a disposable dbus session. Returns false in the
 /// parent when the tools are missing (after printing an explicit skip).
 fn enter_disposable(test_name: &str) -> bool {
-    if std::env::var_os(ENV_MARKER).is_some() {
+    enter_disposable_marked(ENV_MARKER, test_name)
+}
+
+fn enter_disposable_marked(marker: &str, test_name: &str) -> bool {
+    if std::env::var_os(marker).is_some() {
         return true;
     }
     if !tools_available() {
@@ -61,7 +67,7 @@ fn enter_disposable(test_name: &str) -> bool {
         .arg(test_name)
         .arg("--exact")
         .arg("--nocapture")
-        .env(ENV_MARKER, "1")
+        .env(marker, "1")
         .env("HOME", temp.path())
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("XDG_DATA_HOME", &data)
@@ -293,7 +299,11 @@ fn trim_request(server: &TestServer, token: &str, channel_id: &str, body: &Value
 }
 
 fn wait_for_trim(server: &TestServer, token: &str, job_id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    wait_for_trim_within(server, token, job_id, Duration::from_secs(15))
+}
+
+fn wait_for_trim_within(server: &TestServer, token: &str, job_id: &str, limit: Duration) -> Value {
+    let deadline = Instant::now() + limit;
     loop {
         let (status, body) = get(
             server.address,
@@ -645,6 +655,259 @@ fn a_reconnected_client_clears_retired_bodies() {
     assert!(channel["retention_revision"].as_i64().unwrap_or(0) >= 1);
     assert!(!status.to_string().contains("retired body"));
     assert!(!status.to_string().contains("queued reply"));
+
+    stop_daemon(home.path(), daemon);
+    let _ = server.stop_gracefully();
+}
+
+/// Finding 1: a trim that retires more than one feed page must be deliverable.
+/// The device pages the feed, clears every retired copy and resumes ingest.
+#[test]
+fn a_large_trim_pages_the_feed_and_clears_every_retired_copy() {
+    if !enter_disposable_marked(ENV_MARKER_LARGE, TEST_LARGE) {
+        return;
+    }
+    start_gnome_keyring();
+    let issuer = TestIssuer::start();
+    let server_dir = private_tempdir();
+    let config = write_config(server_dir.path(), "https://comms.example.test", &issuer);
+    let server = TestServer::start(&config, server_dir);
+    wait_until_ready(server.address);
+    let origin = format!("http://{}", server.address);
+
+    let home = private_tempdir();
+    let daemon = start_daemon(home.path());
+    let login = run(
+        home.path(),
+        &[
+            "login",
+            "--profile",
+            "eng",
+            "--origin",
+            &origin,
+            "--device-code",
+            "--yes",
+        ],
+    );
+    assert!(login.status.success(), "login failed: {}", envelope(&login));
+    let channel = ok(
+        home.path(),
+        &[
+            "channel",
+            "create",
+            "remote",
+            "--profile",
+            "eng",
+            "--agent",
+            "infra",
+        ],
+    );
+    let remote_channel_id = channel["data"]["remote_channel_id"]
+        .as_str()
+        .expect("remote channel id")
+        .to_owned();
+    let agent_id = channel["data"]["agent_id"]
+        .as_str()
+        .expect("agent id")
+        .to_owned();
+
+    let admin = admin_token(&issuer, &server);
+    let generation = channel_generation(&server, &admin, &remote_channel_id);
+    let session = create_session(&server, &admin, &remote_channel_id, &agent_id);
+
+    // 120 small standalone status threads: one revision group of 120 records,
+    // larger than one 100-record feed page but quick to publish and trim.
+    const RETIRED: usize = 120;
+    let mut retired_ids = Vec::with_capacity(RETIRED);
+    for index in 0..RETIRED {
+        retired_ids.push(publish_status(
+            &server,
+            &admin,
+            &remote_channel_id,
+            &session,
+            generation,
+            &format!("retired body {index}"),
+        ));
+    }
+
+    ok(
+        home.path(),
+        &["channel", "start", "remote", "--profile", "eng"],
+    );
+    wait_lag_zero(home.path(), Duration::from_secs(60));
+    let cached: i64 = journal(home.path())
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE evicted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .expect("cached messages");
+    assert_eq!(cached, RETIRED as i64, "the device cached every message");
+
+    // Stop the device, trim the server, then publish one legitimate message.
+    stop_daemon(home.path(), daemon);
+    let (status, preview) = history_preview(&server, &admin, &remote_channel_id);
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["counts"]["threads"].as_i64(), Some(RETIRED as i64));
+    assert_eq!(preview["counts"]["messages"].as_i64(), Some(RETIRED as i64));
+    let preview_id = preview["preview_id"]
+        .as_str()
+        .expect("preview id")
+        .to_owned();
+    let phrase = preview["phrase"].as_str().expect("phrase").to_owned();
+    let (status, request) = trim_request(
+        &server,
+        &admin,
+        &remote_channel_id,
+        &json!({
+            "operation_id": Uuid::new_v4().to_string(),
+            "preview_id": preview_id,
+            "confirm": phrase,
+        }),
+    );
+    assert_eq!(status, 200, "{request}");
+    let job_id = request["job_id"].as_str().expect("job id").to_owned();
+    let terminal = wait_for_trim_within(&server, &admin, &job_id, Duration::from_secs(30));
+    assert_eq!(
+        terminal["committed"]["messages"].as_i64(),
+        Some(RETIRED as i64)
+    );
+
+    // The real route splits the one revision group into two pages and reports
+    // the secondary cursor and the completed revision correctly.
+    let (status, first_page) = get(
+        server.address,
+        &format!("/v1/channels/{remote_channel_id}/retirements?after_revision=0"),
+        Some(&admin),
+    );
+    assert_eq!(status, 200, "{first_page}");
+    assert_eq!(first_page["records"].as_array().unwrap().len(), 100);
+    assert_eq!(first_page["has_more"].as_bool(), Some(true));
+    assert_eq!(first_page["complete_through_revision"].as_i64(), Some(0));
+    let secondary = first_page["next_after_message_id"]
+        .as_str()
+        .expect("secondary cursor");
+    let (status, second_page) = get(
+        server.address,
+        &format!(
+            "/v1/channels/{remote_channel_id}/retirements?after_revision=1&after_message_id={secondary}"
+        ),
+        Some(&admin),
+    );
+    assert_eq!(status, 200, "{second_page}");
+    assert_eq!(
+        second_page["records"].as_array().unwrap().len(),
+        RETIRED - 100
+    );
+    assert_eq!(second_page["has_more"].as_bool(), Some(false));
+    assert_eq!(second_page["next_after_message_id"], Value::Null);
+    assert_eq!(second_page["complete_through_revision"].as_i64(), Some(1));
+
+    let fresh_id = publish_status(
+        &server,
+        &admin,
+        &remote_channel_id,
+        &session,
+        generation,
+        "legitimate new message after a large trim",
+    );
+
+    // Reconnect: the barrier stays closed across the split group and every
+    // retired copy is cleared before ingest resumes.
+    let daemon = start_daemon(home.path());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let value = ok(home.path(), &["sync", "status", "--json"]);
+        let channel = &value["data"]["channels"][0];
+        if channel["retirement_applied_revision"].as_i64().unwrap_or(0) >= 1
+            && channel["retention_revision"].as_i64().unwrap_or(0) >= 1
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let (applied, retention, cleared): (i64, i64, i64) = journal(home.path())
+                .query_row(
+                    "SELECT c.retirement_applied_revision, c.retention_revision,
+                            (SELECT COUNT(*) FROM messages WHERE eviction_reason = 'server_retirement')
+                     FROM channels c WHERE c.name = 'remote'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("diagnostics");
+            let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap_or_default();
+            panic!(
+                "the large retirement feed did not apply: status={value} journal=(applied={applied}, retention={retention}, cleared={cleared}) log={log}"
+            );
+        }
+        sleep(Duration::from_millis(50));
+    }
+    wait_lag_zero(home.path(), Duration::from_secs(60));
+
+    let database = journal(home.path());
+    for message_id in &retired_ids {
+        let (subject, body, evicted, reason): (String, String, Option<String>, Option<String>) =
+            database
+                .query_row(
+                    "SELECT subject, body, evicted_at, eviction_reason
+                     FROM messages WHERE message_id = ?1",
+                    rusqlite::params![message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .expect("retired row");
+        assert_eq!(subject, "", "the retired subject is cleared");
+        assert_eq!(body, "", "the retired body is cleared");
+        assert!(evicted.is_some(), "the retired row is a placeholder");
+        assert_eq!(reason.as_deref(), Some("server_retirement"));
+    }
+    let cleared: i64 = database
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE eviction_reason = 'server_retirement'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("cleared count");
+    assert_eq!(cleared, RETIRED as i64, "every retired copy is cleared");
+
+    // The legitimate message is delivered once and ingest resumed.
+    let (fresh_body, fresh_evicted): (String, Option<String>) = database
+        .query_row(
+            "SELECT body, evicted_at FROM messages WHERE message_id = ?1",
+            rusqlite::params![fresh_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("fresh row");
+    assert_eq!(fresh_body, "legitimate new message after a large trim");
+    assert_eq!(fresh_evicted, None);
+    let copies: i64 = database
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE body = 'legitimate new message after a large trim'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("copies");
+    assert_eq!(copies, 1, "exactly-once delivery");
+    let (state, last_seq): (String, i64) = database
+        .query_row(
+            "SELECT s.state, s.last_seq FROM sync_cursors s
+             JOIN channels c ON c.channel_id = s.channel_id WHERE c.name = 'remote'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("cursor");
+    assert_eq!(state, "idle");
+    assert!(
+        last_seq > RETIRED as i64,
+        "the cursor advanced past the new message"
+    );
+
+    let status = ok(home.path(), &["sync", "status", "--json"]);
+    let channel = &status["data"]["channels"][0];
+    assert!(
+        channel["retired_threads"].as_i64().unwrap_or(0) >= 100,
+        "the device applied the whole large group: {status}"
+    );
+    assert!(!status.to_string().contains("retired body"));
+    assert!(!status.to_string().contains("legitimate new message"));
 
     stop_daemon(home.path(), daemon);
     let _ = server.stop_gracefully();
