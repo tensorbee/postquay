@@ -11,6 +11,11 @@ use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
+/// The additive protocol minor (F-049). The envelope `version` field stays 1;
+/// `context.protocol` publishes the major and minor so a host can discover the
+/// capability block without a second read.
+pub const PROTOCOL_MINOR: u64 = 1;
+
 /// Diagnostic codes for the read-only `serve --config PATH --check-config`
 /// command (F-031). Configuration and database codes match the codes the
 /// startup path reports for the same conditions. `data_dir_missing` and
@@ -103,16 +108,27 @@ impl ErrorBody {
         )
     }
 
-    pub fn json_required() -> Self {
-        Self::new("json_required", false, "Agent operation requires --json.")
+    /// A known agent verb with an argument shape the shipped surface does not
+    /// accept (F-049). It is a usage refusal, never a retryable service error.
+    pub fn unsupported_argument() -> Self {
+        Self::new(
+            "unsupported_command",
+            false,
+            "The agent command or argument shape is not supported. Run `postquay agent context --json` for the shipped surface.",
+        )
     }
 
-    pub fn service_unavailable() -> Self {
+    /// A raw IPC request with a protocol version the daemon does not speak.
+    pub fn unsupported_protocol() -> Self {
         Self::new(
-            "service_unavailable",
-            true,
-            "Agent commands are not implemented yet.",
+            "unsupported_protocol",
+            false,
+            "Only protocol version 1 is supported.",
         )
+    }
+
+    pub fn json_required() -> Self {
+        Self::new("json_required", false, "Agent operation requires --json.")
     }
 
     pub fn stdin_required() -> Self {
@@ -1017,6 +1033,9 @@ impl ErrorBody {
             | "export_failed"
             | "deletions_unavailable"
             | "deletions_invalid" => 2,
+            // F-049: a usage refusal and a protocol mismatch are documented
+            // exit 2, not the catch-all by accident.
+            "unsupported_command" | "unsupported_protocol" => 2,
             _ => 2,
         }
     }
@@ -1158,6 +1177,20 @@ mod tests {
             ErrorBody::new("message_too_large", false, "").exit_code(),
             2
         );
+        // F-049 documents the usage and protocol refusals at exit 2 explicitly.
+        assert_eq!(ErrorBody::unsupported().exit_code(), 2);
+        assert_eq!(ErrorBody::unsupported().code, "unsupported_command");
+        assert_eq!(ErrorBody::unsupported_argument().exit_code(), 2);
+        assert_eq!(
+            ErrorBody::unsupported_argument().code,
+            "unsupported_command"
+        );
+        assert_eq!(ErrorBody::unsupported_protocol().exit_code(), 2);
+        assert_eq!(
+            ErrorBody::unsupported_protocol().code,
+            "unsupported_protocol"
+        );
+        assert!(!ErrorBody::unsupported_protocol().retryable);
 
         // F-032 backup and restore codes keep their documented exit status.
         for code in [

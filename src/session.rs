@@ -37,6 +37,7 @@ pub const ACTIONS: &[&str] = &[
     "transition",
     "coordination_grant",
     "coordination_policy",
+    "wait",
 ];
 
 const REVOKED_GRACE_SECONDS: u64 = 60;

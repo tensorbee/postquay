@@ -18,7 +18,7 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_NAME_BYTES: usize = 255;
 pub const MAX_PATH_BYTES: usize = 4096;
-pub const MAX_ATTACHMENTS: usize = 16;
+pub const MAX_ATTACHMENTS: usize = crate::contract::ATTACHMENTS_MAX;
 
 /// The private client cache and quarantine roots under the state directory.
 pub const CACHE_DIR: &str = "cache";

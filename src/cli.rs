@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use uuid::Uuid;
 
-const MAX_STDIN: usize = 128 * 1024;
+const MAX_STDIN: usize = crate::contract::STDIN_BYTES;
 const MAX_INVITATION: usize = 512;
 const RESERVED_FIELDS: &[&str] = &[
     "version",
@@ -223,13 +223,21 @@ enum Route {
     AgentSend(Vec<String>),
     AgentReply(Vec<String>),
     AgentResolve,
-    AgentInbox,
+    AgentInbox {
+        open: bool,
+        limit: usize,
+        cursor: Option<String>,
+    },
+    AgentWait {
+        timeout_seconds: u64,
+        after_seq: Option<i64>,
+    },
     AgentThread(String),
     AgentReceipt(String),
     AgentAttachment(String, i64),
-    AgentClaim(String),
-    AgentRenew(String),
-    AgentRelease(String),
+    AgentClaim(String, bool),
+    AgentRenew(String, bool),
+    AgentRelease(String, bool),
     AgentEffectRecord,
     AgentEffectResolve,
     AgentCoordination,
@@ -252,7 +260,6 @@ enum Route {
         confirm: String,
         reconcile_required: bool,
     },
-    AgentOther,
     Service(ServiceCommand),
     Serve {
         config: String,
@@ -340,15 +347,23 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentSend(attachments) => agent_message(session.as_deref(), "send", &attachments),
         Route::AgentReply(attachments) => agent_message(session.as_deref(), "reply", &attachments),
         Route::AgentResolve => agent_message(session.as_deref(), "resolve", &[]),
-        Route::AgentInbox => agent_inbox(session.as_deref()),
+        Route::AgentInbox {
+            open,
+            limit,
+            cursor,
+        } => agent_inbox(session.as_deref(), open, limit, cursor.as_deref()),
+        Route::AgentWait {
+            timeout_seconds,
+            after_seq,
+        } => agent_wait(session.as_deref(), timeout_seconds, after_seq),
         Route::AgentThread(thread_id) => agent_thread(session.as_deref(), &thread_id),
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
         Route::AgentAttachment(message_id, file_id) => {
             agent_attachment(session.as_deref(), &message_id, file_id)
         }
-        Route::AgentClaim(message_id) => agent_claim(session.as_deref(), &message_id),
-        Route::AgentRenew(lease_id) => agent_renew(session.as_deref(), &lease_id),
-        Route::AgentRelease(lease_id) => agent_release(session.as_deref(), &lease_id),
+        Route::AgentClaim(message_id, stdin) => agent_claim(session.as_deref(), &message_id, stdin),
+        Route::AgentRenew(lease_id, stdin) => agent_renew(session.as_deref(), &lease_id, stdin),
+        Route::AgentRelease(lease_id, stdin) => agent_release(session.as_deref(), &lease_id, stdin),
         Route::AgentEffectRecord => agent_effect(session.as_deref(), "effect_record"),
         Route::AgentEffectResolve => agent_effect(session.as_deref(), "effect_resolve"),
         Route::AgentCoordination => agent_coordination(session.as_deref()),
@@ -389,7 +404,6 @@ pub fn run(args: Vec<String>) -> ExitCode {
             &confirm,
             reconcile_required,
         )),
-        Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
         Route::Serve { config, check } => {
             if check {
@@ -1973,7 +1987,21 @@ fn route_agent(args: &[String]) -> Route {
     }
     match operation {
         "context" if exact(args, &["context", "--json"]) => Route::AgentContext,
-        "inbox" if exact(args, &["inbox", "--json"]) => Route::AgentInbox,
+        "inbox" => match parse_inbox_args(args) {
+            Ok((open, limit, cursor)) => Route::AgentInbox {
+                open,
+                limit,
+                cursor,
+            },
+            Err(error) => Route::Failure(error),
+        },
+        "wait" => match parse_wait_args(args) {
+            Ok((timeout_seconds, after_seq)) => Route::AgentWait {
+                timeout_seconds,
+                after_seq,
+            },
+            Err(error) => Route::Failure(error),
+        },
         "thread" if args.len() == 3 && args[2] == "--json" => Route::AgentThread(args[1].clone()),
         "receipt" if args.len() == 3 && args[2] == "--json" => Route::AgentReceipt(args[1].clone()),
         "attachment" if args.len() == 4 && args[3] == "--json" => {
@@ -1993,19 +2021,37 @@ fn route_agent(args: &[String]) -> Route {
             if uuid::Uuid::parse_str(&args[1]).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
-            Route::AgentClaim(args[1].clone())
+            Route::AgentClaim(args[1].clone(), false)
+        }
+        "claim" if args.len() == 4 && args[2] == "--stdin" && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentClaim(args[1].clone(), true)
         }
         "renew" if args.len() == 3 && args[2] == "--json" => {
             if uuid::Uuid::parse_str(&args[1]).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
-            Route::AgentRenew(args[1].clone())
+            Route::AgentRenew(args[1].clone(), false)
+        }
+        "renew" if args.len() == 4 && args[2] == "--stdin" && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentRenew(args[1].clone(), true)
         }
         "release" if args.len() == 3 && args[2] == "--json" => {
             if uuid::Uuid::parse_str(&args[1]).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
-            Route::AgentRelease(args[1].clone())
+            Route::AgentRelease(args[1].clone(), false)
+        }
+        "release" if args.len() == 4 && args[2] == "--stdin" && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentRelease(args[1].clone(), true)
         }
         "effect" => match args {
             [_, record, stdin, json]
@@ -2064,8 +2110,106 @@ fn route_agent(args: &[String]) -> Route {
         },
         "resolve" if exact(args, &["resolve", "--stdin", "--json"]) => Route::AgentResolve,
         "resolve" => Route::Failure(ErrorBody::stdin_required()),
-        _ => Route::AgentOther,
+        _ => Route::Failure(ErrorBody::unsupported_argument()),
     }
+}
+
+/// Parse `inbox` arguments: `--open`, `--limit N`, `--cursor C` and `--json`.
+/// The limit defaults to 20 and must stay within 1..=100 (F-049).
+fn parse_inbox_args(args: &[String]) -> Result<(bool, usize, Option<String>), ErrorBody> {
+    let mut open = false;
+    let mut limit = crate::contract::INBOX_LIMIT_DEFAULT;
+    let mut cursor: Option<String> = None;
+    let mut json = false;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--open" => open = true,
+            "--json" => json = true,
+            "--limit" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(ErrorBody::invalid_payload());
+                };
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| ErrorBody::invalid_payload())?;
+                if !(1..=crate::contract::INBOX_MAX).contains(&parsed) {
+                    return Err(ErrorBody::invalid_payload());
+                }
+                limit = parsed;
+                index += 1;
+            }
+            "--cursor" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(ErrorBody::invalid_payload());
+                };
+                if value.is_empty()
+                    || value.len() > crate::contract::CURSOR_BYTES
+                    || value.chars().any(char::is_control)
+                    || value.starts_with("--")
+                {
+                    return Err(ErrorBody::invalid_payload());
+                }
+                cursor = Some(value.clone());
+                index += 1;
+            }
+            _ => return Err(ErrorBody::unsupported_argument()),
+        }
+        index += 1;
+    }
+    if !json {
+        return Err(ErrorBody::json_required());
+    }
+    Ok((open, limit, cursor))
+}
+
+/// Parse `wait` arguments: `--timeout SECS` (default 30, range 1..=300),
+/// `--after-seq N` (default: the caller's current addressed head) and `--json`
+/// (F-049).
+fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>), ErrorBody> {
+    let mut timeout_seconds = crate::contract::WAIT_DEFAULT_SECONDS;
+    let mut after_seq: Option<i64> = None;
+    let mut json = false;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--timeout" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(ErrorBody::invalid_payload());
+                };
+                let parsed = value
+                    .parse::<u64>()
+                    .map_err(|_| ErrorBody::invalid_payload())?;
+                if !(crate::contract::WAIT_MIN_SECONDS..=crate::contract::WAIT_MAX_SECONDS)
+                    .contains(&parsed)
+                {
+                    return Err(ErrorBody::invalid_payload());
+                }
+                timeout_seconds = parsed;
+                index += 1;
+            }
+            "--after-seq" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(ErrorBody::invalid_payload());
+                };
+                let parsed = value
+                    .parse::<i64>()
+                    .map_err(|_| ErrorBody::invalid_payload())?;
+                if parsed < 0 {
+                    return Err(ErrorBody::invalid_payload());
+                }
+                after_seq = Some(parsed);
+                index += 1;
+            }
+            _ => return Err(ErrorBody::unsupported_argument()),
+        }
+        index += 1;
+    }
+    if !json {
+        return Err(ErrorBody::json_required());
+    }
+    Ok((timeout_seconds, after_seq))
 }
 
 /// Parse `send`/`reply` arguments: `--stdin`, `--json` and repeatable
@@ -2794,6 +2938,9 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
         Err(error) => return failure(error),
     };
     let mut fields = payload.as_object().cloned().unwrap_or_default();
+    if let Err(error) = crate::contract::reject_payload_fields(command, &fields) {
+        return failure(error);
+    }
     let mut merged = match fields.remove("attachments") {
         None => Vec::new(),
         Some(serde_json::Value::Array(items)) => {
@@ -2834,11 +2981,18 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
     service_result(result)
 }
 
-fn agent_inbox(session: Option<&str>) -> ExitCode {
+fn agent_inbox(session: Option<&str>, open: bool, limit: usize, cursor: Option<&str>) -> ExitCode {
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
     };
-    service_result(service::inbox(session))
+    service_result(service::inbox(session, open, limit, cursor))
+}
+
+fn agent_wait(session: Option<&str>, timeout_seconds: u64, after_seq: Option<i64>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::wait(session, timeout_seconds, after_seq))
 }
 
 fn agent_thread(session: Option<&str>, thread_id: &str) -> ExitCode {
@@ -2862,43 +3016,63 @@ fn agent_attachment(session: Option<&str>, message_id: &str, file_id: i64) -> Ex
     service_result(service::attachment(session, message_id, file_id))
 }
 
-fn agent_claim(session: Option<&str>, message_id: &str) -> ExitCode {
+fn agent_claim(session: Option<&str>, message_id: &str, stdin: bool) -> ExitCode {
+    let mut fields = match agent_lease_fields(stdin, "claim") {
+        Ok(fields) => fields,
+        Err(error) => return failure(error),
+    };
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
     };
-    let payload = match stdin_payload() {
-        Ok(payload) => payload,
-        Err(error) => return failure(error),
-    };
-    let mut fields = payload.as_object().cloned().unwrap_or_default();
     fields.insert("message_id".into(), serde_json::json!(message_id));
     service_result(service::claim(session, serde_json::Value::Object(fields)))
 }
 
-fn agent_renew(session: Option<&str>, lease_id: &str) -> ExitCode {
+fn agent_renew(session: Option<&str>, lease_id: &str, stdin: bool) -> ExitCode {
+    let mut fields = match agent_lease_fields(stdin, "renew") {
+        Ok(fields) => fields,
+        Err(error) => return failure(error),
+    };
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
     };
-    let payload = match stdin_payload() {
-        Ok(payload) => payload,
-        Err(error) => return failure(error),
-    };
-    let mut fields = payload.as_object().cloned().unwrap_or_default();
     fields.insert("lease_id".into(), serde_json::json!(lease_id));
     service_result(service::renew(session, serde_json::Value::Object(fields)))
 }
 
-fn agent_release(session: Option<&str>, lease_id: &str) -> ExitCode {
+fn agent_release(session: Option<&str>, lease_id: &str, stdin: bool) -> ExitCode {
+    let mut fields = match agent_lease_fields(stdin, "release") {
+        Ok(fields) => fields,
+        Err(error) => return failure(error),
+    };
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
     };
-    let payload = match stdin_payload() {
-        Ok(payload) => payload,
-        Err(error) => return failure(error),
-    };
-    let mut fields = payload.as_object().cloned().unwrap_or_default();
     fields.insert("lease_id".into(), serde_json::json!(lease_id));
     service_result(service::release(session, serde_json::Value::Object(fields)))
+}
+
+/// Build the optional stdin body for a lease verb. Without `--stdin` the body
+/// is empty; an absent `operation_id` is minted here so the daemon can echo it
+/// and a host can settle an uncertain result (F-049).
+fn agent_lease_fields(
+    stdin: bool,
+    command: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, ErrorBody> {
+    let mut fields = if stdin {
+        let payload = stdin_payload()?;
+        payload.as_object().cloned().unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
+    crate::contract::reject_payload_fields(command, &fields)?;
+    if !fields.contains_key("operation_id") {
+        fields.insert(
+            "operation_id".into(),
+            serde_json::json!(uuid::Uuid::new_v4().to_string()),
+        );
+    }
+    Ok(fields)
 }
 
 fn agent_effect(session: Option<&str>, command: &str) -> ExitCode {
@@ -2909,6 +3083,11 @@ fn agent_effect(session: Option<&str>, command: &str) -> ExitCode {
         Ok(payload) => payload,
         Err(error) => return failure(error),
     };
+    if let Some(object) = payload.as_object()
+        && let Err(error) = crate::contract::reject_payload_fields(command, object)
+    {
+        return failure(error);
+    }
     let result = match command {
         "effect_resolve" => service::effect_resolve(session, payload),
         _ => service::effect_record(session, payload),
@@ -2952,6 +3131,11 @@ fn agent_transition_preview(session: Option<&str>) -> ExitCode {
         Ok(payload) => payload,
         Err(error) => return failure(error),
     };
+    if let Some(object) = payload.as_object()
+        && let Err(error) = crate::contract::reject_payload_fields("transition-preview", object)
+    {
+        return failure(error);
+    }
     service_result(service::transition_preview(session, payload))
 }
 
@@ -2963,6 +3147,11 @@ fn agent_transition_apply(session: Option<&str>) -> ExitCode {
         Ok(payload) => payload,
         Err(error) => return failure(error),
     };
+    if let Some(object) = payload.as_object()
+        && let Err(error) = crate::contract::reject_payload_fields("transition", object)
+    {
+        return failure(error);
+    }
     service_result(service::transition_apply(session, payload))
 }
 
@@ -3355,6 +3544,7 @@ fn print_service_value(value: &serde_json::Value) -> ExitCode {
 fn service_exit_code(code: &str) -> u8 {
     match code {
         "service_unavailable"
+        | "service_busy"
         | "channel_stopped"
         | "binding_disabled"
         | "service_paused"
@@ -3829,7 +4019,9 @@ Usage:
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
                                 Revoke an approved local session.
-  postquay agent context --json Read the session binding.
+  postquay agent context --json Read the session binding plus the versioned
+                                capability block: protocol, commands, limits and
+                                features.
   postquay agent send --stdin --json [--attach PATH]...
                                 Publish a question or standalone status from
                                 JSON on stdin; local channels commit locally and
@@ -3842,14 +4034,20 @@ Usage:
                                 Resolve a thread as its requester from JSON on
                                 stdin. Local channels commit locally; profile
                                 channels defer.
-  postquay agent claim MESSAGE_ID --json
+  postquay agent claim MESSAGE_ID [--stdin] --json
                                 Acquire an exclusive execution lease on a
-                                remote message from JSON on stdin; a local
+                                remote message. The optional stdin body may set
+                                operation_id and generation; an absent
+                                operation_id is minted and echoed. A local
                                 channel returns unsupported.
-  postquay agent renew LEASE_ID --json
+  postquay agent renew LEASE_ID [--stdin] --json
                                 Extend an active remote lease by 120 seconds.
-  postquay agent release LEASE_ID --json
-                                Release an active remote lease.
+                                The optional stdin body may set operation_id;
+                                an absent one is minted and echoed.
+  postquay agent release LEASE_ID [--stdin] --json
+                                Release an active remote lease. The optional
+                                stdin body may set operation_id; an absent one
+                                is minted and echoed.
   postquay agent effect record --stdin --json
                                 Record an external-effect checkpoint on a
                                 remote lease.
@@ -3902,7 +4100,21 @@ Usage:
                                 is OVERRIDE followed by the first 8 characters
                                 of the channel UUID; never available to an
                                 agent session.
-  postquay agent inbox --json   List messages addressed to this agent.
+  postquay agent inbox [--open] [--limit N] [--cursor C] --json
+                                List messages addressed to this agent in
+                                committed order, one page at a time. `--open`
+                                excludes only resolved threads. `--limit` is
+                                1..=100 (default 20). The opaque `next_cursor`
+                                continues after the last returned item;
+                                `head_seq` is this agent's highest addressed
+                                event sequence.
+  postquay agent wait [--timeout SECS] [--after-seq N] --json
+                                Wait up to 1..=300 seconds (default 30) for the
+                                next item addressed to this agent after
+                                `--after-seq` (default: the current head). The
+                                answer is reason new_item or timeout with IDs
+                                only; a stop, revoke or expiry returns its
+                                documented error.
   postquay agent thread ID --json
                                 Read a thread this agent participates in.
   postquay agent receipt OPERATION_ID --json
@@ -4106,6 +4318,7 @@ mod tests {
         assert_eq!(service_exit_code("channel_stopped"), 4);
         assert_eq!(service_exit_code("binding_disabled"), 4);
         assert_eq!(service_exit_code("service_unavailable"), 4);
+        assert_eq!(service_exit_code("service_busy"), 4);
         assert_eq!(service_exit_code("service_paused"), 4);
         assert_eq!(service_exit_code("session_limit"), 4);
         assert_eq!(service_exit_code("credential_store_unavailable"), 5);

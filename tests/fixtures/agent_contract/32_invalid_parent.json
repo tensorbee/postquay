@@ -1,0 +1,11 @@
+{
+  "name": "reply_refuses_an_unknown_parent",
+  "argv": ["reply", "--stdin", "--json"],
+  "stdin": "{\"operation_id\":\"{{operation_id}}\",\"parent_id\":\"{{random_uuid}}\",\"kind\":\"ack\",\"body\":\"hello\"}",
+  "session": "owner",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "invalid_parent"
+  }
+}

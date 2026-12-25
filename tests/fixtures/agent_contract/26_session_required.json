@@ -1,0 +1,10 @@
+{
+  "name": "a_direct_agent_command_requires_a_session",
+  "argv": ["context", "--json"],
+  "session": "none",
+  "expect": {
+    "exit": 5,
+    "ok": false,
+    "error_code": "session_required"
+  }
+}

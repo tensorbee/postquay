@@ -1,0 +1,10 @@
+{
+  "name": "inbox_refuses_a_foreign_cursor",
+  "argv": ["inbox", "--cursor", "not-a-cursor", "--json"],
+  "session": "infra",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "invalid_request"
+  }
+}

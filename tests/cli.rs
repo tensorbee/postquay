@@ -1,6 +1,7 @@
 use serde_json::Value;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 fn postquay(args: &[&str]) -> Output {
@@ -59,7 +60,8 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("postquay agent send --stdin --json"));
     assert!(help.contains("postquay agent reply --stdin --json"));
     assert!(help.contains("--attach PATH"));
-    assert!(help.contains("postquay agent inbox --json"));
+    assert!(help.contains("postquay agent inbox [--open] [--limit N] [--cursor C] --json"));
+    assert!(help.contains("postquay agent wait [--timeout SECS] [--after-seq N] --json"));
     assert!(help.contains("postquay agent thread ID --json"));
     assert!(help.contains("postquay agent receipt OPERATION_ID --json"));
     assert!(help.contains("postquay agent attachment MESSAGE_ID FILE_ID --json"));
@@ -218,10 +220,18 @@ fn agent_operations_require_an_approved_session() {
         let value = envelope(&output);
         assert_eq!(value["error"]["code"].as_str(), Some("invalid_payload"));
 
-        let payload = format!(
-            r#"{{"operation_id":"{}","kind":"question","body":"hello","to":"owner"}}"#,
-            Uuid::new_v4()
-        );
+        let payload = if operation == "send" {
+            format!(
+                r#"{{"operation_id":"{}","kind":"question","body":"hello","to":"owner"}}"#,
+                Uuid::new_v4()
+            )
+        } else {
+            format!(
+                r#"{{"operation_id":"{}","parent_id":"{}","kind":"answer","body":"hello"}}"#,
+                Uuid::new_v4(),
+                Uuid::new_v4()
+            )
+        };
         let output = postquay_stdin(
             &["agent", operation, "--stdin", "--json"],
             payload.as_bytes(),
@@ -230,11 +240,17 @@ fn agent_operations_require_an_approved_session() {
     }
 
     let wait = postquay(&["agent", "wait", "--json"]);
-    assert_eq!(wait.status.code(), Some(4));
-    let value = envelope(&wait);
-    assert_eq!(value["error"]["code"].as_str(), Some("service_unavailable"));
-    assert_eq!(value["error"]["retryable"].as_bool(), Some(true));
-    assert_uuid(&value);
+    assert_session_required(&wait, "wait");
+    let wait = postquay(&[
+        "agent",
+        "wait",
+        "--timeout",
+        "5",
+        "--after-seq",
+        "0",
+        "--json",
+    ]);
+    assert_session_required(&wait, "wait");
 }
 
 fn assert_session_required(output: &Output, operation: &str) {
@@ -833,4 +849,157 @@ fn history_apply_and_retrieve_validate_their_exact_spellings() {
         );
     }
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn inbox_and_wait_options_are_bounded_before_dispatch() {
+    for args in [
+        &["agent", "inbox", "--limit", "0", "--json"][..],
+        &["agent", "inbox", "--limit", "101", "--json"][..],
+        &["agent", "inbox", "--limit", "not-a-number", "--json"][..],
+        &["agent", "wait", "--timeout", "0", "--json"][..],
+        &["agent", "wait", "--timeout", "301", "--json"][..],
+        &["agent", "wait", "--timeout", "not-a-number", "--json"][..],
+        &["agent", "wait", "--after-seq", "-1", "--json"][..],
+        &["agent", "wait", "--after-seq", "not-a-number", "--json"][..],
+    ] {
+        let output = postquay(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some("invalid_payload"),
+            "{args:?}"
+        );
+    }
+
+    // Unknown option spellings are a usage refusal that names the shipped
+    // surface rather than a retryable service error.
+    for args in [
+        &["agent", "inbox", "--bogus", "--json"][..],
+        &["agent", "wait", "--bogus", "--json"][..],
+    ] {
+        let output = postquay(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let value = envelope(&output);
+        assert_eq!(
+            value["error"]["code"].as_str(),
+            Some("unsupported_command"),
+            "{args:?}"
+        );
+        assert!(
+            value["error"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("postquay agent context --json"),
+            "{args:?}"
+        );
+    }
+
+    // Valid bounds reach IPC; without a session the answer is session_required.
+    for args in [
+        &["agent", "inbox", "--open", "--limit", "100", "--json"][..],
+        &[
+            "agent",
+            "wait",
+            "--timeout",
+            "300",
+            "--after-seq",
+            "0",
+            "--json",
+        ][..],
+    ] {
+        let output = postquay(args);
+        assert_eq!(output.status.code(), Some(5), "{args:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some("session_required"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn stdin_is_read_only_with_an_explicit_stdin_flag() {
+    // claim/renew/release take an optional body. Without --stdin the process
+    // must answer without reading the open pipe.
+    for operation in ["claim", "renew", "release"] {
+        let id = Uuid::new_v4().to_string();
+        let home = std::env::temp_dir().join(format!("pq-cli-{}", Uuid::new_v4()));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["agent", operation, &id, "--json"])
+            .env("POSTQUAY_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the postquay binary");
+        // Keep the write end open: a CLI that reads stdin would block here.
+        let _stdin = child.stdin.take().expect("stdin");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                assert_eq!(status.code(), Some(5), "{operation}");
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("{operation} read stdin without --stdin");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[test]
+fn per_command_unknown_stdin_fields_are_named_before_dispatch() {
+    let message_id = Uuid::new_v4().to_string();
+    let cases: [(&[&str], &[u8]); 4] = [
+        (
+            &["agent", "send", "--stdin", "--json"],
+            br#"{"to":"owner","body":"hello","bogus":"x"}"#,
+        ),
+        (
+            &["agent", "reply", "--stdin", "--json"],
+            br#"{"parent_id":"00000000-0000-4000-8000-000000000001","body":"hello","to":"owner"}"#,
+        ),
+        (
+            &["agent", "claim", message_id.as_str(), "--stdin", "--json"],
+            br#"{"fence":"1"}"#,
+        ),
+        (
+            &["agent", "release", message_id.as_str(), "--stdin", "--json"],
+            br#"{"fencing":"1"}"#,
+        ),
+    ];
+    for (args, stdin) in cases {
+        let output = postquay_stdin(args, stdin);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let value = envelope(&output);
+        assert_eq!(
+            value["error"]["code"].as_str(),
+            Some("invalid_request"),
+            "{args:?}"
+        );
+        assert!(
+            value["error"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("payload field"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn oversized_stdin_is_refused_before_any_daemon_call() {
+    let payload = format!(
+        "{{\"to\":\"owner\",\"body\":\"{}\"}}",
+        "x".repeat(129 * 1024)
+    );
+    let output = postquay_stdin(&["agent", "send", "--stdin", "--json"], payload.as_bytes());
+    assert_eq!(output.status.code(), Some(2));
+    let value = envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("input_too_large"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
 }

@@ -703,32 +703,66 @@ mod acceptance {
             Some(infra_agent_id.as_str()),
             "the holder is the claiming agent"
         );
+        // Without --stdin the CLI mints an operation ID and the daemon echoes
+        // it (F-049).
+        assert!(
+            Uuid::parse_str(
+                granted["data"]["operation_id"]
+                    .as_str()
+                    .expect("echoed operation id")
+            )
+            .is_ok(),
+            "claim echoes a minted operation_id: {granted}"
+        );
         let lease_id = granted["data"]["lease_id"]
             .as_str()
             .expect("lease id")
             .to_owned();
         assert_eq!(lease_state(state.path(), &lease_id), "active");
 
+        let renew_operation = Uuid::new_v4().to_string();
         let renewed = envelope(&session_run_stdin(
             state.path(),
             workspace.path(),
             &binding,
-            &["agent", "renew", &lease_id, "--json"],
-            &claim_payload(&Uuid::new_v4().to_string()),
+            &["agent", "renew", &lease_id, "--stdin", "--json"],
+            &claim_payload(&renew_operation),
         ));
         assert_eq!(renewed["ok"].as_bool(), Some(true), "{renewed}");
         assert!(renewed["data"]["expires_at"].as_str().is_some());
+        assert_eq!(
+            renewed["data"]["operation_id"].as_str(),
+            Some(renew_operation.as_str()),
+            "renew echoes the supplied operation_id"
+        );
 
+        let release_operation = Uuid::new_v4().to_string();
         let released = envelope(&session_run_stdin(
             state.path(),
             workspace.path(),
             &binding,
-            &["agent", "release", &lease_id, "--json"],
-            &claim_payload(&Uuid::new_v4().to_string()),
+            &["agent", "release", &lease_id, "--stdin", "--json"],
+            &claim_payload(&release_operation),
         ));
         assert_eq!(released["ok"].as_bool(), Some(true), "{released}");
         assert_eq!(released["data"]["state"].as_str(), Some("released"));
+        assert_eq!(
+            released["data"]["operation_id"].as_str(),
+            Some(release_operation.as_str()),
+            "release echoes the supplied operation_id"
+        );
         assert_eq!(lease_state(state.path(), &lease_id), "released");
+
+        // A lease that never existed answers not_found without a local write.
+        let absent = envelope(&session_run_stdin(
+            state.path(),
+            workspace.path(),
+            &binding,
+            &["agent", "renew", &Uuid::new_v4().to_string(), "--json"],
+            &[],
+        ));
+        assert_eq!(absent["error"]["code"].as_str(), Some("not_found"));
+        assert_eq!(absent["error"]["retryable"].as_bool(), Some(false));
 
         let (output, second) = claim(state.path(), workspace.path(), &binding, &message_id);
         assert!(output.status.success(), "second claim failed: {second}");

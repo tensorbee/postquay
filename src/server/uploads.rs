@@ -28,10 +28,10 @@ use uuid::Uuid;
 /// as its own body cap before any stage write.
 pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 /// The per-file pilot bound (resolved decision 7).
-pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = crate::contract::ATTACHMENT_BYTES;
 /// The per-message pilot bound (resolved decision 7).
-pub const MAX_MESSAGE_BYTES: u64 = 512 * 1024 * 1024;
-pub const MAX_MESSAGE_FILES: usize = 16;
+pub const MAX_MESSAGE_BYTES: u64 = crate::contract::MESSAGE_BYTES;
+pub const MAX_MESSAGE_FILES: usize = crate::contract::ATTACHMENTS_MAX;
 /// The channel in-flight bound over `reserved` and `uploading` bytes, plus any
 /// completed upload whose blob is not yet published.
 pub const MAX_CHANNEL_IN_FLIGHT: u64 = 1024 * 1024 * 1024;

@@ -1,0 +1,11 @@
+{
+  "name": "send_refuses_an_oversized_body",
+  "argv": ["send", "--stdin", "--json"],
+  "stdin": "{\"operation_id\":\"{{operation_id}}\",\"to\":\"owner\",\"kind\":\"question\",\"body\":\"{{oversized_body}}\"}",
+  "session": "infra",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "message_too_large"
+  }
+}

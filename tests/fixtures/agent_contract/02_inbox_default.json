@@ -1,0 +1,10 @@
+{
+  "name": "inbox_default_page",
+  "argv": ["inbox", "--json"],
+  "session": "infra",
+  "expect": {
+    "exit": 0,
+    "ok": true,
+    "data_keys": ["messages", "count", "next_cursor", "head_seq"]
+  }
+}

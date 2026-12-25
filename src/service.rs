@@ -557,6 +557,7 @@ fn daemon_loop(
     let mut pending_attachments: Vec<PendingAttach> = Vec::new();
     let mut pending_uploads: Vec<PendingUpload> = Vec::new();
     let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
+    let mut pending_waits: Vec<PendingWait> = Vec::new();
     loop {
         // Hints and stream state changes are process-local; the service thread
         // remains the only journal writer and schedules the fetch here.
@@ -645,6 +646,23 @@ fn daemon_loop(
                 }
             } else {
                 hydration_index += 1;
+            }
+        }
+
+        // Bounded waits (F-049): recheck the live session, channel state and
+        // the caller's addressed head on every pass while the accept loop keeps
+        // serving. A stop, revoke or expiry answers its documented error.
+        let mut wait_index = 0;
+        while wait_index < pending_waits.len() {
+            match pending_waits[wait_index].poll(journal, sessions) {
+                WaitPoll::Done(envelope) => {
+                    let entry = pending_waits.remove(wait_index);
+                    if let Some(mut connection) = entry.connection {
+                        let _ = connection.send(limit_response(envelope).to_string().as_bytes());
+                        let _ = connection.flush();
+                    }
+                }
+                WaitPoll::Pending => wait_index += 1,
             }
         }
 
@@ -869,6 +887,18 @@ fn daemon_loop(
                             let mut hydration = *hydration;
                             hydration.connection = Some(connection);
                             pending_hydrations.push(hydration);
+                        }
+                    }
+                    DispatchResult::DeferredWait(wait) => {
+                        if pending_waits.len() >= crate::contract::MAX_PENDING_WAITS {
+                            let envelope = failure(wait.request_id.clone(), service_busy());
+                            let _ =
+                                connection.send(limit_response(envelope).to_string().as_bytes());
+                            let _ = connection.flush();
+                        } else {
+                            let mut wait = *wait;
+                            wait.connection = Some(connection);
+                            pending_waits.push(wait);
                         }
                     }
                     DispatchResult::ReplyThenBackground(envelope, stop, background) => {
@@ -1634,8 +1664,33 @@ pub fn resolve(fields: Value) -> Result<Value, ServiceError> {
     request_with("resolve", fields, false)
 }
 
-pub fn inbox(session: &str) -> Result<Value, ServiceError> {
-    request_with("inbox", json!({"session": session}), false)
+pub fn inbox(
+    session: &str,
+    open: bool,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = json!({"session": session, "open": open, "limit": limit});
+    if let Some(cursor) = cursor {
+        fields["cursor"] = json!(cursor);
+    }
+    request_with("inbox", fields, false)
+}
+
+/// One bounded `wait` (F-049). The client budget is the requested timeout plus
+/// a small slack, so the daemon can answer a timeout before the socket closes.
+pub fn wait(
+    session: &str,
+    timeout_seconds: u64,
+    after_seq: Option<i64>,
+) -> Result<Value, ServiceError> {
+    let mut fields = json!({"session": session, "timeout_seconds": timeout_seconds});
+    if let Some(after_seq) = after_seq {
+        fields["after_seq"] = json!(after_seq);
+    }
+    let path = state_dir()?;
+    let budget = Duration::from_secs(timeout_seconds + crate::contract::WAIT_BUDGET_SLACK_SECONDS);
+    request_at_with(&path, "wait", fields, false, budget)
 }
 
 pub fn thread(session: &str, thread_id: &str) -> Result<Value, ServiceError> {
@@ -2069,6 +2124,11 @@ fn print_skipped(state: &Path, preferences: Preferences) -> Result<(), ServiceEr
 /// stuck local service still fails fast.
 fn client_read_timeout(command: &str) -> Duration {
     match command {
+        // F-049: a bounded wait gets its own budget plus a small slack; the
+        // caller normally passes an explicit budget for its requested timeout.
+        "wait" => Duration::from_secs(
+            crate::contract::WAIT_DEFAULT_SECONDS + crate::contract::WAIT_BUDGET_SLACK_SECONDS,
+        ),
         "channel_create_remote"
         | "channel_join_preview"
         | "channel_join"
@@ -2357,15 +2417,18 @@ enum DeferredKind {
         device_id: String,
         generation: i64,
     },
-    /// One lease renewal (F-033).
+    /// One lease renewal (F-033). The operation ID is echoed so a host can
+    /// settle an uncertain result with `agent receipt` (F-049).
     RenewLease {
         lease_id: String,
         fencing: i64,
+        operation_id: String,
     },
-    /// One lease release (F-033).
+    /// One lease release (F-033), with the echoed operation ID (F-049).
     ReleaseLease {
         lease_id: String,
         fencing: i64,
+        operation_id: String,
     },
     /// One external-effect checkpoint (F-033).
     EffectRecord {
@@ -3188,6 +3251,98 @@ impl PendingHydration {
             Ok(false) => failure(self.request_id.clone(), ErrorBody::channel_detached()),
             _ => failure(self.request_id.clone(), ErrorBody::remote_unavailable()),
         });
+    }
+}
+
+/// One bounded `wait` (F-049). The daemon holds the caller's connection open
+/// while it polls every 250 ms: the session must still be live, the channel
+/// still running at the granted generation with a membership, and the caller's
+/// addressed head must exceed `after_seq`. A stop, revoke or expiry returns its
+/// documented error, never a disguised timeout.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+struct PendingWait {
+    request_id: String,
+    connection: Option<Connection>,
+    session_id: String,
+    grant: Grant,
+    context: bindings::Context,
+    after_seq: i64,
+    timeout: Duration,
+    started: Instant,
+    deadline: Instant,
+    next_check: Instant,
+}
+
+enum WaitPoll {
+    Pending,
+    Done(Envelope),
+}
+
+impl PendingWait {
+    fn poll(&mut self, journal: &Journal, sessions: &mut Sessions) -> WaitPoll {
+        // The accept loop wakes every `WORKER_POLL`; a wait checks the journal
+        // only on its own 250 ms cadence so a long wait does not scan the
+        // addressed inbox thousands of times.
+        let now = Instant::now();
+        if now < self.next_check {
+            return WaitPoll::Pending;
+        }
+        self.next_check = now + WAIT_POLL_INTERVAL;
+        if let Err(error) = sessions.check(&self.session_id) {
+            return WaitPoll::Done(failure(self.request_id.clone(), error));
+        }
+        let context =
+            match bindings::validate_session_context(journal.connection(), &self.grant, "wait") {
+                Ok(context) => context,
+                Err(error) => return WaitPoll::Done(failure(self.request_id.clone(), error)),
+            };
+        self.context = context;
+        let head = match messages::addressed_head(
+            journal.connection(),
+            &self.context.channel_id,
+            &self.context.agent_id,
+        ) {
+            Ok(head) => head,
+            Err(error) => return WaitPoll::Done(failure(self.request_id.clone(), error)),
+        };
+        let waited_seconds = self.started.elapsed().as_secs();
+        if head > self.after_seq {
+            let item = match messages::addressed_item_above(
+                journal.connection(),
+                &self.context.channel_id,
+                &self.context.agent_id,
+                self.after_seq,
+            ) {
+                Ok(item) => item.unwrap_or(Value::Null),
+                Err(error) => return WaitPoll::Done(failure(self.request_id.clone(), error)),
+            };
+            let context = context_with_session(&self.context, &self.grant);
+            return WaitPoll::Done(Envelope::success(
+                self.request_id.clone(),
+                context,
+                json!({
+                    "reason": "new_item",
+                    "after_seq": self.after_seq,
+                    "waited_seconds": waited_seconds,
+                    "item": item,
+                }),
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            let context = context_with_session(&self.context, &self.grant);
+            return WaitPoll::Done(Envelope::success(
+                self.request_id.clone(),
+                context,
+                json!({
+                    "reason": "timeout",
+                    "after_seq": self.after_seq,
+                    "waited_seconds": waited_seconds.max(self.timeout.as_secs()),
+                    "item": Value::Null,
+                }),
+            ));
+        }
+        WaitPoll::Pending
     }
 }
 
@@ -4702,6 +4857,9 @@ enum DispatchResult {
     /// An explicit hydration of a remote attachment: the worker streams into
     /// the cache through the file pool while the accept loop keeps answering.
     DeferredHydration(Box<PendingHydration>),
+    /// A bounded `wait` (F-049): the accept loop keeps answering while the
+    /// daemon polls the journal for the caller's next addressed item.
+    DeferredWait(Box<PendingWait>),
     /// Answer the local command now, then poll background session jobs.
     ReplyThenBackground(Envelope, bool, Vec<DeferredRemote>),
 }
@@ -4787,14 +4945,7 @@ fn dispatch_async(
 
     if value.get("version").and_then(Value::as_u64) != Some(PROTOCOL_VERSION) {
         return DispatchResult::Reply(
-            failure(
-                request_id,
-                ErrorBody::new(
-                    "unsupported_protocol",
-                    false,
-                    "Only protocol version 1 is supported.",
-                ),
-            ),
+            failure(request_id, ErrorBody::unsupported_protocol()),
             false,
         );
     }
@@ -4813,6 +4964,7 @@ fn dispatch_async(
             | "inbox"
             | "thread"
             | "receipt"
+            | "wait"
             | "attachment"
             | "claim"
             | "renew"
@@ -6178,15 +6330,46 @@ fn dispatch_async(
         }
         "inbox" => {
             let result = (|| {
-                reject_fields(value, &["version", "request_id", "command", "session"])?;
+                let mut allowed = crate::contract::ENVELOPE_FIELDS.to_vec();
+                allowed.extend_from_slice(crate::contract::INBOX_FIELDS);
+                reject_fields(value, &allowed)?;
+                let open = optional_switch(value, "open")?;
+                let limit = match value.get("limit") {
+                    None | Some(Value::Null) => crate::contract::INBOX_LIMIT_DEFAULT,
+                    Some(Value::Number(number)) => {
+                        let limit = number.as_u64().ok_or_else(invalid_request)?;
+                        if !(1..=crate::contract::INBOX_MAX as u64).contains(&limit) {
+                            return Err(invalid_request());
+                        }
+                        limit as usize
+                    }
+                    Some(_) => return Err(invalid_request()),
+                };
+                let cursor = optional_text(value, "cursor", crate::contract::CURSOR_BYTES)?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "inbox")?;
                 // F-024 ingest stores remote messages in the local journal, so
                 // the inbox is readable even while the profile is offline.
-                let data = messages::inbox(journal.connection(), &context)?;
+                let data = messages::inbox(
+                    journal.connection(),
+                    &context,
+                    open,
+                    limit,
+                    cursor.as_deref(),
+                )?;
                 Ok((context_with_session(&context, &grant), data))
             })();
             context_command(request_id, result)
+        }
+        "wait" => {
+            pending_result = Some(wait_command(
+                value,
+                &request_id,
+                journal,
+                sessions,
+                &session_token,
+            ));
+            (success(domain::request_id(), Value::Null), false)
         }
         "thread" => {
             let result = (|| {
@@ -6649,6 +6832,18 @@ fn dispatch_with(
                 .take()
                 .unwrap_or_else(|| failure(hydration.request_id.clone(), service_busy()));
             (envelope, false)
+        }
+        DispatchResult::DeferredWait(mut wait) => {
+            let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
+            loop {
+                match wait.poll(journal, sessions) {
+                    WaitPoll::Done(envelope) => break (envelope, false),
+                    WaitPoll::Pending if Instant::now() >= deadline => {
+                        break (failure(wait.request_id.clone(), service_busy()), false);
+                    }
+                    WaitPoll::Pending => thread::sleep(WORKER_POLL),
+                }
+            }
         }
         DispatchResult::ReplyThenBackground(envelope, stop, background) => {
             for deferred in background {
@@ -9154,6 +9349,7 @@ fn renew_lease_command(
             kind: DeferredKind::RenewLease {
                 lease_id: lease_id.to_owned(),
                 fencing: lease.fencing,
+                operation_id: operation_id.to_owned(),
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -9227,6 +9423,7 @@ fn release_lease_command(
             kind: DeferredKind::ReleaseLease {
                 lease_id: lease_id.to_owned(),
                 fencing: lease.fencing,
+                operation_id: operation_id.to_owned(),
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -12013,7 +12210,11 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::RenewLease { lease_id, fencing } => {
+        DeferredKind::RenewLease {
+            lease_id,
+            fencing,
+            operation_id,
+        } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
                 journal,
@@ -12038,6 +12239,7 @@ fn resolve_deferred(
                             "lease_id": lease_id,
                             "fencing": fencing,
                             "expires_at": expires_at,
+                            "operation_id": operation_id,
                         }),
                     )
                 }
@@ -12082,7 +12284,11 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::ReleaseLease { lease_id, fencing } => {
+        DeferredKind::ReleaseLease {
+            lease_id,
+            fencing,
+            operation_id,
+        } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
                 journal,
@@ -12112,6 +12318,7 @@ fn resolve_deferred(
                             "lease_id": lease_id,
                             "fencing": fencing,
                             "state": state,
+                            "operation_id": operation_id,
                         }),
                     )
                 }
@@ -13894,6 +14101,7 @@ fn background_lease_renewals(
         if !workers.ensure(WorkerIdentity::from_row(&row), None) {
             continue;
         }
+        let operation_id = domain::request_id();
         let Some(receiver) = workers.submit(
             &profile_id,
             WorkerRequest::RenewLease {
@@ -13901,7 +14109,7 @@ fn background_lease_renewals(
                 lease_id: lease.lease_id.clone(),
                 session_id: lease.session_id.clone(),
                 fencing: lease.fencing,
-                operation_id: domain::request_id(),
+                operation_id: operation_id.clone(),
             },
         ) else {
             continue;
@@ -13911,6 +14119,7 @@ fn background_lease_renewals(
             kind: DeferredKind::RenewLease {
                 lease_id: lease.lease_id,
                 fencing: lease.fencing,
+                operation_id,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -13974,6 +14183,7 @@ fn release_leases_for(
     }
     let mut jobs = Vec::new();
     for lease in leases {
+        let operation_id = domain::request_id();
         let Some(receiver) = workers.submit(
             profile_id,
             WorkerRequest::ReleaseLease {
@@ -13981,7 +14191,7 @@ fn release_leases_for(
                 lease_id: lease.lease_id.clone(),
                 session_id: lease.session_id.clone(),
                 fencing: lease.fencing,
-                operation_id: domain::request_id(),
+                operation_id: operation_id.clone(),
             },
         ) else {
             continue;
@@ -13991,6 +14201,7 @@ fn release_leases_for(
             kind: DeferredKind::ReleaseLease {
                 lease_id: lease.lease_id.clone(),
                 fencing: lease.fencing,
+                operation_id,
             },
             replies: vec![PendingReply {
                 profile_id: profile_id.clone(),
@@ -15512,8 +15723,87 @@ fn context_with_session(context: &bindings::Context, grant: &session::Grant) -> 
         );
         object.insert("session_expires_at".into(), json!(grant.expires_at_epoch));
         object.insert("actions".into(), json!(grant.actions.clone()));
+        // F-049: publish the capability block alongside the binding so a host
+        // discovers the shipped verbs, limits and protocol from one read.
+        if let Some(capabilities) = crate::contract::capability_block(context, grant).as_object() {
+            for (key, value) in capabilities {
+                object.insert(key.clone(), value.clone());
+            }
+        }
     }
     value
+}
+
+/// Parse one bounded `wait` (F-049). `after_seq` defaults to the caller's
+/// current addressed head, so a wait with no argument returns only items
+/// committed after it started.
+fn wait_command(
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<(bindings::Context, Grant, i64, u64), ErrorBody> {
+        let mut allowed = crate::contract::ENVELOPE_FIELDS.to_vec();
+        allowed.extend_from_slice(crate::contract::WAIT_FIELDS);
+        reject_fields(value, &allowed)?;
+        let timeout_seconds = match value.get("timeout_seconds") {
+            None | Some(Value::Null) => crate::contract::WAIT_DEFAULT_SECONDS,
+            Some(Value::Number(number)) => {
+                let seconds = number.as_u64().ok_or_else(invalid_request)?;
+                if !(crate::contract::WAIT_MIN_SECONDS..=crate::contract::WAIT_MAX_SECONDS)
+                    .contains(&seconds)
+                {
+                    return Err(invalid_request());
+                }
+                seconds
+            }
+            Some(_) => return Err(invalid_request()),
+        };
+        let explicit_after = match value.get("after_seq") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(number)) => {
+                let sequence = number.as_i64().ok_or_else(invalid_request)?;
+                if sequence < 0 {
+                    return Err(invalid_request());
+                }
+                Some(sequence)
+            }
+            Some(_) => return Err(invalid_request()),
+        };
+        let (context, grant) = authorize_session(sessions, session_token, journal, "wait")?;
+        let head =
+            messages::addressed_head(journal.connection(), &context.channel_id, &context.agent_id)?;
+        Ok((
+            context,
+            grant,
+            explicit_after.unwrap_or(head),
+            timeout_seconds,
+        ))
+    })();
+    let (context, grant, after_seq, timeout_seconds) = match result {
+        Ok(parsed) => parsed,
+        Err(error) => return DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    };
+    let started = Instant::now();
+    let mut pending = PendingWait {
+        request_id: request_id.to_owned(),
+        connection: None,
+        session_id: grant.session_id.clone(),
+        grant,
+        context,
+        after_seq,
+        timeout: Duration::from_secs(timeout_seconds),
+        started,
+        deadline: started + Duration::from_secs(timeout_seconds),
+        next_check: started,
+    };
+    // An item already above `after_seq` answers without deferring.
+    match pending.poll(journal, sessions) {
+        WaitPoll::Done(envelope) => DispatchResult::Reply(envelope, false),
+        WaitPoll::Pending => DispatchResult::DeferredWait(Box::new(pending)),
+    }
 }
 
 fn limit_response(response: Envelope) -> Envelope {
@@ -16254,7 +16544,14 @@ mod tests {
         };
         // F-024 ingest stores remote messages locally, so the inbox is a plain
         // journal read even while the profile is offline.
-        let inbox = messages::inbox(journal.connection(), &remote).expect("inbox");
+        let inbox = messages::inbox(
+            journal.connection(),
+            &remote,
+            false,
+            crate::contract::INBOX_LIMIT_DEFAULT,
+            None,
+        )
+        .expect("inbox");
         assert_eq!(inbox["count"].as_u64(), Some(0));
     }
 

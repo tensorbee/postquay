@@ -8,6 +8,7 @@ mod bindings;
 mod claims;
 mod cli;
 mod client;
+mod contract;
 mod coordinator;
 mod domain;
 mod file_io;

@@ -1,0 +1,10 @@
+{
+  "name": "wait_returns_an_existing_item_above_the_cursor",
+  "argv": ["wait", "--after-seq", "0", "--timeout", "1", "--json"],
+  "session": "owner",
+  "expect": {
+    "exit": 0,
+    "ok": true,
+    "data_keys": ["reason", "after_seq", "waited_seconds", "item"]
+  }
+}

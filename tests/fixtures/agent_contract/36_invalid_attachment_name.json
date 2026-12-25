@@ -1,0 +1,10 @@
+{
+  "name": "send_refuses_an_unsafe_attachment_path",
+  "argv": ["send", "--stdin", "--json", "--attach", "../escape"],
+  "session": "infra",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "invalid_attachment_name"
+  }
+}

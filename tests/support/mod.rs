@@ -4,3 +4,6 @@
 pub mod oidc;
 pub mod proxy;
 pub mod server;
+
+#[cfg(target_os = "linux")]
+pub mod agent;

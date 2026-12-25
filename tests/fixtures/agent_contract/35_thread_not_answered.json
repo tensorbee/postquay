@@ -1,0 +1,11 @@
+{
+  "name": "resolve_refuses_a_thread_without_an_answer",
+  "argv": ["resolve", "--stdin", "--json"],
+  "stdin": "{\"operation_id\":\"{{operation_id}}\",\"parent_id\":\"{{open_thread_id}}\",\"body\":\"too early\"}",
+  "session": "infra",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "thread_not_answered"
+  }
+}

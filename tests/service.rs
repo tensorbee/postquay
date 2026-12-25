@@ -2081,3 +2081,75 @@ fn history_preview_ipc_validates_before_any_preview() {
     wait_exit(&mut child);
     cleanup(&home);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pending_waits_are_bounded_and_report_service_busy() {
+    let home = home();
+    let (_base, first, _second) = git_worktrees();
+    let mut child = start(&home);
+    wait_ready(&home);
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "cleanroom", "--agent", "infra"]
+        )
+        .status
+        .success()
+    );
+    let binding = bind(&home, &first, "cleanroom", "infra");
+    assert!(
+        run(&home, &["channel", "start", "cleanroom"])
+            .status
+            .success()
+    );
+
+    // Eight waits occupy every pending slot. Each session launch first creates
+    // a grant and then its child sends the wait, so give the serialized accept
+    // loop time to register all eight.
+    let mut waits = Vec::new();
+    for _ in 0..8 {
+        waits.push(
+            command(
+                &home,
+                &session_args(&binding, &["agent", "wait", "--timeout", "10", "--json"]),
+            )
+            .current_dir(&first)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn wait"),
+        );
+    }
+    sleep(Duration::from_secs(6));
+
+    let ninth = command(
+        &home,
+        &session_args(&binding, &["agent", "wait", "--timeout", "1", "--json"]),
+    )
+    .current_dir(&first)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .output()
+    .expect("run the ninth wait");
+    assert_eq!(
+        ninth.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&ninth.stdout)
+    );
+    assert_eq!(
+        envelope(&ninth)["error"]["code"].as_str(),
+        Some("service_busy")
+    );
+
+    for mut wait in waits {
+        let _ = wait.kill();
+        let _ = wait.wait();
+    }
+    child.kill().expect("kill the service");
+    wait_exit(&mut child);
+    cleanup(&home);
+}

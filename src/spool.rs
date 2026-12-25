@@ -18,9 +18,9 @@ use uuid::Uuid;
 
 pub const SPOOL_DIR: &str = "spool";
 pub const TMP_DIR: &str = "tmp";
-pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
-pub const MAX_MESSAGE_BYTES: u64 = 512 * 1024 * 1024;
-pub const MAX_MESSAGE_FILES: usize = 16;
+pub const MAX_FILE_BYTES: u64 = crate::contract::ATTACHMENT_BYTES;
+pub const MAX_MESSAGE_BYTES: u64 = crate::contract::MESSAGE_BYTES;
+pub const MAX_MESSAGE_FILES: usize = crate::contract::ATTACHMENTS_MAX;
 pub const MAX_SCOPE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_SWEEP_GRACE: Duration = Duration::from_secs(300);
 

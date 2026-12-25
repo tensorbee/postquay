@@ -1,0 +1,10 @@
+{
+  "name": "context_publishes_the_capability_block",
+  "argv": ["context", "--json"],
+  "session": "infra",
+  "expect": {
+    "exit": 0,
+    "ok": true,
+    "context_keys": ["protocol", "commands", "limits", "features", "actions"]
+  }
+}
