@@ -2606,6 +2606,129 @@ mod tests {
     }
 
     #[test]
+    fn a_local_trim_keeps_the_wake_record_as_ids_and_timestamps_only() {
+        let (mut journal, channel_id, agent_id) = remote_journal();
+        let binding_id = "44444444-4444-4444-8444-444444444444";
+        let message_id = "55555555-5555-4555-8555-555555555555";
+        let now = "2025-01-01T00:00:00Z";
+        {
+            let connection = journal.connection_mut();
+            connection
+                .execute(
+                    "INSERT INTO bindings
+                     (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                     VALUES (?1, ?2, ?3, '/synthetic', 1, ?4)",
+                    params![binding_id, channel_id, agent_id, now],
+                )
+                .expect("binding");
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, 1, ?2, 'message_published', ?3, 1, ?4, ?5)",
+                    params![
+                        channel_id,
+                        uuid::Uuid::new_v4().to_string(),
+                        agent_id,
+                        now,
+                        serde_json::json!({"message_id": message_id}).to_string()
+                    ],
+                )
+                .expect("event");
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, NULL, ?3, 'status', 0, 'subject',
+                             'synthetic status', ?4)",
+                    params![channel_id, message_id, agent_id, now],
+                )
+                .expect("message");
+            connection
+                .execute(
+                    "INSERT INTO wake_records
+                     (channel_id, message_id, agent_id, binding_id, received_at,
+                      notified_at, wake_requested_at, session_started_at, claimed_at,
+                      handled_at, wake_outcome, failure_class, coalesced, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?5, ?5, ?5, 'launched',
+                             NULL, 0, ?5)",
+                    params![channel_id, message_id, agent_id, binding_id, now],
+                )
+                .expect("wake record");
+        }
+
+        let preview = local_preview(
+            journal.connection(),
+            &channel_id,
+            "2030-01-01T00:00:00Z",
+            false,
+        )
+        .expect("preview");
+        assert_eq!(preview.counts.messages, 1);
+        let rows = apply_local_rows(
+            journal.connection_mut(),
+            &channel_id,
+            &preview.eligible_threads,
+            false,
+        )
+        .expect("apply");
+        assert_eq!(rows.messages, 1);
+
+        let connection = journal.connection();
+        let (subject, body): (String, String) = connection
+            .query_row(
+                "SELECT subject, body FROM messages
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("placeholder");
+        assert_eq!(subject, "");
+        assert_eq!(body, "");
+        #[allow(clippy::type_complexity)] // One row of the content-free record.
+        let (c, m, a, b, received, notified, requested, started, claimed, handled, outcome, class) =
+            connection
+                .query_row(
+                    "SELECT channel_id, message_id, agent_id, binding_id, received_at,
+                        notified_at, wake_requested_at, session_started_at, claimed_at,
+                        handled_at, wake_outcome, failure_class
+                 FROM wake_records WHERE channel_id = ?1 AND message_id = ?2",
+                    params![channel_id, message_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
+                            row.get::<_, Option<String>>(7)?,
+                            row.get::<_, Option<String>>(8)?,
+                            row.get::<_, Option<String>>(9)?,
+                            row.get::<_, String>(10)?,
+                            row.get::<_, Option<String>>(11)?,
+                        ))
+                    },
+                )
+                .expect("wake record survives the trim");
+        assert_eq!(c, channel_id);
+        assert_eq!(m, message_id);
+        assert_eq!(a, agent_id);
+        assert_eq!(b, binding_id);
+        assert_eq!(received, now);
+        assert_eq!(notified.as_deref(), Some(now));
+        assert_eq!(requested.as_deref(), Some(now));
+        assert_eq!(started.as_deref(), Some(now));
+        assert_eq!(claimed.as_deref(), Some(now));
+        assert_eq!(handled.as_deref(), Some(now));
+        assert_eq!(outcome, "launched");
+        assert_eq!(class, None);
+    }
+
+    #[test]
     fn attachment_only_eviction_resets_the_row_and_keeps_the_message() {
         let (mut journal, channel_id, agent_id) = remote_journal();
         let connection = journal.connection_mut();

@@ -28,15 +28,66 @@ fn run(home: &Path, args: &[&str]) -> Output {
         .expect("run postquay")
 }
 
-fn start(home: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_postquay"))
-        .args(["service", "start"])
-        .env("POSTQUAY_HOME", home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn service")
+/// A disposable service child. Dropping it stops the service, then kills and
+/// waits on the process so a failed assertion never leaves a daemon behind.
+struct ServiceGuard {
+    child: Child,
+    home: PathBuf,
+}
+
+impl ServiceGuard {
+    fn new(child: Child, home: &Path) -> Self {
+        Self {
+            child,
+            home: home.to_path_buf(),
+        }
+    }
+}
+
+impl std::ops::Deref for ServiceGuard {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for ServiceGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        let _ = run(&self.home, &["service", "stop"]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => sleep(Duration::from_millis(25)),
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn start(home: &Path) -> ServiceGuard {
+    ServiceGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["service", "start"])
+            .env("POSTQUAY_HOME", home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn service"),
+        home,
+    )
 }
 
 fn wait_ready(home: &Path) {

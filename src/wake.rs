@@ -20,10 +20,11 @@
 use crate::domain::ErrorBody;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -67,6 +68,7 @@ pub const CLASS_CHANNEL_STOPPED: &str = "channel_stopped";
 pub const CLASS_SESSION_REVOKED: &str = "session_revoked";
 pub const CLASS_MEMBERSHIP_REVOKED: &str = "membership_revoked";
 pub const CLASS_GRANT_REVOKED: &str = "grant_revoked";
+pub const CLASS_PROFILE_LOGGED_OUT: &str = "profile_logged_out";
 
 fn journal_error() -> ErrorBody {
     ErrorBody::new("journal_error", false, "The journal operation failed.")
@@ -578,7 +580,7 @@ pub fn cancel_channel(
 }
 
 /// Cancel every pending wake of one profile's channels, for a revoked device
-/// grant observed on reconnect.
+/// grant observed on reconnect or an operator logout.
 pub fn cancel_profile(
     connection: &Connection,
     profile_id: &str,
@@ -598,6 +600,43 @@ pub fn cancel_profile(
             params![profile_id, class],
         )
         .map_err(|_| journal_error())
+}
+
+/// The bindings whose pending wakes a channel cancellation covers. The caller
+/// reads this before cancelling, then hands the IDs to the supervisor so an
+/// in-flight launcher is killed promptly (finding 1).
+pub fn pending_bindings_for_channel(connection: &Connection, channel_id: &str) -> Vec<String> {
+    let mut statement = match connection.prepare(
+        "SELECT DISTINCT binding_id FROM wake_records
+         WHERE channel_id = ?1 AND wake_requested_at IS NOT NULL
+           AND session_started_at IS NULL
+           AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))",
+    ) {
+        Ok(statement) => statement,
+        Err(_) => return Vec::new(),
+    };
+    statement
+        .query_map(params![channel_id], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .unwrap_or_default()
+}
+
+/// The bindings whose pending wakes a profile cancellation covers.
+pub fn pending_bindings_for_profile(connection: &Connection, profile_id: &str) -> Vec<String> {
+    let mut statement = match connection.prepare(
+        "SELECT DISTINCT binding_id FROM wake_records
+         WHERE wake_requested_at IS NOT NULL
+           AND session_started_at IS NULL
+           AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))
+           AND channel_id IN (SELECT channel_id FROM channels WHERE profile_id = ?1)",
+    ) {
+        Ok(statement) => statement,
+        Err(_) => return Vec::new(),
+    };
+    statement
+        .query_map(params![profile_id], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .unwrap_or_default()
 }
 
 /// Record `received` (and, when the channel is running and the service is not
@@ -770,30 +809,37 @@ pub enum WakeReport {
 }
 
 pub fn apply_report(connection: &Connection, report: &WakeReport) {
+    // A report that arrives after a cancellation must never turn `cancelled`
+    // back into `launched`, `timeout` or `failed` (S9 pass-2 finding 1).
     match report {
         WakeReport::Started {
             binding_id,
             channel_id,
             message_id,
         } => {
-            let _ = connection.execute(
-                &format!(
-                    "UPDATE wake_records SET wake_outcome = 'launched', failure_class = NULL,
-                            updated_at = {}
-                     WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
-                    now_sql()
-                ),
-                params![channel_id, message_id, binding_id],
-            );
-            let _ = connection.execute(
-                &format!(
-                    "UPDATE wake_settings SET last_wake_at = {}, updated_at = {}
-                     WHERE binding_id = ?1",
-                    now_sql(),
-                    now_sql()
-                ),
-                params![binding_id],
-            );
+            let changed = connection
+                .execute(
+                    &format!(
+                        "UPDATE wake_records SET wake_outcome = 'launched', failure_class = NULL,
+                                updated_at = {}
+                         WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3
+                           AND (wake_outcome IS NULL OR wake_outcome <> 'cancelled')",
+                        now_sql()
+                    ),
+                    params![channel_id, message_id, binding_id],
+                )
+                .unwrap_or(0);
+            if changed > 0 {
+                let _ = connection.execute(
+                    &format!(
+                        "UPDATE wake_settings SET last_wake_at = {}, updated_at = {}
+                         WHERE binding_id = ?1",
+                        now_sql(),
+                        now_sql()
+                    ),
+                    params![binding_id],
+                );
+            }
         }
         WakeReport::Finished {
             binding_id,
@@ -810,7 +856,8 @@ pub fn apply_report(connection: &Connection, report: &WakeReport) {
                 &format!(
                     "UPDATE wake_records SET wake_outcome = ?4, failure_class = ?5,
                             updated_at = {}
-                     WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+                     WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3
+                       AND (wake_outcome IS NULL OR wake_outcome <> 'cancelled')",
                     now_sql()
                 ),
                 params![channel_id, message_id, binding_id, state, class],
@@ -832,24 +879,31 @@ pub struct LaunchRequest {
 }
 
 /// The dedicated supervisor thread. It owns spawns, never opens the journal and
-/// reports over a bounded `mpsc` channel.
+/// reports over a bounded `mpsc` channel. A cancellation control message kills
+/// the matching children with `kill_tree` and waits on them, and sends no report
+/// that could overwrite `cancelled` (S9 pass-2 finding 1).
 pub struct WakeSupervisor {
-    requests: Option<SyncSender<LaunchRequest>>,
+    requests: Option<SyncSender<(u64, LaunchRequest)>>,
+    cancellations: Option<mpsc::Sender<(u64, Vec<String>)>>,
     reports: Receiver<WakeReport>,
+    sequence: AtomicU64,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl WakeSupervisor {
     pub fn start() -> Self {
-        let (requests, incoming) = mpsc::sync_channel::<LaunchRequest>(LAUNCH_QUEUE);
+        let (requests, incoming) = mpsc::sync_channel::<(u64, LaunchRequest)>(LAUNCH_QUEUE);
+        let (cancellations, controls) = mpsc::channel::<(u64, Vec<String>)>();
         let (reports_tx, reports) = mpsc::channel::<WakeReport>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&shutdown);
-        let handle = thread::spawn(move || supervise(incoming, reports_tx, flag));
+        let handle = thread::spawn(move || supervise(incoming, controls, reports_tx, flag));
         Self {
             requests: Some(requests),
+            cancellations: Some(cancellations),
             reports,
+            sequence: AtomicU64::new(0),
             shutdown,
             handle: Some(handle),
         }
@@ -861,10 +915,25 @@ impl WakeSupervisor {
         let Some(sender) = self.requests.as_ref() else {
             return false;
         };
-        match sender.try_send(request) {
+        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
+        match sender.try_send((sequence, request)) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
         }
+    }
+
+    /// Kill every running child of these bindings and discard launches that were
+    /// submitted before this control message. The journal cancellation must be
+    /// written first; a later report for the same record is ignored.
+    pub fn cancel(&self, binding_ids: &[String]) {
+        if binding_ids.is_empty() {
+            return;
+        }
+        let Some(sender) = self.cancellations.as_ref() else {
+            return;
+        };
+        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
+        let _ = sender.send((sequence, binding_ids.to_vec()));
     }
 
     pub fn try_report(&self) -> Option<WakeReport> {
@@ -876,6 +945,7 @@ impl WakeSupervisor {
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.requests = None;
+        self.cancellations = None;
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -890,6 +960,7 @@ impl Drop for WakeSupervisor {
 
 struct RunningChild {
     child: Child,
+    sequence: u64,
     binding_id: String,
     channel_id: String,
     message_id: String,
@@ -898,17 +969,49 @@ struct RunningChild {
 }
 
 fn supervise(
-    incoming: Receiver<LaunchRequest>,
+    incoming: Receiver<(u64, LaunchRequest)>,
+    controls: Receiver<(u64, Vec<String>)>,
     reports: mpsc::Sender<WakeReport>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut running: Vec<RunningChild> = Vec::new();
+    let mut pending: Vec<(u64, LaunchRequest)> = Vec::new();
     loop {
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        match incoming.recv_timeout(SUPERVISOR_POLL) {
-            Ok(request) => match spawn(&request) {
+        // A cancellation is applied before any new spawn, so a launch already
+        // handed over is killed rather than left to `max_runtime`.
+        let mut cancellations: Vec<(u64, Vec<String>)> = Vec::new();
+        while let Ok(control) = controls.try_recv() {
+            cancellations.push(control);
+        }
+        while let Ok(request) = incoming.try_recv() {
+            pending.push(request);
+        }
+        // Controls and launches use separate channels, so the sequence number
+        // is the total order: only work submitted before the cancellation is
+        // dropped, and a later legitimate wake is still spawned.
+        for (sequence, binding_ids) in cancellations {
+            let cancelled: HashSet<&str> = binding_ids.iter().map(String::as_str).collect();
+            let mut index = 0;
+            while index < running.len() {
+                if running[index].sequence < sequence
+                    && cancelled.contains(running[index].binding_id.as_str())
+                {
+                    let mut entry = running.remove(index);
+                    kill_tree(&mut entry.child);
+                    let _ = entry.child.wait();
+                } else {
+                    index += 1;
+                }
+            }
+            pending.retain(|(submitted, request)| {
+                !(*submitted < sequence && cancelled.contains(request.binding_id.as_str()))
+            });
+        }
+        for (sequence, request) in pending.drain(..) {
+            match spawn(&request) {
                 Ok(child) => {
                     let _ = reports.send(WakeReport::Started {
                         binding_id: request.binding_id.clone(),
@@ -917,6 +1020,7 @@ fn supervise(
                     });
                     running.push(RunningChild {
                         child,
+                        sequence,
                         binding_id: request.binding_id,
                         channel_id: request.channel_id,
                         message_id: request.message_id,
@@ -932,9 +1036,7 @@ fn supervise(
                         outcome: OUTCOME_FAILED,
                     });
                 }
-            },
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            }
         }
         let mut index = 0;
         while index < running.len() {
@@ -976,6 +1078,11 @@ fn supervise(
                     running.remove(index);
                 }
             }
+        }
+        match incoming.recv_timeout(SUPERVISOR_POLL) {
+            Ok(request) => pending.push(request),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     for mut entry in running {
@@ -1698,6 +1805,120 @@ mod tests {
             )
             .unwrap();
         assert_eq!(started, 1, "a started session is not pending");
+    }
+
+    #[test]
+    fn cancel_profile_cancels_a_pending_wake_with_its_reason() {
+        let journal = journal();
+        let connection = journal.connection();
+        let profile_id = "00000000-0000-4000-8000-0000000000f1";
+        connection
+            .execute(
+                "INSERT INTO profiles
+                 (profile_id, name, origin, account_id, device_id, desired_state,
+                  observed_state, created_at, updated_at)
+                 VALUES (?1, 'eng', 'https://example.test', 'account', 'device',
+                         'signed_in', 'connected', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z')",
+                params![profile_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE channels SET profile_id = ?1 WHERE channel_id = ?2",
+                params![profile_id, CHANNEL],
+            )
+            .unwrap();
+        for (message, started) in [(MESSAGE, false), (&Uuid::new_v4().to_string(), true)] {
+            connection
+                .execute(
+                    &format!(
+                        "INSERT INTO wake_records
+                         (channel_id, message_id, agent_id, binding_id, received_at,
+                          wake_requested_at, session_started_at, wake_outcome, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, {}, {}, {}, 'launched', {})",
+                        now_sql(),
+                        now_sql(),
+                        if started { now_sql() } else { "NULL" },
+                        now_sql()
+                    ),
+                    params![CHANNEL, message, AGENT, BINDING],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            pending_bindings_for_profile(connection, profile_id),
+            vec![BINDING.to_owned()]
+        );
+        assert_eq!(
+            cancel_profile(connection, profile_id, CLASS_GRANT_REVOKED).unwrap(),
+            1
+        );
+        let cancelled: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM wake_records
+                 WHERE wake_outcome = 'cancelled' AND failure_class = 'grant_revoked'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cancelled, 1, "only the pending record is cancelled");
+        let started: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM wake_records WHERE session_started_at IS NOT NULL
+                   AND wake_outcome = 'launched'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(started, 1, "a started session is not pending");
+        assert!(pending_bindings_for_profile(connection, profile_id).is_empty());
+    }
+
+    #[test]
+    fn a_report_after_a_cancellation_never_overwrites_it() {
+        let journal = journal();
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO wake_records
+                 (channel_id, message_id, agent_id, binding_id, received_at,
+                  wake_requested_at, wake_outcome, failure_class, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'launched', NULL, ?5)",
+                params![CHANNEL, MESSAGE, AGENT, BINDING, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        assert_eq!(
+            cancel_binding(connection, BINDING, CLASS_CHANNEL_STOPPED).unwrap(),
+            1
+        );
+        apply_report(
+            connection,
+            &WakeReport::Started {
+                binding_id: BINDING.to_owned(),
+                channel_id: CHANNEL.to_owned(),
+                message_id: MESSAGE.to_owned(),
+            },
+        );
+        apply_report(
+            connection,
+            &WakeReport::Finished {
+                binding_id: BINDING.to_owned(),
+                channel_id: CHANNEL.to_owned(),
+                message_id: MESSAGE.to_owned(),
+                outcome: OUTCOME_TIMEOUT,
+            },
+        );
+        let (outcome, class): (String, Option<String>) = connection
+            .query_row(
+                "SELECT wake_outcome, failure_class FROM wake_records
+                 WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+                params![CHANNEL, MESSAGE, BINDING],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "cancelled");
+        assert_eq!(class.as_deref(), Some("channel_stopped"));
     }
 
     #[test]

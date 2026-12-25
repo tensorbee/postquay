@@ -5,6 +5,7 @@
   "expect": {
     "exit": 0,
     "ok": true,
-    "data_keys": ["messages", "count", "next_cursor", "head_seq"]
+    "data_keys": ["messages", "count", "next_cursor", "head_seq"],
+    "data_at_least": {"count": 1}
   }
 }

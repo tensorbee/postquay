@@ -86,6 +86,46 @@ fn disposable_secret_service_login_and_logout() {
     run_disposable_flow();
 }
 
+/// A disposable child. Dropping it kills and waits so a failed assertion never
+/// leaves the server or the daemon running.
+struct ChildGuard {
+    child: Child,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child }
+    }
+}
+
+impl std::ops::Deref for ChildGuard {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let running = match self.child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => true,
+        };
+        if running {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 fn run_disposable_flow() {
     // Start a disposable Secret Service in this dbus session.
     let mut keyring = Command::new("gnome-keyring-daemon")
@@ -130,14 +170,16 @@ fn run_disposable_flow() {
     )
     .expect("write server config");
 
-    let mut server = Command::new(env!("CARGO_BIN_EXE_postquay"))
-        .args(["serve", "--config"])
-        .arg(&config_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn server");
+    let mut server = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["serve", "--config"])
+            .arg(&config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn server"),
+    );
     let stdout = server.stdout.take().expect("server stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -147,14 +189,16 @@ fn run_disposable_flow() {
     let address: SocketAddr = readiness["listen"].as_str().unwrap().parse().unwrap();
     let origin = format!("http://{address}");
 
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_postquay"))
-        .args(["service", "start"])
-        .env("POSTQUAY_HOME", home.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn service");
+    let mut daemon = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["service", "start"])
+            .env("POSTQUAY_HOME", home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn service"),
+    );
     wait_ready(home.path());
 
     // Without --yes and without a TTY, the CLI refuses to save the profile
@@ -321,14 +365,16 @@ fn run_disposable_flow() {
         !daemon_stderr.contains(&secret),
         "the daemon log must not contain the refresh secret"
     );
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_postquay"))
-        .args(["service", "start"])
-        .env("POSTQUAY_HOME", home.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("restart service");
+    let mut daemon = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["service", "start"])
+            .env("POSTQUAY_HOME", home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("restart service"),
+    );
     wait_ready(home.path());
 
     // Logout revokes the grant, deletes the credential and marks the row.

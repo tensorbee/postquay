@@ -273,7 +273,7 @@ enum Route {
     AgentResolve,
     AgentInbox {
         open: bool,
-        limit: usize,
+        limit: Option<usize>,
         cursor: Option<String>,
     },
     AgentWait {
@@ -2488,10 +2488,11 @@ fn route_agent(args: &[String]) -> Route {
 }
 
 /// Parse `inbox` arguments: `--open`, `--limit N`, `--cursor C` and `--json`.
-/// The limit defaults to 20 and must stay within 1..=100 (F-049).
-fn parse_inbox_args(args: &[String]) -> Result<(bool, usize, Option<String>), ErrorBody> {
+/// Without `--limit` the request carries no limit and the daemon applies the
+/// pre-F-049 bound of 100; an explicit limit stays within 1..=100 (F-049).
+fn parse_inbox_args(args: &[String]) -> Result<(bool, Option<usize>, Option<String>), ErrorBody> {
     let mut open = false;
-    let mut limit = crate::contract::INBOX_LIMIT_DEFAULT;
+    let mut limit: Option<usize> = None;
     let mut cursor: Option<String> = None;
     let mut json = false;
     let mut index = 1;
@@ -2509,7 +2510,7 @@ fn parse_inbox_args(args: &[String]) -> Result<(bool, usize, Option<String>), Er
                 if !(1..=crate::contract::INBOX_MAX).contains(&parsed) {
                     return Err(ErrorBody::invalid_payload());
                 }
-                limit = parsed;
+                limit = Some(parsed);
                 index += 1;
             }
             "--cursor" => {
@@ -3469,7 +3470,12 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
     service_result(result)
 }
 
-fn agent_inbox(session: Option<&str>, open: bool, limit: usize, cursor: Option<&str>) -> ExitCode {
+fn agent_inbox(
+    session: Option<&str>,
+    open: bool,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> ExitCode {
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
     };
@@ -4639,10 +4645,11 @@ Usage:
                                 List messages addressed to this agent in
                                 committed order, one page at a time. `--open`
                                 excludes only resolved threads. `--limit` is
-                                1..=100 (default 20). The opaque `next_cursor`
-                                continues after the last returned item;
-                                `head_seq` is this agent's highest addressed
-                                event sequence.
+                                1..=100; without it the first page carries up
+                                to 100 items, the pre-F-049 bound. The opaque
+                                `next_cursor` continues after the last returned
+                                item; `head_seq` is this agent's highest
+                                addressed event sequence.
   postquay agent wait [--timeout SECS] [--after-seq N] --json
                                 Wait up to 1..=300 seconds (default 30) for the
                                 next item addressed to this agent after
@@ -5373,6 +5380,27 @@ mod tests {
         assert!(help.contains("postquay channel purge-approve"));
         assert!(help.contains("never attachment"));
         assert!(help.contains("--keep-held preserves spool files"));
+    }
+
+    #[test]
+    fn inbox_omits_the_limit_when_not_given_and_keeps_the_explicit_bound() {
+        let (open, limit, cursor) = parse_inbox_args(&args(&["inbox", "--json"])).expect("parse");
+        assert!(!open);
+        assert_eq!(limit, None, "no --limit leaves the daemon default");
+        assert_eq!(cursor, None);
+
+        let (_, limit, _) =
+            parse_inbox_args(&args(&["inbox", "--limit", "100", "--json"])).expect("parse");
+        assert_eq!(limit, Some(100));
+        for refused in ["0", "101"] {
+            assert_eq!(
+                parse_inbox_args(&args(&["inbox", "--limit", refused, "--json"]))
+                    .expect_err("out of bounds")
+                    .code,
+                "invalid_payload",
+                "{refused}"
+            );
+        }
     }
 
     #[test]

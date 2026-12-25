@@ -347,6 +347,56 @@ impl Drop for Harness {
     }
 }
 
+/// Wait for a synthetic launcher to write its own PID and its child's PID.
+fn wait_pids(pid_file: &Path, child_file: &Path) -> (i32, i32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pid = fs::read_to_string(pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok());
+        let child = fs::read_to_string(child_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok());
+        if let (Some(pid), Some(child)) = (pid, child) {
+            return (pid, child);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the in-flight launcher never wrote its PIDs"
+        );
+        sleep(Duration::from_millis(25));
+    }
+}
+
+/// True while the process exists and is not a zombie. A cancelled process group
+/// may leave a zombie that init has not reaped yet; that is not a running child.
+fn process_running(pid: i32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit(") ")
+            .next()
+            .map(|rest| !rest.starts_with('Z'))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// The cancellation must stop the launcher and its forked child within a few
+/// seconds, not at `max_runtime`.
+fn wait_processes_gone(pid: i32, child: i32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !process_running(pid) && !process_running(child) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a cancelled launcher or its forked child is still running"
+        );
+        sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
 fn local_notification_is_the_default_and_the_fixed_launcher_never_sees_message_text() {
     let harness = Harness::new();
@@ -563,18 +613,37 @@ fn coalescing_and_the_rate_limit_are_enforced_before_a_launch() {
 
 #[test]
 fn stop_revoke_and_disable_cancel_pending_wakes_and_prevent_a_launch() {
+    use std::os::unix::fs::PermissionsExt;
+
     let harness = Harness::new();
     harness.enable(&["--coalesce", "10", "--rate-limit", "1"]);
 
-    // A session authenticates first, so the wake requested afterwards stays
-    // pending until the session is revoked.
-    let (mut session, session_id) = agent::spawn_session(
+    // A session authenticates first and stays open, so the wake requested
+    // afterwards stays pending until the session is revoked. An `agent wait`
+    // session would return as soon as the message arrives and `session launch`
+    // revokes its session on exit, which made this test timing-dependent.
+    let stop = harness.home.join("revoke-session.stop");
+    let script = harness.home.join("revoke-session.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nwhile [ ! -f '{stop}' ]; do sleep 0.1; done\n",
+            stop = stop.display()
+        ),
+    )
+    .expect("session script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("script mode");
+    let (child, session_id) = spawn_program_session(
         &harness.home,
         &harness.owner_ws,
         &harness.owner_binding,
-        &["agent", "wait", "--timeout", "30", "--json"],
+        &script,
     );
-    sleep(Duration::from_millis(250));
+    let mut session = PollingSession {
+        child,
+        stop: stop.clone(),
+    };
+    sleep(Duration::from_millis(300));
     let first = harness.send("Synthetic revoke", "Synthetic body.");
     let first_message = first["message_id"].as_str().expect("message id").to_owned();
     harness.wait_launches(1);
@@ -597,8 +666,7 @@ fn stop_revoke_and_disable_cancel_pending_wakes_and_prevent_a_launch() {
     assert_eq!(record.outcome.as_deref(), Some("cancelled"));
     assert_eq!(record.failure.as_deref(), Some("session_revoked"));
     assert_eq!(harness.launches().len(), 3, "revocation launches nothing");
-    let _ = session.kill();
-    let _ = session.wait();
+    session.stop();
 
     // A stop cancels every pending record of the channel in its short
     // transaction. The second message coalesced into the first record.
@@ -658,6 +726,117 @@ fn stop_revoke_and_disable_cancel_pending_wakes_and_prevent_a_launch() {
         harness.record(&second_message).requested.is_none(),
         "the coalesced item was never requested"
     );
+}
+
+/// A cancellation kills a launcher already handed to the supervisor: the fixed
+/// program and the child it forks are gone within a few seconds, not at
+/// `max_runtime`, and the record stays `cancelled` with its reason.
+#[test]
+fn a_channel_stop_and_a_session_revoke_kill_an_in_flight_launcher() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = Harness::new();
+    let pid_file = harness.launcher_dir.join("launcher.pid");
+    let child_file = harness.launcher_dir.join("child.pid");
+    let launcher = harness.launcher_dir.join("in-flight.sh");
+    fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\necho $$ > '{pid}'\nsleep 300 &\necho $! > '{child}'\nwait\n",
+            pid = pid_file.display(),
+            child = child_file.display()
+        ),
+    )
+    .expect("launcher script");
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).expect("launcher mode");
+    let configured = harness.configure(&[
+        "--enable",
+        "--host",
+        "codex",
+        "--launcher",
+        launcher.to_str().expect("launcher"),
+        "--max-runtime",
+        "3600",
+        "--rate-limit",
+        "60",
+        "--coalesce",
+        "10",
+        "--yes",
+    ]);
+    let configured_value = agent::envelope(&configured);
+    assert!(
+        configured.status.success(),
+        "configure failed: {configured_value}"
+    );
+
+    // A channel stop kills the launcher and its process group.
+    let sent = harness.send("Synthetic in flight", "Synthetic body.");
+    let stopped_message = sent["message_id"].as_str().expect("message id").to_owned();
+    let (pid, child) = wait_pids(&pid_file, &child_file);
+    assert!(process_running(pid), "the launcher is in flight");
+    assert!(process_running(child), "the forked child is in flight");
+    let stopped = agent::run(&harness.home, &["channel", "stop", "cleanroom"]);
+    assert!(
+        stopped.status.success(),
+        "channel stop failed: {}",
+        String::from_utf8_lossy(&stopped.stdout)
+    );
+    wait_processes_gone(pid, child);
+    let record = harness.record(&stopped_message);
+    assert_eq!(record.outcome.as_deref(), Some("cancelled"));
+    assert_eq!(record.failure.as_deref(), Some("channel_stopped"));
+    // A late supervisor report must not turn `cancelled` back into `launched`.
+    sleep(Duration::from_millis(250));
+    assert_eq!(
+        harness.record(&stopped_message).outcome.as_deref(),
+        Some("cancelled")
+    );
+
+    // A session revoke kills a launcher already in flight for that binding.
+    assert!(
+        agent::run(&harness.home, &["channel", "start", "cleanroom"])
+            .status
+            .success()
+    );
+    let stop = harness.home.join("in-flight-session.stop");
+    let script = harness.home.join("in-flight-session.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nwhile [ ! -f '{stop}' ]; do sleep 0.1; done\n",
+            stop = stop.display()
+        ),
+    )
+    .expect("session script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("script mode");
+    let (child_process, session_id) = spawn_program_session(
+        &harness.home,
+        &harness.owner_ws,
+        &harness.owner_binding,
+        &script,
+    );
+    let mut session = PollingSession {
+        child: child_process,
+        stop: stop.clone(),
+    };
+    sleep(Duration::from_millis(300));
+    let _ = fs::remove_file(&pid_file);
+    let _ = fs::remove_file(&child_file);
+    let sent = harness.send("Synthetic revoked in flight", "Synthetic body.");
+    let revoked_message = sent["message_id"].as_str().expect("message id").to_owned();
+    let (pid, child) = wait_pids(&pid_file, &child_file);
+    assert!(process_running(pid), "the launcher is in flight");
+    let revoked = agent::run(&harness.home, &["session", "revoke", &session_id]);
+    assert!(
+        revoked.status.success(),
+        "session revoke failed: {}",
+        String::from_utf8_lossy(&revoked.stdout)
+    );
+    wait_processes_gone(pid, child);
+    let record = harness.record(&revoked_message);
+    assert_eq!(record.outcome.as_deref(), Some("cancelled"));
+    assert_eq!(record.failure.as_deref(), Some("session_revoked"));
+    session.stop();
 }
 
 #[test]

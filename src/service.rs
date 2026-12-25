@@ -575,7 +575,7 @@ fn daemon_loop(
         }
         // Hints and stream state changes are process-local; the service thread
         // remains the only journal writer and schedules the fetch here.
-        drain_worker_events(journal, profiles, workers, events, sync_runtime);
+        drain_worker_events(journal, profiles, workers, events, sync_runtime, Some(wake));
         // Attachment staging: the file pool copies while this thread answers
         // other requests. The short reservation and commit transactions run
         // here; no transaction is held across the copy.
@@ -1748,10 +1748,13 @@ pub fn resolve(fields: Value) -> Result<Value, ServiceError> {
 pub fn inbox(
     session: &str,
     open: bool,
-    limit: usize,
+    limit: Option<usize>,
     cursor: Option<&str>,
 ) -> Result<Value, ServiceError> {
-    let mut fields = json!({"session": session, "open": open, "limit": limit});
+    let mut fields = json!({"session": session, "open": open});
+    if let Some(limit) = limit {
+        fields["limit"] = json!(limit);
+    }
     if let Some(cursor) = cursor {
         fields["cursor"] = json!(cursor);
     }
@@ -5214,7 +5217,16 @@ fn dispatch_async(
                     max_runtime_seconds: optional_i64(value, "max_runtime")?,
                     confirmed: optional_switch(value, "confirmed")?,
                 };
-                crate::wake::configure(journal.connection(), &request)
+                let result = crate::wake::configure(journal.connection(), &request);
+                // F-051: `--disable` cancels pending wakes; also stop an
+                // in-flight launcher (finding 1).
+                if result.is_ok()
+                    && disable
+                    && let Some(supervisor) = wake
+                {
+                    supervisor.cancel(&[binding_id.to_owned()]);
+                }
+                result
             })();
             (command_result(request_id, result), false)
         }
@@ -5451,13 +5463,17 @@ fn dispatch_async(
                 let session_id = field(value, "session_id")?;
                 let binding = sessions.binding_for(session_id);
                 let changed = sessions.revoke(session_id)?;
-                // F-051: a revoke cancels pending wakes of that binding.
+                // F-051: a revoke cancels pending wakes of that binding and
+                // stops an in-flight launcher (finding 1).
                 if changed && let Some(binding) = binding {
                     let _ = crate::wake::cancel_binding(
                         journal.connection(),
                         &binding,
                         crate::wake::CLASS_SESSION_REVOKED,
                     );
+                    if let Some(supervisor) = wake {
+                        supervisor.cancel(std::slice::from_ref(&binding));
+                    }
                 }
                 Ok(json!({
                     "session_id": session_id,
@@ -5608,12 +5624,20 @@ fn dispatch_async(
                     let mut background = Vec::new();
                     if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str) {
                         // F-051: a stop cancels every pending wake of this
-                        // channel in the same short transaction as the stop.
+                        // channel in the same short transaction as the stop and
+                        // kills an in-flight launcher (finding 1).
+                        let bindings = crate::wake::pending_bindings_for_channel(
+                            journal.connection(),
+                            channel_id,
+                        );
                         let _ = crate::wake::cancel_channel(
                             journal.connection(),
                             channel_id,
                             crate::wake::CLASS_CHANNEL_STOPPED,
                         );
+                        if let Some(supervisor) = wake {
+                            supervisor.cancel(&bindings);
+                        }
                         // Release claims before ending the session; a local stop
                         // never waits on the network (docs/experience.md).
                         background.extend(release_channel_leases(
@@ -5675,13 +5699,21 @@ fn dispatch_async(
                 let resolved =
                     bindings::resolve_channel(journal.connection(), channel, Some(profile)).ok();
                 // F-051: cancellation precedes the detach, which cascades the
-                // wake rows with the bindings.
+                // wake rows with the bindings. An in-flight launcher is stopped
+                // before its binding row disappears (finding 1).
                 if let Some(resolved) = resolved.as_ref() {
+                    let bindings = crate::wake::pending_bindings_for_channel(
+                        journal.connection(),
+                        &resolved.channel_id,
+                    );
                     let _ = crate::wake::cancel_channel(
                         journal.connection(),
                         &resolved.channel_id,
                         crate::wake::CLASS_CHANNEL_STOPPED,
                     );
+                    if let Some(supervisor) = wake {
+                        supervisor.cancel(&bindings);
+                    }
                 }
                 let target = resolved.as_ref().and_then(|resolved| {
                     bindings::remote_session_target(journal.connection(), &resolved.channel_id)
@@ -6569,8 +6601,11 @@ fn dispatch_async(
                 allowed.extend_from_slice(crate::contract::INBOX_FIELDS);
                 reject_fields(value, &allowed)?;
                 let open = optional_switch(value, "open")?;
+                // F-049: without `limit` the pre-F-049 bound of 100 applies so
+                // an installed skill that reads one page still sees every
+                // addressed item; an explicit `--limit` keeps 1..=100.
                 let limit = match value.get("limit") {
-                    None | Some(Value::Null) => crate::contract::INBOX_LIMIT_DEFAULT,
+                    None | Some(Value::Null) => crate::contract::INBOX_MAX,
                     Some(Value::Number(number)) => {
                         let limit = number.as_u64().ok_or_else(invalid_request)?;
                         if !(1..=crate::contract::INBOX_MAX as u64).contains(&limit) {
@@ -11463,6 +11498,7 @@ fn replay_requests(
 /// Apply one worker report to the profile runtime and the journal. Only the
 /// service thread writes the journal. A stale report for a profile that is no
 /// longer signed in is ignored.
+#[allow(clippy::too_many_arguments)] // The injected daemon state is explicit.
 fn apply_worker_status(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
@@ -11470,6 +11506,7 @@ fn apply_worker_status(
     profile_id: &str,
     status: &WorkerStatus,
     last_sync: Option<&str>,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
     let Some(row) =
         profiles::find_by_id(journal.connection(), profile_id).map_err(profile_error_body)?
@@ -11488,7 +11525,7 @@ fn apply_worker_status(
             set_profile_offline(journal, profiles, profile_id, error)
         }
         WorkerStatus::ReauthRequired { error } => {
-            mark_profile_reauth(journal, profiles, profile_id, error)
+            mark_profile_reauth(journal, profiles, profile_id, error, wake)
         }
         WorkerStatus::Locked => mark_profile_locked(journal, profiles, profile_id),
     }
@@ -11497,6 +11534,7 @@ fn apply_worker_status(
 /// Apply one worker report without letting a stale `Connected` report clear a
 /// stream pause. A socket that closed with 1008 or a refused upgrade keeps only
 /// its own profile `reauth_required` until re-login clears the pause.
+#[allow(clippy::too_many_arguments)] // The injected daemon state is explicit.
 fn apply_worker_status_guarded(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
@@ -11504,6 +11542,7 @@ fn apply_worker_status_guarded(
     profile_id: &str,
     status: &WorkerStatus,
     last_sync: Option<&str>,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
     if matches!(status, WorkerStatus::Connected) && sync_runtime.stream_paused(profile_id) {
         // Keep the pause and its original error (a 1008 close or a refused
@@ -11517,6 +11556,7 @@ fn apply_worker_status_guarded(
         profile_id,
         status,
         last_sync,
+        wake,
     )
 }
 
@@ -11690,6 +11730,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11749,6 +11790,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11785,6 +11827,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11829,6 +11872,7 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
                 match report.outcome {
                     WorkerOutcome::Reconciled(outcome) => {
@@ -11868,6 +11912,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11919,6 +11964,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11941,6 +11987,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11963,6 +12010,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11997,6 +12045,7 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
             }
             match report.outcome {
@@ -12030,6 +12079,20 @@ fn resolve_deferred(
                     .map_err(profile_error_body)
                     {
                         return failure(request_id, error);
+                    }
+                    // F-051: logout cancels the profile's pending wakes with a
+                    // content-free class and stops their launchers (finding 6).
+                    let bindings = crate::wake::pending_bindings_for_profile(
+                        journal.connection(),
+                        &row.profile_id,
+                    );
+                    let _ = crate::wake::cancel_profile(
+                        journal.connection(),
+                        &row.profile_id,
+                        crate::wake::CLASS_PROFILE_LOGGED_OUT,
+                    );
+                    if let Some(supervisor) = wake {
+                        supervisor.cancel(&bindings);
                     }
                     workers.stop(&row.profile_id);
                     sync_runtime.stream_started.remove(&row.profile_id);
@@ -12087,6 +12150,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12233,6 +12297,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12289,6 +12354,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12317,6 +12383,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12456,6 +12523,7 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
             }
             // No client is waiting for a background session job.
@@ -12479,6 +12547,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12551,6 +12620,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12625,6 +12695,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12700,6 +12771,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12750,6 +12822,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12799,6 +12872,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12853,6 +12927,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12894,6 +12969,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12942,6 +13018,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13001,6 +13078,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13045,6 +13123,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13099,6 +13178,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13164,6 +13244,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13205,6 +13286,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13245,6 +13327,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13281,6 +13364,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13318,6 +13402,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13400,6 +13485,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13440,6 +13526,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13482,6 +13569,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13518,6 +13606,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13582,6 +13671,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13616,6 +13706,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13653,6 +13744,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13691,12 +13783,20 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
             }
             sync_runtime.finish_purge_probe(&channel_id);
             match report.outcome {
                 WorkerOutcome::Tombstone { page, .. } => {
-                    match apply_tombstone(journal, sync_runtime, &channel_id, &device_id, &page) {
+                    match apply_tombstone(
+                        journal,
+                        sync_runtime,
+                        &channel_id,
+                        &device_id,
+                        &page,
+                        wake,
+                    ) {
                         Ok(outcome) => success(request_id, json!({"tombstone": outcome})),
                         Err(error) => failure(request_id, error),
                     }
@@ -13727,6 +13827,7 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
             }
             sync_runtime.finish_retirement_fetch(&channel_id);
@@ -13775,6 +13876,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13862,6 +13964,7 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
                 if let WorkerOutcome::Reconciled(outcome) = report.outcome {
                     let _ = apply_reconcile(journal, profiles, &profile_id, &outcome);
@@ -13934,11 +14037,13 @@ fn credential_store_unavailable() -> ErrorBody {
     )
 }
 
+#[allow(clippy::too_many_arguments)] // The injected daemon state is explicit.
 fn mark_profile_reauth(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     profile_id: &str,
     error: &str,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
     let now = SystemTime::now();
     profiles::set_observed(
@@ -13959,12 +14064,16 @@ fn mark_profile_reauth(
     .map_err(profile_error_body)?;
     if matches!(error, "device_revoked" | "grant_revoked") {
         // F-051: a revoked device grant observed on reconnect cancels pending
-        // wakes for that profile's channels.
+        // wakes for that profile's channels and stops their launchers.
+        let bindings = crate::wake::pending_bindings_for_profile(journal.connection(), profile_id);
         let _ = crate::wake::cancel_profile(
             journal.connection(),
             profile_id,
             crate::wake::CLASS_GRANT_REVOKED,
         );
+        if let Some(supervisor) = wake {
+            supervisor.cancel(&bindings);
+        }
     }
     if let Some(entry) = profiles.by_id_mut(profile_id) {
         entry.status = profiles::REAUTH_REQUIRED.to_owned();
@@ -14811,6 +14920,7 @@ fn apply_tombstone(
     channel_id: &str,
     device_id: &str,
     page: &crate::workers::RemotePage,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<&'static str, ErrorBody> {
     match page.status {
         200 => {
@@ -14848,11 +14958,16 @@ fn apply_tombstone(
                 channel_id,
                 "membership_revoked",
             )?;
+            let bindings =
+                crate::wake::pending_bindings_for_channel(journal.connection(), channel_id);
             let _ = crate::wake::cancel_channel(
                 journal.connection(),
                 channel_id,
                 crate::wake::CLASS_MEMBERSHIP_REVOKED,
             );
+            if let Some(supervisor) = wake {
+                supervisor.cancel(&bindings);
+            }
             journal
                 .connection()
                 .execute(
@@ -15177,6 +15292,7 @@ fn drain_worker_events(
     workers: &mut WorkerRegistry,
     events: &Receiver<WorkerEvent>,
     sync_runtime: &mut SyncRuntime,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) {
     while let Ok(event) = events.try_recv() {
         match event {
@@ -15227,6 +15343,7 @@ fn drain_worker_events(
                     &profile_id,
                     &WorkerStatus::ReauthRequired { error },
                     None,
+                    wake,
                 );
                 sync_runtime.note_stream(
                     &profile_id,
@@ -16975,7 +17092,7 @@ mod tests {
             journal.connection(),
             &remote,
             false,
-            crate::contract::INBOX_LIMIT_DEFAULT,
+            crate::contract::INBOX_MAX,
             None,
         )
         .expect("inbox");
@@ -17556,6 +17673,7 @@ mod tests {
             &WorkerStatus::ReauthRequired {
                 error: "device_revoked".to_owned(),
             },
+            None,
             None,
         )
         .unwrap();
@@ -24529,6 +24647,7 @@ mod tests {
                 &channel_id,
                 device_id,
                 &present,
+                None,
             )
             .expect("present"),
             "present"
@@ -24550,6 +24669,7 @@ mod tests {
                 &channel_id,
                 device_id,
                 &missing,
+                None,
             )
             .expect("missing"),
             "membership_revoked"
@@ -24599,6 +24719,7 @@ mod tests {
                 &channel_id,
                 device_id,
                 &removed,
+                None,
             )
             .expect("removed"),
             "purged"
@@ -24728,6 +24849,7 @@ mod tests {
                 &old_channel_id,
                 device_id,
                 &removed,
+                None,
             )
             .expect("removed"),
             "purged"
@@ -24920,6 +25042,7 @@ mod tests {
                     &channel_id,
                     device_id,
                     &page,
+                    None,
                 )
                 .expect("inconclusive"),
                 "inconclusive",

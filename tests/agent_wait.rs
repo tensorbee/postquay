@@ -281,6 +281,81 @@ fn wait_bounds_are_refused_before_dispatch() {
 }
 
 #[test]
+fn wait_reports_a_channel_archive_instead_of_a_timeout() {
+    let harness = Harness::new();
+    harness.send_question();
+    let (child, _session) = agent::spawn_session(
+        &harness.home,
+        &harness.owner_ws,
+        &harness.owner_binding,
+        &["agent", "wait", "--timeout", "10", "--json"],
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    // The server archive is observed locally as `archived`; the wait must
+    // return its documented refusal, never a timeout.
+    let connection =
+        rusqlite::Connection::open(harness.home.join("journal.sqlite")).expect("open journal");
+    connection
+        .execute(
+            "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'
+             WHERE name = 'cleanroom' AND profile_id IS NULL",
+            [],
+        )
+        .expect("archive channel");
+    drop(connection);
+    let output = child.wait_with_output().expect("wait output");
+    assert_eq!(output.status.code(), Some(2));
+    let value = agent::envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("channel_not_open"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+    assert!(value.get("data").is_none() || value["data"].is_null());
+}
+
+#[test]
+fn wait_reports_a_local_purge_instead_of_a_timeout() {
+    let harness = Harness::new();
+    harness.send_question();
+    let (child, _session) = agent::spawn_session(
+        &harness.home,
+        &harness.owner_ws,
+        &harness.owner_binding,
+        &["agent", "wait", "--timeout", "10", "--json"],
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    // A purge deletes the bindings and marks the channel purged, exactly as
+    // `bindings::apply_purged` does; the session's binding no longer exists.
+    let connection =
+        rusqlite::Connection::open(harness.home.join("journal.sqlite")).expect("open journal");
+    let channel_id: String = connection
+        .query_row(
+            "SELECT channel_id FROM channels WHERE name = 'cleanroom' AND profile_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .expect("channel id");
+    connection
+        .execute(
+            "DELETE FROM bindings WHERE channel_id = ?1",
+            rusqlite::params![channel_id],
+        )
+        .expect("delete bindings");
+    connection
+        .execute(
+            "UPDATE channels SET desired_state = 'stopped', observed_state = 'purged'
+             WHERE channel_id = ?1",
+            rusqlite::params![channel_id],
+        )
+        .expect("purge channel");
+    drop(connection);
+    let output = child.wait_with_output().expect("wait output");
+    assert_eq!(output.status.code(), Some(5));
+    let value = agent::envelope(&output);
+    assert_eq!(value["error"]["code"].as_str(), Some("session_invalid"));
+    assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
+    assert!(value.get("data").is_none() || value["data"].is_null());
+}
+
+#[test]
 fn a_pending_wait_does_not_block_other_reads() {
     let harness = Harness::new();
     harness.send_question();

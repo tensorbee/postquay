@@ -18,8 +18,6 @@ pub const BODY_BYTES: usize = 65_536;
 pub const SUBJECT_BYTES: usize = 512;
 /// The inbox response bound and the maximum `--limit`.
 pub const INBOX_MAX: usize = 100;
-/// The default `inbox --limit`.
-pub const INBOX_LIMIT_DEFAULT: usize = 20;
 /// The opaque inbox cursor's maximum encoded length.
 pub const CURSOR_BYTES: usize = 256;
 /// The thread response bound.

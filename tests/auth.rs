@@ -206,6 +206,41 @@ impl Drop for Server {
     }
 }
 
+/// A raw server child for tests that do not build a full `Server`. Dropping it
+/// kills and waits, so a failed assertion never leaves a listener behind.
+struct ChildGuard {
+    child: Child,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child }
+    }
+}
+
+impl std::ops::Deref for ChildGuard {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 fn wait_until_ready(address: SocketAddr) {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -852,14 +887,16 @@ fn jwks_failure_is_a_retryable_service_unavailable() {
         ),
     )
     .expect("write config");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
-        .args(["serve", "--config"])
-        .arg(&config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the server");
+    let mut child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["serve", "--config"])
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the server"),
+    );
     let stdout = child.stdout.take().expect("server stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();

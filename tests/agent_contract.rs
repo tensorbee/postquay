@@ -35,6 +35,8 @@ struct Expect {
     data_keys: Vec<String>,
     #[serde(default)]
     context_keys: Vec<String>,
+    #[serde(default)]
+    data_at_least: HashMap<String, i64>,
 }
 
 fn default_session() -> String {
@@ -251,6 +253,19 @@ impl Harness {
             );
         }
         assert_keys(&value, "data", &fixture.expect.data_keys, &fixture.name);
+        for (key, minimum) in &fixture.expect.data_at_least {
+            let actual = value["data"]
+                .get(key)
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    panic!("{}: `data.{key}` is not numeric in {value}", fixture.name)
+                });
+            assert!(
+                actual >= *minimum,
+                "{}: `data.{key}` is {actual}, below {minimum}",
+                fixture.name
+            );
+        }
         assert_keys(
             &value,
             "context",
@@ -436,6 +451,55 @@ fn inbox_open_excludes_only_resolved_threads_and_pages_by_cursor() {
     assert_eq!(
         agent::envelope(&foreign)["error"]["code"].as_str(),
         Some("invalid_request")
+    );
+}
+
+#[test]
+fn inbox_without_a_limit_returns_up_to_the_pre_f049_bound() {
+    let harness = Harness::new();
+    // The harness seeds three questions addressed to the owner; add 22 more so
+    // the no-limit page is larger than the old 20-row default.
+    for index in 0..22 {
+        harness.send_question(&format!("Synthetic default bound {index}"));
+    }
+    let inbox = agent::session_run_in(
+        &harness.home,
+        &harness.owner_ws,
+        &harness.owner_binding,
+        &["agent", "inbox", "--json"],
+    );
+    let value = agent::envelope(&inbox);
+    assert!(inbox.status.success(), "inbox failed: {value}");
+    let count = value["data"]["count"].as_u64().expect("count");
+    assert!(
+        count > 20,
+        "a request without `limit` is not the old 20-row page: {count}"
+    );
+    assert!(
+        count <= 100,
+        "a request without `limit` stays bounded by inbox_max: {count}"
+    );
+    assert!(
+        value["data"]["next_cursor"].is_null(),
+        "25 addressed items fit one default page"
+    );
+    assert!(value["data"]["head_seq"].as_i64().unwrap_or(0) > 0);
+
+    let explicit = agent::session_run_in(
+        &harness.home,
+        &harness.owner_ws,
+        &harness.owner_binding,
+        &["agent", "inbox", "--limit", "20", "--json"],
+    );
+    let explicit_value = agent::envelope(&explicit);
+    assert!(
+        explicit.status.success(),
+        "limited inbox failed: {explicit_value}"
+    );
+    assert_eq!(explicit_value["data"]["count"].as_u64(), Some(20));
+    assert!(
+        explicit_value["data"]["next_cursor"].is_string(),
+        "an explicit 20-row page still carries a cursor"
     );
 }
 

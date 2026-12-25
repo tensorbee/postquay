@@ -3886,7 +3886,7 @@ mod tests {
             journal.connection(),
             &context,
             false,
-            crate::contract::INBOX_LIMIT_DEFAULT,
+            crate::contract::INBOX_MAX,
             None,
         )
         .unwrap();
@@ -4255,7 +4255,7 @@ mod tests {
             journal.connection(),
             &owner,
             false,
-            crate::contract::INBOX_LIMIT_DEFAULT,
+            crate::contract::INBOX_MAX,
             None,
         )
         .unwrap();
