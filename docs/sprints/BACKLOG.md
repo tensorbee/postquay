@@ -60,7 +60,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-050 | Install and update runtime skills | S09 | S | done | - | F-006, F-049 |
 | F-051 | Notifications and wake receipts | S09 | M | done | - | F-025, F-049 |
 | F-052 | Five-host compatibility pilot | S09 | M | done | - | F-050, F-051 |
-| F-053 | Read-only legacy inventory | S10 | S | in-progress | deepseek | F-028 |
+| F-053 | Read-only legacy inventory | S10 | S | done | - | F-028 |
 | F-054 | Legacy share adapter | S10 | M | pending | - | F-012, F-053 |
 | F-055 | Idempotent history import | S10 | M | pending | - | F-047, F-053 |
 | F-056 | Cutover and rollback rehearsal | S10 | M | pending | - | F-052, F-054, F-055 |

@@ -1171,3 +1171,94 @@ fn skills_exit_codes_match_the_documented_mapping() {
         Some("skill_unmanaged")
     );
 }
+
+#[test]
+fn help_lists_the_read_only_legacy_inventory_surface() {
+    let output = postquay(&["--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    assert!(help.contains("postquay legacy inventory --share PATH [--channel-id UUID] --json"));
+    assert!(help.contains("legacy_share_unavailable"));
+    assert!(help.contains("legacy_channel_invalid"));
+    assert!(help.contains("legacy_channel_mismatch"));
+}
+
+#[test]
+fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
+    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let share = dir.join("share");
+    std::fs::create_dir_all(&share).expect("share");
+
+    for (values, code) in [
+        (
+            &["legacy", "inventory", "--share", "share"][..],
+            "json_required",
+        ),
+        (&["legacy", "inventory", "--json"][..], "invalid_request"),
+        (&["legacy", "inventory", "--share"][..], "invalid_request"),
+        (
+            &["legacy", "inventory", "--channel-id"][..],
+            "invalid_request",
+        ),
+        (
+            &[
+                "legacy",
+                "inventory",
+                "--share",
+                "a",
+                "--share",
+                "b",
+                "--json",
+            ][..],
+            "unsupported_command",
+        ),
+        (
+            &["legacy", "inventory", "--share", "a", "--json", "--json"][..],
+            "unsupported_command",
+        ),
+        (
+            &["legacy", "inventory", "--share", "a", "--bogus", "--json"][..],
+            "unsupported_command",
+        ),
+        (
+            &["legacy", "inventory", "--share", "a", "extra", "--json"][..],
+            "unsupported_command",
+        ),
+        (
+            &[
+                "legacy",
+                "inventory",
+                "--share",
+                "a",
+                "--channel-id",
+                "not-a-uuid",
+                "--json",
+            ][..],
+            "invalid_request",
+        ),
+        (
+            &["legacy", "status", "--share", "a", "--json"][..],
+            "unsupported_command",
+        ),
+        (&["legacy"][..], "missing_command"),
+    ] {
+        let output = postquay_in(&dir, values);
+        assert_eq!(output.status.code(), Some(2), "{values:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some(code),
+            "{values:?}"
+        );
+    }
+
+    let output = postquay_in(
+        &dir,
+        &["legacy", "inventory", "--share", "absent", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("legacy_share_unavailable")
+    );
+}

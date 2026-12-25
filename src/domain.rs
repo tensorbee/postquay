@@ -153,6 +153,34 @@ impl ErrorBody {
         Self::new("invalid_request", false, "The request is invalid.")
     }
 
+    /// A missing path or an unmounted legacy share is retryable (F-053).
+    pub fn legacy_share_unavailable() -> Self {
+        Self::new(
+            "legacy_share_unavailable",
+            true,
+            "The legacy share is missing or not mounted; retry once it is available.",
+        )
+    }
+
+    /// A missing, unreadable or malformed channel.json, an unknown protocol
+    /// version or an unexpected role set (F-053).
+    pub fn legacy_channel_invalid() -> Self {
+        Self::new(
+            "legacy_channel_invalid",
+            false,
+            "The legacy channel descriptor is missing, unreadable or unsupported.",
+        )
+    }
+
+    /// The requested channel ID differs from the share's channel.json (F-053).
+    pub fn legacy_channel_mismatch() -> Self {
+        Self::new(
+            "legacy_channel_mismatch",
+            false,
+            "The requested channel ID does not match the legacy share.",
+        )
+    }
+
     pub fn input_too_large() -> Self {
         Self::new(
             "input_too_large",
@@ -1004,7 +1032,8 @@ impl ErrorBody {
             | "insufficient_storage"
             | "backup_in_progress"
             | "backup_source_unavailable"
-            | "encryptor_unavailable" => 4,
+            | "encryptor_unavailable"
+            | "legacy_share_unavailable" => 4,
             "missing_context"
             | "ambiguous_binding"
             | "unknown_binding"
@@ -1094,6 +1123,9 @@ impl ErrorBody {
             // F-049: a usage refusal and a protocol mismatch are documented
             // exit 2, not the catch-all by accident.
             "unsupported_command" | "unsupported_protocol" => 2,
+            // F-053: an invalid or mismatched legacy channel is a usage
+            // refusal; the share itself being unavailable is exit 4 above.
+            "legacy_channel_invalid" | "legacy_channel_mismatch" => 2,
             // F-050: a target that drifted from the manifest is a conflict, not
             // a usage error; the remaining local refusals are exit 2.
             "skill_conflict" => 6,
@@ -1190,6 +1222,21 @@ mod tests {
         assert_eq!(value["error"]["code"].as_str(), Some("unsupported_command"));
         assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
         assert!(value.get("data").is_none());
+    }
+
+    #[test]
+    fn legacy_refusals_keep_the_documented_exit_codes() {
+        assert_eq!(ErrorBody::legacy_share_unavailable().exit_code(), 4);
+        assert!(ErrorBody::legacy_share_unavailable().retryable);
+        assert_eq!(ErrorBody::legacy_channel_invalid().exit_code(), 2);
+        assert_eq!(ErrorBody::legacy_channel_mismatch().exit_code(), 2);
+        assert_eq!(
+            ErrorBody::legacy_channel_invalid()
+                .with_details(json!({"protocol_version": 2, "supported": [1]}))
+                .details
+                .expect("details")["supported"],
+            json!([1])
+        );
     }
 
     #[test]

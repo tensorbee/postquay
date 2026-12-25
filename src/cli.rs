@@ -186,6 +186,14 @@ enum SkillsCommand {
     },
 }
 
+/// One read-only legacy inspection command (F-053).
+enum LegacyCommand {
+    Inventory {
+        share: String,
+        channel_id: Option<String>,
+    },
+}
+
 enum HistoryCommand {
     /// Preview retention eligibility for one channel (F-044).
     Preview {
@@ -319,6 +327,7 @@ enum Route {
     Backup(BackupCommand),
     Job(JobCommand),
     Skills(SkillsCommand),
+    Legacy(LegacyCommand),
     Bind {
         path: String,
         channel: String,
@@ -468,6 +477,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::Backup(command) => backup_command(command),
         Route::Job(command) => job_command(command),
         Route::Skills(command) => skills_command(command),
+        Route::Legacy(command) => legacy_command(command),
         Route::Bind {
             path,
             channel,
@@ -553,6 +563,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "coordination"
                         | "skills"
                         | "wake"
+                        | "legacy"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -568,6 +579,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "backup" => route_backup(rest),
         [first, rest @ ..] if first == "job" => route_job(rest),
         [first, rest @ ..] if first == "skills" => route_skills(rest),
+        [first, rest @ ..] if first == "legacy" => route_legacy(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
         [first, rest @ ..] if first == "roster" => route_roster(rest),
         [first, rest @ ..] if first == "sync" => route_sync(rest),
@@ -2087,6 +2099,85 @@ fn route_skills(args: &[String]) -> Route {
         },
         crate::skills::Action::Uninstall => SkillsCommand::Uninstall { host, project },
     })
+}
+
+/// `postquay legacy inventory --share PATH [--channel-id UUID] --json` (F-053).
+/// It is a standalone read that works with the service stopped and is refused
+/// inside an approved agent session before any parsing or read.
+fn route_legacy(args: &[String]) -> Route {
+    let Some(command) = args.first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    if command != "inventory" {
+        return Route::Failure(ErrorBody::unsupported());
+    }
+    let mut share: Option<String> = None;
+    let mut channel_id: Option<String> = None;
+    let mut json = false;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--share" => {
+                if share.is_some() {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                match args.get(index + 1) {
+                    Some(value) => share = Some(value.clone()),
+                    None => return Route::Failure(ErrorBody::invalid_request()),
+                }
+                index += 2;
+            }
+            "--channel-id" => {
+                if channel_id.is_some() {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                match args.get(index + 1) {
+                    Some(value) => channel_id = Some(value.clone()),
+                    None => return Route::Failure(ErrorBody::invalid_request()),
+                }
+                index += 2;
+            }
+            "--json" => {
+                if json {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                json = true;
+                index += 1;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    if !json {
+        return Route::Failure(ErrorBody::json_required());
+    }
+    let Some(share) = share else {
+        return Route::Failure(ErrorBody::invalid_request());
+    };
+    if let Some(channel_id) = &channel_id
+        && !crate::legacy::protocol::canonical_uuid(channel_id)
+    {
+        return Route::Failure(ErrorBody::invalid_request());
+    }
+    Route::Legacy(LegacyCommand::Inventory { share, channel_id })
+}
+
+fn legacy_command(command: LegacyCommand) -> ExitCode {
+    match command {
+        LegacyCommand::Inventory { share, channel_id } => {
+            match crate::legacy::inventory(std::path::Path::new(&share), channel_id.as_deref()) {
+                Ok(data) => {
+                    let envelope = Envelope::success(
+                        domain::request_id(),
+                        json!({"service": "operator"}),
+                        data,
+                    );
+                    println!("{envelope}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => failure(error),
+            }
+        }
+    }
 }
 
 fn skills_command(command: SkillsCommand) -> ExitCode {
@@ -4518,6 +4609,20 @@ Usage:
                                 leave a shared root while another host is still
                                 registered. HOST is codex, antigravity, opencode,
                                 claude-code, omp or all.
+  postquay legacy inventory --share PATH [--channel-id UUID] --json
+                                Inspect an assumed v1 Desktop/comms share
+                                read-only. It reports the protocol version,
+                                channel ID, role state, manifests, message
+                                counts, bytes, ordered digest, duplicate IDs,
+                                broken chains and incomplete temporary
+                                directories, with no body, subject, attachment
+                                name or absolute path. A damaged share exits 0
+                                with a problems list; a missing share is
+                                legacy_share_unavailable (exit 4), an invalid or
+                                mismatched channel is legacy_channel_invalid or
+                                legacy_channel_mismatch (exit 2). It never
+                                writes to the share, opens no journal and works
+                                with the service stopped.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -5424,5 +5529,104 @@ mod tests {
             supervisor::SupervisorError::Invalid("test".into()),
         ));
         assert_eq!(failed.code, "install_failed");
+    }
+
+    #[test]
+    fn routes_legacy_inventory_and_requires_json() {
+        let channel = "11111111-1111-4111-8111-111111111111";
+        match route(
+            &args(&[
+                "legacy",
+                "inventory",
+                "--share",
+                "/tmp/synthetic-share",
+                "--channel-id",
+                channel,
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::Legacy(LegacyCommand::Inventory { share, channel_id }) => {
+                assert_eq!(share, "/tmp/synthetic-share");
+                assert_eq!(channel_id.as_deref(), Some(channel));
+            }
+            _ => panic!("expected legacy inventory"),
+        }
+        match route(
+            &args(&[
+                "legacy",
+                "inventory",
+                "--share",
+                "/tmp/synthetic-share",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::Legacy(LegacyCommand::Inventory { channel_id, .. }) => {
+                assert!(channel_id.is_none());
+            }
+            _ => panic!("expected legacy inventory"),
+        }
+        for values in [
+            &["legacy", "inventory", "--share", "/tmp/synthetic-share"][..],
+            &["legacy", "inventory", "--json"][..],
+            &["legacy", "inventory", "--share"][..],
+            &["legacy", "inventory", "--channel-id"][..],
+            &[
+                "legacy",
+                "inventory",
+                "--share",
+                "a",
+                "--share",
+                "b",
+                "--json",
+            ][..],
+            &["legacy", "inventory", "--share", "a", "--json", "--json"][..],
+            &["legacy", "inventory", "--share", "a", "--bogus", "--json"][..],
+            &["legacy", "inventory", "--share", "a", "extra", "--json"][..],
+            &[
+                "legacy",
+                "inventory",
+                "--share",
+                "a",
+                "--channel-id",
+                "not-a-uuid",
+                "--json",
+            ][..],
+            &["legacy", "status", "--share", "a", "--json"][..],
+            &["legacy"][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => assert!(
+                    matches!(
+                        error.code,
+                        "json_required"
+                            | "invalid_request"
+                            | "unsupported_command"
+                            | "missing_command"
+                    ),
+                    "unexpected code {} for {values:?}",
+                    error.code
+                ),
+                _ => panic!("expected a refusal for {values:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_is_forbidden_inside_an_agent_session() {
+        match route(
+            &args(&[
+                "legacy",
+                "inventory",
+                "--share",
+                "/tmp/synthetic-share",
+                "--json",
+            ]),
+            true,
+        ) {
+            Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
+            _ => panic!("expected operator_forbidden"),
+        }
     }
 }

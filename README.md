@@ -91,6 +91,32 @@ postquay skills uninstall --host codex --project .
 
 The [five-host pilot runbook](docs/host-pilot.md) covers the F-052 compatibility checks for Codex, Claude Code, Antigravity, OpenCode and OMP. `scripts/host_pilot.py` records each host's version, installed paths and digests, the six step outcomes and the wake mode without launching a host, and `tests/exit_s09.rs` runs the synthetic five-profile question, answer, consented handover and refusal evidence.
 
+### Read-only legacy inventory (F-053)
+
+```console
+postquay legacy inventory --share PATH [--channel-id UUID] --json
+```
+
+`postquay legacy inventory` inspects an assumed v1 Desktop/comms share without
+writing anything. The assumed layout is documented in
+[docs/legacy-protocol.md](docs/legacy-protocol.md) from `docs/system.md:164` and
+`docs/delivery.md` only (S10-O1); no test or agent reads a real share. The read
+opens every file read-only, refuses symlinks and reparse points, never creates a
+lock or temporary directory, opens no journal and works with the service
+stopped. It reports the protocol version, channel ID, roles, per-role message
+counts, bytes, manifests, temporary directories, the advisory processed state,
+message roots and replies, an ordered parity digest, duplicate IDs and broken
+chains, with IDs, counts, sizes, digests, role names and share-relative paths
+only. It never prints a body, subject, attachment name or absolute path. A
+damaged share exits 0 with a content-free `problems` list; a missing or unmounted
+share is retryable `legacy_share_unavailable` (exit 4), an existing non-directory
+path is `invalid_request` (exit 2), an invalid, unsupported or mismatched channel
+is `legacy_channel_invalid` or `legacy_channel_mismatch` (exit 2), and the
+command is `operator_forbidden` (exit 5) inside an approved agent session before
+any read. F-053 adds no migration: server 001-015 and local 001-016 stay
+byte-identical. Native macOS and Windows path acceptance is deferred to F-065;
+the code is cross-checked with strict Clippy on both targets.
+
 ### Native acceptance checklist
 
 Use disposable state only: a fresh private `POSTQUAY_HOME`, synthetic JSON payloads, no live channels, no installed services and no real accounts. This is a procedure, not a claim that every row has been executed.

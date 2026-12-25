@@ -58,3 +58,4 @@ Generated from done stories and completion records.
 | F-050 | Install and update runtime skills | S09 | S | not measured | 2026-12-25 |
 | F-051 | Notifications and wake receipts | S09 | M | not measured | 2026-12-25 |
 | F-052 | Five-host compatibility pilot | S09 | M | not measured | 2026-12-25 |
+| F-053 | Read-only legacy inventory | S10 | S | not measured | 2026-12-25 |
