@@ -852,6 +852,16 @@ fn offset_checked_upload_publish_and_download() {
     {
         Ok(response) => response.status(),
         Err(ureq::Error::Status(status, _)) => status,
+        // The server may answer 413 and close before the client finishes
+        // writing the oversized body; the client then sees the closed socket
+        // instead of the status. Either way the body was refused unread.
+        Err(ureq::Error::Transport(transport))
+            if transport.kind() == ureq::ErrorKind::Io
+                && (transport.to_string().contains("Broken pipe")
+                    || transport.to_string().contains("Connection reset")) =>
+        {
+            413
+        }
         Err(error) => panic!("huge JSON request failed: {error}"),
     };
     assert_eq!(huge_status, 413, "a JSON body over 128 KiB stays refused");
