@@ -1,7 +1,7 @@
-//! Local journal schema 15 migration through the real `postquay service start`
+//! Local journal schema 16 migration through the real `postquay service start`
 //! binary. The detailed migration unit tests live in `src/journal.rs`; this
-//! test proves the checked-in schema-1 fixture upgrades in place to schema 15,
-//! stays at version 15 across restarts and creates no plaintext profile sidecar.
+//! test proves the checked-in schema-1 fixture upgrades in place to schema 16,
+//! stays at version 16 across restarts and creates no plaintext profile sidecar.
 
 use serde_json::Value;
 use std::fs;
@@ -124,7 +124,7 @@ fn profiles_empty(database: &Path) -> bool {
 }
 
 #[test]
-fn upgrades_the_schema_one_fixture_and_keeps_version_fifteen_across_restarts() {
+fn upgrades_the_schema_one_fixture_and_keeps_version_sixteen_across_restarts() {
     let home = home();
     let database = home.join("journal.sqlite");
     fs::copy(fixture(), &database).expect("copy fixture");
@@ -134,7 +134,7 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_fifteen_across_restarts() {
     wait_ready(&home);
     stop(&home, guard);
 
-    assert_eq!(version(&database), 15);
+    assert_eq!(version(&database), 16);
     assert!(profiles_empty(&database));
     {
         let connection = rusqlite::Connection::open(&database).expect("open database");
@@ -395,13 +395,89 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_fifteen_across_restarts() {
             )
             .expect("schema 15 index");
         assert!(audit_index);
+        for table in ["wake_settings", "wake_records"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("schema 16 table");
+            assert!(exists, "{table} must exist after the schema 16 upgrade");
+        }
+        for index in ["wake_records_by_binding", "wake_records_by_channel"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                    [index],
+                    |row| row.get(0),
+                )
+                .expect("schema 16 index");
+            assert!(exists, "{index} must exist after the schema 16 upgrade");
+        }
+        let settings_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('wake_settings')
+                 WHERE name IN ('binding_id','channel_id','agent_id','enabled','host',
+                                'launcher_program','launcher_args_json','coalesce_seconds',
+                                'rate_limit_per_hour','max_runtime_seconds','verified_at',
+                                'last_wake_at','updated_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("wake_settings columns");
+        assert_eq!(settings_columns, 13);
+        let record_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('wake_records')
+                 WHERE name IN ('channel_id','message_id','agent_id','binding_id',
+                                'received_at','notified_at','wake_requested_at',
+                                'session_started_at','claimed_at','handled_at',
+                                'wake_outcome','failure_class','coalesced','updated_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("wake_records columns");
+        assert_eq!(record_columns, 14);
+        let settings_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='wake_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("wake_settings sql");
+        for check in [
+            "coalesce_seconds BETWEEN 10 AND 3600",
+            "rate_limit_per_hour BETWEEN 1 AND 60",
+            "max_runtime_seconds BETWEEN 5 AND 3600",
+        ] {
+            assert!(
+                settings_sql.contains(check),
+                "schema 16 keeps the bound check {check}"
+            );
+        }
+        let record_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='wake_records'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("wake_records sql");
+        assert!(
+            record_sql.contains("wake_outcome IS NULL OR wake_outcome IN"),
+            "schema 16 constrains the wake outcome"
+        );
+        assert!(
+            record_sql.contains("coalesced INTEGER NOT NULL DEFAULT 0"),
+            "schema 16 keeps the coalesced counter"
+        );
     }
 
     for _ in 0..2 {
         let guard = start(&home);
         wait_ready(&home);
         stop(&home, guard);
-        assert_eq!(version(&database), 15);
+        assert_eq!(version(&database), 16);
         assert!(profiles_empty(&database));
     }
 
@@ -435,7 +511,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     {
         let connection = rusqlite::Connection::open(&database).expect("open");
         connection
-            .execute_batch("PRAGMA user_version = 16;")
+            .execute_batch("PRAGMA user_version = 17;")
             .expect("version");
     }
     let output = run(&newer, &["service", "start"]);
@@ -446,7 +522,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     );
     assert_eq!(
         version(&database),
-        16,
+        17,
         "the refusal must not modify the database"
     );
     let _ = fs::remove_dir_all(&newer);

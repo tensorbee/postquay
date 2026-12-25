@@ -430,6 +430,25 @@ fn raw_ipc_requires_a_session_and_rejects_overrides() {
         Some("unknown"),
         "context never reads the host name"
     );
+    // F-049: the grant advertises the bounded wait action and the capability
+    // block, so a raw request can discover the shipped surface.
+    assert!(
+        context["context"]["actions"]
+            .as_array()
+            .expect("actions")
+            .iter()
+            .any(|action| action.as_str() == Some("wait")),
+        "{context}"
+    );
+    assert_eq!(context["context"]["protocol"]["minor"].as_u64(), Some(1));
+    assert!(
+        context["context"]["commands"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .any(|command| command.as_str() == Some("inbox")),
+        "{context}"
+    );
 
     for fields in [
         json!({"cwd": root.to_str().unwrap()}),

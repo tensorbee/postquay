@@ -1,0 +1,10 @@
+{
+  "name": "thread_reads_a_resolved_thread",
+  "argv": ["thread", "{{thread_id}}", "--json"],
+  "session": "infra",
+  "expect": {
+    "exit": 0,
+    "ok": true,
+    "data_keys": ["thread_id", "state", "resolved_by", "messages", "count"]
+  }
+}

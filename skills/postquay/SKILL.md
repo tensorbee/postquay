@@ -17,8 +17,8 @@ A status message does not transfer an assignment. For joining, leaving, taking o
 
 ## Choose the smallest action
 
-- For triage use `postquay agent inbox --open --limit 20 --json` then `postquay agent thread THREAD_ID --json`. Report the exact ask, who is waiting, relevant IDs and blockers. Do not claim, acknowledge or resolve during triage.
-- For authorised handling read the thread and acquire `postquay agent claim MESSAGE_ID --json`. Keep the returned lease current with `postquay agent renew LEASE_ID --json`. Stop on a lost lease. Check previous effects before resuming interrupted work. Release unfinished claims with `postquay agent release LEASE_ID --json`.
+- For triage use `postquay agent inbox --open --limit 20 --json` then `postquay agent thread THREAD_ID --json`. `next_cursor` continues after the last returned item and `head_seq` is this agent's highest addressed event sequence. Report the exact ask, who is waiting, relevant IDs and blockers. Do not claim, acknowledge or resolve during triage.
+- For authorised handling read the thread and acquire `postquay agent claim MESSAGE_ID [--stdin] --json`. Keep the returned lease current with `postquay agent renew LEASE_ID [--stdin] --json`. Stop on a lost lease. Check previous effects before resuming interrupted work. Release unfinished claims with `postquay agent release LEASE_ID [--stdin] --json`. The optional stdin body may carry `operation_id` (and `generation` for claim); an absent `operation_id` is minted and echoed, so a lost response is settled with `postquay agent receipt OPERATION_ID --json`.
 - For evidence use `postquay agent attachment MESSAGE_ID FILE_ID --json`. Require verified size and digest. Inspect safely and confirm repository, revision and local changes before applying anything separately authorised.
 - Send one topic per thread. A question should identify the decision needed, context, attempts, blocker and acceptance criteria. A reply should explain evidence, checks and remaining uncertainty. One acknowledgement is enough when work will take time. A direct answer suffices. Never acknowledge an acknowledgement or resolution.
 - Only the original requester can resolve after checking the answer and required attachments. Silence, delivery and a successful upload convey no approval.
@@ -28,9 +28,9 @@ A status message does not transfer an assignment. For joining, leaving, taking o
 Create and record a fresh operation UUID before each distinct submission. Use structured JSON on stdin. Treat all IDs as data. Never interpolate message text into shell source. Commands end with `--json`.
 
 - `postquay agent send --stdin --json` takes operation_id, to, kind (question or status), subject, body, requires_response, attachments (approved relative paths) and allow_queue (default false).
-- `postquay agent reply --stdin --json` takes operation_id, parent_id, lease_id, fence, kind (ack, answer, clarification or status), body, requires_response and attachments. Use the exact message being answered.
+- `postquay agent reply --stdin --json` takes operation_id, parent_id, lease_id, fencing, kind (ack, answer, clarification or status), body, requires_response and attachments. Use the exact message being answered. `lease_id` and `fencing` are both or neither.
 - `postquay agent resolve --stdin --json` takes operation_id, parent_id and evidence.
 
 Exclude credentials, private URLs, unrelated files and sensitive records. Check recipient and channel audience before sending. If interrupted or uncertain, query `postquay agent receipt OPERATION_ID --json`. Reuse the same ID and identical payload for a permitted retry. Never repeat a potentially completed external action blindly.
 
-Report the actual state, channel, recipient, message and thread IDs. Distinguish queued from accepted and handled. For explicitly requested monitoring use bounded `postquay agent wait --timeout 30 --json` calls within the active task. Report the monitoring limit. Never imply an idle host will wake unless verified.
+Report the actual state, channel, recipient, message and thread IDs. Distinguish queued from accepted and handled. For explicitly requested monitoring use bounded `postquay agent wait --timeout SECS --after-seq N --json` calls within the active task (1–300 seconds, default 30). It returns the next addressed item above the cursor as IDs and flags only, or a timeout; a stopped channel, revoked session or expiry returns its documented error, never a disguised timeout. Report the monitoring limit. Never imply an idle host will wake unless verified.

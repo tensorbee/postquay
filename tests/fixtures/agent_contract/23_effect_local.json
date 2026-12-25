@@ -1,0 +1,11 @@
+{
+  "name": "effect_fails_closed_on_a_local_channel",
+  "argv": ["effect", "record", "--stdin", "--json"],
+  "stdin": "{\"operation_id\":\"{{operation_id}}\",\"lease_id\":\"{{random_uuid}}\",\"effect_id\":\"{{random_uuid}}\",\"effect_ref\":\"synthetic-contract\",\"phase\":\"intent\"}",
+  "session": "infra",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "unsupported"
+  }
+}

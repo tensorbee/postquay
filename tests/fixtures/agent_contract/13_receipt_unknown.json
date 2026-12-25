@@ -1,0 +1,10 @@
+{
+  "name": "receipt_refuses_an_unknown_operation",
+  "argv": ["receipt", "{{random_uuid}}", "--json"],
+  "session": "infra",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "unknown_receipt"
+  }
+}

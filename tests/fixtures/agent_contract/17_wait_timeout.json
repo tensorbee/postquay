@@ -1,0 +1,10 @@
+{
+  "name": "wait_times_out_without_a_new_item",
+  "argv": ["wait", "--timeout", "1", "--json"],
+  "session": "owner",
+  "expect": {
+    "exit": 0,
+    "ok": true,
+    "data_keys": ["reason", "after_seq", "waited_seconds", "item"]
+  }
+}

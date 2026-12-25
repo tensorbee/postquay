@@ -92,6 +92,47 @@ pub struct ChannelView {
     pub held_drafts: Vec<HeldDraftView>,
     /// The bounded coordination block, `None` for a local channel.
     pub coordination: Option<CoordBlockView>,
+    /// The bounded per-channel wake block (F-051). `None` when the snapshot
+    /// dropped it to fit the wire budget.
+    pub wake: Option<WakeBlockView>,
+}
+
+/// The bounded per-channel wake block carried by the snapshot (F-051). IDs,
+/// integers, state words and timestamps only: it never carries a launcher, a
+/// body, a subject or a label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeBlockView {
+    pub bindings: Vec<WakeBindingView>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeBindingView {
+    pub binding_id: String,
+    pub agent_id: String,
+    pub host: Option<String>,
+    pub mode: String,
+    pub enabled: bool,
+    pub configured: bool,
+    pub verified: bool,
+    pub awaiting_session: bool,
+    pub coalesce_seconds: i64,
+    pub rate_limit_per_hour: i64,
+    pub max_runtime_seconds: i64,
+    pub received: i64,
+    pub notified: i64,
+    pub wake_requested: i64,
+    pub session_started: i64,
+    pub claimed: i64,
+    pub handled: i64,
+    pub failures: Vec<WakeFailureView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeFailureView {
+    pub message_id: String,
+    pub failure_class: String,
+    pub at: String,
 }
 
 /// The bounded per-channel coordination block carried by the snapshot (F-038).
@@ -469,6 +510,11 @@ pub enum OperatorAction {
         profile: String,
         operation_id: String,
     },
+    /// Disable one binding's host wake from the W view (F-051). The typed
+    /// DISABLE confirmation is given before this action is submitted.
+    WakeDisable {
+        binding_id: String,
+    },
     /// Accept, decline or cancel one proposal from the handover view (F-038).
     ProposalRespond {
         channel: String,
@@ -628,6 +674,8 @@ pub enum LiveView {
     Lifecycle,
     /// The retention preview screen opened with Z (F-044).
     History,
+    /// The content-free wake activity view opened with W (F-051).
+    Wake,
 }
 
 /// One bounded coordination read, parsed from the operator IPC response. IDs,
@@ -1959,6 +2007,8 @@ pub enum CoordFormKind {
     /// is the server's short name used in the `POLICY` phrase; it is empty for
     /// a local policy.
     HistoryPolicy { server_channel: String },
+    /// W: the typed DISABLE confirmation for one binding's host wake (F-051).
+    WakeDisableConfirm { binding_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1989,6 +2039,7 @@ impl CoordForm {
             CoordFormKind::JoinConfirm => Some("JOIN".to_owned()),
             CoordFormKind::HistoryTrimConfirm { phrase, .. } => Some(phrase.clone()),
             CoordFormKind::HistoryPolicy { .. } => None,
+            CoordFormKind::WakeDisableConfirm { .. } => Some("DISABLE".to_owned()),
         }
     }
 
@@ -2272,7 +2323,102 @@ impl ChannelView {
                 .get("coordination")
                 .filter(|block| !block.is_null())
                 .and_then(CoordBlockView::from_value),
+            wake: value
+                .get("wake")
+                .filter(|block| !block.is_null())
+                .and_then(WakeBlockView::from_value),
             threads,
+        })
+    }
+}
+
+impl WakeBlockView {
+    fn from_value(value: &Value) -> Option<Self> {
+        let bindings = value.get("bindings")?.as_array()?;
+        Some(Self {
+            bindings: bindings
+                .iter()
+                .filter_map(WakeBindingView::from_value)
+                .collect(),
+            truncated: value
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+}
+
+impl WakeBindingView {
+    fn from_value(value: &Value) -> Option<Self> {
+        let binding_id = value.get("binding_id")?.as_str()?.to_owned();
+        let agent_id = value.get("agent_id")?.as_str()?.to_owned();
+        let counts = value.get("counts");
+        let count = |name: &str| {
+            counts
+                .and_then(|counts| counts.get(name))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        };
+        Some(Self {
+            binding_id,
+            agent_id,
+            host: value
+                .get("host")
+                .and_then(Value::as_str)
+                .map(|host| sanitize(host, 32)),
+            mode: sanitize(
+                value.get("mode").and_then(Value::as_str).unwrap_or("local"),
+                16,
+            ),
+            enabled: value
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            configured: value
+                .get("configured")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            verified: value
+                .get("verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            awaiting_session: value
+                .get("awaiting_session")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            coalesce_seconds: value
+                .get("coalesce_seconds")
+                .and_then(Value::as_i64)
+                .unwrap_or(60),
+            rate_limit_per_hour: value
+                .get("rate_limit_per_hour")
+                .and_then(Value::as_i64)
+                .unwrap_or(6),
+            max_runtime_seconds: value
+                .get("max_runtime_seconds")
+                .and_then(Value::as_i64)
+                .unwrap_or(300),
+            received: count("received"),
+            notified: count("notified"),
+            wake_requested: count("wake_requested"),
+            session_started: count("session_started"),
+            claimed: count("claimed"),
+            handled: count("handled"),
+            failures: value
+                .get("failures")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            Some(WakeFailureView {
+                                message_id: row.get("message_id")?.as_str()?.to_owned(),
+                                failure_class: sanitize(row.get("failure_class")?.as_str()?, 32),
+                                at: sanitize(row.get("at")?.as_str()?, 32),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -3816,6 +3962,9 @@ impl LiveState {
                 KeyAction::Continue
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
+                if self.view == LiveView::Wake {
+                    return KeyAction::Refresh;
+                }
                 if self.view == LiveView::Departure {
                     return self.preview_leave();
                 }
@@ -3848,6 +3997,9 @@ impl LiveState {
                 };
                 self.coord_loading = true;
                 KeyAction::Submit(OperatorAction::CoordinationRead { channel, profile })
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') if self.view == LiveView::Wake => {
+                self.open_wake_disable_confirm()
             }
             KeyCode::Char(' ') if self.view == LiveView::Transfer => {
                 self.toggle_transfer_item();
@@ -3963,6 +4115,10 @@ impl LiveState {
                 .as_ref()
                 .map_or(0, |coord| coord.assignments.len() + coord.duties.len() + 1),
             LiveView::Departure => self.coord.as_ref().map_or(0, |coord| coord.eligible.len()),
+            LiveView::Wake => self
+                .selected_channel()
+                .and_then(|channel| channel.wake.as_ref())
+                .map_or(0, |block| block.bindings.len()),
             _ => 0,
         }
     }
@@ -4022,6 +4178,7 @@ impl LiveState {
             LiveView::Detach => self.open_detach_confirm(),
             LiveView::Lifecycle => self.open_lifecycle_confirm_from_preview(),
             LiveView::History => KeyAction::Continue,
+            LiveView::Wake => KeyAction::Continue,
             LiveView::Join | LiveView::Channels => KeyAction::Continue,
         }
     }
@@ -4610,6 +4767,66 @@ impl LiveState {
         let _ = preview;
     }
 
+    fn open_wake_view(&mut self) -> KeyAction {
+        let available = self
+            .selected_channel()
+            .and_then(|channel| channel.wake.as_ref())
+            .is_some_and(|block| !block.bindings.is_empty());
+        if self.selected_channel().is_none() {
+            self.set_action_notice("Select a channel first.", true, false);
+            return KeyAction::Continue;
+        }
+        self.view = LiveView::Wake;
+        self.selection = 0;
+        self.action_notice = None;
+        if !available {
+            self.set_action_notice(
+                "No wake block in this snapshot · press R to re-read.",
+                false,
+                false,
+            );
+        }
+        KeyAction::Continue
+    }
+
+    fn open_wake_disable_confirm(&mut self) -> KeyAction {
+        let Some(channel) = self.selected_channel() else {
+            return KeyAction::Continue;
+        };
+        let Some(binding) = channel
+            .wake
+            .as_ref()
+            .and_then(|block| block.bindings.get(self.selection))
+        else {
+            self.set_action_notice(
+                "Select a binding first · press R to re-read the wake block.",
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        };
+        if !binding.enabled {
+            self.set_action_notice("This binding is already local-only.", false, false);
+            return KeyAction::Continue;
+        }
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::WakeDisableConfirm {
+                binding_id: binding.binding_id.clone(),
+            },
+            fields: vec![CoordField {
+                label: "Type DISABLE",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: channel.id.clone(),
+            channel_name: channel.name.clone(),
+            profile: channel.profile.clone().unwrap_or_default(),
+            error: String::new(),
+        });
+        KeyAction::Continue
+    }
+
     fn open_detach_confirm(&mut self) -> KeyAction {
         let Some(detach) = self.detach.as_ref() else {
             return KeyAction::Continue;
@@ -4965,6 +5182,17 @@ impl LiveState {
                     confirm: (!confirm.is_empty()).then_some(confirm),
                 })
             }
+            CoordFormKind::WakeDisableConfirm { binding_id } => {
+                if let Some(reason) = self.mutation_block() {
+                    form.error = reason.to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                self.coord_form = None;
+                KeyAction::Submit(OperatorAction::WakeDisable {
+                    binding_id: binding_id.clone(),
+                })
+            }
             CoordFormKind::LifecycleConfirm {
                 action,
                 ticket_id,
@@ -5064,6 +5292,7 @@ impl LiveState {
             KeyCode::Char('v') | KeyCode::Char('V') => self.open_view(LiveView::Departure),
             KeyCode::Char('l') | KeyCode::Char('L') => self.open_view(LiveView::Detach),
             KeyCode::Char('z') | KeyCode::Char('Z') => self.open_view(LiveView::History),
+            KeyCode::Char('w') | KeyCode::Char('W') => self.open_wake_view(),
             KeyCode::Char('y') | KeyCode::Char('Y') => self.open_view(LiveView::Lifecycle),
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => KeyAction::Quit,
             KeyCode::Char('r') | KeyCode::Char('R') => KeyAction::Refresh,
@@ -5335,6 +5564,22 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
             service::history_cancel(Some(profile), job_id)
         }
         OperatorAction::JobStatus { profile, job_id } => service::job_status(Some(profile), job_id),
+        OperatorAction::WakeDisable { binding_id } => {
+            // The typed DISABLE confirmation was given in the terminal; the
+            // service cancels pending wakes in the same short transaction.
+            service::wake_configure(
+                binding_id,
+                false,
+                true,
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            )
+        }
         OperatorAction::Detach { channel, profile } => {
             // The terminal detach never settles pending work implicitly; the
             // CLI exposes the explicit keep, discard and export flags.
@@ -5564,6 +5809,9 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
             format!("Cancellation requested for job {job_id}.")
         }
         OperatorAction::JobStatus { job_id, .. } => format!("Job {job_id} read."),
+        OperatorAction::WakeDisable { .. } => {
+            "Host wake disabled · pending wakes cancelled.".to_owned()
+        }
         OperatorAction::Detach { channel, .. } => {
             format!("Detached {channel} locally · no server call.")
         }
@@ -5744,6 +5992,7 @@ mod tests {
             cache_cleared_at: None,
             held_drafts: Vec::new(),
             coordination: None,
+            wake: None,
         }
     }
 

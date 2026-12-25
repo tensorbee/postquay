@@ -1,0 +1,10 @@
+{
+  "name": "send_requires_an_explicit_stdin_flag",
+  "argv": ["send", "--json"],
+  "session": "none",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "stdin_required"
+  }
+}

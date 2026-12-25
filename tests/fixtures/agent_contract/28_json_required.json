@@ -1,0 +1,10 @@
+{
+  "name": "json_is_required_before_dispatch",
+  "argv": ["context"],
+  "session": "none",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "json_required"
+  }
+}

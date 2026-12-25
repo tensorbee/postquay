@@ -1,0 +1,10 @@
+{
+  "name": "claim_fails_closed_on_a_local_channel",
+  "argv": ["claim", "{{random_uuid}}", "--json"],
+  "session": "infra",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "unsupported"
+  }
+}

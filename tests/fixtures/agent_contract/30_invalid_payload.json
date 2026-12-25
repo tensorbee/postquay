@@ -1,0 +1,11 @@
+{
+  "name": "send_refuses_non_json_stdin",
+  "argv": ["send", "--stdin", "--json"],
+  "stdin": "not-json",
+  "session": "infra",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "invalid_payload"
+  }
+}

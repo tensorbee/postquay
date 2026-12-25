@@ -1,0 +1,10 @@
+{
+  "name": "an_unknown_agent_verb_is_a_usage_refusal",
+  "argv": ["bogus", "--json"],
+  "session": "none",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "unsupported_command"
+  }
+}

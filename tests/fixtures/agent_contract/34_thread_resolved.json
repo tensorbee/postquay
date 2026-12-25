@@ -1,0 +1,11 @@
+{
+  "name": "reply_refuses_a_resolved_thread",
+  "argv": ["reply", "--stdin", "--json"],
+  "stdin": "{\"operation_id\":\"{{operation_id}}\",\"parent_id\":\"{{thread_id}}\",\"kind\":\"ack\",\"body\":\"late\"}",
+  "session": "owner",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "thread_resolved"
+  }
+}

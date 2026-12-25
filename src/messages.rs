@@ -9,16 +9,17 @@ use crate::bindings::Context;
 use crate::domain::ErrorBody;
 use crate::spool;
 use crate::threads::{self, ThreadMessage};
+use base64::Engine;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-const MAX_BODY: usize = 65_536;
-const MAX_SUBJECT: usize = 512;
-const MAX_INBOX: usize = 100;
-const MAX_THREAD: usize = 200;
+const MAX_BODY: usize = crate::contract::BODY_BYTES;
+const MAX_SUBJECT: usize = crate::contract::SUBJECT_BYTES;
+const MAX_INBOX: usize = crate::contract::INBOX_MAX;
+const MAX_THREAD: usize = crate::contract::THREAD_MAX;
 
 const SEND_FIELDS: &[&str] = &[
     "operation_id",
@@ -2605,10 +2606,122 @@ pub fn accept_held(
     Ok(())
 }
 
-pub fn inbox(connection: &Connection, context: &Context) -> Result<Value, ErrorBody> {
+/// The highest event sequence addressed to the caller's agent, or 0 when none
+/// is addressed. It is content-free and bound to the session's channel and
+/// agent (F-049).
+pub fn addressed_head(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<i64, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT COALESCE(MAX(e.sequence), 0)
+             FROM messages m
+             JOIN events e ON e.channel_id = m.channel_id
+                         AND e.kind = 'message_published'
+                         AND json_extract(e.payload, '$.message_id') = m.message_id
+             WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2",
+            params![channel_id, agent_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
+
+/// The next addressed message above `after_seq` (the lowest committed
+/// sequence), as IDs and flags only (F-049 wait). Content never leaves the
+/// journal here.
+pub fn addressed_item_above(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    after_seq: i64,
+) -> Result<Option<Value>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT m.message_id, m.thread_id, m.kind, m.requires_response
+             FROM messages m
+             JOIN events e ON e.channel_id = m.channel_id
+                         AND e.kind = 'message_published'
+                         AND json_extract(e.payload, '$.message_id') = m.message_id
+             WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2
+               AND e.sequence > ?3
+             ORDER BY e.sequence ASC
+             LIMIT 1",
+            params![channel_id, agent_id, after_seq],
+            |row| {
+                Ok(json!({
+                    "message_id": row.get::<_, String>(0)?,
+                    "thread_id": row.get::<_, String>(1)?,
+                    "kind": row.get::<_, String>(2)?,
+                    "requires_response": row.get::<_, i64>(3)? != 0,
+                }))
+            },
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+/// The opaque inbox cursor: `base64url(channel_id|agent_id|seq)`. It carries
+/// only IDs and an integer and is validated against the session's channel and
+/// agent, so one session cannot page another's inbox.
+const CURSOR_MAX_BYTES: usize = crate::contract::CURSOR_BYTES;
+
+fn encode_cursor(channel_id: &str, agent_id: &str, sequence: i64) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(format!("{channel_id}|{agent_id}|{sequence}"))
+}
+
+fn cursor_sequence(cursor: &str, context: &Context) -> Result<i64, ErrorBody> {
+    if cursor.is_empty() || cursor.len() > CURSOR_MAX_BYTES {
+        return Err(ErrorBody::invalid_request());
+    }
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor)
+        .map_err(|_| ErrorBody::invalid_request())?;
+    let text = std::str::from_utf8(&decoded).map_err(|_| ErrorBody::invalid_request())?;
+    let mut parts = text.split('|');
+    let (Some(channel_id), Some(agent_id), Some(sequence), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ErrorBody::invalid_request());
+    };
+    if channel_id != context.channel_id || agent_id != context.agent_id {
+        return Err(ErrorBody::invalid_request());
+    }
+    let sequence = sequence
+        .parse::<i64>()
+        .map_err(|_| ErrorBody::invalid_request())?;
+    if sequence < 0 {
+        return Err(ErrorBody::invalid_request());
+    }
+    Ok(sequence)
+}
+
+/// `inbox --open --limit N --cursor C`: addressed summaries ordered by committed
+/// event sequence. `--open` excludes only resolved threads; a reply awaiting
+/// verification stays visible. The cursor continues after the last returned
+/// addressed item, and the response carries the caller's addressed `head_seq`
+/// so `wait --after-seq` can start at the head (F-049).
+pub fn inbox(
+    connection: &Connection,
+    context: &Context,
+    open: bool,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<Value, ErrorBody> {
+    let limit = limit.clamp(1, MAX_INBOX);
+    let after_seq = match cursor {
+        Some(cursor) => cursor_sequence(cursor, context)?,
+        None => 0,
+    };
+    let head_seq = addressed_head(connection, &context.channel_id, &context.agent_id)?;
+    // Read one row beyond the response bound so `next_cursor` can advance past a
+    // block of resolved threads without claiming the inbox is exhausted.
+    let scan = MAX_INBOX + 1;
     let mut statement = connection
         .prepare(
-            "SELECT m.message_id, m.thread_id, m.parent_id,
+            "SELECT e.sequence, m.message_id, m.thread_id, m.parent_id,
                     s.display_name, m.kind, m.subject, m.requires_response, m.created_at,
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
                     m.actor_device_id, m.actor_hostname, m.actor_session_id
@@ -2619,59 +2732,82 @@ pub fn inbox(connection: &Connection, context: &Context) -> Result<Value, ErrorB
              JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2
+               AND e.sequence > ?3
              ORDER BY e.sequence
-             LIMIT ?3",
+             LIMIT ?4",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
         .query_map(
-            params![&context.channel_id, &context.agent_id, MAX_INBOX as i64 + 1],
+            params![
+                &context.channel_id,
+                &context.agent_id,
+                after_seq,
+                scan as i64
+            ],
             |row| {
                 Ok(json!({
-                    "message_id": row.get::<_, String>(0)?,
-                    "thread_id": row.get::<_, String>(1)?,
-                    "parent_id": row.get::<_, Option<String>>(2)?,
-                    "sender": row.get::<_, String>(3)?,
-                    "kind": row.get::<_, String>(4)?,
-                    "subject": row.get::<_, String>(5)?,
-                    "requires_response": row.get::<_, i64>(6)? != 0,
-                    "created_at": row.get::<_, String>(7)?,
+                    "sequence": row.get::<_, i64>(0)?,
+                    "message_id": row.get::<_, String>(1)?,
+                    "thread_id": row.get::<_, String>(2)?,
+                    "parent_id": row.get::<_, Option<String>>(3)?,
+                    "sender": row.get::<_, String>(4)?,
+                    "kind": row.get::<_, String>(5)?,
+                    "subject": row.get::<_, String>(6)?,
+                    "requires_response": row.get::<_, i64>(7)? != 0,
+                    "created_at": row.get::<_, String>(8)?,
                     "attribution": {
-                        "agent": row.get::<_, String>(8)?,
-                        "account_id": row.get::<_, String>(9)?,
-                        "username": row.get::<_, String>(10)?,
-                        "device_id": row.get::<_, String>(11)?,
-                        "hostname": row.get::<_, String>(12)?,
-                        "session_id": row.get::<_, String>(13)?,
+                        "agent": row.get::<_, String>(9)?,
+                        "account_id": row.get::<_, String>(10)?,
+                        "username": row.get::<_, String>(11)?,
+                        "device_id": row.get::<_, String>(12)?,
+                        "hostname": row.get::<_, String>(13)?,
+                        "session_id": row.get::<_, String>(14)?,
                     },
                 }))
             },
         )
         .map_err(|_| journal_error())?;
+    let rows = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())?;
+    let truncated_scan = rows.len() == scan;
 
     let mut messages = Vec::new();
     let mut summaries: HashMap<String, ThreadSummary> = HashMap::new();
-    for row in rows {
-        let mut value = row.map_err(|_| journal_error())?;
-        let message_id = value["message_id"]
-            .as_str()
-            .ok_or_else(journal_error)?
-            .to_owned();
+    let mut last_scanned = None;
+    let mut last_included = None;
+    let mut stopped_at_limit = false;
+    for mut value in rows {
+        let sequence = value["sequence"].as_i64().ok_or_else(journal_error)?;
+        last_scanned = Some(sequence);
         let thread_id = value["thread_id"]
             .as_str()
             .ok_or_else(journal_error)?
             .to_owned();
-        if let Some(target) = value.as_object_mut() {
-            target.insert(
-                "attachments".into(),
-                message_attachments(connection, &context.channel_id, &message_id)?,
-            );
-        }
         if !summaries.contains_key(&thread_id) {
             let summary = thread_summary(connection, &context.channel_id, &thread_id)?;
             summaries.insert(thread_id.clone(), summary);
         }
         let summary = summaries.get(&thread_id).expect("summary cached above");
+        if open && summary.state == Some(threads::ThreadState::Resolved) {
+            continue;
+        }
+        if messages.len() >= limit {
+            stopped_at_limit = true;
+            break;
+        }
+        let message_id = value["message_id"]
+            .as_str()
+            .ok_or_else(journal_error)?
+            .to_owned();
+        if let Some(target) = value.as_object_mut() {
+            target.remove("sequence");
+            target.insert(
+                "attachments".into(),
+                message_attachments(connection, &context.channel_id, &message_id)?,
+            );
+        }
         if let (Some(target), Some(fields)) =
             (value.as_object_mut(), thread_fields(summary).as_object())
         {
@@ -2679,12 +2815,33 @@ pub fn inbox(connection: &Connection, context: &Context) -> Result<Value, ErrorB
                 target.insert(key.clone(), field.clone());
             }
         }
+        last_included = Some(sequence);
         messages.push(value);
     }
     if messages.len() > MAX_INBOX {
         return Err(result_too_large());
     }
-    Ok(json!({"messages": messages, "count": messages.len()}))
+    let next_cursor = if let Some(sequence) = last_included {
+        (stopped_at_limit || truncated_scan)
+            .then(|| encode_cursor(&context.channel_id, &context.agent_id, sequence))
+    } else if truncated_scan {
+        // Every scanned row was filtered out; advance past the block so the
+        // caller can reach later items instead of seeing an empty, final page.
+        let sequence = last_scanned.unwrap_or(after_seq);
+        Some(encode_cursor(
+            &context.channel_id,
+            &context.agent_id,
+            sequence,
+        ))
+    } else {
+        None
+    };
+    Ok(json!({
+        "messages": messages,
+        "count": messages.len(),
+        "next_cursor": next_cursor,
+        "head_seq": head_seq,
+    }))
 }
 
 pub fn thread(
@@ -3725,13 +3882,150 @@ mod tests {
             connection: None,
         };
 
-        let inbox = inbox(journal.connection(), &context).unwrap();
+        let inbox = inbox(
+            journal.connection(),
+            &context,
+            false,
+            crate::contract::INBOX_MAX,
+            None,
+        )
+        .unwrap();
         assert_eq!(inbox["messages"][0]["message_id"].as_str(), Some(question));
         assert_eq!(inbox["messages"][1]["message_id"].as_str(), Some(second));
 
         let thread = thread(journal.connection(), &context, question).unwrap();
         assert_eq!(thread["messages"][0]["message_id"].as_str(), Some(question));
         assert_eq!(thread["messages"][1]["message_id"].as_str(), Some(answer));
+    }
+
+    #[test]
+    fn inbox_open_limit_cursor_and_head_are_session_bound() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (channel_id, infra, owner, infra_attribution, owner_attribution) =
+            local_pair(&mut journal);
+
+        let mut roots = Vec::new();
+        for body in ["one", "two", "three"] {
+            let sent = send(
+                journal.connection_mut(),
+                &infra,
+                &infra_attribution,
+                &send_fields(&Uuid::new_v4().to_string(), false, body),
+            )
+            .unwrap();
+            roots.push(sent["message_id"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(
+            addressed_head(journal.connection(), &channel_id, &owner.agent_id).unwrap(),
+            3
+        );
+
+        let first = inbox(journal.connection(), &owner, false, 2, None).unwrap();
+        assert_eq!(first["count"].as_u64(), Some(2));
+        assert_eq!(
+            first["messages"][0]["message_id"].as_str(),
+            Some(&roots[0][..])
+        );
+        assert_eq!(
+            first["messages"][1]["message_id"].as_str(),
+            Some(&roots[1][..])
+        );
+        assert_eq!(first["head_seq"].as_i64(), Some(3));
+        let cursor = first["next_cursor"]
+            .as_str()
+            .expect("next cursor")
+            .to_owned();
+
+        let second = inbox(journal.connection(), &owner, false, 2, Some(&cursor)).unwrap();
+        assert_eq!(second["count"].as_u64(), Some(1));
+        assert_eq!(
+            second["messages"][0]["message_id"].as_str(),
+            Some(&roots[2][..])
+        );
+        assert!(second["next_cursor"].is_null(), "the page is exhausted");
+
+        // A foreign or malformed cursor is refused, never paged.
+        let foreign = encode_cursor(&channel_id, "00000000-0000-4000-8000-0000000000ff", 1);
+        assert_eq!(
+            inbox(journal.connection(), &owner, false, 20, Some(&foreign))
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+        assert_eq!(
+            inbox(
+                journal.connection(),
+                &owner,
+                false,
+                20,
+                Some("not-a-cursor")
+            )
+            .unwrap_err()
+            .code,
+            "invalid_request"
+        );
+
+        // The wait hint above an older sequence returns the next item, with
+        // only IDs and flags.
+        let item = addressed_item_above(journal.connection(), &channel_id, &owner.agent_id, 1)
+            .unwrap()
+            .expect("a newer addressed item");
+        assert_eq!(item["message_id"].as_str(), Some(&roots[1][..]));
+        assert_eq!(item["thread_id"].as_str(), Some(&roots[1][..]));
+        assert_eq!(item["kind"].as_str(), Some("question"));
+        assert_eq!(item["requires_response"].as_bool(), Some(true));
+        assert!(item.get("body").is_none());
+        assert!(item.get("subject").is_none());
+
+        // The owner answers the second thread and the requester resolves it, so
+        // `--open` excludes only that resolved thread and keeps the other two.
+        let answer = reply(
+            journal.connection_mut(),
+            &owner,
+            &owner_attribution,
+            &fields(json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "parent_id": roots[1],
+                "kind": "answer",
+                "body": "done",
+            })),
+        )
+        .unwrap();
+        let answer_id = answer["message_id"].as_str().unwrap().to_owned();
+        resolve(
+            journal.connection_mut(),
+            &infra,
+            &infra_attribution,
+            &fields(json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "parent_id": answer_id,
+                "body": "closed",
+            })),
+            &[],
+            None,
+        )
+        .unwrap();
+
+        let open = inbox(
+            journal.connection(),
+            &owner,
+            true,
+            crate::contract::INBOX_MAX,
+            None,
+        )
+        .unwrap();
+        assert_eq!(open["count"].as_u64(), Some(2));
+        assert_eq!(
+            open["messages"][0]["message_id"].as_str(),
+            Some(&roots[0][..])
+        );
+        assert_eq!(
+            open["messages"][1]["message_id"].as_str(),
+            Some(&roots[2][..])
+        );
+        for message in open["messages"].as_array().expect("messages") {
+            assert_ne!(message["thread_state"].as_str(), Some("resolved"));
+        }
     }
 
     fn local_context(channel_id: &str, agent_id: &str, agent: &str) -> Context {
@@ -3957,7 +4251,14 @@ mod tests {
         );
 
         // Inbox and thread JSON derive the state and requester on both sides.
-        let inbox = inbox(journal.connection(), &owner).unwrap();
+        let inbox = inbox(
+            journal.connection(),
+            &owner,
+            false,
+            crate::contract::INBOX_MAX,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             inbox["messages"][0]["thread_state"].as_str(),
             Some("resolved")

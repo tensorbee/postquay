@@ -1,0 +1,10 @@
+{
+  "name": "wait_refuses_a_zero_timeout",
+  "argv": ["wait", "--timeout", "0", "--json"],
+  "session": "owner",
+  "expect": {
+    "exit": 2,
+    "ok": false,
+    "error_code": "invalid_payload"
+  }
+}

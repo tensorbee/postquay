@@ -52,3 +52,7 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S08 · [F-046 Authorised server history trim](as-built/S08/F-046.md) · 2026-12-25
 - S08 · [F-047 Offline and backup convergence](as-built/S08/F-047.md) · 2026-12-25
 - S08 · [F-048 Retention controls and automation](as-built/S08/F-048.md) · 2026-12-25
+- S09 · [F-049 Versioned agent command contract](as-built/S09/F-049.md) · 2026-12-25
+- S09 · [F-050 Install and update runtime skills](as-built/S09/F-050.md) · 2026-12-25
+- S09 · [F-051 Notifications and wake receipts](as-built/S09/F-051.md) · 2026-12-25
+- S09 · [F-052 Five-host compatibility pilot](as-built/S09/F-052.md) · 2026-12-25

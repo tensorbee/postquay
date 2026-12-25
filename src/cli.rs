@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use uuid::Uuid;
 
-const MAX_STDIN: usize = 128 * 1024;
+const MAX_STDIN: usize = crate::contract::STDIN_BYTES;
 const MAX_INVITATION: usize = 512;
 const RESERVED_FIELDS: &[&str] = &[
     "version",
@@ -161,6 +161,31 @@ enum JobCommand {
     },
 }
 
+enum SkillsCommand {
+    /// Show target paths, conflicts and diffs without writing anything (F-050).
+    Plan {
+        host: Option<String>,
+        project: Option<String>,
+    },
+    /// Write the bundled skills into the selected host roots (F-050).
+    Install {
+        host: Option<String>,
+        project: Option<String>,
+        force: bool,
+    },
+    /// Rewrite only managed files whose bundled digest changed (F-050).
+    Update {
+        host: Option<String>,
+        project: Option<String>,
+        force: bool,
+    },
+    /// Remove only files whose digest still matches the manifest (F-050).
+    Uninstall {
+        host: Option<String>,
+        project: Option<String>,
+    },
+}
+
 enum HistoryCommand {
     /// Preview retention eligibility for one channel (F-044).
     Preview {
@@ -215,6 +240,29 @@ enum HistoryCommand {
     },
 }
 
+/// The opt-in host wake surface (F-051). Both commands are operator-only.
+enum WakeCommand {
+    /// Read the per-binding wake state and bounded failure log.
+    Status {
+        binding: Option<String>,
+        channel: Option<String>,
+        profile: Option<String>,
+    },
+    /// Enable or disable one binding's fixed launcher.
+    Configure {
+        binding: String,
+        enable: bool,
+        disable: bool,
+        host: Option<String>,
+        launcher: Option<String>,
+        launcher_args: Vec<String>,
+        coalesce_seconds: Option<i64>,
+        rate_limit_per_hour: Option<i64>,
+        max_runtime_seconds: Option<i64>,
+        yes: bool,
+    },
+}
+
 enum Route {
     Demo,
     Tui,
@@ -223,13 +271,21 @@ enum Route {
     AgentSend(Vec<String>),
     AgentReply(Vec<String>),
     AgentResolve,
-    AgentInbox,
+    AgentInbox {
+        open: bool,
+        limit: Option<usize>,
+        cursor: Option<String>,
+    },
+    AgentWait {
+        timeout_seconds: u64,
+        after_seq: Option<i64>,
+    },
     AgentThread(String),
     AgentReceipt(String),
     AgentAttachment(String, i64),
-    AgentClaim(String),
-    AgentRenew(String),
-    AgentRelease(String),
+    AgentClaim(String, bool),
+    AgentRenew(String, bool),
+    AgentRelease(String, bool),
     AgentEffectRecord,
     AgentEffectResolve,
     AgentCoordination,
@@ -252,7 +308,6 @@ enum Route {
         confirm: String,
         reconcile_required: bool,
     },
-    AgentOther,
     Service(ServiceCommand),
     Serve {
         config: String,
@@ -260,8 +315,10 @@ enum Route {
     },
     Channel(ChannelCommand),
     History(HistoryCommand),
+    Wake(WakeCommand),
     Backup(BackupCommand),
     Job(JobCommand),
+    Skills(SkillsCommand),
     Bind {
         path: String,
         channel: String,
@@ -340,15 +397,23 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::AgentSend(attachments) => agent_message(session.as_deref(), "send", &attachments),
         Route::AgentReply(attachments) => agent_message(session.as_deref(), "reply", &attachments),
         Route::AgentResolve => agent_message(session.as_deref(), "resolve", &[]),
-        Route::AgentInbox => agent_inbox(session.as_deref()),
+        Route::AgentInbox {
+            open,
+            limit,
+            cursor,
+        } => agent_inbox(session.as_deref(), open, limit, cursor.as_deref()),
+        Route::AgentWait {
+            timeout_seconds,
+            after_seq,
+        } => agent_wait(session.as_deref(), timeout_seconds, after_seq),
         Route::AgentThread(thread_id) => agent_thread(session.as_deref(), &thread_id),
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
         Route::AgentAttachment(message_id, file_id) => {
             agent_attachment(session.as_deref(), &message_id, file_id)
         }
-        Route::AgentClaim(message_id) => agent_claim(session.as_deref(), &message_id),
-        Route::AgentRenew(lease_id) => agent_renew(session.as_deref(), &lease_id),
-        Route::AgentRelease(lease_id) => agent_release(session.as_deref(), &lease_id),
+        Route::AgentClaim(message_id, stdin) => agent_claim(session.as_deref(), &message_id, stdin),
+        Route::AgentRenew(lease_id, stdin) => agent_renew(session.as_deref(), &lease_id, stdin),
+        Route::AgentRelease(lease_id, stdin) => agent_release(session.as_deref(), &lease_id, stdin),
         Route::AgentEffectRecord => agent_effect(session.as_deref(), "effect_record"),
         Route::AgentEffectResolve => agent_effect(session.as_deref(), "effect_resolve"),
         Route::AgentCoordination => agent_coordination(session.as_deref()),
@@ -389,7 +454,6 @@ pub fn run(args: Vec<String>) -> ExitCode {
             &confirm,
             reconcile_required,
         )),
-        Route::AgentOther => failure(ErrorBody::service_unavailable()),
         Route::Service(command) => service_command(command),
         Route::Serve { config, check } => {
             if check {
@@ -400,8 +464,10 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
         Route::Channel(command) => channel_command(command),
         Route::History(command) => history_command(command),
+        Route::Wake(command) => wake_command(command),
         Route::Backup(command) => backup_command(command),
         Route::Job(command) => job_command(command),
+        Route::Skills(command) => skills_command(command),
         Route::Bind {
             path,
             channel,
@@ -485,6 +551,8 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "job"
                         | "history"
                         | "coordination"
+                        | "skills"
+                        | "wake"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -496,8 +564,10 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "serve" => route_serve(rest),
         [first, rest @ ..] if first == "channel" => route_channel(rest),
         [first, rest @ ..] if first == "history" => route_history(rest),
+        [first, rest @ ..] if first == "wake" => route_wake(rest),
         [first, rest @ ..] if first == "backup" => route_backup(rest),
         [first, rest @ ..] if first == "job" => route_job(rest),
+        [first, rest @ ..] if first == "skills" => route_skills(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
         [first, rest @ ..] if first == "roster" => route_roster(rest),
         [first, rest @ ..] if first == "sync" => route_sync(rest),
@@ -1685,6 +1755,213 @@ fn route_history(args: &[String]) -> Route {
     }
 }
 
+/// `wake status|configure` (F-051). Both are operator-only, content-free and
+/// require `--json` so the result carries IDs, integers, state words and
+/// timestamps rather than labels.
+fn route_wake(args: &[String]) -> Route {
+    match args {
+        [status, rest @ ..] if status == "status" => {
+            let mut binding: Option<String> = None;
+            let mut channel: Option<String> = None;
+            let mut profile: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--binding" => {
+                        if binding.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => binding = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            if let Some(binding) = &binding
+                && Uuid::parse_str(binding).is_err()
+            {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            if channel.is_some() && binding.is_some() {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::Wake(WakeCommand::Status {
+                binding,
+                channel,
+                profile,
+            })
+        }
+        [configure, rest @ ..] if configure == "configure" => {
+            let mut binding: Option<String> = None;
+            let mut enable = false;
+            let mut disable = false;
+            let mut host: Option<String> = None;
+            let mut launcher: Option<String> = None;
+            let mut launcher_args: Vec<String> = Vec::new();
+            let mut coalesce_seconds: Option<i64> = None;
+            let mut rate_limit_per_hour: Option<i64> = None;
+            let mut max_runtime_seconds: Option<i64> = None;
+            let mut yes = false;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--binding" => {
+                        if binding.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => binding = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--enable" => {
+                        enable = true;
+                        index += 1;
+                    }
+                    "--disable" => {
+                        disable = true;
+                        index += 1;
+                    }
+                    "--host" => {
+                        if host.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => host = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--launcher" => {
+                        if launcher.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => launcher = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--launcher-arg" => {
+                        match rest.get(index + 1) {
+                            Some(value) => launcher_args.push(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--coalesce" => {
+                        if coalesce_seconds.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1).and_then(|value| value.parse().ok()) {
+                            Some(value) => coalesce_seconds = Some(value),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--rate-limit" => {
+                        if rate_limit_per_hour.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1).and_then(|value| value.parse().ok()) {
+                            Some(value) => rate_limit_per_hour = Some(value),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--max-runtime" => {
+                        if max_runtime_seconds.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1).and_then(|value| value.parse().ok()) {
+                            Some(value) => max_runtime_seconds = Some(value),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--yes" => {
+                        yes = true;
+                        index += 1;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let Some(binding) = binding else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            if Uuid::parse_str(&binding).is_err() || enable == disable {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            if disable
+                && (host.is_some()
+                    || launcher.is_some()
+                    || !launcher_args.is_empty()
+                    || coalesce_seconds.is_some()
+                    || rate_limit_per_hour.is_some()
+                    || max_runtime_seconds.is_some())
+            {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            if enable && (host.is_none() || launcher.is_none()) {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::Wake(WakeCommand::Configure {
+                binding,
+                enable,
+                disable,
+                host,
+                launcher,
+                launcher_args,
+                coalesce_seconds,
+                rate_limit_per_hour,
+                max_runtime_seconds,
+                yes,
+            })
+        }
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
 fn route_job(args: &[String]) -> Route {
     match args {
         [status, job_id, rest @ ..] if status == "status" => {
@@ -1729,6 +2006,116 @@ fn job_command(command: JobCommand) -> ExitCode {
         JobCommand::Status { profile, job_id } => {
             service_result(service::job_status(profile.as_deref(), &job_id))
         }
+    }
+}
+
+/// `postquay skills plan|install|update|uninstall` (F-050). All four are
+/// operator commands, require `--json` and are refused inside an approved agent
+/// session before any parsing.
+fn route_skills(args: &[String]) -> Route {
+    let Some(command) = args.first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    let action = match command.as_str() {
+        "plan" => crate::skills::Action::Plan,
+        "install" => crate::skills::Action::Install,
+        "update" => crate::skills::Action::Update,
+        "uninstall" => crate::skills::Action::Uninstall,
+        _ => return Route::Failure(ErrorBody::unsupported()),
+    };
+    let mut host: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut force = false;
+    let mut json = false;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--host" => {
+                if host.is_some() {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                match args.get(index + 1) {
+                    Some(value) => host = Some(value.clone()),
+                    None => return Route::Failure(ErrorBody::invalid_request()),
+                }
+                index += 2;
+            }
+            "--project" => {
+                if project.is_some() {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                match args.get(index + 1) {
+                    Some(value) => project = Some(value.clone()),
+                    None => return Route::Failure(ErrorBody::invalid_request()),
+                }
+                index += 2;
+            }
+            "--force" => {
+                if force {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                force = true;
+                index += 1;
+            }
+            "--json" => {
+                if json {
+                    return Route::Failure(ErrorBody::unsupported());
+                }
+                json = true;
+                index += 1;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    if !json {
+        return Route::Failure(ErrorBody::json_required());
+    }
+    if action == crate::skills::Action::Uninstall && force {
+        return Route::Failure(ErrorBody::unsupported());
+    }
+    Route::Skills(match action {
+        crate::skills::Action::Plan => SkillsCommand::Plan { host, project },
+        crate::skills::Action::Install => SkillsCommand::Install {
+            host,
+            project,
+            force,
+        },
+        crate::skills::Action::Update => SkillsCommand::Update {
+            host,
+            project,
+            force,
+        },
+        crate::skills::Action::Uninstall => SkillsCommand::Uninstall { host, project },
+    })
+}
+
+fn skills_command(command: SkillsCommand) -> ExitCode {
+    let (action, host, project, force) = match command {
+        SkillsCommand::Plan { host, project } => {
+            (crate::skills::Action::Plan, host, project, false)
+        }
+        SkillsCommand::Install {
+            host,
+            project,
+            force,
+        } => (crate::skills::Action::Install, host, project, force),
+        SkillsCommand::Update {
+            host,
+            project,
+            force,
+        } => (crate::skills::Action::Update, host, project, force),
+        SkillsCommand::Uninstall { host, project } => {
+            (crate::skills::Action::Uninstall, host, project, false)
+        }
+    };
+    match crate::skills::run(action, host.as_deref(), project.as_deref(), force) {
+        Ok(data) => {
+            let envelope =
+                Envelope::success(domain::request_id(), json!({"service": "operator"}), data);
+            println!("{envelope}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => failure(error),
     }
 }
 
@@ -1973,7 +2360,21 @@ fn route_agent(args: &[String]) -> Route {
     }
     match operation {
         "context" if exact(args, &["context", "--json"]) => Route::AgentContext,
-        "inbox" if exact(args, &["inbox", "--json"]) => Route::AgentInbox,
+        "inbox" => match parse_inbox_args(args) {
+            Ok((open, limit, cursor)) => Route::AgentInbox {
+                open,
+                limit,
+                cursor,
+            },
+            Err(error) => Route::Failure(error),
+        },
+        "wait" => match parse_wait_args(args) {
+            Ok((timeout_seconds, after_seq)) => Route::AgentWait {
+                timeout_seconds,
+                after_seq,
+            },
+            Err(error) => Route::Failure(error),
+        },
         "thread" if args.len() == 3 && args[2] == "--json" => Route::AgentThread(args[1].clone()),
         "receipt" if args.len() == 3 && args[2] == "--json" => Route::AgentReceipt(args[1].clone()),
         "attachment" if args.len() == 4 && args[3] == "--json" => {
@@ -1993,19 +2394,37 @@ fn route_agent(args: &[String]) -> Route {
             if uuid::Uuid::parse_str(&args[1]).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
-            Route::AgentClaim(args[1].clone())
+            Route::AgentClaim(args[1].clone(), false)
+        }
+        "claim" if args.len() == 4 && args[2] == "--stdin" && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentClaim(args[1].clone(), true)
         }
         "renew" if args.len() == 3 && args[2] == "--json" => {
             if uuid::Uuid::parse_str(&args[1]).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
-            Route::AgentRenew(args[1].clone())
+            Route::AgentRenew(args[1].clone(), false)
+        }
+        "renew" if args.len() == 4 && args[2] == "--stdin" && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentRenew(args[1].clone(), true)
         }
         "release" if args.len() == 3 && args[2] == "--json" => {
             if uuid::Uuid::parse_str(&args[1]).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
-            Route::AgentRelease(args[1].clone())
+            Route::AgentRelease(args[1].clone(), false)
+        }
+        "release" if args.len() == 4 && args[2] == "--stdin" && args[3] == "--json" => {
+            if uuid::Uuid::parse_str(&args[1]).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
+            }
+            Route::AgentRelease(args[1].clone(), true)
         }
         "effect" => match args {
             [_, record, stdin, json]
@@ -2064,8 +2483,107 @@ fn route_agent(args: &[String]) -> Route {
         },
         "resolve" if exact(args, &["resolve", "--stdin", "--json"]) => Route::AgentResolve,
         "resolve" => Route::Failure(ErrorBody::stdin_required()),
-        _ => Route::AgentOther,
+        _ => Route::Failure(ErrorBody::unsupported_argument()),
     }
+}
+
+/// Parse `inbox` arguments: `--open`, `--limit N`, `--cursor C` and `--json`.
+/// Without `--limit` the request carries no limit and the daemon applies the
+/// pre-F-049 bound of 100; an explicit limit stays within 1..=100 (F-049).
+fn parse_inbox_args(args: &[String]) -> Result<(bool, Option<usize>, Option<String>), ErrorBody> {
+    let mut open = false;
+    let mut limit: Option<usize> = None;
+    let mut cursor: Option<String> = None;
+    let mut json = false;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--open" => open = true,
+            "--json" => json = true,
+            "--limit" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(ErrorBody::invalid_payload());
+                };
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| ErrorBody::invalid_payload())?;
+                if !(1..=crate::contract::INBOX_MAX).contains(&parsed) {
+                    return Err(ErrorBody::invalid_payload());
+                }
+                limit = Some(parsed);
+                index += 1;
+            }
+            "--cursor" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(ErrorBody::invalid_payload());
+                };
+                if value.is_empty()
+                    || value.len() > crate::contract::CURSOR_BYTES
+                    || value.chars().any(char::is_control)
+                    || value.starts_with("--")
+                {
+                    return Err(ErrorBody::invalid_payload());
+                }
+                cursor = Some(value.clone());
+                index += 1;
+            }
+            _ => return Err(ErrorBody::unsupported_argument()),
+        }
+        index += 1;
+    }
+    if !json {
+        return Err(ErrorBody::json_required());
+    }
+    Ok((open, limit, cursor))
+}
+
+/// Parse `wait` arguments: `--timeout SECS` (default 30, range 1..=300),
+/// `--after-seq N` (default: the caller's current addressed head) and `--json`
+/// (F-049).
+fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>), ErrorBody> {
+    let mut timeout_seconds = crate::contract::WAIT_DEFAULT_SECONDS;
+    let mut after_seq: Option<i64> = None;
+    let mut json = false;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--timeout" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(ErrorBody::invalid_payload());
+                };
+                let parsed = value
+                    .parse::<u64>()
+                    .map_err(|_| ErrorBody::invalid_payload())?;
+                if !(crate::contract::WAIT_MIN_SECONDS..=crate::contract::WAIT_MAX_SECONDS)
+                    .contains(&parsed)
+                {
+                    return Err(ErrorBody::invalid_payload());
+                }
+                timeout_seconds = parsed;
+                index += 1;
+            }
+            "--after-seq" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(ErrorBody::invalid_payload());
+                };
+                let parsed = value
+                    .parse::<i64>()
+                    .map_err(|_| ErrorBody::invalid_payload())?;
+                if parsed < 0 {
+                    return Err(ErrorBody::invalid_payload());
+                }
+                after_seq = Some(parsed);
+                index += 1;
+            }
+            _ => return Err(ErrorBody::unsupported_argument()),
+        }
+        index += 1;
+    }
+    if !json {
+        return Err(ErrorBody::json_required());
+    }
+    Ok((timeout_seconds, after_seq))
 }
 
 /// Parse `send`/`reply` arguments: `--stdin`, `--json` and repeatable
@@ -2187,6 +2705,121 @@ fn history_command(command: HistoryCommand) -> ExitCode {
         )),
         HistoryCommand::PolicyStatus { profile, channel } => {
             service_result(service::history_policy_status(profile.as_deref(), &channel))
+        }
+    }
+}
+
+fn wake_command(command: WakeCommand) -> ExitCode {
+    match command {
+        WakeCommand::Status {
+            binding,
+            channel,
+            profile,
+        } => service_result(service::wake_status(
+            binding.as_deref(),
+            channel.as_deref(),
+            profile.as_deref(),
+        )),
+        WakeCommand::Configure {
+            binding,
+            enable,
+            disable,
+            host,
+            launcher,
+            launcher_args,
+            coalesce_seconds,
+            rate_limit_per_hour,
+            max_runtime_seconds,
+            yes,
+        } => {
+            if !enable || yes {
+                return service_result(service::wake_configure(
+                    &binding,
+                    enable,
+                    disable,
+                    host.as_deref(),
+                    launcher.as_deref(),
+                    &launcher_args,
+                    coalesce_seconds,
+                    rate_limit_per_hour,
+                    max_runtime_seconds,
+                    enable && yes,
+                ));
+            }
+            // Enabling without --yes: the first call writes nothing and returns
+            // the exact launcher, its fixed arguments and the binding's
+            // canonical root as confirmation details.
+            let preview = match service::wake_configure(
+                &binding,
+                enable,
+                disable,
+                host.as_deref(),
+                launcher.as_deref(),
+                &launcher_args,
+                coalesce_seconds,
+                rate_limit_per_hour,
+                max_runtime_seconds,
+                false,
+            ) {
+                Ok(value) => value,
+                Err(error) => return service_failure(error),
+            };
+            if preview.get("ok").and_then(Value::as_bool) == Some(true) {
+                return print_service_value(&preview);
+            }
+            if !io::stdin().is_terminal() {
+                return print_service_value(&preview);
+            }
+            let details = preview
+                .get("error")
+                .and_then(|error| error.get("details"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let show = |name: &str| {
+                details
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let fixed_args = details
+                .get("launcher_args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            eprintln!("Enable host wake for binding {binding}?");
+            eprintln!("  host: {}", show("host"));
+            eprintln!("  launcher: {} {}", show("launcher"), fixed_args);
+            eprintln!("  cwd: {}", show("cwd"));
+            eprint!("Enable this fixed launcher? [y/N] ");
+            if io::stderr().flush().is_err() {
+                return failure(ClientError::ConfirmationRequired.to_error_body());
+            }
+            let mut answer = String::new();
+            if io::stdin().read_line(&mut answer).is_err() {
+                return failure(ClientError::ConfirmationRequired.to_error_body());
+            }
+            if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
+                return failure(ClientError::ConfirmationRequired.to_error_body());
+            }
+            service_result(service::wake_configure(
+                &binding,
+                enable,
+                disable,
+                host.as_deref(),
+                launcher.as_deref(),
+                &launcher_args,
+                coalesce_seconds,
+                rate_limit_per_hour,
+                max_runtime_seconds,
+                true,
+            ))
         }
     }
 }
@@ -2794,6 +3427,9 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
         Err(error) => return failure(error),
     };
     let mut fields = payload.as_object().cloned().unwrap_or_default();
+    if let Err(error) = crate::contract::reject_payload_fields(command, &fields) {
+        return failure(error);
+    }
     let mut merged = match fields.remove("attachments") {
         None => Vec::new(),
         Some(serde_json::Value::Array(items)) => {
@@ -2834,11 +3470,23 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
     service_result(result)
 }
 
-fn agent_inbox(session: Option<&str>) -> ExitCode {
+fn agent_inbox(
+    session: Option<&str>,
+    open: bool,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> ExitCode {
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
     };
-    service_result(service::inbox(session))
+    service_result(service::inbox(session, open, limit, cursor))
+}
+
+fn agent_wait(session: Option<&str>, timeout_seconds: u64, after_seq: Option<i64>) -> ExitCode {
+    let Some(session) = session else {
+        return failure(ErrorBody::session_required());
+    };
+    service_result(service::wait(session, timeout_seconds, after_seq))
 }
 
 fn agent_thread(session: Option<&str>, thread_id: &str) -> ExitCode {
@@ -2862,43 +3510,63 @@ fn agent_attachment(session: Option<&str>, message_id: &str, file_id: i64) -> Ex
     service_result(service::attachment(session, message_id, file_id))
 }
 
-fn agent_claim(session: Option<&str>, message_id: &str) -> ExitCode {
+fn agent_claim(session: Option<&str>, message_id: &str, stdin: bool) -> ExitCode {
+    let mut fields = match agent_lease_fields(stdin, "claim") {
+        Ok(fields) => fields,
+        Err(error) => return failure(error),
+    };
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
     };
-    let payload = match stdin_payload() {
-        Ok(payload) => payload,
-        Err(error) => return failure(error),
-    };
-    let mut fields = payload.as_object().cloned().unwrap_or_default();
     fields.insert("message_id".into(), serde_json::json!(message_id));
     service_result(service::claim(session, serde_json::Value::Object(fields)))
 }
 
-fn agent_renew(session: Option<&str>, lease_id: &str) -> ExitCode {
+fn agent_renew(session: Option<&str>, lease_id: &str, stdin: bool) -> ExitCode {
+    let mut fields = match agent_lease_fields(stdin, "renew") {
+        Ok(fields) => fields,
+        Err(error) => return failure(error),
+    };
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
     };
-    let payload = match stdin_payload() {
-        Ok(payload) => payload,
-        Err(error) => return failure(error),
-    };
-    let mut fields = payload.as_object().cloned().unwrap_or_default();
     fields.insert("lease_id".into(), serde_json::json!(lease_id));
     service_result(service::renew(session, serde_json::Value::Object(fields)))
 }
 
-fn agent_release(session: Option<&str>, lease_id: &str) -> ExitCode {
+fn agent_release(session: Option<&str>, lease_id: &str, stdin: bool) -> ExitCode {
+    let mut fields = match agent_lease_fields(stdin, "release") {
+        Ok(fields) => fields,
+        Err(error) => return failure(error),
+    };
     let Some(session) = session else {
         return failure(ErrorBody::session_required());
     };
-    let payload = match stdin_payload() {
-        Ok(payload) => payload,
-        Err(error) => return failure(error),
-    };
-    let mut fields = payload.as_object().cloned().unwrap_or_default();
     fields.insert("lease_id".into(), serde_json::json!(lease_id));
     service_result(service::release(session, serde_json::Value::Object(fields)))
+}
+
+/// Build the optional stdin body for a lease verb. Without `--stdin` the body
+/// is empty; an absent `operation_id` is minted here so the daemon can echo it
+/// and a host can settle an uncertain result (F-049).
+fn agent_lease_fields(
+    stdin: bool,
+    command: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, ErrorBody> {
+    let mut fields = if stdin {
+        let payload = stdin_payload()?;
+        payload.as_object().cloned().unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
+    crate::contract::reject_payload_fields(command, &fields)?;
+    if !fields.contains_key("operation_id") {
+        fields.insert(
+            "operation_id".into(),
+            serde_json::json!(uuid::Uuid::new_v4().to_string()),
+        );
+    }
+    Ok(fields)
 }
 
 fn agent_effect(session: Option<&str>, command: &str) -> ExitCode {
@@ -2909,6 +3577,11 @@ fn agent_effect(session: Option<&str>, command: &str) -> ExitCode {
         Ok(payload) => payload,
         Err(error) => return failure(error),
     };
+    if let Some(object) = payload.as_object()
+        && let Err(error) = crate::contract::reject_payload_fields(command, object)
+    {
+        return failure(error);
+    }
     let result = match command {
         "effect_resolve" => service::effect_resolve(session, payload),
         _ => service::effect_record(session, payload),
@@ -2952,6 +3625,11 @@ fn agent_transition_preview(session: Option<&str>) -> ExitCode {
         Ok(payload) => payload,
         Err(error) => return failure(error),
     };
+    if let Some(object) = payload.as_object()
+        && let Err(error) = crate::contract::reject_payload_fields("transition-preview", object)
+    {
+        return failure(error);
+    }
     service_result(service::transition_preview(session, payload))
 }
 
@@ -2963,6 +3641,11 @@ fn agent_transition_apply(session: Option<&str>) -> ExitCode {
         Ok(payload) => payload,
         Err(error) => return failure(error),
     };
+    if let Some(object) = payload.as_object()
+        && let Err(error) = crate::contract::reject_payload_fields("transition", object)
+    {
+        return failure(error);
+    }
     service_result(service::transition_apply(session, payload))
 }
 
@@ -3355,6 +4038,7 @@ fn print_service_value(value: &serde_json::Value) -> ExitCode {
 fn service_exit_code(code: &str) -> u8 {
     match code {
         "service_unavailable"
+        | "service_busy"
         | "channel_stopped"
         | "binding_disabled"
         | "service_paused"
@@ -3580,7 +4264,9 @@ Usage:
                                 C H T J V L open coordination, handover,
                                 transfer, join, departure and detach; Y opens
                                 the channel lifecycle screen (A archive,
-                                O reopen, P purge, R re-read).
+                                O reopen, P purge, R re-read); Z opens
+                                retention; W opens the content-free wake
+                                activity view (D disable, R re-read).
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
@@ -3787,6 +4473,51 @@ Usage:
                                 (exit 3) and an offline profile is
                                 remote_unavailable (exit 4). It never prints a
                                 body, subject, attachment name or path.
+  postquay wake status [--binding UUID] [--channel NAME] [--profile NAME] --json
+                                Read each binding's local-notification or opt-in
+                                host wake state with counts, bounds, pending
+                                state and the newest content-free failure log.
+                                Operator-only; it never prints a launcher path,
+                                body, subject, name, label or token.
+  postquay wake configure --binding UUID
+                (--enable --host HOST --launcher PROGRAM [--launcher-arg ARG]...
+                 | --disable)
+                [--coalesce SECS] [--rate-limit N] [--max-runtime SECS]
+                [--yes] --json
+                                Enable, update or disable one binding's fixed
+                                launcher. The host is one of codex, claude-code,
+                                antigravity, opencode or omp; the launcher must
+                                be absolute and exist. Enabling shows the exact
+                                launcher and cwd and needs a terminal
+                                confirmation or --yes (confirmation_required,
+                                exit 2 otherwise); --disable needs neither and
+                                cancels pending wakes. Coalescing defaults to
+                                60 s, the rate limit to 6 wakes/hour and the
+                                maximum runtime to 300 s, all within fixed
+                                bounds.
+  postquay skills plan [--host HOST|all] [--project PATH] --json
+                                Show each host root's target paths, per-file
+                                state and a bounded diff for managed files that
+                                changed. Writes nothing, not even .postquay.
+  postquay skills install [--host HOST|all] [--project PATH] [--force] --json
+                                Write the bundled postquay and
+                                postquay-coordinator skills into project-local
+                                host roots and record them in
+                                .postquay/skills.json. An unmanaged or edited
+                                target refuses skill_conflict (exit 6) unless
+                                --force overwrites and adopts it. Without --host
+                                it installs into the roots already present,
+                                else host_required (exit 2).
+  postquay skills update [--host HOST|all] [--project PATH] [--force] --json
+                                Rewrite only managed files whose bundled digest
+                                changed; an edited managed file refuses the whole
+                                run with skill_conflict (exit 6) unless --force.
+  postquay skills uninstall [--host HOST|all] [--project PATH] --json
+                                Remove only files whose digest still matches the
+                                manifest, preserve edited or unmanaged files, and
+                                leave a shared root while another host is still
+                                registered. HOST is codex, antigravity, opencode,
+                                claude-code, omp or all.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -3829,7 +4560,9 @@ Usage:
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
                                 Revoke an approved local session.
-  postquay agent context --json Read the session binding.
+  postquay agent context --json Read the session binding plus the versioned
+                                capability block: protocol, commands, limits and
+                                features.
   postquay agent send --stdin --json [--attach PATH]...
                                 Publish a question or standalone status from
                                 JSON on stdin; local channels commit locally and
@@ -3842,14 +4575,20 @@ Usage:
                                 Resolve a thread as its requester from JSON on
                                 stdin. Local channels commit locally; profile
                                 channels defer.
-  postquay agent claim MESSAGE_ID --json
+  postquay agent claim MESSAGE_ID [--stdin] --json
                                 Acquire an exclusive execution lease on a
-                                remote message from JSON on stdin; a local
+                                remote message. The optional stdin body may set
+                                operation_id and generation; an absent
+                                operation_id is minted and echoed. A local
                                 channel returns unsupported.
-  postquay agent renew LEASE_ID --json
+  postquay agent renew LEASE_ID [--stdin] --json
                                 Extend an active remote lease by 120 seconds.
-  postquay agent release LEASE_ID --json
-                                Release an active remote lease.
+                                The optional stdin body may set operation_id;
+                                an absent one is minted and echoed.
+  postquay agent release LEASE_ID [--stdin] --json
+                                Release an active remote lease. The optional
+                                stdin body may set operation_id; an absent one
+                                is minted and echoed.
   postquay agent effect record --stdin --json
                                 Record an external-effect checkpoint on a
                                 remote lease.
@@ -3902,7 +4641,22 @@ Usage:
                                 is OVERRIDE followed by the first 8 characters
                                 of the channel UUID; never available to an
                                 agent session.
-  postquay agent inbox --json   List messages addressed to this agent.
+  postquay agent inbox [--open] [--limit N] [--cursor C] --json
+                                List messages addressed to this agent in
+                                committed order, one page at a time. `--open`
+                                excludes only resolved threads. `--limit` is
+                                1..=100; without it the first page carries up
+                                to 100 items, the pre-F-049 bound. The opaque
+                                `next_cursor` continues after the last returned
+                                item; `head_seq` is this agent's highest
+                                addressed event sequence.
+  postquay agent wait [--timeout SECS] [--after-seq N] --json
+                                Wait up to 1..=300 seconds (default 30) for the
+                                next item addressed to this agent after
+                                `--after-seq` (default: the current head). The
+                                answer is reason new_item or timeout with IDs
+                                only; a stop, revoke or expiry returns its
+                                documented error.
   postquay agent thread ID --json
                                 Read a thread this agent participates in.
   postquay agent receipt OPERATION_ID --json
@@ -4061,6 +4815,16 @@ catch-up. A transport
 failure after a remote publish checks the server receipt, then re-posts the
 identical request at most twice, and an exhausted retry exits 7
 `uncertain_outcome`.
+`postquay skills plan|install|update|uninstall` is a client-only operator
+command that opens no daemon and writes no journal, so it works with the
+service stopped. It installs only into the named project (`.agents/skills` for
+codex, antigravity and opencode; `.claude/skills` for claude-code; `.omp/skills`
+for omp), never into a user-global host directory, and records ownership in
+`.postquay/skills.json` with a SHA-256 per file. Writes are temp-file-plus-rename,
+symlinks and path escapes are refused, `plan` writes nothing, an edited or
+unmanaged target refuses `skill_conflict` (exit 6) unless `--force`, and
+uninstall removes only files whose digest still matches the manifest. All four
+are refused inside an approved agent session with `operator_forbidden`.
 Only `postquay demo` opens sample data. `postquay serve --config PATH` runs
 the private self-hosted server. `postquay serve --config PATH --check-config`
 validates the configuration and data directory read-only: it never binds,
@@ -4106,6 +4870,7 @@ mod tests {
         assert_eq!(service_exit_code("channel_stopped"), 4);
         assert_eq!(service_exit_code("binding_disabled"), 4);
         assert_eq!(service_exit_code("service_unavailable"), 4);
+        assert_eq!(service_exit_code("service_busy"), 4);
         assert_eq!(service_exit_code("service_paused"), 4);
         assert_eq!(service_exit_code("session_limit"), 4);
         assert_eq!(service_exit_code("credential_store_unavailable"), 5);
@@ -4615,6 +5380,27 @@ mod tests {
         assert!(help.contains("postquay channel purge-approve"));
         assert!(help.contains("never attachment"));
         assert!(help.contains("--keep-held preserves spool files"));
+    }
+
+    #[test]
+    fn inbox_omits_the_limit_when_not_given_and_keeps_the_explicit_bound() {
+        let (open, limit, cursor) = parse_inbox_args(&args(&["inbox", "--json"])).expect("parse");
+        assert!(!open);
+        assert_eq!(limit, None, "no --limit leaves the daemon default");
+        assert_eq!(cursor, None);
+
+        let (_, limit, _) =
+            parse_inbox_args(&args(&["inbox", "--limit", "100", "--json"])).expect("parse");
+        assert_eq!(limit, Some(100));
+        for refused in ["0", "101"] {
+            assert_eq!(
+                parse_inbox_args(&args(&["inbox", "--limit", refused, "--json"]))
+                    .expect_err("out of bounds")
+                    .code,
+                "invalid_payload",
+                "{refused}"
+            );
+        }
     }
 
     #[test]

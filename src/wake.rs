@@ -1,0 +1,2174 @@
+//! Local notification and opt-in host wake receipts (F-051).
+//!
+//! Six stages are recorded independently per addressed item and binding:
+//! `received`, `notified`, `wake requested`, `session started`, `claimed` and
+//! `handled`. A local notification is the default: the durable `notified_at`
+//! record plus the terminal view. Host wake is opt-in per binding and runs one
+//! fixed operator-configured program through a dedicated supervisor thread.
+//!
+//! Nothing here carries message content. A launcher is spawned with
+//! `std::process::Command` (no shell), fixed program and arguments, null
+//! standard streams, `cwd` at the binding's canonical root and the daemon's
+//! environment unchanged. It is killed with its process group (Unix) or
+//! `Child::kill` (Windows) after `max_runtime_seconds`.
+//!
+//! A wake stage never blocks delivery: every stage write ignores its own error,
+//! so a failed record cannot roll back a committed message or an ingest page
+//! (S9-R6). The service thread remains the only journal writer; the supervisor
+//! never opens the journal and reports over an `mpsc` channel.
+
+use crate::domain::ErrorBody;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// The five host labels F-050 introduced; a wake host must be one of them.
+pub const HOSTS: &[&str] = &["codex", "claude-code", "antigravity", "opencode", "omp"];
+
+pub const DEFAULT_COALESCE_SECONDS: i64 = 60;
+pub const DEFAULT_RATE_LIMIT_PER_HOUR: i64 = 6;
+pub const DEFAULT_MAX_RUNTIME_SECONDS: i64 = 300;
+pub const COALESCE_MIN_SECONDS: i64 = 10;
+pub const COALESCE_MAX_SECONDS: i64 = 3600;
+pub const RATE_LIMIT_MIN: i64 = 1;
+pub const RATE_LIMIT_MAX: i64 = 60;
+pub const MAX_RUNTIME_MIN_SECONDS: i64 = 5;
+pub const MAX_RUNTIME_MAX_SECONDS: i64 = 3600;
+pub const RATE_WINDOW_SECONDS: i64 = 3600;
+/// Keep the newest records per binding and drop anything older than this.
+pub const RECORDS_PER_BINDING: i64 = 500;
+pub const RECORD_RETENTION_DAYS: i64 = 30;
+/// The failure log returned by `wake status` and the terminal view.
+pub const MAX_FAILURES: usize = 10;
+/// The supervisor's bounded launch queue.
+pub const LAUNCH_QUEUE: usize = 4;
+/// How often the supervisor polls running children.
+const SUPERVISOR_POLL: Duration = Duration::from_millis(50);
+
+pub const OUTCOME_LAUNCHED: &str = "launched";
+pub const OUTCOME_FAILED: &str = "failed";
+pub const OUTCOME_TIMEOUT: &str = "timeout";
+pub const OUTCOME_RATE_LIMITED: &str = "rate_limited";
+pub const OUTCOME_CANCELLED: &str = "cancelled";
+pub const OUTCOME_UNSUPPORTED_HOST: &str = "unsupported_host";
+
+pub const CLASS_LAUNCH_FAILED: &str = "launch_failed";
+pub const CLASS_TIMEOUT: &str = "timeout";
+pub const CLASS_RATE_LIMITED: &str = "rate_limited";
+pub const CLASS_UNSUPPORTED_HOST: &str = "unsupported_host";
+pub const CLASS_BINDING_DISABLED: &str = "binding_disabled";
+pub const CLASS_CHANNEL_STOPPED: &str = "channel_stopped";
+pub const CLASS_SESSION_REVOKED: &str = "session_revoked";
+pub const CLASS_MEMBERSHIP_REVOKED: &str = "membership_revoked";
+pub const CLASS_GRANT_REVOKED: &str = "grant_revoked";
+pub const CLASS_PROFILE_LOGGED_OUT: &str = "profile_logged_out";
+
+fn journal_error() -> ErrorBody {
+    ErrorBody::new("journal_error", false, "The journal operation failed.")
+}
+
+fn now_sql() -> &'static str {
+    "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+}
+
+/// One per-binding wake configuration. A binding without a settings row keeps
+/// the local-notification default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub binding_id: String,
+    pub channel_id: String,
+    pub agent_id: String,
+    pub enabled: bool,
+    pub host: Option<String>,
+    pub launcher_program: Option<String>,
+    pub launcher_args: Vec<String>,
+    pub coalesce_seconds: i64,
+    pub rate_limit_per_hour: i64,
+    pub max_runtime_seconds: i64,
+    pub verified_at: Option<String>,
+    pub last_wake_at: Option<String>,
+}
+
+/// The per-binding block `wake status`, `wake configure` and the terminal view
+/// return. IDs, integers, state words and timestamps only.
+pub fn status_block(connection: &Connection, binding_id: &str) -> Result<Value, ErrorBody> {
+    let binding: Option<(String, String, String)> = connection
+        .query_row(
+            "SELECT binding_id, channel_id, agent_id FROM bindings WHERE binding_id = ?1",
+            params![binding_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let Some((binding_id, channel_id, agent_id)) = binding else {
+        return Err(ErrorBody::unknown_binding());
+    };
+    let settings = read_settings(connection, &binding_id)?;
+    let (received, notified, requested, started, claimed, handled): (i64, i64, i64, i64, i64, i64) =
+        connection
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(notified_at IS NOT NULL), 0),
+                        COALESCE(SUM(wake_requested_at IS NOT NULL), 0),
+                        COALESCE(SUM(session_started_at IS NOT NULL), 0),
+                        COALESCE(SUM(claimed_at IS NOT NULL), 0),
+                        COALESCE(SUM(handled_at IS NOT NULL), 0)
+                 FROM wake_records WHERE binding_id = ?1",
+                params![&binding_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .map_err(|_| journal_error())?;
+    let awaiting_session: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM wake_records
+             WHERE binding_id = ?1 AND wake_requested_at IS NOT NULL
+               AND session_started_at IS NULL
+               AND (wake_outcome IS NULL OR wake_outcome = 'launched'))",
+            params![&binding_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    let mut statement = connection
+        .prepare(
+            "SELECT message_id, failure_class, COALESCE(wake_requested_at, updated_at)
+             FROM wake_records
+             WHERE binding_id = ?1 AND failure_class IS NOT NULL
+             ORDER BY updated_at DESC, message_id DESC LIMIT ?2",
+        )
+        .map_err(|_| journal_error())?;
+    let failures = statement
+        .query_map(params![&binding_id, MAX_FAILURES as i64], |row| {
+            Ok(json!({
+                "message_id": row.get::<_, String>(0)?,
+                "failure_class": row.get::<_, String>(1)?,
+                "at": row.get::<_, String>(2)?,
+            }))
+        })
+        .map_err(|_| journal_error())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())?;
+    drop(statement);
+
+    let (configured, enabled, host, coalesce, rate_limit, max_runtime, verified_at, last_wake_at) =
+        match &settings {
+            Some(settings) => (
+                true,
+                settings.enabled,
+                settings.host.clone(),
+                settings.coalesce_seconds,
+                settings.rate_limit_per_hour,
+                settings.max_runtime_seconds,
+                settings.verified_at.clone(),
+                settings.last_wake_at.clone(),
+            ),
+            None => (
+                false,
+                false,
+                None,
+                DEFAULT_COALESCE_SECONDS,
+                DEFAULT_RATE_LIMIT_PER_HOUR,
+                DEFAULT_MAX_RUNTIME_SECONDS,
+                None,
+                None,
+            ),
+        };
+    let mode = if enabled && host.is_some() {
+        "host"
+    } else {
+        "local"
+    };
+    Ok(json!({
+        "binding_id": binding_id,
+        "channel_id": channel_id,
+        "agent_id": agent_id,
+        "host": host,
+        "mode": mode,
+        "enabled": enabled,
+        "configured": configured,
+        "verified": verified_at.is_some(),
+        "coalesce_seconds": coalesce,
+        "rate_limit_per_hour": rate_limit,
+        "max_runtime_seconds": max_runtime,
+        "last_wake_at": last_wake_at,
+        "awaiting_session": awaiting_session,
+        "counts": {
+            "received": received,
+            "notified": notified,
+            "wake_requested": requested,
+            "session_started": started,
+            "claimed": claimed,
+            "handled": handled,
+        },
+        "failures": failures,
+    }))
+}
+
+fn read_settings(connection: &Connection, binding_id: &str) -> Result<Option<Settings>, ErrorBody> {
+    #[allow(clippy::type_complexity)] // One row of the settings table.
+    let row: Option<(
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+    )> = connection
+        .query_row(
+            "SELECT binding_id, channel_id, agent_id, enabled, host, launcher_program,
+                    launcher_args_json, coalesce_seconds, rate_limit_per_hour,
+                    max_runtime_seconds, verified_at, last_wake_at
+             FROM wake_settings WHERE binding_id = ?1",
+            params![binding_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let args: Vec<String> = serde_json::from_str(&row.6).unwrap_or_default();
+    Ok(Some(Settings {
+        binding_id: row.0,
+        channel_id: row.1,
+        agent_id: row.2,
+        enabled: row.3 != 0,
+        host: row.4,
+        launcher_program: row.5,
+        launcher_args: args,
+        coalesce_seconds: row.7,
+        rate_limit_per_hour: row.8,
+        max_runtime_seconds: row.9,
+        verified_at: row.10,
+        last_wake_at: row.11,
+    }))
+}
+
+/// `wake status`: every binding, optionally narrowed by immutable IDs.
+pub fn status_value(
+    connection: &Connection,
+    binding_id: Option<&str>,
+    channel_id: Option<&str>,
+    profile_id: Option<&str>,
+) -> Result<Value, ErrorBody> {
+    if let Some(binding_id) = binding_id {
+        return Ok(json!({"bindings": [status_block(connection, binding_id)?]}));
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT b.binding_id FROM bindings b
+             JOIN channels c ON c.channel_id = b.channel_id
+             WHERE (?1 IS NULL OR b.channel_id = ?1)
+               AND (?2 IS NULL OR c.profile_id = ?2)
+             ORDER BY b.channel_id, b.agent_id, b.binding_id",
+        )
+        .map_err(|_| journal_error())?;
+    let ids = statement
+        .query_map(params![channel_id, profile_id], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|_| journal_error())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())?;
+    drop(statement);
+    let mut bindings = Vec::with_capacity(ids.len());
+    for id in ids {
+        bindings.push(status_block(connection, &id)?);
+    }
+    Ok(json!({"bindings": bindings}))
+}
+
+/// The `context.features.wake` block.
+pub fn feature_value(connection: &Connection, binding_id: &str) -> Value {
+    match read_settings(connection, binding_id) {
+        Ok(Some(settings)) => {
+            let mode = if settings.enabled && settings.host.is_some() {
+                "host"
+            } else {
+                "local"
+            };
+            json!({
+                "enabled": settings.enabled,
+                "verified": settings.verified_at.is_some(),
+                "host": settings.host,
+                "mode": mode,
+            })
+        }
+        _ => json!({
+            "enabled": false,
+            "verified": false,
+            "host": Value::Null,
+            "mode": "local",
+        }),
+    }
+}
+
+/// The bounded per-channel wake block carried by the operator snapshot.
+pub fn channel_summary(connection: &Connection, channel_id: &str) -> Value {
+    let mut statement = match connection.prepare(
+        "SELECT binding_id FROM bindings WHERE channel_id = ?1
+         ORDER BY agent_id, binding_id LIMIT 11",
+    ) {
+        Ok(statement) => statement,
+        Err(_) => return json!({"bindings": [], "truncated": false}),
+    };
+    let ids = match statement
+        .query_map(params![channel_id], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+    {
+        Ok(ids) => ids,
+        Err(_) => return json!({"bindings": [], "truncated": false}),
+    };
+    drop(statement);
+    let truncated = ids.len() > 10;
+    let bindings: Vec<Value> = ids
+        .iter()
+        .take(10)
+        .filter_map(|id| status_block(connection, id).ok())
+        .collect();
+    json!({"bindings": bindings, "truncated": truncated})
+}
+
+/// One `wake configure` request, already parsed by the CLI.
+#[derive(Clone, Debug)]
+pub struct ConfigureRequest<'a> {
+    pub binding_id: &'a str,
+    pub enable: bool,
+    pub disable: bool,
+    pub host: Option<&'a str>,
+    pub launcher: Option<&'a str>,
+    pub launcher_args: &'a [String],
+    pub coalesce_seconds: Option<i64>,
+    pub rate_limit_per_hour: Option<i64>,
+    pub max_runtime_seconds: Option<i64>,
+    pub confirmed: bool,
+}
+
+/// Enable, update or disable one binding's host automation. `--disable` cancels
+/// every pending wake in the same short transaction.
+pub fn configure(
+    connection: &Connection,
+    request: &ConfigureRequest<'_>,
+) -> Result<Value, ErrorBody> {
+    let binding: Option<(String, String)> = connection
+        .query_row(
+            "SELECT binding_id, channel_id FROM bindings WHERE binding_id = ?1",
+            params![request.binding_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let Some((binding_id, channel_id)) = binding else {
+        return Err(ErrorBody::unknown_binding());
+    };
+    let agent_id: String = connection
+        .query_row(
+            "SELECT agent_id FROM bindings WHERE binding_id = ?1",
+            params![&binding_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+
+    if request.enable && request.disable {
+        return Err(ErrorBody::invalid_request());
+    }
+    if request.disable {
+        connection
+            .execute(
+                &format!(
+                    "UPDATE wake_settings SET enabled = 0, updated_at = {}
+                     WHERE binding_id = ?1",
+                    now_sql()
+                ),
+                params![&binding_id],
+            )
+            .map_err(|_| journal_error())?;
+        cancel_binding(connection, &binding_id, CLASS_BINDING_DISABLED)?;
+        return status_block(connection, &binding_id);
+    }
+    if !request.enable {
+        return Err(ErrorBody::invalid_request());
+    }
+
+    let host = request.host.ok_or_else(ErrorBody::invalid_request)?;
+    if !HOSTS.contains(&host) {
+        return Err(ErrorBody::unsupported_host());
+    }
+    let launcher = request.launcher.ok_or_else(ErrorBody::invalid_request)?;
+    let path = Path::new(launcher);
+    if !path.is_absolute() || !path.is_file() {
+        return Err(ErrorBody::invalid_request());
+    }
+    let coalesce = request.coalesce_seconds.unwrap_or(DEFAULT_COALESCE_SECONDS);
+    if !(COALESCE_MIN_SECONDS..=COALESCE_MAX_SECONDS).contains(&coalesce) {
+        return Err(ErrorBody::invalid_request());
+    }
+    let rate_limit = request
+        .rate_limit_per_hour
+        .unwrap_or(DEFAULT_RATE_LIMIT_PER_HOUR);
+    if !(RATE_LIMIT_MIN..=RATE_LIMIT_MAX).contains(&rate_limit) {
+        return Err(ErrorBody::invalid_request());
+    }
+    let max_runtime = request
+        .max_runtime_seconds
+        .unwrap_or(DEFAULT_MAX_RUNTIME_SECONDS);
+    if !(MAX_RUNTIME_MIN_SECONDS..=MAX_RUNTIME_MAX_SECONDS).contains(&max_runtime) {
+        return Err(ErrorBody::invalid_request());
+    }
+    if request.launcher_args.iter().any(|arg| arg.contains('\0')) {
+        return Err(ErrorBody::invalid_request());
+    }
+    let args_json =
+        serde_json::to_string(request.launcher_args).map_err(|_| ErrorBody::invalid_request())?;
+    if !(2..=4096).contains(&args_json.len()) {
+        return Err(ErrorBody::invalid_request());
+    }
+    if !request.confirmed {
+        // The operator sees the exact launcher and the binding's canonical
+        // root before confirming. This response writes nothing.
+        let root: String = connection
+            .query_row(
+                "SELECT canonical_root FROM bindings WHERE binding_id = ?1",
+                params![&binding_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| journal_error())?;
+        let mut error = ErrorBody::new(
+            "confirmation_required",
+            false,
+            "This change needs a terminal confirmation or --yes.",
+        );
+        error.details = Some(json!({
+            "binding_id": binding_id,
+            "host": host,
+            "launcher": launcher,
+            "launcher_args": request.launcher_args,
+            "cwd": root,
+        }));
+        return Err(error);
+    }
+
+    let existing = read_settings(connection, &binding_id)?;
+    let previous_host = existing.as_ref().and_then(|settings| settings.host.clone());
+    let previous_program = existing
+        .as_ref()
+        .and_then(|settings| settings.launcher_program.clone());
+    let previous_args = existing
+        .as_ref()
+        .map(|settings| settings.launcher_args.clone())
+        .unwrap_or_default();
+    // Verification is per binding and host. Any change to the host or the
+    // fixed launcher invalidates an earlier end-to-end proof.
+    let changed = previous_host.as_deref() != Some(host)
+        || previous_program.as_deref() != Some(launcher)
+        || previous_args != request.launcher_args;
+    connection
+        .execute(
+            &format!(
+                "INSERT INTO wake_settings
+                 (binding_id, channel_id, agent_id, enabled, host, launcher_program,
+                  launcher_args_json, coalesce_seconds, rate_limit_per_hour,
+                  max_runtime_seconds, verified_at, last_wake_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, {})
+                 ON CONFLICT(binding_id) DO UPDATE SET
+                     channel_id = excluded.channel_id,
+                     agent_id = excluded.agent_id,
+                     enabled = 1,
+                     host = excluded.host,
+                     launcher_program = excluded.launcher_program,
+                     launcher_args_json = excluded.launcher_args_json,
+                     coalesce_seconds = excluded.coalesce_seconds,
+                     rate_limit_per_hour = excluded.rate_limit_per_hour,
+                     max_runtime_seconds = excluded.max_runtime_seconds,
+                     verified_at = CASE WHEN ?10 THEN NULL ELSE wake_settings.verified_at END,
+                     updated_at = excluded.updated_at",
+                now_sql()
+            ),
+            params![
+                &binding_id,
+                &channel_id,
+                &agent_id,
+                host,
+                launcher,
+                args_json,
+                coalesce,
+                rate_limit,
+                max_runtime,
+                changed,
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    status_block(connection, &binding_id)
+}
+
+/// Cancel every pending wake of one binding in one short transaction. A record
+/// with a started session is no longer pending and keeps its stage.
+pub fn cancel_binding(
+    connection: &Connection,
+    binding_id: &str,
+    class: &str,
+) -> Result<usize, ErrorBody> {
+    connection
+        .execute(
+            &format!(
+                "UPDATE wake_records
+                 SET wake_outcome = '{OUTCOME_CANCELLED}', failure_class = ?2, updated_at = {}
+                 WHERE binding_id = ?1 AND wake_requested_at IS NOT NULL
+                   AND session_started_at IS NULL
+                   AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))",
+                now_sql()
+            ),
+            params![binding_id, class],
+        )
+        .map_err(|_| journal_error())
+}
+
+pub fn cancel_channel(
+    connection: &Connection,
+    channel_id: &str,
+    class: &str,
+) -> Result<usize, ErrorBody> {
+    connection
+        .execute(
+            &format!(
+                "UPDATE wake_records
+                 SET wake_outcome = '{OUTCOME_CANCELLED}', failure_class = ?2, updated_at = {}
+                 WHERE channel_id = ?1 AND wake_requested_at IS NOT NULL
+                   AND session_started_at IS NULL
+                   AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))",
+                now_sql()
+            ),
+            params![channel_id, class],
+        )
+        .map_err(|_| journal_error())
+}
+
+/// Cancel every pending wake of one profile's channels, for a revoked device
+/// grant observed on reconnect or an operator logout.
+pub fn cancel_profile(
+    connection: &Connection,
+    profile_id: &str,
+    class: &str,
+) -> Result<usize, ErrorBody> {
+    connection
+        .execute(
+            &format!(
+                "UPDATE wake_records
+                 SET wake_outcome = '{OUTCOME_CANCELLED}', failure_class = ?2, updated_at = {}
+                 WHERE wake_requested_at IS NOT NULL
+                   AND session_started_at IS NULL
+                   AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))
+                   AND channel_id IN (SELECT channel_id FROM channels WHERE profile_id = ?1)",
+                now_sql()
+            ),
+            params![profile_id, class],
+        )
+        .map_err(|_| journal_error())
+}
+
+/// The bindings whose pending wakes a channel cancellation covers. The caller
+/// reads this before cancelling, then hands the IDs to the supervisor so an
+/// in-flight launcher is killed promptly (finding 1).
+pub fn pending_bindings_for_channel(connection: &Connection, channel_id: &str) -> Vec<String> {
+    let mut statement = match connection.prepare(
+        "SELECT DISTINCT binding_id FROM wake_records
+         WHERE channel_id = ?1 AND wake_requested_at IS NOT NULL
+           AND session_started_at IS NULL
+           AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))",
+    ) {
+        Ok(statement) => statement,
+        Err(_) => return Vec::new(),
+    };
+    statement
+        .query_map(params![channel_id], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .unwrap_or_default()
+}
+
+/// The bindings whose pending wakes a profile cancellation covers.
+pub fn pending_bindings_for_profile(connection: &Connection, profile_id: &str) -> Vec<String> {
+    let mut statement = match connection.prepare(
+        "SELECT DISTINCT binding_id FROM wake_records
+         WHERE wake_requested_at IS NOT NULL
+           AND session_started_at IS NULL
+           AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))
+           AND channel_id IN (SELECT channel_id FROM channels WHERE profile_id = ?1)",
+    ) {
+        Ok(statement) => statement,
+        Err(_) => return Vec::new(),
+    };
+    statement
+        .query_map(params![profile_id], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .unwrap_or_default()
+}
+
+/// Record `received` (and, when the channel is running and the service is not
+/// paused, `notified`) for one addressed item, one row per binding of the
+/// recipient agent. Errors are ignored: a stage never rolls back delivery.
+pub fn record_delivery(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+    recipient_agent_id: Option<&str>,
+    notified: bool,
+) {
+    let Some(recipient) = recipient_agent_id else {
+        return;
+    };
+    let bindings: Vec<String> = match connection
+        .prepare("SELECT binding_id FROM bindings WHERE channel_id = ?1 AND agent_id = ?2")
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![channel_id, recipient], |row| row.get(0))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        }) {
+        Ok(bindings) => bindings,
+        Err(_) => return,
+    };
+    let notified_expr = if notified { now_sql() } else { "NULL" };
+    for binding_id in bindings {
+        let _ = connection.execute(
+            &format!(
+                "INSERT OR IGNORE INTO wake_records
+                 (channel_id, message_id, agent_id, binding_id, received_at,
+                  notified_at, coalesced, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, {}, {}, 0, {})",
+                now_sql(),
+                notified_expr,
+                now_sql()
+            ),
+            params![channel_id, message_id, recipient, binding_id],
+        );
+    }
+}
+
+/// Record `handled` for every addressed item in one thread that belongs to the
+/// replying agent. Called inside the committing transaction of an `ack`,
+/// `answer`, `clarification` or `resolution`.
+pub fn record_handled(connection: &Connection, channel_id: &str, thread_id: &str, agent_id: &str) {
+    let _ = connection.execute(
+        &format!(
+            "UPDATE wake_records SET handled_at = {}, updated_at = {}
+             WHERE channel_id = ?1 AND agent_id = ?2 AND handled_at IS NULL
+               AND message_id IN (SELECT message_id FROM messages
+                                  WHERE channel_id = ?1 AND thread_id = ?3
+                                    AND recipient_agent_id = ?2)",
+            now_sql(),
+            now_sql()
+        ),
+        params![channel_id, agent_id, thread_id],
+    );
+}
+
+/// Record `claimed` for one message and binding. A claim report that arrives
+/// after the channel stopped is a cancellation, never a stage. A claim verifies
+/// the binding only inside the wake's causal window: the wake was `launched`,
+/// the claiming session was issued at or after `wake_requested_at`, and the
+/// claim landed within `max_runtime_seconds`. A claim made by hand after a
+/// failed, timed-out, cancelled or long-past wake writes the stage and nothing
+/// else (S9-R3).
+pub fn record_claimed(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+    binding_id: &str,
+    issued_at_millis: u64,
+) {
+    if !channel_running(connection, channel_id).unwrap_or(false) {
+        let _ = cancel_binding(connection, binding_id, CLASS_CHANNEL_STOPPED);
+        return;
+    }
+    let _ = connection.execute(
+        &format!(
+            "UPDATE wake_records SET claimed_at = {}, updated_at = {}
+             WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3
+               AND claimed_at IS NULL",
+            now_sql(),
+            now_sql()
+        ),
+        params![channel_id, message_id, binding_id],
+    );
+    let _ = connection.execute(
+        &format!(
+            "UPDATE wake_settings SET verified_at = COALESCE(verified_at, {}), updated_at = {}
+             WHERE binding_id = ?1 AND verified_at IS NULL
+               AND EXISTS(SELECT 1 FROM wake_records
+                          WHERE binding_id = ?1 AND message_id = ?2
+                            AND claimed_at IS NOT NULL
+                            AND wake_requested_at IS NOT NULL
+                            AND wake_outcome = 'launched'
+                            AND (CAST(strftime('%s', wake_requested_at) AS INTEGER) * 1000
+                                 + CAST(substr(strftime('%f', wake_requested_at), 4) AS INTEGER))
+                                <= ?3
+                            AND CAST(strftime('%s', claimed_at) AS INTEGER)
+                              - CAST(strftime('%s', wake_requested_at) AS INTEGER)
+                              <= wake_settings.max_runtime_seconds)",
+            now_sql(),
+            now_sql()
+        ),
+        params![binding_id, message_id, issued_at_millis as i64],
+    );
+}
+
+/// Record `session started` from a real `authorize_session`. Only a session
+/// issued at or after a record's `wake_requested_at` can mark it, so a session
+/// that was already running before the wake never marks or verifies a later
+/// wake. A session issued after the wake but outside the runtime window still
+/// marks the record but never verifies the binding (S9-R3).
+pub fn record_session_started(connection: &Connection, binding_id: &str, issued_at_millis: u64) {
+    let _ = connection.execute(
+        &format!(
+            "UPDATE wake_records SET session_started_at = {}, updated_at = {}
+             WHERE binding_id = ?1 AND wake_requested_at IS NOT NULL
+               AND session_started_at IS NULL
+               AND (CAST(strftime('%s', wake_requested_at) AS INTEGER) * 1000
+                    + CAST(substr(strftime('%f', wake_requested_at), 4) AS INTEGER)) <= ?2
+               AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))",
+            now_sql(),
+            now_sql()
+        ),
+        params![binding_id, issued_at_millis as i64],
+    );
+    let _ = connection.execute(
+        &format!(
+            "UPDATE wake_settings SET verified_at = COALESCE(verified_at, {}), updated_at = {}
+             WHERE binding_id = ?1 AND verified_at IS NULL
+               AND EXISTS(SELECT 1 FROM wake_records r
+                          WHERE r.binding_id = ?1
+                            AND r.wake_requested_at IS NOT NULL
+                            AND r.session_started_at IS NOT NULL
+                            AND r.wake_outcome = 'launched'
+                            AND (CAST(strftime('%s', r.wake_requested_at) AS INTEGER) * 1000
+                                 + CAST(substr(strftime('%f', r.wake_requested_at), 4) AS INTEGER))
+                                <= ?2
+                            AND CAST(strftime('%s', r.session_started_at) AS INTEGER)
+                              - CAST(strftime('%s', r.wake_requested_at) AS INTEGER)
+                              <= wake_settings.max_runtime_seconds)",
+            now_sql(),
+            now_sql()
+        ),
+        params![binding_id, issued_at_millis as i64],
+    );
+}
+
+/// One supervisor report. The supervisor never opens the journal; the service
+/// thread applies these in a short transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeReport {
+    /// The fixed launcher started. The wake is now `launched`.
+    Started {
+        binding_id: String,
+        channel_id: String,
+        message_id: String,
+    },
+    /// The child exited (`launched`) or was killed at `max_runtime` (`timeout`),
+    /// or the spawn failed (`failed`).
+    Finished {
+        binding_id: String,
+        channel_id: String,
+        message_id: String,
+        outcome: &'static str,
+    },
+}
+
+pub fn apply_report(connection: &Connection, report: &WakeReport) {
+    // A report that arrives after a cancellation must never turn `cancelled`
+    // back into `launched`, `timeout` or `failed` (S9 pass-2 finding 1).
+    match report {
+        WakeReport::Started {
+            binding_id,
+            channel_id,
+            message_id,
+        } => {
+            let changed = connection
+                .execute(
+                    &format!(
+                        "UPDATE wake_records SET wake_outcome = 'launched', failure_class = NULL,
+                                updated_at = {}
+                         WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3
+                           AND (wake_outcome IS NULL OR wake_outcome <> 'cancelled')",
+                        now_sql()
+                    ),
+                    params![channel_id, message_id, binding_id],
+                )
+                .unwrap_or(0);
+            if changed > 0 {
+                let _ = connection.execute(
+                    &format!(
+                        "UPDATE wake_settings SET last_wake_at = {}, updated_at = {}
+                         WHERE binding_id = ?1",
+                        now_sql(),
+                        now_sql()
+                    ),
+                    params![binding_id],
+                );
+            }
+        }
+        WakeReport::Finished {
+            binding_id,
+            channel_id,
+            message_id,
+            outcome,
+        } => {
+            let (state, class) = match *outcome {
+                OUTCOME_TIMEOUT => (OUTCOME_TIMEOUT, Some(CLASS_TIMEOUT)),
+                OUTCOME_FAILED => (OUTCOME_FAILED, Some(CLASS_LAUNCH_FAILED)),
+                _ => (OUTCOME_LAUNCHED, None),
+            };
+            let _ = connection.execute(
+                &format!(
+                    "UPDATE wake_records SET wake_outcome = ?4, failure_class = ?5,
+                            updated_at = {}
+                     WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3
+                       AND (wake_outcome IS NULL OR wake_outcome <> 'cancelled')",
+                    now_sql()
+                ),
+                params![channel_id, message_id, binding_id, state, class],
+            );
+        }
+    }
+}
+
+/// One fixed launcher request handed to the supervisor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchRequest {
+    pub binding_id: String,
+    pub channel_id: String,
+    pub message_id: String,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub max_runtime: Duration,
+}
+
+/// The dedicated supervisor thread. It owns spawns, never opens the journal and
+/// reports over a bounded `mpsc` channel. A cancellation control message kills
+/// the matching children with `kill_tree` and waits on them, and sends no report
+/// that could overwrite `cancelled` (S9 pass-2 finding 1).
+pub struct WakeSupervisor {
+    requests: Option<SyncSender<(u64, LaunchRequest)>>,
+    cancellations: Option<mpsc::Sender<(u64, Vec<String>)>>,
+    reports: Receiver<WakeReport>,
+    sequence: AtomicU64,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl WakeSupervisor {
+    pub fn start() -> Self {
+        let (requests, incoming) = mpsc::sync_channel::<(u64, LaunchRequest)>(LAUNCH_QUEUE);
+        let (cancellations, controls) = mpsc::channel::<(u64, Vec<String>)>();
+        let (reports_tx, reports) = mpsc::channel::<WakeReport>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || supervise(incoming, controls, reports_tx, flag));
+        Self {
+            requests: Some(requests),
+            cancellations: Some(cancellations),
+            reports,
+            sequence: AtomicU64::new(0),
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    /// Submit one launch. A full queue or a stopped supervisor is a refusal; the
+    /// caller records `failed` with `launch_failed` and never retries.
+    pub fn submit(&self, request: LaunchRequest) -> bool {
+        let Some(sender) = self.requests.as_ref() else {
+            return false;
+        };
+        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
+        match sender.try_send((sequence, request)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// Kill every running child of these bindings and discard launches that were
+    /// submitted before this control message. The journal cancellation must be
+    /// written first; a later report for the same record is ignored.
+    pub fn cancel(&self, binding_ids: &[String]) {
+        if binding_ids.is_empty() {
+            return;
+        }
+        let Some(sender) = self.cancellations.as_ref() else {
+            return;
+        };
+        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
+        let _ = sender.send((sequence, binding_ids.to_vec()));
+    }
+
+    pub fn try_report(&self) -> Option<WakeReport> {
+        self.reports.try_recv().ok()
+    }
+
+    /// Stop the supervisor and kill every child it still owns. Tests and the
+    /// daemon both call this, so no launched child outlives the daemon.
+    pub fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.requests = None;
+        self.cancellations = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WakeSupervisor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct RunningChild {
+    child: Child,
+    sequence: u64,
+    binding_id: String,
+    channel_id: String,
+    message_id: String,
+    started: Instant,
+    max_runtime: Duration,
+}
+
+fn supervise(
+    incoming: Receiver<(u64, LaunchRequest)>,
+    controls: Receiver<(u64, Vec<String>)>,
+    reports: mpsc::Sender<WakeReport>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut running: Vec<RunningChild> = Vec::new();
+    let mut pending: Vec<(u64, LaunchRequest)> = Vec::new();
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        // A cancellation is applied before any new spawn, so a launch already
+        // handed over is killed rather than left to `max_runtime`.
+        let mut cancellations: Vec<(u64, Vec<String>)> = Vec::new();
+        while let Ok(control) = controls.try_recv() {
+            cancellations.push(control);
+        }
+        while let Ok(request) = incoming.try_recv() {
+            pending.push(request);
+        }
+        // Controls and launches use separate channels, so the sequence number
+        // is the total order: only work submitted before the cancellation is
+        // dropped, and a later legitimate wake is still spawned.
+        for (sequence, binding_ids) in cancellations {
+            let cancelled: HashSet<&str> = binding_ids.iter().map(String::as_str).collect();
+            let mut index = 0;
+            while index < running.len() {
+                if running[index].sequence < sequence
+                    && cancelled.contains(running[index].binding_id.as_str())
+                {
+                    let mut entry = running.remove(index);
+                    kill_tree(&mut entry.child);
+                    let _ = entry.child.wait();
+                } else {
+                    index += 1;
+                }
+            }
+            pending.retain(|(submitted, request)| {
+                !(*submitted < sequence && cancelled.contains(request.binding_id.as_str()))
+            });
+        }
+        for (sequence, request) in pending.drain(..) {
+            match spawn(&request) {
+                Ok(child) => {
+                    let _ = reports.send(WakeReport::Started {
+                        binding_id: request.binding_id.clone(),
+                        channel_id: request.channel_id.clone(),
+                        message_id: request.message_id.clone(),
+                    });
+                    running.push(RunningChild {
+                        child,
+                        sequence,
+                        binding_id: request.binding_id,
+                        channel_id: request.channel_id,
+                        message_id: request.message_id,
+                        started: Instant::now(),
+                        max_runtime: request.max_runtime,
+                    });
+                }
+                Err(_) => {
+                    let _ = reports.send(WakeReport::Finished {
+                        binding_id: request.binding_id,
+                        channel_id: request.channel_id,
+                        message_id: request.message_id,
+                        outcome: OUTCOME_FAILED,
+                    });
+                }
+            }
+        }
+        let mut index = 0;
+        while index < running.len() {
+            let entry = &mut running[index];
+            match entry.child.try_wait() {
+                Ok(Some(_)) => {
+                    let _ = reports.send(WakeReport::Finished {
+                        binding_id: entry.binding_id.clone(),
+                        channel_id: entry.channel_id.clone(),
+                        message_id: entry.message_id.clone(),
+                        outcome: OUTCOME_LAUNCHED,
+                    });
+                    running.remove(index);
+                }
+                Ok(None) => {
+                    if entry.started.elapsed() >= entry.max_runtime {
+                        kill_tree(&mut entry.child);
+                        let _ = entry.child.wait();
+                        let _ = reports.send(WakeReport::Finished {
+                            binding_id: entry.binding_id.clone(),
+                            channel_id: entry.channel_id.clone(),
+                            message_id: entry.message_id.clone(),
+                            outcome: OUTCOME_TIMEOUT,
+                        });
+                        running.remove(index);
+                    } else {
+                        index += 1;
+                    }
+                }
+                Err(_) => {
+                    kill_tree(&mut entry.child);
+                    let _ = entry.child.wait();
+                    let _ = reports.send(WakeReport::Finished {
+                        binding_id: entry.binding_id.clone(),
+                        channel_id: entry.channel_id.clone(),
+                        message_id: entry.message_id.clone(),
+                        outcome: OUTCOME_FAILED,
+                    });
+                    running.remove(index);
+                }
+            }
+        }
+        match incoming.recv_timeout(SUPERVISOR_POLL) {
+            Ok(request) => pending.push(request),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    for mut entry in running {
+        kill_tree(&mut entry.child);
+        let _ = entry.child.wait();
+    }
+}
+
+fn spawn(request: &LaunchRequest) -> std::io::Result<Child> {
+    let mut command = Command::new(&request.program);
+    command
+        .args(&request.args)
+        .current_dir(&request.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // One process group per wake so a launcher's children are killed with
+        // it at the maximum runtime (S9-R5).
+        command.process_group(0);
+    }
+    command.spawn()
+}
+
+#[cfg(unix)]
+fn kill_tree(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    // The child was spawned as its own process group leader, so a negative pid
+    // reaches the whole group.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(windows)]
+fn kill_tree(child: &mut Child) {
+    let _ = child.kill();
+}
+
+/// True when the channel is running and its membership is not revoked.
+pub fn channel_running(connection: &Connection, channel_id: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT desired_state = 'running'
+                AND observed_state NOT IN
+                    ('membership_revoked', 'archived', 'purged', 'detached',
+                     'logged_out', 'signed_out', 'reauth_required', 'locked')
+             FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())
+        .map(|value| value.unwrap_or(false))
+}
+
+fn profile_allows(connection: &Connection, channel_id: &str) -> bool {
+    let state: Option<Option<String>> = connection
+        .query_row(
+            "SELECT p.observed_state FROM channels c
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
+             WHERE c.channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    match state {
+        Some(Some(state)) => !matches!(
+            state.as_str(),
+            "reauth_required" | "logged_out" | "signed_out" | "locked"
+        ),
+        _ => true,
+    }
+}
+
+fn binding_enabled(connection: &Connection, binding_id: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT enabled FROM bindings WHERE binding_id = ?1",
+            params![binding_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some_and(|enabled| enabled != 0)
+}
+
+struct PendingWake {
+    channel_id: String,
+    message_id: String,
+    wake_requested_at: String,
+}
+
+fn pending_wake(connection: &Connection, binding_id: &str) -> Option<PendingWake> {
+    connection
+        .query_row(
+            "SELECT channel_id, message_id, wake_requested_at FROM wake_records
+             WHERE binding_id = ?1 AND wake_requested_at IS NOT NULL
+               AND session_started_at IS NULL
+               AND (wake_outcome IS NULL OR wake_outcome = 'launched')
+             ORDER BY wake_requested_at DESC, message_id DESC LIMIT 1",
+            params![binding_id],
+            |row| {
+                Ok(PendingWake {
+                    channel_id: row.get(0)?,
+                    message_id: row.get(1)?,
+                    wake_requested_at: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+}
+
+fn within_coalesce(connection: &Connection, wake_requested_at: &str, coalesce: i64) -> bool {
+    connection
+        .query_row(
+            "SELECT (CAST(strftime('%s', 'now') AS INTEGER)
+                   - CAST(strftime('%s', ?1) AS INTEGER)) < ?2",
+            params![wake_requested_at, coalesce],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|inside| inside != 0)
+        .unwrap_or(false)
+}
+
+fn recent_wakes(connection: &Connection, binding_id: &str) -> i64 {
+    connection
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM wake_records
+                 WHERE binding_id = ?1 AND wake_requested_at IS NOT NULL
+                   AND CAST(strftime('%s', 'now') AS INTEGER)
+                     - CAST(strftime('%s', wake_requested_at) AS INTEGER)
+                     < {RATE_WINDOW_SECONDS}
+                   AND (wake_outcome IS NULL OR wake_outcome != 'cancelled')"
+            ),
+            params![binding_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0)
+}
+
+/// Request at most one host wake per binding for one addressed item. The gates
+/// run before the spawn: enabled settings, a known host, an absolute launcher,
+/// a running channel, an allowed profile, an active binding, coalescing and the
+/// hourly rate limit.
+pub fn request_wake(
+    connection: &Connection,
+    supervisor: &WakeSupervisor,
+    channel_id: &str,
+    message_id: &str,
+    recipient_agent_id: &str,
+    paused: bool,
+) {
+    if paused || !channel_running(connection, channel_id).unwrap_or(false) {
+        return;
+    }
+    if !profile_allows(connection, channel_id) {
+        return;
+    }
+    let bindings: Vec<String> = match connection
+        .prepare(
+            "SELECT ws.binding_id FROM wake_settings ws
+             JOIN bindings b ON b.binding_id = ws.binding_id
+             WHERE ws.channel_id = ?1 AND ws.agent_id = ?2 AND ws.enabled = 1
+               AND b.enabled = 1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![channel_id, recipient_agent_id], |row| row.get(0))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        }) {
+        Ok(bindings) => bindings,
+        Err(_) => return,
+    };
+    for binding_id in bindings {
+        let _ = request_one(connection, supervisor, &binding_id, channel_id, message_id);
+    }
+}
+
+fn request_one(
+    connection: &Connection,
+    supervisor: &WakeSupervisor,
+    binding_id: &str,
+    channel_id: &str,
+    message_id: &str,
+) -> Result<(), ErrorBody> {
+    let Some(settings) = read_settings(connection, binding_id)? else {
+        return Ok(());
+    };
+    if !settings.enabled {
+        return Ok(());
+    }
+    let Some(host) = settings.host.as_deref() else {
+        return Ok(());
+    };
+    if !HOSTS.contains(&host) {
+        mark_outcome(
+            connection,
+            channel_id,
+            message_id,
+            binding_id,
+            OUTCOME_UNSUPPORTED_HOST,
+            Some(CLASS_UNSUPPORTED_HOST),
+        )?;
+        return Ok(());
+    }
+    let Some(program) = settings.launcher_program.as_deref() else {
+        return Ok(());
+    };
+    let program_path = Path::new(program);
+    if !program_path.is_absolute() || !program_path.is_file() {
+        mark_outcome(
+            connection,
+            channel_id,
+            message_id,
+            binding_id,
+            OUTCOME_FAILED,
+            Some(CLASS_LAUNCH_FAILED),
+        )?;
+        return Ok(());
+    }
+    if !binding_enabled(connection, binding_id) {
+        return Ok(());
+    }
+
+    if let Some(pending) = pending_wake(connection, binding_id)
+        && within_coalesce(
+            connection,
+            &pending.wake_requested_at,
+            settings.coalesce_seconds,
+        )
+    {
+        let _ = connection.execute(
+            &format!(
+                "UPDATE wake_records SET coalesced = coalesced + 1, updated_at = {}
+                 WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+                now_sql()
+            ),
+            params![pending.channel_id, pending.message_id, binding_id],
+        );
+        return Ok(());
+    }
+
+    if recent_wakes(connection, binding_id) >= settings.rate_limit_per_hour {
+        mark_outcome(
+            connection,
+            channel_id,
+            message_id,
+            binding_id,
+            OUTCOME_RATE_LIMITED,
+            Some(CLASS_RATE_LIMITED),
+        )?;
+        return Ok(());
+    }
+
+    let root: String = connection
+        .query_row(
+            "SELECT canonical_root FROM bindings WHERE binding_id = ?1",
+            params![binding_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    let request = LaunchRequest {
+        binding_id: binding_id.to_owned(),
+        channel_id: channel_id.to_owned(),
+        message_id: message_id.to_owned(),
+        program: program_path.to_path_buf(),
+        args: settings.launcher_args.clone(),
+        cwd: PathBuf::from(root),
+        max_runtime: Duration::from_secs(settings.max_runtime_seconds.max(1) as u64),
+    };
+    if !supervisor.submit(request) {
+        mark_outcome(
+            connection,
+            channel_id,
+            message_id,
+            binding_id,
+            OUTCOME_FAILED,
+            Some(CLASS_LAUNCH_FAILED),
+        )?;
+        return Ok(());
+    }
+    // `wake_requested_at` is written only after the launch was submitted, so a
+    // recorded request always means one fixed program was handed over.
+    let _ = connection.execute(
+        &format!(
+            "UPDATE wake_records SET wake_requested_at = {}, updated_at = {}
+             WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3
+               AND wake_requested_at IS NULL",
+            now_sql(),
+            now_sql()
+        ),
+        params![channel_id, message_id, binding_id],
+    );
+    Ok(())
+}
+
+fn mark_outcome(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+    binding_id: &str,
+    outcome: &str,
+    class: Option<&str>,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            &format!(
+                "UPDATE wake_records SET wake_outcome = ?4, failure_class = ?5,
+                        updated_at = {}
+                 WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+                now_sql()
+            ),
+            params![channel_id, message_id, binding_id, outcome, class],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Keep the newest 500 records per binding and drop anything older than 30
+/// days. Run at start and hourly; it is bounded and content-free.
+pub fn sweep(connection: &Connection) -> Result<usize, ErrorBody> {
+    let removed = connection
+        .execute(
+            &format!(
+                "DELETE FROM wake_records WHERE updated_at < strftime('%Y-%m-%dT%H:%M:%fZ',
+                    'now', '-{RECORD_RETENTION_DAYS} days')"
+            ),
+            [],
+        )
+        .map_err(|_| journal_error())?;
+    let trimmed = connection
+        .execute(
+            &format!(
+                "DELETE FROM wake_records WHERE rowid IN (
+                    SELECT rowid FROM (
+                        SELECT rowid, ROW_NUMBER() OVER (
+                            PARTITION BY binding_id
+                            ORDER BY received_at DESC, message_id DESC
+                        ) AS rank FROM wake_records
+                    ) WHERE rank > {RECORDS_PER_BINDING}
+                )"
+            ),
+            [],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(removed + trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::Journal;
+    use uuid::Uuid;
+
+    const CHANNEL: &str = "00000000-0000-4000-8000-0000000000c1";
+    const AGENT: &str = "00000000-0000-4000-8000-0000000000a1";
+    const BINDING: &str = "00000000-0000-4000-8000-0000000000b1";
+    const MESSAGE: &str = "00000000-0000-4000-8000-0000000000e1";
+
+    fn epoch_millis() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    fn journal() -> Journal {
+        let journal = Journal::open_in_memory().expect("journal");
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, created_at, updated_at)
+                 VALUES (?1, 1, 'cleanroom', 'running', 'running', 0, ?2, ?2)",
+                params![CHANNEL, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'infra', ?2)",
+                params![AGENT, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO memberships
+                 (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+                 VALUES (?1, ?2, 'infra', ?3, 1, 'local')",
+                params![CHANNEL, AGENT, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO bindings
+                 (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                 VALUES (?1, ?2, ?3, '/synthetic', 1, ?4)",
+                params![BINDING, CHANNEL, AGENT, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        journal
+    }
+
+    #[test]
+    fn a_binding_without_settings_reports_the_local_default() {
+        let journal = journal();
+        let block = status_block(journal.connection(), BINDING).unwrap();
+        assert_eq!(block["configured"].as_bool(), Some(false));
+        assert_eq!(block["enabled"].as_bool(), Some(false));
+        assert_eq!(block["mode"].as_str(), Some("local"));
+        assert_eq!(block["host"], Value::Null);
+        assert_eq!(block["counts"]["received"].as_i64(), Some(0));
+        assert_eq!(block["awaiting_session"].as_bool(), Some(false));
+        assert_eq!(
+            status_block(journal.connection(), &Uuid::new_v4().to_string())
+                .unwrap_err()
+                .code,
+            "unknown_binding"
+        );
+    }
+
+    #[test]
+    fn delivery_writes_received_and_notified_per_binding() {
+        let journal = journal();
+        let connection = journal.connection();
+        record_delivery(connection, CHANNEL, MESSAGE, Some(AGENT), true);
+        record_delivery(connection, CHANNEL, MESSAGE, Some(AGENT), true);
+        let block = status_block(connection, BINDING).unwrap();
+        assert_eq!(block["counts"]["received"].as_i64(), Some(1));
+        assert_eq!(block["counts"]["notified"].as_i64(), Some(1));
+        let (received, notified): (String, Option<String>) = connection
+            .query_row(
+                "SELECT received_at, notified_at FROM wake_records
+                 WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+                params![CHANNEL, MESSAGE, BINDING],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(!received.is_empty());
+        assert!(notified.is_some());
+        // A standalone status has no recipient and creates no record.
+        record_delivery(connection, CHANNEL, MESSAGE, None, true);
+        assert_eq!(
+            status_block(connection, BINDING).unwrap()["counts"]["received"].as_i64(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_paused_delivery_records_received_but_not_notified() {
+        let journal = journal();
+        let connection = journal.connection();
+        record_delivery(connection, CHANNEL, MESSAGE, Some(AGENT), false);
+        let block = status_block(connection, BINDING).unwrap();
+        assert_eq!(block["counts"]["received"].as_i64(), Some(1));
+        assert_eq!(block["counts"]["notified"].as_i64(), Some(0));
+    }
+
+    #[test]
+    fn configure_validates_host_launcher_and_bounds() {
+        let mut journal = journal();
+        let script = std::env::temp_dir().join(format!("pq-wake-launcher-{}", Uuid::new_v4()));
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        let connection = journal.connection_mut();
+        let base = ConfigureRequest {
+            binding_id: BINDING,
+            enable: true,
+            disable: false,
+            host: Some("codex"),
+            launcher: script.to_str(),
+            launcher_args: &[],
+            coalesce_seconds: None,
+            rate_limit_per_hour: None,
+            max_runtime_seconds: None,
+            confirmed: true,
+        };
+        let block = configure(connection, &base).unwrap();
+        assert_eq!(block["configured"].as_bool(), Some(true));
+        assert_eq!(block["enabled"].as_bool(), Some(true));
+        assert_eq!(block["mode"].as_str(), Some("host"));
+        assert_eq!(block["verified"].as_bool(), Some(false));
+
+        let unknown_host = ConfigureRequest {
+            host: Some("vim"),
+            ..base.clone()
+        };
+        assert_eq!(
+            configure(connection, &unknown_host).unwrap_err().code,
+            "unsupported_host"
+        );
+        let relative = ConfigureRequest {
+            launcher: Some("script.sh"),
+            ..base.clone()
+        };
+        assert_eq!(
+            configure(connection, &relative).unwrap_err().code,
+            "invalid_request"
+        );
+        let missing = ConfigureRequest {
+            launcher: Some("/nonexistent/pq-launcher"),
+            ..base.clone()
+        };
+        assert_eq!(
+            configure(connection, &missing).unwrap_err().code,
+            "invalid_request"
+        );
+        let out_of_bounds = ConfigureRequest {
+            max_runtime_seconds: Some(1),
+            ..base.clone()
+        };
+        assert_eq!(
+            configure(connection, &out_of_bounds).unwrap_err().code,
+            "invalid_request"
+        );
+        let unconfirmed = ConfigureRequest {
+            confirmed: false,
+            ..base.clone()
+        };
+        let error = configure(connection, &unconfirmed).unwrap_err();
+        assert_eq!(error.code, "confirmation_required");
+        assert_eq!(
+            error.details.as_ref().unwrap()["cwd"].as_str(),
+            Some("/synthetic")
+        );
+
+        let disabled = ConfigureRequest {
+            enable: false,
+            disable: true,
+            host: None,
+            launcher: None,
+            launcher_args: &[],
+            ..base.clone()
+        };
+        let block = configure(connection, &disabled).unwrap();
+        assert_eq!(block["enabled"].as_bool(), Some(false));
+        assert_eq!(block["mode"].as_str(), Some("local"));
+        assert_eq!(block["configured"].as_bool(), Some(true));
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[test]
+    fn a_session_outside_the_wake_window_never_verifies() {
+        let journal = journal();
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO wake_settings
+                 (binding_id, channel_id, agent_id, enabled, host, launcher_program,
+                  launcher_args_json, coalesce_seconds, rate_limit_per_hour,
+                  max_runtime_seconds, updated_at)
+                 VALUES (?1, ?2, ?3, 1, 'codex', '/synthetic/launcher', '[]', 60, 6, 5, ?4)",
+                params![BINDING, CHANNEL, AGENT, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        // A wake launched long ago, then a manual session long after it.
+        connection
+            .execute(
+                "INSERT INTO wake_records
+                 (channel_id, message_id, agent_id, binding_id, received_at,
+                  wake_requested_at, wake_outcome, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00.000Z',
+                         '2026-01-01T00:00:00.000Z', 'launched', '2026-01-01T00:00:00.000Z')",
+                params![CHANNEL, MESSAGE, AGENT, BINDING],
+            )
+            .unwrap();
+        record_session_started(connection, BINDING, epoch_millis());
+        let block = status_block(connection, BINDING).unwrap();
+        assert_eq!(block["counts"]["session_started"].as_i64(), Some(1));
+        assert_eq!(
+            block["verified"].as_bool(),
+            Some(false),
+            "a session outside the causal window never verifies"
+        );
+
+        // A real wake inside the window verifies.
+        let message = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                &format!(
+                    "INSERT INTO wake_records
+                     (channel_id, message_id, agent_id, binding_id, received_at,
+                      wake_requested_at, wake_outcome, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, {}, {}, 'launched', {})",
+                    now_sql(),
+                    now_sql(),
+                    now_sql()
+                ),
+                params![CHANNEL, message, AGENT, BINDING],
+            )
+            .unwrap();
+        record_session_started(connection, BINDING, epoch_millis());
+        assert_eq!(
+            status_block(connection, BINDING).unwrap()["verified"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_session_issued_before_the_wake_never_marks_or_verifies_it() {
+        let journal = journal();
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO wake_settings
+                 (binding_id, channel_id, agent_id, enabled, host, launcher_program,
+                  launcher_args_json, coalesce_seconds, rate_limit_per_hour,
+                  max_runtime_seconds, updated_at)
+                 VALUES (?1, ?2, ?3, 1, 'codex', '/synthetic/launcher', '[]', 60, 6, 300, ?4)",
+                params![BINDING, CHANNEL, AGENT, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        connection
+            .execute(
+                &format!(
+                    "INSERT INTO wake_records
+                     (channel_id, message_id, agent_id, binding_id, received_at,
+                      wake_requested_at, wake_outcome, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, {}, {}, 'launched', {})",
+                    now_sql(),
+                    now_sql(),
+                    now_sql()
+                ),
+                params![CHANNEL, MESSAGE, AGENT, BINDING],
+            )
+            .unwrap();
+        // The manual session was approved before the wake was requested, so it
+        // can neither mark the record nor verify the binding (S9-R3).
+        record_session_started(connection, BINDING, epoch_millis().saturating_sub(60_000));
+        let block = status_block(connection, BINDING).unwrap();
+        assert_eq!(block["counts"]["session_started"].as_i64(), Some(0));
+        assert_eq!(block["verified"].as_bool(), Some(false));
+        assert_eq!(block["awaiting_session"].as_bool(), Some(true));
+
+        // A session issued at or after the request is the real wake-to-session
+        // chain and verifies it.
+        record_session_started(connection, BINDING, epoch_millis());
+        let block = status_block(connection, BINDING).unwrap();
+        assert_eq!(block["counts"]["session_started"].as_i64(), Some(1));
+        assert_eq!(block["verified"].as_bool(), Some(true));
+        assert_eq!(block["awaiting_session"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn handled_is_recorded_for_the_addressed_item_in_the_thread() {
+        let journal = journal();
+        let connection = journal.connection();
+        let thread = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body,
+                  created_at, actor_agent_name, actor_account_id, actor_username,
+                  actor_device_id, actor_hostname, actor_session_id)
+                 VALUES (?1, ?2, ?2, NULL, ?3, ?4, 'question', 1, '', '',
+                         '2026-01-01T00:00:00Z', 'owner', 'local', 'local',
+                         'device', 'unknown', 'session')",
+                params![CHANNEL, thread, AGENT, AGENT],
+            )
+            .unwrap();
+        record_delivery(connection, CHANNEL, &thread, Some(AGENT), true);
+        record_handled(connection, CHANNEL, &thread, AGENT);
+        assert_eq!(
+            status_block(connection, BINDING).unwrap()["counts"]["handled"].as_i64(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn cancellation_only_touches_pending_records() {
+        let journal = journal();
+        let connection = journal.connection();
+        for (message, started) in [(MESSAGE, false), (&Uuid::new_v4().to_string(), true)] {
+            connection
+                .execute(
+                    &format!(
+                        "INSERT INTO wake_records
+                         (channel_id, message_id, agent_id, binding_id, received_at,
+                          wake_requested_at, session_started_at, wake_outcome, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, {}, {}, {}, 'launched', {})",
+                        now_sql(),
+                        now_sql(),
+                        if started { now_sql() } else { "NULL" },
+                        now_sql()
+                    ),
+                    params![CHANNEL, message, AGENT, BINDING],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            cancel_channel(connection, CHANNEL, CLASS_CHANNEL_STOPPED).unwrap(),
+            1
+        );
+        let cancelled: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM wake_records
+                 WHERE wake_outcome = 'cancelled' AND failure_class = 'channel_stopped'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cancelled, 1);
+        let started: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM wake_records WHERE session_started_at IS NOT NULL
+                   AND wake_outcome = 'launched'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(started, 1, "a started session is not pending");
+    }
+
+    #[test]
+    fn cancel_profile_cancels_a_pending_wake_with_its_reason() {
+        let journal = journal();
+        let connection = journal.connection();
+        let profile_id = "00000000-0000-4000-8000-0000000000f1";
+        connection
+            .execute(
+                "INSERT INTO profiles
+                 (profile_id, name, origin, account_id, device_id, desired_state,
+                  observed_state, created_at, updated_at)
+                 VALUES (?1, 'eng', 'https://example.test', 'account', 'device',
+                         'signed_in', 'connected', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z')",
+                params![profile_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE channels SET profile_id = ?1 WHERE channel_id = ?2",
+                params![profile_id, CHANNEL],
+            )
+            .unwrap();
+        for (message, started) in [(MESSAGE, false), (&Uuid::new_v4().to_string(), true)] {
+            connection
+                .execute(
+                    &format!(
+                        "INSERT INTO wake_records
+                         (channel_id, message_id, agent_id, binding_id, received_at,
+                          wake_requested_at, session_started_at, wake_outcome, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, {}, {}, {}, 'launched', {})",
+                        now_sql(),
+                        now_sql(),
+                        if started { now_sql() } else { "NULL" },
+                        now_sql()
+                    ),
+                    params![CHANNEL, message, AGENT, BINDING],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            pending_bindings_for_profile(connection, profile_id),
+            vec![BINDING.to_owned()]
+        );
+        assert_eq!(
+            cancel_profile(connection, profile_id, CLASS_GRANT_REVOKED).unwrap(),
+            1
+        );
+        let cancelled: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM wake_records
+                 WHERE wake_outcome = 'cancelled' AND failure_class = 'grant_revoked'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cancelled, 1, "only the pending record is cancelled");
+        let started: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM wake_records WHERE session_started_at IS NOT NULL
+                   AND wake_outcome = 'launched'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(started, 1, "a started session is not pending");
+        assert!(pending_bindings_for_profile(connection, profile_id).is_empty());
+    }
+
+    #[test]
+    fn a_report_after_a_cancellation_never_overwrites_it() {
+        let journal = journal();
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO wake_records
+                 (channel_id, message_id, agent_id, binding_id, received_at,
+                  wake_requested_at, wake_outcome, failure_class, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'launched', NULL, ?5)",
+                params![CHANNEL, MESSAGE, AGENT, BINDING, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        assert_eq!(
+            cancel_binding(connection, BINDING, CLASS_CHANNEL_STOPPED).unwrap(),
+            1
+        );
+        apply_report(
+            connection,
+            &WakeReport::Started {
+                binding_id: BINDING.to_owned(),
+                channel_id: CHANNEL.to_owned(),
+                message_id: MESSAGE.to_owned(),
+            },
+        );
+        apply_report(
+            connection,
+            &WakeReport::Finished {
+                binding_id: BINDING.to_owned(),
+                channel_id: CHANNEL.to_owned(),
+                message_id: MESSAGE.to_owned(),
+                outcome: OUTCOME_TIMEOUT,
+            },
+        );
+        let (outcome, class): (String, Option<String>) = connection
+            .query_row(
+                "SELECT wake_outcome, failure_class FROM wake_records
+                 WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+                params![CHANNEL, MESSAGE, BINDING],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "cancelled");
+        assert_eq!(class.as_deref(), Some("channel_stopped"));
+    }
+
+    #[test]
+    fn a_claim_after_a_channel_stop_cancels_and_writes_no_stage() {
+        let journal = journal();
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO wake_records
+                 (channel_id, message_id, agent_id, binding_id, received_at,
+                  wake_requested_at, wake_outcome, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'launched', ?5)",
+                params![CHANNEL, MESSAGE, AGENT, BINDING, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE channels SET desired_state = 'stopped', observed_state = 'stopped'
+                 WHERE channel_id = ?1",
+                params![CHANNEL],
+            )
+            .unwrap();
+        record_claimed(connection, CHANNEL, MESSAGE, BINDING, epoch_millis());
+        let (claimed, outcome, class): (Option<String>, String, Option<String>) = connection
+            .query_row(
+                "SELECT claimed_at, wake_outcome, failure_class FROM wake_records
+                 WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+                params![CHANNEL, MESSAGE, BINDING],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(claimed.is_none(), "no claim stage is written");
+        assert_eq!(outcome, "cancelled");
+        assert_eq!(class.as_deref(), Some("channel_stopped"));
+    }
+
+    #[test]
+    fn a_claim_only_verifies_inside_the_wakes_causal_window() {
+        let journal = journal();
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO wake_settings
+                 (binding_id, channel_id, agent_id, enabled, host, launcher_program,
+                  launcher_args_json, coalesce_seconds, rate_limit_per_hour,
+                  max_runtime_seconds, updated_at)
+                 VALUES (?1, ?2, ?3, 1, 'codex', '/synthetic/launcher', '[]', 60, 6, 300, ?4)",
+                params![BINDING, CHANNEL, AGENT, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        let seed = |message: &str, age: &str, outcome: &str| {
+            connection
+                .execute(
+                    "INSERT INTO wake_records
+                     (channel_id, message_id, agent_id, binding_id, received_at,
+                      wake_requested_at, wake_outcome, updated_at)
+                     VALUES (?1, ?2, ?3, ?4,
+                             strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?5),
+                             strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?5),
+                             ?6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                    params![CHANNEL, message, AGENT, BINDING, age, outcome],
+                )
+                .unwrap();
+        };
+        let claimed = |message: &str| -> Option<String> {
+            connection
+                .query_row(
+                    "SELECT claimed_at FROM wake_records
+                     WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+                    params![CHANNEL, message, BINDING],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+
+        // A failed and a timed-out wake write the claim stage but never verify.
+        for (outcome, label) in [("failed", "failed"), ("timeout", "timed out")] {
+            let message = Uuid::new_v4().to_string();
+            seed(&message, "0 seconds", outcome);
+            record_claimed(connection, CHANNEL, &message, BINDING, epoch_millis());
+            assert!(
+                claimed(&message).is_some(),
+                "a claim after a {label} wake is still recorded"
+            );
+            assert_eq!(
+                status_block(connection, BINDING).unwrap()["verified"].as_bool(),
+                Some(false),
+                "a claim after a {label} wake never verifies"
+            );
+        }
+
+        // A claim outside the runtime window never verifies.
+        let late = Uuid::new_v4().to_string();
+        seed(&late, "-3600 seconds", "launched");
+        record_claimed(connection, CHANNEL, &late, BINDING, epoch_millis());
+        assert!(claimed(&late).is_some());
+        assert_eq!(
+            status_block(connection, BINDING).unwrap()["verified"].as_bool(),
+            Some(false),
+            "a claim an hour after the wake never verifies"
+        );
+
+        // A session that was already running before the wake cannot verify a
+        // claim it makes later (finding 1).
+        let stale_session = Uuid::new_v4().to_string();
+        seed(&stale_session, "0 seconds", "launched");
+        record_claimed(
+            connection,
+            CHANNEL,
+            &stale_session,
+            BINDING,
+            epoch_millis().saturating_sub(60_000),
+        );
+        assert!(claimed(&stale_session).is_some());
+        assert_eq!(
+            status_block(connection, BINDING).unwrap()["verified"].as_bool(),
+            Some(false),
+            "a pre-existing session never verifies a later wake"
+        );
+
+        // Only a launched wake, a claim inside the window and a session issued
+        // after the request verify the binding.
+        let good = Uuid::new_v4().to_string();
+        seed(&good, "0 seconds", "launched");
+        record_claimed(connection, CHANNEL, &good, BINDING, epoch_millis());
+        assert!(claimed(&good).is_some());
+        assert_eq!(
+            status_block(connection, BINDING).unwrap()["verified"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn the_sweep_keeps_the_newest_records_per_binding() {
+        let journal = journal();
+        let connection = journal.connection();
+        for index in 0..(RECORDS_PER_BINDING + 5) {
+            let message = format!("00000000-0000-4000-8000-{:012}", index);
+            connection
+                .execute(
+                    "INSERT INTO wake_records
+                     (channel_id, message_id, agent_id, binding_id, received_at,
+                      coalesced, updated_at)
+                     VALUES (?1, ?2, ?3, ?4,
+                             strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?5), 0, ?6)",
+                    params![
+                        CHANNEL,
+                        message,
+                        AGENT,
+                        BINDING,
+                        format!("+{index} seconds"),
+                        now_sql()
+                    ],
+                )
+                .unwrap();
+        }
+        assert_eq!(sweep(connection).unwrap(), 5);
+        let remaining: i64 = connection
+            .query_row("SELECT COUNT(*) FROM wake_records", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, RECORDS_PER_BINDING);
+    }
+
+    #[test]
+    fn the_supervisor_runs_a_fixed_launcher_and_reports() {
+        let directory = std::env::temp_dir().join(format!("pq-wake-supervisor-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let log = directory.join("argv.log");
+        let script = directory.join("launcher.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n{{ pwd; printf '%s\\n' \"$@\"; }} >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut supervisor = WakeSupervisor::start();
+        assert!(supervisor.submit(LaunchRequest {
+            binding_id: BINDING.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            message_id: MESSAGE.to_owned(),
+            program: script.clone(),
+            args: vec!["--fixed".to_owned(), "two words".to_owned()],
+            cwd: directory.clone(),
+            max_runtime: Duration::from_secs(5),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut started = false;
+        let mut finished = false;
+        while Instant::now() < deadline && !(started && finished) {
+            if let Some(report) = supervisor.try_report() {
+                match report {
+                    WakeReport::Started { .. } => started = true,
+                    WakeReport::Finished { outcome, .. } => {
+                        assert_eq!(outcome, OUTCOME_LAUNCHED);
+                        finished = true;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        supervisor.stop();
+        assert!(started && finished);
+        let text = std::fs::read_to_string(&log).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(directory.to_str().unwrap()));
+        assert_eq!(lines.next(), Some("--fixed"));
+        assert_eq!(lines.next(), Some("two words"));
+        assert_eq!(lines.next(), None);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_supervisor_kills_a_launcher_at_the_maximum_runtime() {
+        let directory = std::env::temp_dir().join(format!("pq-wake-timeout-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let script = directory.join("launcher.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut supervisor = WakeSupervisor::start();
+        assert!(supervisor.submit(LaunchRequest {
+            binding_id: BINDING.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            message_id: MESSAGE.to_owned(),
+            program: script,
+            args: Vec::new(),
+            cwd: directory.clone(),
+            max_runtime: Duration::from_secs(1),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut outcome = None;
+        while Instant::now() < deadline {
+            if let Some(WakeReport::Finished { outcome: value, .. }) = supervisor.try_report() {
+                outcome = Some(value);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        supervisor.stop();
+        assert_eq!(outcome, Some(OUTCOME_TIMEOUT));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+}

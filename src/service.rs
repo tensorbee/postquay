@@ -489,6 +489,11 @@ fn run_daemon(
     // Run every due owner-approved local policy once at start (F-048). A
     // missed slot runs once and never once per slot.
     let _ = run_local_policy_due_at(&mut journal, &files, SystemTime::now());
+    // F-051: keep the newest 500 wake records per binding and drop anything
+    // older than 30 days before serving.
+    let _ = crate::wake::sweep(journal.connection());
+    // One dedicated supervisor thread owns every fixed launcher spawn.
+    let wake_supervisor = crate::wake::WakeSupervisor::start();
 
     let result = daemon_loop(
         &mut journal,
@@ -506,7 +511,9 @@ fn run_daemon(
         &files,
         &spool,
         &mut coordination,
+        &wake_supervisor,
     );
+    drop(wake_supervisor);
     accept.stop(&state);
     workers.stop_all();
     result
@@ -551,16 +558,24 @@ fn daemon_loop(
     files: &FilePool,
     spool_dir: &Spool,
     coordination: &mut snapshot::CoordinationCache,
+    wake: &crate::wake::WakeSupervisor,
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
     let mut last_policy_tick = Instant::now();
+    let mut last_wake_tick = Instant::now();
     let mut pending_attachments: Vec<PendingAttach> = Vec::new();
     let mut pending_uploads: Vec<PendingUpload> = Vec::new();
     let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
+    let mut pending_waits: Vec<PendingWait> = Vec::new();
     loop {
+        // F-051: apply supervisor reports here. The supervisor never opens the
+        // journal; this thread alone writes the wake outcome.
+        while let Some(report) = wake.try_report() {
+            crate::wake::apply_report(journal.connection(), &report);
+        }
         // Hints and stream state changes are process-local; the service thread
         // remains the only journal writer and schedules the fetch here.
-        drain_worker_events(journal, profiles, workers, events, sync_runtime);
+        drain_worker_events(journal, profiles, workers, events, sync_runtime, Some(wake));
         // Attachment staging: the file pool copies while this thread answers
         // other requests. The short reservation and commit transactions run
         // here; no transaction is held across the copy.
@@ -648,6 +663,23 @@ fn daemon_loop(
             }
         }
 
+        // Bounded waits (F-049): recheck the live session, channel state and
+        // the caller's addressed head on every pass while the accept loop keeps
+        // serving. A stop, revoke or expiry answers its documented error.
+        let mut wait_index = 0;
+        while wait_index < pending_waits.len() {
+            match pending_waits[wait_index].poll(journal, sessions) {
+                WaitPoll::Done(envelope) => {
+                    let entry = pending_waits.remove(wait_index);
+                    if let Some(mut connection) = entry.connection {
+                        let _ = connection.send(limit_response(envelope).to_string().as_bytes());
+                        let _ = connection.flush();
+                    }
+                }
+                WaitPoll::Pending => wait_index += 1,
+            }
+        }
+
         // The accepting thread is the only place that can fail to accept. If
         // it died, stop instead of serving forever without new clients.
         if let Some(error) = accept.take_failure() {
@@ -666,6 +698,8 @@ fn daemon_loop(
                     sync_runtime,
                     coordination,
                     files,
+                    lifecycle.preferences().paused,
+                    Some(wake),
                 );
                 if let Some(mut connection) = entry.connection {
                     let _ = connection.send(limit_response(envelope).to_string().as_bytes());
@@ -791,6 +825,10 @@ fn daemon_loop(
             last_policy_tick = Instant::now();
             let _ = run_local_policy_due_at(journal, files, SystemTime::now());
         }
+        if last_wake_tick.elapsed() >= Duration::from_secs(3600) {
+            last_wake_tick = Instant::now();
+            let _ = crate::wake::sweep(journal.connection());
+        }
 
         // Ask each profile with running channels to open its hint socket once.
         start_streams(journal, workers, sync_runtime);
@@ -823,6 +861,7 @@ fn daemon_loop(
                     files,
                     spool_dir,
                     coordination,
+                    Some(wake),
                 );
                 match result {
                     DispatchResult::Reply(envelope, stop) => {
@@ -869,6 +908,18 @@ fn daemon_loop(
                             let mut hydration = *hydration;
                             hydration.connection = Some(connection);
                             pending_hydrations.push(hydration);
+                        }
+                    }
+                    DispatchResult::DeferredWait(wait) => {
+                        if pending_waits.len() >= crate::contract::MAX_PENDING_WAITS {
+                            let envelope = failure(wait.request_id.clone(), service_busy());
+                            let _ =
+                                connection.send(limit_response(envelope).to_string().as_bytes());
+                            let _ = connection.flush();
+                        } else {
+                            let mut wait = *wait;
+                            wait.connection = Some(connection);
+                            pending_waits.push(wait);
                         }
                     }
                     DispatchResult::ReplyThenBackground(envelope, stop, background) => {
@@ -1341,6 +1392,66 @@ pub fn history_policy_status(profile: Option<&str>, channel: &str) -> Result<Val
     )
 }
 
+/// Read the opt-in wake state per binding (F-051). It is a local read with the
+/// 2 s budget and never returns a launcher path, body, subject or label.
+pub fn wake_status(
+    binding: Option<&str>,
+    channel: Option<&str>,
+    profile: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    if let Some(binding) = binding {
+        fields.insert("binding".into(), json!(binding));
+    }
+    if let Some(channel) = channel {
+        fields.insert("channel".into(), json!(channel));
+    }
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    request_with("wake_status", Value::Object(fields), false)
+}
+
+/// Enable, update or disable one binding's host automation (F-051).
+#[allow(clippy::too_many_arguments)] // The fixed launcher and bounds are explicit.
+pub fn wake_configure(
+    binding: &str,
+    enable: bool,
+    disable: bool,
+    host: Option<&str>,
+    launcher: Option<&str>,
+    launcher_args: &[String],
+    coalesce_seconds: Option<i64>,
+    rate_limit_per_hour: Option<i64>,
+    max_runtime_seconds: Option<i64>,
+    confirmed: bool,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("binding".into(), json!(binding));
+    fields.insert("enable".into(), json!(enable));
+    fields.insert("disable".into(), json!(disable));
+    fields.insert("confirmed".into(), json!(confirmed));
+    if let Some(host) = host {
+        fields.insert("host".into(), json!(host));
+    }
+    if let Some(launcher) = launcher {
+        fields.insert("launcher".into(), json!(launcher));
+    }
+    if !launcher_args.is_empty() {
+        fields.insert("launcher_args".into(), json!(launcher_args));
+    }
+    if let Some(coalesce) = coalesce_seconds {
+        fields.insert("coalesce".into(), json!(coalesce));
+    }
+    if let Some(rate_limit) = rate_limit_per_hour {
+        fields.insert("rate_limit".into(), json!(rate_limit));
+    }
+    if let Some(max_runtime) = max_runtime_seconds {
+        fields.insert("max_runtime".into(), json!(max_runtime));
+    }
+    request_with("wake_configure", Value::Object(fields), false)
+}
+
 pub fn channel_archive(
     profile: &str,
     channel: &str,
@@ -1634,8 +1745,36 @@ pub fn resolve(fields: Value) -> Result<Value, ServiceError> {
     request_with("resolve", fields, false)
 }
 
-pub fn inbox(session: &str) -> Result<Value, ServiceError> {
-    request_with("inbox", json!({"session": session}), false)
+pub fn inbox(
+    session: &str,
+    open: bool,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = json!({"session": session, "open": open});
+    if let Some(limit) = limit {
+        fields["limit"] = json!(limit);
+    }
+    if let Some(cursor) = cursor {
+        fields["cursor"] = json!(cursor);
+    }
+    request_with("inbox", fields, false)
+}
+
+/// One bounded `wait` (F-049). The client budget is the requested timeout plus
+/// a small slack, so the daemon can answer a timeout before the socket closes.
+pub fn wait(
+    session: &str,
+    timeout_seconds: u64,
+    after_seq: Option<i64>,
+) -> Result<Value, ServiceError> {
+    let mut fields = json!({"session": session, "timeout_seconds": timeout_seconds});
+    if let Some(after_seq) = after_seq {
+        fields["after_seq"] = json!(after_seq);
+    }
+    let path = state_dir()?;
+    let budget = Duration::from_secs(timeout_seconds + crate::contract::WAIT_BUDGET_SLACK_SECONDS);
+    request_at_with(&path, "wait", fields, false, budget)
 }
 
 pub fn thread(session: &str, thread_id: &str) -> Result<Value, ServiceError> {
@@ -2069,6 +2208,11 @@ fn print_skipped(state: &Path, preferences: Preferences) -> Result<(), ServiceEr
 /// stuck local service still fails fast.
 fn client_read_timeout(command: &str) -> Duration {
     match command {
+        // F-049: a bounded wait gets its own budget plus a small slack; the
+        // caller normally passes an explicit budget for its requested timeout.
+        "wait" => Duration::from_secs(
+            crate::contract::WAIT_DEFAULT_SECONDS + crate::contract::WAIT_BUDGET_SLACK_SECONDS,
+        ),
         "channel_create_remote"
         | "channel_join_preview"
         | "channel_join"
@@ -2342,6 +2486,10 @@ enum DeferredKind {
         message_id: String,
         operation_id: String,
         allow_queue: bool,
+        /// The thread the committed message belongs to, used to write the
+        /// content-free `handled` stage for a remote reply (F-051).
+        thread_id: String,
+        kind: String,
     },
     Receipt {
         channel_id: String,
@@ -2353,19 +2501,26 @@ enum DeferredKind {
         channel_id: String,
         message_id: String,
         operation_id: String,
+        binding_id: String,
         agent_id: String,
         device_id: String,
         generation: i64,
+        /// When the claiming session was approved, in Unix milliseconds. A
+        /// claim only verifies a wake requested at or before it (F-051).
+        issued_at_millis: u64,
     },
-    /// One lease renewal (F-033).
+    /// One lease renewal (F-033). The operation ID is echoed so a host can
+    /// settle an uncertain result with `agent receipt` (F-049).
     RenewLease {
         lease_id: String,
         fencing: i64,
+        operation_id: String,
     },
-    /// One lease release (F-033).
+    /// One lease release (F-033), with the echoed operation ID (F-049).
     ReleaseLease {
         lease_id: String,
         fencing: i64,
+        operation_id: String,
     },
     /// One external-effect checkpoint (F-033).
     EffectRecord {
@@ -2893,7 +3048,7 @@ impl PendingAttach {
                                 spool::release(journal.connection(), files, spool_dir, &ids);
                                 self.outcome = Some(Envelope::success(
                                     self.request_id.clone(),
-                                    context_with_session(&self.context, &self.grant),
+                                    context_with_session(&self.context, &self.grant, journal),
                                     receipt,
                                 ));
                                 self.phase = AttachPhase::Done;
@@ -2914,7 +3069,7 @@ impl PendingAttach {
                             let data = uploading_json(&staged_remote, &progress);
                             self.outcome = Some(Envelope::success(
                                 self.request_id.clone(),
-                                context_with_session(&self.context, &self.grant),
+                                context_with_session(&self.context, &self.grant, journal),
                                 data,
                             ));
                             self.upload = Some(Box::new(PendingUpload::from_operation(
@@ -2966,7 +3121,7 @@ impl PendingAttach {
                         }
                         self.outcome = Some(Envelope::success(
                             self.request_id.clone(),
-                            context_with_session(&self.context, &self.grant),
+                            context_with_session(&self.context, &self.grant, journal),
                             data,
                         ));
                         self.phase = AttachPhase::Done;
@@ -3068,7 +3223,7 @@ impl PendingHydration {
                             .unwrap_or_default();
                             self.outcome = Some(Envelope::success(
                                 self.request_id.clone(),
-                                context_with_session(&self.context, &self.grant),
+                                context_with_session(&self.context, &self.grant, journal),
                                 serde_json::json!({
                                     "message_id": self.message_id,
                                     "file_id": self.attachment_index,
@@ -3188,6 +3343,98 @@ impl PendingHydration {
             Ok(false) => failure(self.request_id.clone(), ErrorBody::channel_detached()),
             _ => failure(self.request_id.clone(), ErrorBody::remote_unavailable()),
         });
+    }
+}
+
+/// One bounded `wait` (F-049). The daemon holds the caller's connection open
+/// while it polls every 250 ms: the session must still be live, the channel
+/// still running at the granted generation with a membership, and the caller's
+/// addressed head must exceed `after_seq`. A stop, revoke or expiry returns its
+/// documented error, never a disguised timeout.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+struct PendingWait {
+    request_id: String,
+    connection: Option<Connection>,
+    session_id: String,
+    grant: Grant,
+    context: bindings::Context,
+    after_seq: i64,
+    timeout: Duration,
+    started: Instant,
+    deadline: Instant,
+    next_check: Instant,
+}
+
+enum WaitPoll {
+    Pending,
+    Done(Envelope),
+}
+
+impl PendingWait {
+    fn poll(&mut self, journal: &Journal, sessions: &mut Sessions) -> WaitPoll {
+        // The accept loop wakes every `WORKER_POLL`; a wait checks the journal
+        // only on its own 250 ms cadence so a long wait does not scan the
+        // addressed inbox thousands of times.
+        let now = Instant::now();
+        if now < self.next_check {
+            return WaitPoll::Pending;
+        }
+        self.next_check = now + WAIT_POLL_INTERVAL;
+        if let Err(error) = sessions.check(&self.session_id) {
+            return WaitPoll::Done(failure(self.request_id.clone(), error));
+        }
+        let context =
+            match bindings::validate_session_context(journal.connection(), &self.grant, "wait") {
+                Ok(context) => context,
+                Err(error) => return WaitPoll::Done(failure(self.request_id.clone(), error)),
+            };
+        self.context = context;
+        let head = match messages::addressed_head(
+            journal.connection(),
+            &self.context.channel_id,
+            &self.context.agent_id,
+        ) {
+            Ok(head) => head,
+            Err(error) => return WaitPoll::Done(failure(self.request_id.clone(), error)),
+        };
+        let waited_seconds = self.started.elapsed().as_secs();
+        if head > self.after_seq {
+            let item = match messages::addressed_item_above(
+                journal.connection(),
+                &self.context.channel_id,
+                &self.context.agent_id,
+                self.after_seq,
+            ) {
+                Ok(item) => item.unwrap_or(Value::Null),
+                Err(error) => return WaitPoll::Done(failure(self.request_id.clone(), error)),
+            };
+            let context = context_with_session(&self.context, &self.grant, journal);
+            return WaitPoll::Done(Envelope::success(
+                self.request_id.clone(),
+                context,
+                json!({
+                    "reason": "new_item",
+                    "after_seq": self.after_seq,
+                    "waited_seconds": waited_seconds,
+                    "item": item,
+                }),
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            let context = context_with_session(&self.context, &self.grant, journal);
+            return WaitPoll::Done(Envelope::success(
+                self.request_id.clone(),
+                context,
+                json!({
+                    "reason": "timeout",
+                    "after_seq": self.after_seq,
+                    "waited_seconds": waited_seconds.max(self.timeout.as_secs()),
+                    "item": Value::Null,
+                }),
+            ));
+        }
+        WaitPoll::Pending
     }
 }
 
@@ -4318,10 +4565,12 @@ fn check_resolution_evidence(
 
 /// The documented `agent attachment` envelope for one row. A corrupt or
 /// hydrating row never carries a `path`.
+#[allow(clippy::too_many_arguments)] // The context, grant and row are explicit.
 fn attachment_envelope(
     request_id: &str,
     context: &bindings::Context,
     grant: &Grant,
+    journal: &Journal,
     message_id: &str,
     file_id: i64,
     row: &attachments::AttachmentRow,
@@ -4346,7 +4595,7 @@ fn attachment_envelope(
     }
     Envelope::success(
         request_id.to_owned(),
-        context_with_session(context, grant),
+        context_with_session(context, grant, journal),
         data,
     )
 }
@@ -4434,6 +4683,7 @@ fn start_hydration(
                         &request_id,
                         &context,
                         &grant,
+                        journal,
                         message_id,
                         file_id,
                         &row,
@@ -4553,6 +4803,7 @@ fn start_hydration(
                     &request_id,
                     &context,
                     &grant,
+                    journal,
                     message_id,
                     file_id,
                     &row,
@@ -4567,6 +4818,7 @@ fn start_hydration(
                     &request_id,
                     &context,
                     &grant,
+                    journal,
                     message_id,
                     file_id,
                     &row,
@@ -4621,6 +4873,7 @@ fn start_hydration(
                     &request_id,
                     &context,
                     &grant,
+                    journal,
                     message_id,
                     file_id,
                     &row,
@@ -4702,6 +4955,9 @@ enum DispatchResult {
     /// An explicit hydration of a remote attachment: the worker streams into
     /// the cache through the file pool while the accept loop keeps answering.
     DeferredHydration(Box<PendingHydration>),
+    /// A bounded `wait` (F-049): the accept loop keeps answering while the
+    /// daemon polls the journal for the caller's next addressed item.
+    DeferredWait(Box<PendingWait>),
     /// Answer the local command now, then poll background session jobs.
     ReplyThenBackground(Envelope, bool, Vec<DeferredRemote>),
 }
@@ -4720,6 +4976,7 @@ fn handle_connection(
     files: &FilePool,
     spool_dir: &Spool,
     coordination: &mut snapshot::CoordinationCache,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> DispatchResult {
     let buffer = match connection.recv(REQUEST_LIMIT) {
         Ok(buffer) => buffer,
@@ -4752,6 +5009,7 @@ fn handle_connection(
         files,
         spool_dir,
         coordination,
+        wake,
     )
 }
 
@@ -4769,6 +5027,7 @@ fn dispatch_async(
     files: &FilePool,
     spool_dir: &Spool,
     coordination: &mut snapshot::CoordinationCache,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> DispatchResult {
     let request_id = match value.get("request_id").and_then(Value::as_str) {
         Some(id) => match Uuid::parse_str(id) {
@@ -4787,14 +5046,7 @@ fn dispatch_async(
 
     if value.get("version").and_then(Value::as_u64) != Some(PROTOCOL_VERSION) {
         return DispatchResult::Reply(
-            failure(
-                request_id,
-                ErrorBody::new(
-                    "unsupported_protocol",
-                    false,
-                    "Only protocol version 1 is supported.",
-                ),
-            ),
+            failure(request_id, ErrorBody::unsupported_protocol()),
             false,
         );
     }
@@ -4813,6 +5065,7 @@ fn dispatch_async(
             | "inbox"
             | "thread"
             | "receipt"
+            | "wait"
             | "attachment"
             | "claim"
             | "renew"
@@ -4856,6 +5109,127 @@ fn dispatch_async(
 
     let mut pending_result: Option<DispatchResult> = None;
     let (envelope, stop) = match command {
+        "wake_status" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "binding",
+                        "channel",
+                        "profile",
+                    ],
+                )?;
+                let binding = optional_uuid(value, "binding")?;
+                let channel = optional_text(value, "channel", crate::names::MAX_LOOKUP_NAME)?;
+                let profile = optional_text(value, "profile", 32)?;
+                let mut channel_id: Option<String> = None;
+                if let Some(channel) = &channel {
+                    channel_id = Some(
+                        bindings::resolve_channel(
+                            journal.connection(),
+                            channel,
+                            profile.as_deref(),
+                        )?
+                        .channel_id,
+                    );
+                }
+                let mut profile_id: Option<String> = None;
+                if let Some(profile) = &profile {
+                    if !client::validate_profile_name(profile) {
+                        return Err(profile_invalid());
+                    }
+                    profile_id = Some(
+                        profiles::find_by_name(journal.connection(), profile)
+                            .map_err(profile_error_body)?
+                            .ok_or_else(ErrorBody::unknown_profile)?
+                            .profile_id,
+                    );
+                }
+                crate::wake::status_value(
+                    journal.connection(),
+                    binding.as_deref(),
+                    channel_id.as_deref(),
+                    profile_id.as_deref(),
+                )
+            })();
+            (command_result(request_id, result), false)
+        }
+        "wake_configure" => {
+            let result = (|| {
+                reject_fields(
+                    value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "binding",
+                        "enable",
+                        "disable",
+                        "host",
+                        "launcher",
+                        "launcher_args",
+                        "coalesce",
+                        "rate_limit",
+                        "max_runtime",
+                        "confirmed",
+                    ],
+                )?;
+                let binding_id = field(value, "binding")?;
+                if Uuid::parse_str(binding_id).is_err() {
+                    return Err(invalid_request());
+                }
+                let enable = optional_switch(value, "enable")?;
+                let disable = optional_switch(value, "disable")?;
+                let host = optional_text(value, "host", 32)?;
+                let launcher = optional_text(value, "launcher", 4096)?;
+                let launcher_args: Vec<String> = match value.get("launcher_args") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => {
+                        let mut args = Vec::with_capacity(items.len());
+                        for item in items {
+                            let Some(arg) = item.as_str() else {
+                                return Err(invalid_request());
+                            };
+                            if arg.len() > 4096
+                                || arg.contains('\0')
+                                || arg.chars().any(char::is_control)
+                            {
+                                return Err(invalid_request());
+                            }
+                            args.push(arg.to_owned());
+                        }
+                        args
+                    }
+                    Some(_) => return Err(invalid_request()),
+                };
+                let request = crate::wake::ConfigureRequest {
+                    binding_id,
+                    enable,
+                    disable,
+                    host: host.as_deref(),
+                    launcher: launcher.as_deref(),
+                    launcher_args: &launcher_args,
+                    coalesce_seconds: optional_i64(value, "coalesce")?,
+                    rate_limit_per_hour: optional_i64(value, "rate_limit")?,
+                    max_runtime_seconds: optional_i64(value, "max_runtime")?,
+                    confirmed: optional_switch(value, "confirmed")?,
+                };
+                let result = crate::wake::configure(journal.connection(), &request);
+                // F-051: `--disable` cancels pending wakes; also stop an
+                // in-flight launcher (finding 1).
+                if result.is_ok()
+                    && disable
+                    && let Some(supervisor) = wake
+                {
+                    supervisor.cancel(&[binding_id.to_owned()]);
+                }
+                result
+            })();
+            (command_result(request_id, result), false)
+        }
         "queue_list" => {
             let result = (|| {
                 reject_fields(
@@ -5087,7 +5461,20 @@ fn dispatch_async(
                 }
                 reject_fields(value, &["version", "request_id", "command", "session_id"])?;
                 let session_id = field(value, "session_id")?;
+                let binding = sessions.binding_for(session_id);
                 let changed = sessions.revoke(session_id)?;
+                // F-051: a revoke cancels pending wakes of that binding and
+                // stops an in-flight launcher (finding 1).
+                if changed && let Some(binding) = binding {
+                    let _ = crate::wake::cancel_binding(
+                        journal.connection(),
+                        &binding,
+                        crate::wake::CLASS_SESSION_REVOKED,
+                    );
+                    if let Some(supervisor) = wake {
+                        supervisor.cancel(std::slice::from_ref(&binding));
+                    }
+                }
                 Ok(json!({
                     "session_id": session_id,
                     "revoked": true,
@@ -5236,6 +5623,21 @@ fn dispatch_async(
                 Ok(data) => {
                     let mut background = Vec::new();
                     if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str) {
+                        // F-051: a stop cancels every pending wake of this
+                        // channel in the same short transaction as the stop and
+                        // kills an in-flight launcher (finding 1).
+                        let bindings = crate::wake::pending_bindings_for_channel(
+                            journal.connection(),
+                            channel_id,
+                        );
+                        let _ = crate::wake::cancel_channel(
+                            journal.connection(),
+                            channel_id,
+                            crate::wake::CLASS_CHANNEL_STOPPED,
+                        );
+                        if let Some(supervisor) = wake {
+                            supervisor.cancel(&bindings);
+                        }
                         // Release claims before ending the session; a local stop
                         // never waits on the network (docs/experience.md).
                         background.extend(release_channel_leases(
@@ -5296,6 +5698,23 @@ fn dispatch_async(
                 // cleanup can still run after the reply (F-039, S5-R3).
                 let resolved =
                     bindings::resolve_channel(journal.connection(), channel, Some(profile)).ok();
+                // F-051: cancellation precedes the detach, which cascades the
+                // wake rows with the bindings. An in-flight launcher is stopped
+                // before its binding row disappears (finding 1).
+                if let Some(resolved) = resolved.as_ref() {
+                    let bindings = crate::wake::pending_bindings_for_channel(
+                        journal.connection(),
+                        &resolved.channel_id,
+                    );
+                    let _ = crate::wake::cancel_channel(
+                        journal.connection(),
+                        &resolved.channel_id,
+                        crate::wake::CLASS_CHANNEL_STOPPED,
+                    );
+                    if let Some(supervisor) = wake {
+                        supervisor.cancel(&bindings);
+                    }
+                }
                 let target = resolved.as_ref().and_then(|resolved| {
                     bindings::remote_session_target(journal.connection(), &resolved.channel_id)
                         .ok()
@@ -5703,7 +6122,7 @@ fn dispatch_async(
                 reject_fields(value, &["version", "request_id", "command", "session"])?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "context")?;
-                Ok(context_with_session(&context, &grant))
+                Ok(context_with_session(&context, &grant, journal))
             })();
             match result {
                 Ok(context) => (Envelope::success(request_id, context, json!({})), false),
@@ -5783,7 +6202,7 @@ fn dispatch_async(
                         Ok(data) => (
                             Envelope::success(
                                 request_id,
-                                context_with_session(&context, &grant),
+                                context_with_session(&context, &grant, journal),
                                 data,
                             ),
                             false,
@@ -5924,7 +6343,7 @@ fn dispatch_async(
                         Ok(data) => (
                             Envelope::success(
                                 request_id,
-                                context_with_session(&context, &grant),
+                                context_with_session(&context, &grant, journal),
                                 data,
                             ),
                             false,
@@ -6040,7 +6459,7 @@ fn dispatch_async(
                         Ok(data) => (
                             Envelope::success(
                                 request_id,
-                                context_with_session(&context, &grant),
+                                context_with_session(&context, &grant, journal),
                                 data,
                             ),
                             false,
@@ -6178,15 +6597,49 @@ fn dispatch_async(
         }
         "inbox" => {
             let result = (|| {
-                reject_fields(value, &["version", "request_id", "command", "session"])?;
+                let mut allowed = crate::contract::ENVELOPE_FIELDS.to_vec();
+                allowed.extend_from_slice(crate::contract::INBOX_FIELDS);
+                reject_fields(value, &allowed)?;
+                let open = optional_switch(value, "open")?;
+                // F-049: without `limit` the pre-F-049 bound of 100 applies so
+                // an installed skill that reads one page still sees every
+                // addressed item; an explicit `--limit` keeps 1..=100.
+                let limit = match value.get("limit") {
+                    None | Some(Value::Null) => crate::contract::INBOX_MAX,
+                    Some(Value::Number(number)) => {
+                        let limit = number.as_u64().ok_or_else(invalid_request)?;
+                        if !(1..=crate::contract::INBOX_MAX as u64).contains(&limit) {
+                            return Err(invalid_request());
+                        }
+                        limit as usize
+                    }
+                    Some(_) => return Err(invalid_request()),
+                };
+                let cursor = optional_text(value, "cursor", crate::contract::CURSOR_BYTES)?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "inbox")?;
                 // F-024 ingest stores remote messages in the local journal, so
                 // the inbox is readable even while the profile is offline.
-                let data = messages::inbox(journal.connection(), &context)?;
-                Ok((context_with_session(&context, &grant), data))
+                let data = messages::inbox(
+                    journal.connection(),
+                    &context,
+                    open,
+                    limit,
+                    cursor.as_deref(),
+                )?;
+                Ok((context_with_session(&context, &grant, journal), data))
             })();
             context_command(request_id, result)
+        }
+        "wait" => {
+            pending_result = Some(wait_command(
+                value,
+                &request_id,
+                journal,
+                sessions,
+                &session_token,
+            ));
+            (success(domain::request_id(), Value::Null), false)
         }
         "thread" => {
             let result = (|| {
@@ -6198,7 +6651,7 @@ fn dispatch_async(
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "thread")?;
                 let data = messages::thread(journal.connection(), &context, thread_id)?;
-                Ok((context_with_session(&context, &grant), data))
+                Ok((context_with_session(&context, &grant, journal), data))
             })();
             context_command(request_id, result)
         }
@@ -6254,7 +6707,7 @@ fn dispatch_async(
                         Ok(data) => (
                             Envelope::success(
                                 request_id,
-                                context_with_session(&context, &grant),
+                                context_with_session(&context, &grant, journal),
                                 data,
                             ),
                             false,
@@ -6310,9 +6763,64 @@ fn dispatch_async(
             false,
         ),
     };
+    // F-051: a committed local send, reply or resolution records the delivery
+    // stages and considers one wake. The stage writes are separate short
+    // transactions, so a failed stage never rolls back the message (S9-R6).
+    if matches!(command, "send" | "reply" | "resolve") {
+        wake_after_delivery(journal, lifecycle, wake, &envelope);
+    }
     match pending_result {
         Some(result) => result,
         None => DispatchResult::Reply(envelope, stop),
+    }
+}
+
+/// Record `received`/`notified` for a committed local message and request a
+/// wake for each enabled binding of its recipient. The envelope carries only
+/// IDs and state words, never content.
+fn wake_after_delivery(
+    journal: &Journal,
+    lifecycle: &Lifecycle,
+    wake: Option<&crate::wake::WakeSupervisor>,
+    envelope: &Envelope,
+) {
+    let Some(data) = envelope.data.as_ref() else {
+        return;
+    };
+    let Some(message_id) = data.get("message_id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(channel_id) = envelope.context.get("channel_id").and_then(Value::as_str) else {
+        return;
+    };
+    let paused = lifecycle.preferences().paused;
+    let running = crate::wake::channel_running(journal.connection(), channel_id).unwrap_or(false);
+    let recipient = data.get("recipient_id").and_then(Value::as_str);
+    crate::wake::record_delivery(
+        journal.connection(),
+        channel_id,
+        message_id,
+        recipient,
+        !paused && running,
+    );
+    if let Some(recipient) = recipient
+        && let Some(supervisor) = wake
+    {
+        crate::wake::request_wake(
+            journal.connection(),
+            supervisor,
+            channel_id,
+            message_id,
+            recipient,
+            paused,
+        );
+    }
+    let kind = data.get("kind").and_then(Value::as_str).unwrap_or_default();
+    if matches!(kind, "ack" | "answer" | "clarification" | "resolution")
+        && let Some(thread_id) = data.get("thread_id").and_then(Value::as_str)
+        && let Some(agent_id) = envelope.context.get("agent_id").and_then(Value::as_str)
+    {
+        crate::wake::record_handled(journal.connection(), channel_id, thread_id, agent_id);
     }
 }
 
@@ -6596,6 +7104,7 @@ fn dispatch_with(
         files,
         spool_dir,
         coordination,
+        None,
     ) {
         DispatchResult::Reply(envelope, stop) => (envelope, stop),
         DispatchResult::Deferred(deferred) => {
@@ -6613,6 +7122,8 @@ fn dispatch_with(
                 sync_runtime,
                 coordination,
                 files,
+                lifecycle.preferences().paused,
+                None,
             );
             (envelope, false)
         }
@@ -6650,6 +7161,18 @@ fn dispatch_with(
                 .unwrap_or_else(|| failure(hydration.request_id.clone(), service_busy()));
             (envelope, false)
         }
+        DispatchResult::DeferredWait(mut wait) => {
+            let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
+            loop {
+                match wait.poll(journal, sessions) {
+                    WaitPoll::Done(envelope) => break (envelope, false),
+                    WaitPoll::Pending if Instant::now() >= deadline => {
+                        break (failure(wait.request_id.clone(), service_busy()), false);
+                    }
+                    WaitPoll::Pending => thread::sleep(WORKER_POLL),
+                }
+            }
+        }
         DispatchResult::ReplyThenBackground(envelope, stop, background) => {
             for deferred in background {
                 let mut deferred = deferred;
@@ -6666,6 +7189,8 @@ fn dispatch_with(
                     sync_runtime,
                     coordination,
                     files,
+                    lifecycle.preferences().paused,
+                    None,
                 );
             }
             (envelope, stop)
@@ -9078,9 +9603,11 @@ fn claim_command(
                 channel_id: context.channel_id,
                 message_id: message_id.to_owned(),
                 operation_id: operation_id.to_owned(),
+                binding_id: context.binding,
                 agent_id: context.agent_id,
                 device_id: grant.device_id,
                 generation,
+                issued_at_millis: grant.issued_at_millis,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -9154,6 +9681,7 @@ fn renew_lease_command(
             kind: DeferredKind::RenewLease {
                 lease_id: lease_id.to_owned(),
                 fencing: lease.fencing,
+                operation_id: operation_id.to_owned(),
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -9227,6 +9755,7 @@ fn release_lease_command(
             kind: DeferredKind::ReleaseLease {
                 lease_id: lease_id.to_owned(),
                 fencing: lease.fencing,
+                operation_id: operation_id.to_owned(),
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -10969,6 +11498,7 @@ fn replay_requests(
 /// Apply one worker report to the profile runtime and the journal. Only the
 /// service thread writes the journal. A stale report for a profile that is no
 /// longer signed in is ignored.
+#[allow(clippy::too_many_arguments)] // The injected daemon state is explicit.
 fn apply_worker_status(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
@@ -10976,6 +11506,7 @@ fn apply_worker_status(
     profile_id: &str,
     status: &WorkerStatus,
     last_sync: Option<&str>,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
     let Some(row) =
         profiles::find_by_id(journal.connection(), profile_id).map_err(profile_error_body)?
@@ -10994,7 +11525,7 @@ fn apply_worker_status(
             set_profile_offline(journal, profiles, profile_id, error)
         }
         WorkerStatus::ReauthRequired { error } => {
-            mark_profile_reauth(journal, profiles, profile_id, error)
+            mark_profile_reauth(journal, profiles, profile_id, error, wake)
         }
         WorkerStatus::Locked => mark_profile_locked(journal, profiles, profile_id),
     }
@@ -11003,6 +11534,7 @@ fn apply_worker_status(
 /// Apply one worker report without letting a stale `Connected` report clear a
 /// stream pause. A socket that closed with 1008 or a refused upgrade keeps only
 /// its own profile `reauth_required` until re-login clears the pause.
+#[allow(clippy::too_many_arguments)] // The injected daemon state is explicit.
 fn apply_worker_status_guarded(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
@@ -11010,6 +11542,7 @@ fn apply_worker_status_guarded(
     profile_id: &str,
     status: &WorkerStatus,
     last_sync: Option<&str>,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
     if matches!(status, WorkerStatus::Connected) && sync_runtime.stream_paused(profile_id) {
         // Keep the pause and its original error (a 1008 close or a refused
@@ -11023,6 +11556,7 @@ fn apply_worker_status_guarded(
         profile_id,
         status,
         last_sync,
+        wake,
     )
 }
 
@@ -11161,6 +11695,8 @@ fn resolve_deferred(
     sync_runtime: &mut SyncRuntime,
     coordination: &mut snapshot::CoordinationCache,
     files: &FilePool,
+    paused: bool,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Envelope {
     for pending in &mut deferred.replies {
         if pending.report.is_none() {
@@ -11194,6 +11730,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11253,6 +11790,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11289,6 +11827,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11333,6 +11872,7 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
                 match report.outcome {
                     WorkerOutcome::Reconciled(outcome) => {
@@ -11372,6 +11912,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11423,6 +11964,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11445,6 +11987,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11467,6 +12010,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11501,6 +12045,7 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
             }
             match report.outcome {
@@ -11534,6 +12079,20 @@ fn resolve_deferred(
                     .map_err(profile_error_body)
                     {
                         return failure(request_id, error);
+                    }
+                    // F-051: logout cancels the profile's pending wakes with a
+                    // content-free class and stops their launchers (finding 6).
+                    let bindings = crate::wake::pending_bindings_for_profile(
+                        journal.connection(),
+                        &row.profile_id,
+                    );
+                    let _ = crate::wake::cancel_profile(
+                        journal.connection(),
+                        &row.profile_id,
+                        crate::wake::CLASS_PROFILE_LOGGED_OUT,
+                    );
+                    if let Some(supervisor) = wake {
+                        supervisor.cancel(&bindings);
                     }
                     workers.stop(&row.profile_id);
                     sync_runtime.stream_started.remove(&row.profile_id);
@@ -11580,6 +12139,8 @@ fn resolve_deferred(
             message_id,
             operation_id,
             allow_queue,
+            thread_id,
+            kind,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
@@ -11589,6 +12150,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11609,6 +12171,20 @@ fn resolve_deferred(
                         seq,
                     ) {
                         return failure(request_id, error);
+                    }
+                    // F-051: a committed remote reply records `handled` for the
+                    // addressed item in that thread. A send or status marker
+                    // writes nothing here.
+                    if matches!(
+                        kind.as_str(),
+                        "ack" | "answer" | "clarification" | "resolution"
+                    ) {
+                        crate::wake::record_handled(
+                            journal.connection(),
+                            &channel_id,
+                            &thread_id,
+                            &agent_id,
+                        );
                     }
                     match messages::receipt_for_owner(
                         journal.connection(),
@@ -11721,6 +12297,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11777,6 +12354,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11805,6 +12383,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11944,6 +12523,7 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
             }
             // No client is waiting for a background session job.
@@ -11953,9 +12533,11 @@ fn resolve_deferred(
             channel_id,
             message_id,
             operation_id,
+            binding_id,
             agent_id,
             device_id,
             generation,
+            issued_at_millis,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
@@ -11965,6 +12547,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -11990,6 +12573,17 @@ fn resolve_deferred(
                     ) {
                         return failure(request_id, error);
                     }
+                    // F-051: a real claim report is the only source of
+                    // `claimed`. A report that arrives after the channel
+                    // stopped is a cancellation and writes no stage. The
+                    // claiming session's issue time gates verification.
+                    crate::wake::record_claimed(
+                        journal.connection(),
+                        &channel_id,
+                        &message_id,
+                        &binding_id,
+                        issued_at_millis,
+                    );
                     success(
                         request_id,
                         json!({
@@ -12013,7 +12607,11 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::RenewLease { lease_id, fencing } => {
+        DeferredKind::RenewLease {
+            lease_id,
+            fencing,
+            operation_id,
+        } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
                 journal,
@@ -12022,6 +12620,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12038,6 +12637,7 @@ fn resolve_deferred(
                             "lease_id": lease_id,
                             "fencing": fencing,
                             "expires_at": expires_at,
+                            "operation_id": operation_id,
                         }),
                     )
                 }
@@ -12082,7 +12682,11 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::ReleaseLease { lease_id, fencing } => {
+        DeferredKind::ReleaseLease {
+            lease_id,
+            fencing,
+            operation_id,
+        } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
                 journal,
@@ -12091,6 +12695,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12112,6 +12717,7 @@ fn resolve_deferred(
                             "lease_id": lease_id,
                             "fencing": fencing,
                             "state": state,
+                            "operation_id": operation_id,
                         }),
                     )
                 }
@@ -12165,6 +12771,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12215,6 +12822,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12264,6 +12872,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12318,6 +12927,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12359,6 +12969,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12407,6 +13018,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12466,6 +13078,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12510,6 +13123,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12564,6 +13178,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12629,6 +13244,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12670,6 +13286,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12710,6 +13327,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12746,6 +13364,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12783,6 +13402,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12865,6 +13485,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12905,6 +13526,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12947,6 +13569,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -12983,6 +13606,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13047,6 +13671,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13081,6 +13706,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13118,6 +13744,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13156,12 +13783,20 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
             }
             sync_runtime.finish_purge_probe(&channel_id);
             match report.outcome {
                 WorkerOutcome::Tombstone { page, .. } => {
-                    match apply_tombstone(journal, sync_runtime, &channel_id, &device_id, &page) {
+                    match apply_tombstone(
+                        journal,
+                        sync_runtime,
+                        &channel_id,
+                        &device_id,
+                        &page,
+                        wake,
+                    ) {
                         Ok(outcome) => success(request_id, json!({"tombstone": outcome})),
                         Err(error) => failure(request_id, error),
                     }
@@ -13192,6 +13827,7 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
             }
             sync_runtime.finish_retirement_fetch(&channel_id);
@@ -13240,6 +13876,7 @@ fn resolve_deferred(
                 &profile_id,
                 &report.status,
                 report.last_sync.as_deref(),
+                wake,
             ) {
                 return failure(request_id, error);
             }
@@ -13264,6 +13901,8 @@ fn resolve_deferred(
                     &device_id,
                     &page,
                     &last_sync,
+                    paused,
+                    wake,
                 ),
                 WorkerOutcome::SnapshotPage {
                     channel_id: _remote_channel_id,
@@ -13325,6 +13964,7 @@ fn resolve_deferred(
                     &profile_id,
                     &report.status,
                     report.last_sync.as_deref(),
+                    wake,
                 );
                 if let WorkerOutcome::Reconciled(outcome) = report.outcome {
                     let _ = apply_reconcile(journal, profiles, &profile_id, &outcome);
@@ -13397,11 +14037,13 @@ fn credential_store_unavailable() -> ErrorBody {
     )
 }
 
+#[allow(clippy::too_many_arguments)] // The injected daemon state is explicit.
 fn mark_profile_reauth(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     profile_id: &str,
     error: &str,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
     let now = SystemTime::now();
     profiles::set_observed(
@@ -13420,6 +14062,19 @@ fn mark_profile_reauth(
         now,
     )
     .map_err(profile_error_body)?;
+    if matches!(error, "device_revoked" | "grant_revoked") {
+        // F-051: a revoked device grant observed on reconnect cancels pending
+        // wakes for that profile's channels and stops their launchers.
+        let bindings = crate::wake::pending_bindings_for_profile(journal.connection(), profile_id);
+        let _ = crate::wake::cancel_profile(
+            journal.connection(),
+            profile_id,
+            crate::wake::CLASS_GRANT_REVOKED,
+        );
+        if let Some(supervisor) = wake {
+            supervisor.cancel(&bindings);
+        }
+    }
     if let Some(entry) = profiles.by_id_mut(profile_id) {
         entry.status = profiles::REAUTH_REQUIRED.to_owned();
         entry.last_error = Some(error.to_owned());
@@ -13674,9 +14329,29 @@ fn queued_envelope(
         &context.agent_id,
         &staged.operation_id,
     ) {
-        Ok(data) => Envelope::success(request_id, context_with_session(context, grant), data),
+        Ok(data) => Envelope::success(
+            request_id,
+            context_with_session(context, grant, journal),
+            data,
+        ),
         Err(error) => failure(request_id, error),
     }
+}
+
+/// The thread a staged remote message belongs to. A reply inherits its parent's
+/// thread; a top-level message starts its own. The lookup is local only.
+fn reply_thread(journal: &Journal, staged: &messages::RemoteMessage) -> String {
+    let Some(parent) = staged.reply_to.as_deref() else {
+        return staged.message_id.clone();
+    };
+    journal
+        .connection()
+        .query_row(
+            "SELECT thread_id FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+            rusqlite::params![&staged.channel_id, parent],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| staged.message_id.clone())
 }
 
 #[allow(clippy::too_many_arguments)] // The journal, registry and staged message are explicit.
@@ -13719,6 +14394,8 @@ fn submit_publish(
             message_id: staged.message_id.clone(),
             operation_id: staged.operation_id.clone(),
             allow_queue: staged.allow_queue,
+            thread_id: reply_thread(journal, staged),
+            kind: staged.kind.clone(),
         },
         replies: vec![PendingReply {
             profile_id: profile_id.to_owned(),
@@ -13894,6 +14571,7 @@ fn background_lease_renewals(
         if !workers.ensure(WorkerIdentity::from_row(&row), None) {
             continue;
         }
+        let operation_id = domain::request_id();
         let Some(receiver) = workers.submit(
             &profile_id,
             WorkerRequest::RenewLease {
@@ -13901,7 +14579,7 @@ fn background_lease_renewals(
                 lease_id: lease.lease_id.clone(),
                 session_id: lease.session_id.clone(),
                 fencing: lease.fencing,
-                operation_id: domain::request_id(),
+                operation_id: operation_id.clone(),
             },
         ) else {
             continue;
@@ -13911,6 +14589,7 @@ fn background_lease_renewals(
             kind: DeferredKind::RenewLease {
                 lease_id: lease.lease_id,
                 fencing: lease.fencing,
+                operation_id,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -13974,6 +14653,7 @@ fn release_leases_for(
     }
     let mut jobs = Vec::new();
     for lease in leases {
+        let operation_id = domain::request_id();
         let Some(receiver) = workers.submit(
             profile_id,
             WorkerRequest::ReleaseLease {
@@ -13981,7 +14661,7 @@ fn release_leases_for(
                 lease_id: lease.lease_id.clone(),
                 session_id: lease.session_id.clone(),
                 fencing: lease.fencing,
-                operation_id: domain::request_id(),
+                operation_id: operation_id.clone(),
             },
         ) else {
             continue;
@@ -13991,6 +14671,7 @@ fn release_leases_for(
             kind: DeferredKind::ReleaseLease {
                 lease_id: lease.lease_id.clone(),
                 fencing: lease.fencing,
+                operation_id,
             },
             replies: vec![PendingReply {
                 profile_id: profile_id.clone(),
@@ -14239,6 +14920,7 @@ fn apply_tombstone(
     channel_id: &str,
     device_id: &str,
     page: &crate::workers::RemotePage,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<&'static str, ErrorBody> {
     match page.status {
         200 => {
@@ -14276,6 +14958,16 @@ fn apply_tombstone(
                 channel_id,
                 "membership_revoked",
             )?;
+            let bindings =
+                crate::wake::pending_bindings_for_channel(journal.connection(), channel_id);
+            let _ = crate::wake::cancel_channel(
+                journal.connection(),
+                channel_id,
+                crate::wake::CLASS_MEMBERSHIP_REVOKED,
+            );
+            if let Some(supervisor) = wake {
+                supervisor.cancel(&bindings);
+            }
             journal
                 .connection()
                 .execute(
@@ -14308,6 +15000,7 @@ fn apply_tombstone(
 
 /// Apply one raw events page on the journal thread. The worker owns the
 /// network call; the cursor, event, message and inbox row commit here.
+#[allow(clippy::too_many_arguments)] // The daemon state and wake supervisor are explicit.
 fn apply_events_page(
     journal: &mut Journal,
     sync_runtime: &mut SyncRuntime,
@@ -14316,6 +15009,8 @@ fn apply_events_page(
     device_id: &str,
     page: &crate::workers::RemotePage,
     last_sync: &str,
+    paused: bool,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
     let value: Value = serde_json::from_str(&page.body).map_err(|_| invalid_remote_response())?;
     // A detach may have committed while this page was in flight. Nothing from
@@ -14355,11 +15050,39 @@ fn apply_events_page(
             }
             sync_runtime.record_head(channel_id, parsed.head_seq, last_sync.to_owned());
             sync_runtime.clear_refusal(channel_id);
-            match sync::ingest_events(journal.connection_mut(), channel_id, device_id, &parsed)? {
-                sync::IngestResult::Advanced { has_more } => {
+            let result = if paused {
+                sync::ingest_events_notifying(
+                    journal.connection_mut(),
+                    channel_id,
+                    device_id,
+                    &parsed,
+                    false,
+                )?
+            } else {
+                sync::ingest_events(journal.connection_mut(), channel_id, device_id, &parsed)?
+            };
+            match result {
+                sync::IngestResult::Advanced {
+                    has_more,
+                    addressed,
+                } => {
                     sync_runtime.clear_gap(channel_id);
                     if has_more {
                         sync_runtime.continue_with(channel_id);
+                    }
+                    // F-051: one wake decision per newly stored addressed item.
+                    // The stage write already committed with the page.
+                    for item in addressed {
+                        if let Some(supervisor) = wake {
+                            crate::wake::request_wake(
+                                journal.connection(),
+                                supervisor,
+                                channel_id,
+                                &item.message_id,
+                                &item.agent_id,
+                                paused,
+                            );
+                        }
                     }
                 }
                 sync::IngestResult::Duplicate => {
@@ -14569,6 +15292,7 @@ fn drain_worker_events(
     workers: &mut WorkerRegistry,
     events: &Receiver<WorkerEvent>,
     sync_runtime: &mut SyncRuntime,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) {
     while let Ok(event) = events.try_recv() {
         match event {
@@ -14619,6 +15343,7 @@ fn drain_worker_events(
                     &profile_id,
                     &WorkerStatus::ReauthRequired { error },
                     None,
+                    wake,
                 );
                 sync_runtime.note_stream(
                     &profile_id,
@@ -15403,6 +16128,14 @@ fn optional_switch(value: &Value, name: &str) -> Result<bool, ErrorBody> {
     }
 }
 
+fn optional_i64(value: &Value, name: &str) -> Result<Option<i64>, ErrorBody> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number.as_i64().map(Some).ok_or_else(invalid_request),
+        Some(_) => Err(invalid_request()),
+    }
+}
+
 fn parse_login_account(value: &Value) -> Result<LoginAccount, ErrorBody> {
     let account = value
         .get("account")
@@ -15483,6 +16216,15 @@ fn authorize_session(
 ) -> Result<(bindings::Context, session::Grant), ErrorBody> {
     let grant = sessions.authorize(capability)?;
     let context = bindings::validate_session_context(journal.connection(), &grant, action)?;
+    // F-051: this is the only source of the `session started` stage. Only a
+    // session issued at or after the wake request marks it; a session already
+    // running before the wake never marks or verifies a later wake, and a
+    // session outside the runtime window marks it without verifying (S9-R3).
+    crate::wake::record_session_started(
+        journal.connection(),
+        &context.binding,
+        grant.issued_at_millis,
+    );
     Ok((context, grant))
 }
 
@@ -15497,7 +16239,11 @@ fn message_attribution(grant: &session::Grant) -> messages::MessageAttribution {
     }
 }
 
-fn context_with_session(context: &bindings::Context, grant: &session::Grant) -> Value {
+fn context_with_session(
+    context: &bindings::Context,
+    grant: &session::Grant,
+    journal: &Journal,
+) -> Value {
     let mut value = context.to_json();
     if let Some(object) = value.as_object_mut() {
         object.insert("session_id".into(), json!(grant.session_id.clone()));
@@ -15512,8 +16258,95 @@ fn context_with_session(context: &bindings::Context, grant: &session::Grant) -> 
         );
         object.insert("session_expires_at".into(), json!(grant.expires_at_epoch));
         object.insert("actions".into(), json!(grant.actions.clone()));
+        // F-049: publish the capability block alongside the binding so a host
+        // discovers the shipped verbs, limits and protocol from one read.
+        if let Some(capabilities) = crate::contract::capability_block(context, grant).as_object() {
+            for (key, value) in capabilities {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        // F-051: the wake block is per binding, so it is read here rather than
+        // baked into the static capability table.
+        if let Some(features) = object.get_mut("features").and_then(Value::as_object_mut) {
+            features.insert(
+                "wake".into(),
+                crate::wake::feature_value(journal.connection(), &context.binding),
+            );
+        }
     }
     value
+}
+
+/// Parse one bounded `wait` (F-049). `after_seq` defaults to the caller's
+/// current addressed head, so a wait with no argument returns only items
+/// committed after it started.
+fn wait_command(
+    value: &Value,
+    request_id: &str,
+    journal: &Journal,
+    sessions: &mut Sessions,
+    session_token: &str,
+) -> DispatchResult {
+    let result = (|| -> Result<(bindings::Context, Grant, i64, u64), ErrorBody> {
+        let mut allowed = crate::contract::ENVELOPE_FIELDS.to_vec();
+        allowed.extend_from_slice(crate::contract::WAIT_FIELDS);
+        reject_fields(value, &allowed)?;
+        let timeout_seconds = match value.get("timeout_seconds") {
+            None | Some(Value::Null) => crate::contract::WAIT_DEFAULT_SECONDS,
+            Some(Value::Number(number)) => {
+                let seconds = number.as_u64().ok_or_else(invalid_request)?;
+                if !(crate::contract::WAIT_MIN_SECONDS..=crate::contract::WAIT_MAX_SECONDS)
+                    .contains(&seconds)
+                {
+                    return Err(invalid_request());
+                }
+                seconds
+            }
+            Some(_) => return Err(invalid_request()),
+        };
+        let explicit_after = match value.get("after_seq") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(number)) => {
+                let sequence = number.as_i64().ok_or_else(invalid_request)?;
+                if sequence < 0 {
+                    return Err(invalid_request());
+                }
+                Some(sequence)
+            }
+            Some(_) => return Err(invalid_request()),
+        };
+        let (context, grant) = authorize_session(sessions, session_token, journal, "wait")?;
+        let head =
+            messages::addressed_head(journal.connection(), &context.channel_id, &context.agent_id)?;
+        Ok((
+            context,
+            grant,
+            explicit_after.unwrap_or(head),
+            timeout_seconds,
+        ))
+    })();
+    let (context, grant, after_seq, timeout_seconds) = match result {
+        Ok(parsed) => parsed,
+        Err(error) => return DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    };
+    let started = Instant::now();
+    let mut pending = PendingWait {
+        request_id: request_id.to_owned(),
+        connection: None,
+        session_id: grant.session_id.clone(),
+        grant,
+        context,
+        after_seq,
+        timeout: Duration::from_secs(timeout_seconds),
+        started,
+        deadline: started + Duration::from_secs(timeout_seconds),
+        next_check: started,
+    };
+    // An item already above `after_seq` answers without deferring.
+    match pending.poll(journal, sessions) {
+        WaitPoll::Done(envelope) => DispatchResult::Reply(envelope, false),
+        WaitPoll::Pending => DispatchResult::DeferredWait(Box::new(pending)),
+    }
 }
 
 fn limit_response(response: Envelope) -> Envelope {
@@ -15761,6 +16594,7 @@ mod tests {
             root: "/synthetic/workspace".into(),
             actions: vec!["attachment".into()],
             expires_at: Instant::now() + Duration::from_secs(60),
+            issued_at_millis: 0,
             expires_at_epoch: 0,
             revoked_at: None,
         };
@@ -16254,7 +17088,14 @@ mod tests {
         };
         // F-024 ingest stores remote messages locally, so the inbox is a plain
         // journal read even while the profile is offline.
-        let inbox = messages::inbox(journal.connection(), &remote).expect("inbox");
+        let inbox = messages::inbox(
+            journal.connection(),
+            &remote,
+            false,
+            crate::contract::INBOX_MAX,
+            None,
+        )
+        .expect("inbox");
         assert_eq!(inbox["count"].as_u64(), Some(0));
     }
 
@@ -16833,6 +17674,7 @@ mod tests {
                 error: "device_revoked".to_owned(),
             },
             None,
+            None,
         )
         .unwrap();
         let (observed, last_error): (String, Option<String>) = journal
@@ -17027,6 +17869,8 @@ mod tests {
                 &mut sync_runtime,
                 &mut coordination,
                 &files,
+                false,
+                None,
             );
         }
         workers.stop_all();
@@ -17229,6 +18073,8 @@ mod tests {
                 &mut sync_runtime,
                 &mut coordination,
                 &files,
+                false,
+                None,
             );
         }
         workers.stop_all();
@@ -19498,6 +20344,7 @@ mod tests {
             &harness.files,
             &harness.spool_dir,
             &mut harness.coordination,
+            None,
         ) else {
             panic!("an attachment send must be deferred");
         };
@@ -19613,6 +20460,7 @@ mod tests {
             &harness.files,
             &harness.spool_dir,
             &mut harness.coordination,
+            None,
         ) else {
             panic!("an attachment send must be deferred");
         };
@@ -19687,6 +20535,7 @@ mod tests {
             &harness.files,
             &harness.spool_dir,
             &mut harness.coordination,
+            None,
         ) else {
             panic!("an attachment send must be deferred");
         };
@@ -22849,6 +23698,7 @@ mod tests {
             root: "/synthetic/workspace".into(),
             actions: vec!["attachment".into()],
             expires_at: Instant::now() + Duration::from_secs(60),
+            issued_at_millis: 0,
             expires_at_epoch: 0,
             revoked_at: None,
         };
@@ -23493,6 +24343,8 @@ mod tests {
                 "00000000-0000-4000-8000-0000000000d1",
                 &page,
                 timestamp,
+                false,
+                None,
             )
             .unwrap();
             let (stored_last, stored_state, snapshot_head): (i64, String, Option<i64>) = journal
@@ -23589,6 +24441,7 @@ mod tests {
             &harness.files,
             &harness.spool_dir,
             &mut harness.coordination,
+            None,
         ) else {
             panic!("a detach answers first and cleans up in the background");
         };
@@ -23652,6 +24505,7 @@ mod tests {
             &harness.files,
             &harness.spool_dir,
             &mut harness.coordination,
+            None,
         ) else {
             panic!("a detach answers first");
         };
@@ -23793,6 +24647,7 @@ mod tests {
                 &channel_id,
                 device_id,
                 &present,
+                None,
             )
             .expect("present"),
             "present"
@@ -23814,6 +24669,7 @@ mod tests {
                 &channel_id,
                 device_id,
                 &missing,
+                None,
             )
             .expect("missing"),
             "membership_revoked"
@@ -23863,6 +24719,7 @@ mod tests {
                 &channel_id,
                 device_id,
                 &removed,
+                None,
             )
             .expect("removed"),
             "purged"
@@ -23992,6 +24849,7 @@ mod tests {
                 &old_channel_id,
                 device_id,
                 &removed,
+                None,
             )
             .expect("removed"),
             "purged"
@@ -24184,6 +25042,7 @@ mod tests {
                     &channel_id,
                     device_id,
                     &page,
+                    None,
                 )
                 .expect("inconclusive"),
                 "inconclusive",
@@ -24378,6 +25237,8 @@ mod tests {
             device_id,
             &regression,
             timestamp,
+            false,
+            None,
         )
         .expect("regression page");
         let quarantined: i64 = harness
@@ -24513,6 +25374,8 @@ mod tests {
             device_id,
             &tail,
             timestamp,
+            false,
+            None,
         )
         .expect("tail");
         let delivered: i64 = harness

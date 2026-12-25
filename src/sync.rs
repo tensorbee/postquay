@@ -148,6 +148,9 @@ pub struct Cursor {
 pub enum IngestResult {
     Advanced {
         has_more: bool,
+        /// Newly stored addressed items, as IDs only, for the wake stage hooks.
+        /// A duplicate page or a message whose parent is absent adds nothing.
+        addressed: Vec<AddressedItem>,
     },
     Duplicate,
     Gap {
@@ -165,6 +168,13 @@ pub enum IngestResult {
         server_generation: i64,
         reason: &'static str,
     },
+}
+
+/// One addressed item newly stored by an ingest page. IDs only, never content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressedItem {
+    pub message_id: String,
+    pub agent_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1287,6 +1297,20 @@ pub fn ingest_events(
     device_id: &str,
     page: &EventsPage,
 ) -> Result<IngestResult, ErrorBody> {
+    // A direct ingest (tests, diagnostics) treats a running channel as the
+    // notification path; the daemon passes its pause state explicitly.
+    ingest_events_notifying(connection, channel_id, device_id, page, true)
+}
+
+/// Ingest one page with an explicit local-notification flag. A paused daemon
+/// records `received` but never claims `notified`.
+pub fn ingest_events_notifying(
+    connection: &mut Connection,
+    channel_id: &str,
+    device_id: &str,
+    page: &EventsPage,
+    notify: bool,
+) -> Result<IngestResult, ErrorBody> {
     // A detached channel never accepts a server page: the bindings are gone
     // and the cache may have been cleared (F-039). A confirmed purge is equally
     // final: an in-flight page fetched before the tombstone must not resurrect
@@ -1369,6 +1393,7 @@ pub fn ingest_events(
         });
     }
     let own = own_agents(connection, channel_id)?;
+    let mut addressed: Vec<AddressedItem> = Vec::new();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     // Recheck inside the applying transaction so a detach cannot land between
     // the check above and the first write (F-039).
@@ -1407,7 +1432,7 @@ pub fn ingest_events(
             )
             .map_err(|_| journal_error())?;
         if let Some(message) = &event.message {
-            insert_message(
+            let inserted = insert_message(
                 &transaction,
                 channel_id,
                 &own,
@@ -1416,6 +1441,41 @@ pub fn ingest_events(
                 Some(event.seq),
                 page.generation,
             )?;
+            if inserted {
+                // F-051: the delivery stages are written in this committing
+                // transaction and their errors are ignored, so a stage failure
+                // never rolls back the page (S9-R6).
+                if let Some(recipient) = &message.recipient_agent_id {
+                    crate::wake::record_delivery(
+                        &transaction,
+                        channel_id,
+                        &message.message_id,
+                        Some(recipient),
+                        notify
+                            && crate::wake::channel_running(&transaction, channel_id)
+                                .unwrap_or(false),
+                    );
+                    if own.iter().any(|agent| agent == recipient) {
+                        addressed.push(AddressedItem {
+                            message_id: message.message_id.clone(),
+                            agent_id: recipient.clone(),
+                        });
+                    }
+                }
+                if own.iter().any(|agent| agent == &message.sender_agent_id)
+                    && matches!(
+                        message.kind.as_str(),
+                        "ack" | "answer" | "clarification" | "resolution"
+                    )
+                {
+                    crate::wake::record_handled(
+                        &transaction,
+                        channel_id,
+                        &message.thread_id,
+                        &message.sender_agent_id,
+                    );
+                }
+            }
         }
     }
     transaction
@@ -1489,6 +1549,7 @@ pub fn ingest_events(
     transaction.commit().map_err(|_| journal_error())?;
     Ok(IngestResult::Advanced {
         has_more: page.has_more,
+        addressed,
     })
 }
 
@@ -1633,12 +1694,12 @@ fn insert_message(
     attribution: Option<&Attribution>,
     seq: Option<i64>,
     generation: i64,
-) -> Result<(), ErrorBody> {
+) -> Result<bool, ErrorBody> {
     // A retired marker carries IDs only. When it has no usable sender ID, the
     // event is still stored and the sequence advances; no content row is
     // invented (S8-R8).
     if message.retired && Uuid::parse_str(&message.sender_agent_id).is_err() {
-        return Ok(());
+        return Ok(false);
     }
     // S4-R2: a peer's local name comes from the immutable attribution snapshot
     // (`actor_agent_name`), never from a later rename of the channel name.
@@ -1683,7 +1744,7 @@ fn insert_message(
             )
             .map_err(|_| journal_error())?;
         if !parent_exists || !root_exists {
-            return Ok(());
+            return Ok(false);
         }
     }
     if let Some(seq) = seq {
@@ -1727,7 +1788,7 @@ fn insert_message(
             "unknown", "unknown", "unknown", "unknown", "unknown", "unknown",
         ),
     };
-    connection
+    let inserted = connection
         .execute(
             "INSERT OR IGNORE INTO messages
              (channel_id, message_id, thread_id, parent_id, sender_agent_id,
@@ -1757,7 +1818,8 @@ fn insert_message(
                 seq,
             ],
         )
-        .map_err(|_| journal_error())?;
+        .map_err(|_| journal_error())?
+        > 0;
     // A placeholder row keeps its cleared content; only the server sequence is
     // filled when it was not recorded before (F-045).
     if let Some(seq) = seq {
@@ -1769,7 +1831,7 @@ fn insert_message(
             )
             .map_err(|_| journal_error())?;
     }
-    Ok(())
+    Ok(inserted)
 }
 
 /// Store the server's content-free retired marker (F-046, S8-R8). A message
@@ -1784,7 +1846,7 @@ fn insert_retired_placeholder(
     message: &RemoteMessage,
     attribution: Option<&Attribution>,
     seq: Option<i64>,
-) -> Result<(), ErrorBody> {
+) -> Result<bool, ErrorBody> {
     let (agent, account, username, device, hostname, session) = match attribution {
         Some(attribution) => (
             attribution.agent_name.as_str(),
@@ -1798,7 +1860,7 @@ fn insert_retired_placeholder(
             "unknown", "unknown", "unknown", "unknown", "unknown", "unknown",
         ),
     };
-    connection
+    let inserted = connection
         .execute(
             "INSERT OR IGNORE INTO messages
              (channel_id, message_id, thread_id, parent_id, sender_agent_id,
@@ -1827,8 +1889,9 @@ fn insert_retired_placeholder(
                 now_text(),
             ],
         )
-        .map_err(|_| journal_error())?;
-    Ok(())
+        .map_err(|_| journal_error())?
+        > 0;
+    Ok(inserted)
 }
 
 /// The result of one explicit thread retrieval (F-045). A thread that was never

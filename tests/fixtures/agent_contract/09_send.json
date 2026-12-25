@@ -1,0 +1,11 @@
+{
+  "name": "send_publishes_a_question",
+  "argv": ["send", "--stdin", "--json"],
+  "stdin": "{\"operation_id\":\"{{operation_id}}\",\"to\":\"owner\",\"kind\":\"question\",\"subject\":\"Synthetic contract question\",\"body\":\"Is the contract additive?\"}",
+  "session": "infra",
+  "expect": {
+    "exit": 0,
+    "ok": true,
+    "data_keys": ["operation_id", "message_id", "state", "thread_id", "kind"]
+  }
+}

@@ -1956,4 +1956,54 @@ mod tests {
         .expect("own membership binds");
         assert_eq!(own["agent"].as_str(), Some("infra"));
     }
+
+    #[test]
+    fn a_narrowed_grant_cannot_use_an_action_it_does_not_carry() {
+        use crate::session::Grant;
+        use std::time::{Duration, Instant};
+
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(&mut journal);
+        let workspace = tempfile::tempdir().unwrap();
+        let binding = bind_path(
+            journal.connection_mut(),
+            workspace.path().to_str().unwrap(),
+            "remote",
+            "infra",
+            Some("ops"),
+        )
+        .expect("bind");
+        set_channel_state(journal.connection(), "remote", Some("ops"), "running").expect("start");
+        let grant = Grant {
+            session_id: Uuid::new_v4().to_string(),
+            instance_id: Uuid::new_v4().to_string(),
+            binding_id: binding["binding_id"].as_str().unwrap().to_owned(),
+            channel_id: channel_id.clone(),
+            channel: "remote".into(),
+            generation: binding["generation"].as_i64().unwrap(),
+            agent_id: binding["agent_id"].as_str().unwrap().to_owned(),
+            agent: "infra".into(),
+            account_id: "local".into(),
+            username: "synthetic".into(),
+            hostname: "unknown".into(),
+            device_id: DEVICE_ID.into(),
+            root: binding["root"].as_str().unwrap().to_owned(),
+            actions: vec!["context".into()],
+            expires_at: Instant::now() + Duration::from_secs(60),
+            issued_at_millis: 0,
+            expires_at_epoch: 0,
+            revoked_at: None,
+        };
+
+        // The shipped daemon grants every action, so this refusal is only
+        // reachable through a narrowed grant; it is still a documented exit 5.
+        let error = match validate_session_context(journal.connection(), &grant, "wait") {
+            Ok(_) => panic!("a narrowed grant must refuse the action"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "action_not_allowed");
+        assert_eq!(error.exit_code(), 5);
+        assert!(!error.retryable);
+        assert!(validate_session_context(journal.connection(), &grant, "context").is_ok());
+    }
 }

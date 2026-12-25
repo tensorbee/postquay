@@ -37,6 +37,7 @@ pub const ACTIONS: &[&str] = &[
     "transition",
     "coordination_grant",
     "coordination_policy",
+    "wait",
 ];
 
 const REVOKED_GRACE_SECONDS: u64 = 60;
@@ -113,6 +114,10 @@ pub struct Grant {
     pub root: String,
     pub actions: Vec<String>,
     pub expires_at: Instant,
+    /// When the session was approved, in Unix milliseconds. F-051 compares it
+    /// with `wake_requested_at` so a session that was already running before a
+    /// wake can never mark or verify that wake.
+    pub issued_at_millis: u64,
     pub expires_at_epoch: u64,
     pub revoked_at: Option<Instant>,
 }
@@ -158,6 +163,8 @@ impl Sessions {
         let instance_id = Uuid::new_v4().to_string();
         let capability = new_capability();
         let hash = capability_hash(&capability);
+        let issued_at_millis = epoch_millis();
+        let issued_at_epoch = issued_at_millis / 1000;
         let grant = Grant {
             session_id: session_id.clone(),
             instance_id,
@@ -174,7 +181,8 @@ impl Sessions {
             root: context.root.clone(),
             actions: ACTIONS.iter().map(|action| (*action).to_owned()).collect(),
             expires_at: Instant::now() + Duration::from_secs(ttl_seconds),
-            expires_at_epoch: epoch_now() + ttl_seconds,
+            issued_at_millis,
+            expires_at_epoch: issued_at_epoch + ttl_seconds,
             revoked_at: None,
         };
         self.by_id.insert(session_id, hash.clone());
@@ -218,6 +226,13 @@ impl Sessions {
         }
         grant.revoked_at = Some(Instant::now());
         Ok(true)
+    }
+
+    /// The binding behind one live session ID. Used to cancel that binding's
+    /// pending wakes on revoke without keeping the capability (F-051).
+    pub fn binding_for(&self, session_id: &str) -> Option<String> {
+        let hash = self.by_id.get(session_id)?;
+        self.grants.get(hash).map(|grant| grant.binding_id.clone())
     }
 
     /// Recheck one live session by ID for a deferred command that captured its
@@ -413,11 +428,11 @@ fn valid_capability(capability: &str) -> bool {
     capability.len() == 64 && capability.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn epoch_now() -> u64 {
+fn epoch_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
+        .as_millis() as u64
 }
 
 fn invalid_ttl() -> ErrorBody {
@@ -537,6 +552,12 @@ mod tests {
         assert_eq!(grant.generation, 3);
         assert_eq!(grant.actions, ACTIONS);
         assert!((59..=60).contains(&grant.expires_in_seconds()));
+        assert!(grant.issued_at_millis > 0);
+        assert_eq!(
+            grant.expires_at_epoch - grant.issued_at_millis / 1000,
+            60,
+            "the grant records when it was approved (F-051 causal window)"
+        );
     }
 
     #[test]

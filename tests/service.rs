@@ -309,7 +309,7 @@ fn status_reports_running_details_and_stop_is_graceful() {
     assert_eq!(value["ok"].as_bool(), Some(true));
     assert_eq!(value["data"]["state"].as_str(), Some("running"));
     assert!(value["data"]["pid"].as_u64().is_some());
-    assert_eq!(value["data"]["schema_version"].as_u64(), Some(15));
+    assert_eq!(value["data"]["schema_version"].as_u64(), Some(16));
 
     let stop = run(&home, &["service", "stop"]);
     assert!(stop.status.success());
@@ -2075,6 +2075,227 @@ fn history_preview_ipc_validates_before_any_preview() {
             !response.to_string().contains(marker),
             "response echoed {marker}: {response}"
         );
+    }
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut child);
+    cleanup(&home);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pending_waits_are_bounded_and_report_service_busy() {
+    let home = home();
+    let (_base, first, _second) = git_worktrees();
+    let mut child = start(&home);
+    wait_ready(&home);
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "cleanroom", "--agent", "infra"]
+        )
+        .status
+        .success()
+    );
+    let binding = bind(&home, &first, "cleanroom", "infra");
+    assert!(
+        run(&home, &["channel", "start", "cleanroom"])
+            .status
+            .success()
+    );
+
+    // Eight waits occupy every pending slot. Each session launch first creates
+    // a grant and then its child sends the wait, so give the serialized accept
+    // loop time to register all eight.
+    let mut waits = Vec::new();
+    for _ in 0..8 {
+        waits.push(
+            command(
+                &home,
+                &session_args(&binding, &["agent", "wait", "--timeout", "10", "--json"]),
+            )
+            .current_dir(&first)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn wait"),
+        );
+    }
+    sleep(Duration::from_secs(6));
+
+    let ninth = command(
+        &home,
+        &session_args(&binding, &["agent", "wait", "--timeout", "1", "--json"]),
+    )
+    .current_dir(&first)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .output()
+    .expect("run the ninth wait");
+    assert_eq!(
+        ninth.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&ninth.stdout)
+    );
+    assert_eq!(
+        envelope(&ninth)["error"]["code"].as_str(),
+        Some("service_busy")
+    );
+
+    for mut wait in waits {
+        let _ = wait.kill();
+        let _ = wait.wait();
+    }
+    child.kill().expect("kill the service");
+    wait_exit(&mut child);
+    cleanup(&home);
+}
+
+/// F-051: the delivery stages are committed with the message and the
+/// supervisor's report is applied by the service thread. A fixed synthetic
+/// launcher exits immediately, so no real host is started.
+#[cfg(target_os = "linux")]
+#[test]
+fn local_delivery_records_stages_and_the_supervisor_reports_an_outcome() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = home();
+    let mut child = start(&home);
+    wait_ready(&home);
+    assert!(
+        run(
+            &home,
+            &["channel", "create", "cleanroom", "--agent", "infra"]
+        )
+        .status
+        .success()
+    );
+    let infra_ws = home.join("infra-ws");
+    let owner_ws = home.join("owner-ws");
+    fs::create_dir_all(&infra_ws).unwrap();
+    fs::create_dir_all(&owner_ws).unwrap();
+    let infra_binding = bind(&home, &infra_ws, "cleanroom", "infra");
+    let owner_binding = bind(&home, &owner_ws, "cleanroom", "owner");
+    assert!(
+        run(&home, &["channel", "start", "cleanroom"])
+            .status
+            .success()
+    );
+
+    let payload = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "to": "owner",
+        "kind": "question",
+        "subject": "Synthetic wake",
+        "body": "Synthetic wake body.",
+    });
+    let sent = session_run_stdin(
+        &home,
+        &infra_ws,
+        &infra_binding,
+        &["agent", "send", "--stdin", "--json"],
+        payload.to_string().as_bytes(),
+    );
+    let sent_value = envelope(&sent);
+    assert!(sent.status.success(), "send failed: {sent_value}");
+    let first_message = sent_value["data"]["message_id"]
+        .as_str()
+        .expect("message id")
+        .to_owned();
+
+    let database = home.join("journal.sqlite");
+    let connection = rusqlite::Connection::open(&database).expect("open journal");
+    let (received, notified, requested): (Option<String>, Option<String>, Option<String>) =
+        connection
+            .query_row(
+                "SELECT received_at, notified_at, wake_requested_at FROM wake_records
+                 WHERE binding_id = ?1 AND message_id = ?2",
+                rusqlite::params![&owner_binding, &first_message],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("delivery row");
+    assert!(received.is_some(), "received is committed with the message");
+    assert!(
+        notified.is_some(),
+        "a running channel records the local notification"
+    );
+    assert!(
+        requested.is_none(),
+        "the local default requests no host wake"
+    );
+    drop(connection);
+
+    let launcher_dir = home.join("launcher");
+    fs::create_dir_all(&launcher_dir).unwrap();
+    let launcher = launcher_dir.join("launcher.sh");
+    fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let configured = run(
+        &home,
+        &[
+            "wake",
+            "configure",
+            "--binding",
+            &owner_binding,
+            "--enable",
+            "--host",
+            "codex",
+            "--launcher",
+            launcher.to_str().unwrap(),
+            "--yes",
+            "--json",
+        ],
+    );
+    let configured_value = envelope(&configured);
+    assert!(
+        configured.status.success(),
+        "configure failed: {configured_value}"
+    );
+    assert_eq!(configured_value["data"]["enabled"].as_bool(), Some(true));
+
+    let payload = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "to": "owner",
+        "kind": "question",
+        "subject": "Synthetic wake two",
+        "body": "Synthetic wake body two.",
+    });
+    let sent = session_run_stdin(
+        &home,
+        &infra_ws,
+        &infra_binding,
+        &["agent", "send", "--stdin", "--json"],
+        payload.to_string().as_bytes(),
+    );
+    let sent_value = envelope(&sent);
+    assert!(sent.status.success(), "send failed: {sent_value}");
+    let second_message = sent_value["data"]["message_id"]
+        .as_str()
+        .expect("message id")
+        .to_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let connection = rusqlite::Connection::open(&database).expect("open journal");
+        let outcome: Option<String> = connection
+            .query_row(
+                "SELECT wake_outcome FROM wake_records
+                 WHERE binding_id = ?1 AND message_id = ?2",
+                rusqlite::params![&owner_binding, &second_message],
+                |row| row.get(0),
+            )
+            .expect("wake row");
+        if outcome.as_deref() == Some("launched") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the supervisor report was not applied: {outcome:?}"
+        );
+        sleep(Duration::from_millis(25));
     }
 
     assert!(run(&home, &["service", "stop"]).status.success());

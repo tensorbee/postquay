@@ -1,0 +1,212 @@
+//! Linux-only helpers shared by the F-049 agent contract and wait tests.
+//!
+//! Every helper starts or talks to a disposable daemon under a fresh
+//! `POSTQUAY_HOME`. No real channel, credential, IdP or agent message is used.
+
+#![allow(dead_code)] // Shared test support; each integration target uses a subset.
+
+use serde_json::Value;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub fn home() -> PathBuf {
+    let id = Uuid::new_v4().to_string();
+    std::env::temp_dir().join(format!("pq-agent-{}-{}", std::process::id(), &id[..8]))
+}
+
+pub fn command(home: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
+    command.args(args).env("POSTQUAY_HOME", home);
+    command
+}
+
+pub fn run(home: &Path, args: &[&str]) -> Output {
+    command(home, args).output().expect("run postquay")
+}
+
+pub fn run_in(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    command(home, args)
+        .current_dir(cwd)
+        .output()
+        .expect("run postquay")
+}
+
+pub fn run_stdin(home: &Path, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
+    let mut child = command(home, args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn postquay");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input)
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for postquay")
+}
+
+pub fn envelope(output: &Output) -> Value {
+    let stdout = String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8");
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("invalid envelope {stdout:?}: {error}"))
+}
+
+/// A disposable daemon child. Dropping it kills the daemon so a failed
+/// assertion never leaves a process behind.
+pub struct ServiceGuard {
+    child: Child,
+}
+
+impl ServiceGuard {
+    pub fn new(child: Child) -> Self {
+        Self { child }
+    }
+}
+
+impl std::ops::Deref for ServiceGuard {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for ServiceGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        let running = match self.child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => true,
+        };
+        if running {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+pub fn start(home: &Path) -> ServiceGuard {
+    ServiceGuard::new(
+        command(home, &["service", "start"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn service"),
+    )
+}
+
+pub fn wait_ready(home: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = run(home, &["service", "status"]);
+        let value = envelope(&output);
+        if value["data"]["state"].as_str() == Some("running") {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("service did not become ready: {value}");
+        }
+        sleep(Duration::from_millis(25));
+    }
+}
+
+pub fn bind(home: &Path, path: &Path, channel: &str, agent: &str) -> String {
+    let output = run(
+        home,
+        &[
+            "bind",
+            path.to_str().expect("workspace"),
+            "--channel",
+            channel,
+            "--agent",
+            agent,
+        ],
+    );
+    let value = envelope(&output);
+    assert!(output.status.success(), "bind failed: {value}");
+    value["data"]["binding"]
+        .as_str()
+        .expect("binding")
+        .to_owned()
+}
+
+pub fn session_args<'a>(binding: &'a str, args: &'a [&'a str]) -> Vec<&'a str> {
+    let mut all = vec![
+        "session",
+        "launch",
+        "--binding",
+        binding,
+        "--",
+        env!("CARGO_BIN_EXE_postquay"),
+    ];
+    all.extend_from_slice(args);
+    all
+}
+
+pub fn session_run_in(home: &Path, cwd: &Path, binding: &str, args: &[&str]) -> Output {
+    run_in(home, cwd, &session_args(binding, args))
+}
+
+pub fn session_run_stdin(
+    home: &Path,
+    cwd: &Path,
+    binding: &str,
+    args: &[&str],
+    input: &[u8],
+) -> Output {
+    run_stdin(home, cwd, &session_args(binding, args), input)
+}
+
+/// Spawn one approved session running `args` and return its child plus the
+/// session ID that `session launch` reports on stderr before it starts the
+/// child. The caller owns the child and must wait for it.
+pub fn spawn_session(home: &Path, cwd: &Path, binding: &str, args: &[&str]) -> (Child, String) {
+    let mut child = command(home, &session_args(binding, args))
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn session");
+    let stderr = child.stderr.take().expect("session stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("session info");
+    let info: Value = serde_json::from_str(line.trim())
+        .unwrap_or_else(|error| panic!("invalid session info {line:?}: {error}"));
+    let session_id = info["session_id"].as_str().expect("session id").to_owned();
+    (child, session_id)
+}
+
+pub fn wait_exit(child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("session did not exit");
+        }
+        sleep(Duration::from_millis(25));
+    }
+}
+
+pub fn cleanup(home: &Path) {
+    let _ = fs::remove_dir_all(home);
+}

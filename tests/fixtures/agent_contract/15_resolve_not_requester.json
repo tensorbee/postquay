@@ -1,0 +1,11 @@
+{
+  "name": "resolve_refuses_a_non_requester",
+  "argv": ["resolve", "--stdin", "--json"],
+  "stdin": "{\"operation_id\":\"{{operation_id}}\",\"parent_id\":\"{{answerable_answer_id}}\",\"body\":\"Not mine.\"}",
+  "session": "owner",
+  "expect": {
+    "exit": 5,
+    "ok": false,
+    "error_code": "not_requester"
+  }
+}
