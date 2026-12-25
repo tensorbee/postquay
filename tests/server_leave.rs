@@ -1570,8 +1570,8 @@ fn no_server_migration_is_added() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
     assert_eq!(
-        version, 14,
-        "F-046 owns server schema 014; leave adds no table"
+        version, 15,
+        "F-048 owns server schema 015; leave adds no table"
     );
     let preview_action: Option<String> = connection
         .query_row(

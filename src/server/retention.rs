@@ -721,6 +721,44 @@ pub fn status(
         }),
         None => Value::Null,
     };
+    let policy = match load_policy(&transaction, &channel.channel_id)? {
+        Some(row) => json!({
+            "enabled": row.enabled == 1 && row.revoked_at.is_none(),
+            "scope": "server",
+            "min_age_seconds": row.min_age_seconds,
+            "max_batch_threads": row.max_batch_threads,
+            "max_batch_bytes": row.max_batch_bytes,
+            "interval_seconds": row.interval_seconds,
+            "granted_by_account_id": row.granted_by_account_id,
+            "granted_at": row.granted_at,
+            "expires_at": row.expires_at,
+            "revoked_at": row.revoked_at,
+            "next_due_at": row.next_due_at,
+            "last_run_at": row.last_run_at,
+            "last_job_id": row.last_job_id,
+            "last_outcome": row.last_outcome,
+            "pause_reason": row.pause_reason,
+            "updated_at": row.updated_at,
+        }),
+        None => json!({
+            "enabled": false,
+            "scope": "server",
+            "min_age_seconds": POLICY_DEFAULT_MIN_AGE_SECONDS,
+            "max_batch_threads": POLICY_DEFAULT_MAX_BATCH_THREADS,
+            "max_batch_bytes": POLICY_DEFAULT_MAX_BATCH_BYTES,
+            "interval_seconds": POLICY_DEFAULT_INTERVAL_SECONDS,
+            "granted_by_account_id": Value::Null,
+            "granted_at": Value::Null,
+            "expires_at": Value::Null,
+            "revoked_at": Value::Null,
+            "next_due_at": Value::Null,
+            "last_run_at": Value::Null,
+            "last_job_id": Value::Null,
+            "last_outcome": Value::Null,
+            "pause_reason": Value::Null,
+            "updated_at": Value::Null,
+        }),
+    };
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(json!({
         "channel_id": channel.channel_id,
@@ -729,12 +767,7 @@ pub fn status(
         "last_job_id": last_job_id,
         "last_trim_at": last_trim_at,
         "last_job": last_job,
-        "policy": {
-            "enabled": false,
-            "minimum_age_seconds": Value::Null,
-            "maximum_batch": Value::Null,
-            "updated_at": Value::Null,
-        },
+        "policy": policy,
     }))
 }
 
@@ -1445,15 +1478,15 @@ pub fn trim_cancel(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
-    let job: Option<(String, String, String)> = transaction
+    let job: Option<(String, String, String, String)> = transaction
         .query_row(
-            "SELECT channel_id, org_id, phase FROM trim_jobs WHERE job_id = ?1",
+            "SELECT channel_id, org_id, phase, source FROM trim_jobs WHERE job_id = ?1",
             params![&input.job_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    let Some((channel_id, org_id, phase)) = job else {
+    let Some((channel_id, org_id, phase, source)) = job else {
         // A purge job exists but is never cancellable (S8-R10). An unknown job
         // is the uniform 404.
         let purge: bool = transaction
@@ -1506,6 +1539,28 @@ pub fn trim_cancel(
         return Err(AuthError::JobNotCancellable);
     }
     let committed = trim_committed(&transaction, &input.job_id)?;
+    if source == "policy" {
+        let job_row = load_trim_job(&transaction, &input.job_id)?;
+        let live_rows = trim_live_rows(&transaction, &job_row)?;
+        let report = json!({
+            "committed": {
+                "threads": committed.threads,
+                "messages": committed.messages,
+                "bytes": committed.bytes,
+            },
+            "live_rows": live_rows,
+            "outcome": "cancelled",
+        })
+        .to_string();
+        record_policy_job_outcome(
+            &transaction,
+            &job_row,
+            "cancelled",
+            &report,
+            None,
+            &now_text,
+        )?;
+    }
     write_retention_audit(
         &transaction,
         &channel_id,
@@ -1614,6 +1669,29 @@ fn fail_trim_job(
             params![&job.job_id, error_class, report_text, now_text],
         )
         .map_err(|_| AuthError::Internal)?;
+    if job.source == "policy" {
+        let pause_reason = if error_class == "policy_revoked" {
+            "operator_revoked"
+        } else {
+            "run_failed"
+        };
+        record_policy_job_outcome(
+            transaction,
+            job,
+            "failed",
+            &report_text,
+            Some(pause_reason),
+            now_text,
+        )?;
+        write_retention_audit(
+            transaction,
+            &job.channel_id,
+            job.actor_account_id.as_deref().unwrap_or_default(),
+            "policy_pause",
+            &json!({"reason": pause_reason, "job_id": job.job_id}),
+            now_text,
+        )?;
+    }
     Ok(())
 }
 
@@ -1753,6 +1831,32 @@ fn retire_batch(
                 transaction,
                 job,
                 "operator_revoked",
+                "retiring",
+                &json!({"live_rows": null, "reason": "operator_revoked"}),
+                now_text,
+            )?;
+            return Ok(TrimStepAction::Failed);
+        }
+    }
+    if job.source == "policy" {
+        // A policy job re-checks its grantor before each retiring batch
+        // (S8-R4). A revoked grantor stops committed progress visibly.
+        let Some(actor) = job.actor_account_id.as_deref() else {
+            fail_trim_job(
+                transaction,
+                job,
+                "policy_revoked",
+                "retiring",
+                &json!({"live_rows": null, "reason": "operator_revoked"}),
+                now_text,
+            )?;
+            return Ok(TrimStepAction::Failed);
+        };
+        if !operator_qualifies(transaction, &job.org_id, &job.channel_id, actor)? {
+            fail_trim_job(
+                transaction,
+                job,
+                "policy_revoked",
                 "retiring",
                 &json!({"live_rows": null, "reason": "operator_revoked"}),
                 now_text,
@@ -2087,6 +2191,8 @@ fn verify_trim(
         }),
         now_text,
     )?;
+    // A policy-started job reports its last outcome on the policy row (F-048).
+    record_policy_job_outcome(transaction, job, "completed", &report_text, None, now_text)?;
     transaction
         .execute(
             "UPDATE trim_jobs
@@ -2847,6 +2953,1126 @@ pub fn retirements_feed(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// F-048, retention controls and automation
+// ---------------------------------------------------------------------------
+
+/// A standing server policy defaults to a ninety-day minimum age.
+pub const POLICY_DEFAULT_MIN_AGE_SECONDS: i64 = 2_592_000;
+/// A standing server policy defaults to a hundred threads per run.
+pub const POLICY_DEFAULT_MAX_BATCH_THREADS: i64 = 100;
+/// A standing server policy defaults to 512 MiB per run.
+pub const POLICY_DEFAULT_MAX_BATCH_BYTES: i64 = 536_870_912;
+/// A standing server policy defaults to a weekly interval.
+pub const POLICY_DEFAULT_INTERVAL_SECONDS: i64 = 604_800;
+/// A grant defaults to a thirty-day expiry.
+pub const POLICY_DEFAULT_EXPIRES_IN_SECONDS: i64 = 2_592_000;
+/// The scheduler runs at start and then hourly.
+pub const POLICY_SCHEDULER_INTERVAL_SECONDS: u64 = 3_600;
+/// A policy minimum age must be a whole number of days, so the phrase is stable.
+pub const POLICY_MIN_MIN_AGE_SECONDS: i64 = 86_400;
+/// The interval and expiry bounds keep the phrase and due comparison sane.
+pub const POLICY_MIN_INTERVAL_SECONDS: i64 = 3_600;
+pub const POLICY_MAX_INTERVAL_SECONDS: i64 = 31_536_000;
+pub const POLICY_MAX_EXPIRES_IN_SECONDS: i64 = 31_536_000;
+/// One policy change is bounded like every other operator phrase.
+pub const POLICY_MAX_CONFIRM_LEN: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyInput {
+    pub channel_id: String,
+    pub operation_id: String,
+    pub action: String,
+    pub min_age_seconds: Option<i64>,
+    pub max_batch_threads: Option<i64>,
+    pub max_batch_bytes: Option<i64>,
+    pub interval_seconds: Option<i64>,
+    pub expires_in_seconds: Option<i64>,
+    pub confirm: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyOutcome {
+    pub channel_id: String,
+    pub action: String,
+    pub enabled: bool,
+    pub min_age_seconds: i64,
+    pub max_batch_threads: i64,
+    pub max_batch_bytes: i64,
+    pub interval_seconds: i64,
+    pub granted_at: String,
+    pub expires_at: String,
+    pub revoked_at: Option<String>,
+    pub next_due_at: String,
+    pub replayed: bool,
+}
+
+/// One scheduler decision. A skipped policy is not an error: the channel may be
+/// archived, another job may be running, or the slot is not due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyRunOutcome {
+    Skipped,
+    Created {
+        job_id: String,
+        threads: i64,
+        messages: i64,
+        bytes: i64,
+    },
+}
+
+struct PolicyRow {
+    org_id: String,
+    enabled: i64,
+    min_age_seconds: i64,
+    max_batch_threads: i64,
+    max_batch_bytes: i64,
+    interval_seconds: i64,
+    granted_by_account_id: String,
+    granted_at: String,
+    expires_at: String,
+    revoked_at: Option<String>,
+    revoked_by_account_id: Option<String>,
+    last_run_at: Option<String>,
+    next_due_at: String,
+    last_job_id: Option<String>,
+    last_outcome: Option<String>,
+    pause_reason: Option<String>,
+    last_report_json: String,
+    updated_at: String,
+}
+
+type PolicyTuple = (
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+);
+
+fn load_policy(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+) -> Result<Option<PolicyRow>, AuthError> {
+    let row: Option<PolicyTuple> = transaction
+        .query_row(
+            "SELECT org_id, enabled, min_age_seconds, max_batch_threads,
+                    max_batch_bytes, interval_seconds, granted_by_account_id,
+                    granted_at, expires_at, revoked_at, revoked_by_account_id,
+                    last_run_at, next_due_at, last_job_id, last_outcome,
+                    pause_reason, last_report_json, updated_at
+             FROM retention_policies WHERE channel_id = ?1",
+            params![channel_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                    row.get(13)?,
+                    row.get(14)?,
+                    row.get(15)?,
+                    row.get(16)?,
+                    row.get(17)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some((
+        org_id,
+        enabled,
+        min_age_seconds,
+        max_batch_threads,
+        max_batch_bytes,
+        interval_seconds,
+        granted_by_account_id,
+        granted_at,
+        expires_at,
+        revoked_at,
+        revoked_by_account_id,
+        last_run_at,
+        next_due_at,
+        last_job_id,
+        last_outcome,
+        pause_reason,
+        last_report_json,
+        updated_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PolicyRow {
+        org_id,
+        enabled,
+        min_age_seconds,
+        max_batch_threads,
+        max_batch_bytes,
+        interval_seconds,
+        granted_by_account_id,
+        granted_at,
+        expires_at,
+        revoked_at,
+        revoked_by_account_id,
+        last_run_at,
+        next_due_at,
+        last_job_id,
+        last_outcome,
+        pause_reason,
+        last_report_json,
+        updated_at,
+    }))
+}
+
+fn policy_days(min_age_seconds: i64) -> Option<i64> {
+    if min_age_seconds >= POLICY_MIN_MIN_AGE_SECONDS && min_age_seconds % 86_400 == 0 {
+        Some(min_age_seconds / 86_400)
+    } else {
+        None
+    }
+}
+
+/// The exact phrase an administrator types. It names the immutable ID (S8-R3).
+pub fn policy_phrase(
+    channel_name: &str,
+    channel_id: &str,
+    min_age_seconds: i64,
+    action: &str,
+) -> Option<String> {
+    let id8 = channel_id.get(..8)?;
+    if action == "revoke" {
+        return Some(format!("POLICY {channel_name} {id8} REVOKE"));
+    }
+    let days = policy_days(min_age_seconds)?;
+    Some(format!("POLICY {channel_name} {id8} {days}"))
+}
+
+fn validate_policy(input: &PolicyInput) -> Result<(), AuthError> {
+    if Uuid::parse_str(&input.channel_id).is_err() || Uuid::parse_str(&input.operation_id).is_err()
+    {
+        return Err(AuthError::InvalidPayload);
+    }
+    if !matches!(input.action.as_str(), "grant" | "update" | "revoke") {
+        return Err(AuthError::InvalidPayload);
+    }
+    if input.confirm.is_empty() || input.confirm.len() > POLICY_MAX_CONFIRM_LEN {
+        return Err(AuthError::ConfirmationRequired);
+    }
+    if input.action != "revoke" {
+        if let Some(min_age) = input.min_age_seconds
+            && (min_age < POLICY_MIN_MIN_AGE_SECONDS
+                || min_age % 86_400 != 0
+                || min_age > retention::MAX_OLDER_THAN_SECONDS as i64)
+        {
+            return Err(AuthError::InvalidPayload);
+        }
+        if let Some(threads) = input.max_batch_threads
+            && !(1..=10_000).contains(&threads)
+        {
+            return Err(AuthError::InvalidPayload);
+        }
+        if let Some(bytes) = input.max_batch_bytes
+            && !(1..=1_000_000_000_000).contains(&bytes)
+        {
+            return Err(AuthError::InvalidPayload);
+        }
+        if let Some(interval) = input.interval_seconds
+            && !(POLICY_MIN_INTERVAL_SECONDS..=POLICY_MAX_INTERVAL_SECONDS).contains(&interval)
+        {
+            return Err(AuthError::InvalidPayload);
+        }
+        if let Some(expires) = input.expires_in_seconds
+            && !(POLICY_MIN_INTERVAL_SECONDS..=POLICY_MAX_EXPIRES_IN_SECONDS).contains(&expires)
+        {
+            return Err(AuthError::InvalidPayload);
+        }
+    }
+    Ok(())
+}
+
+fn policy_digest(input: &PolicyInput) -> String {
+    coordination_digest(&[
+        &input.channel_id,
+        &input.operation_id,
+        &input.action,
+        &input.min_age_seconds.unwrap_or_default().to_string(),
+        &input.max_batch_threads.unwrap_or_default().to_string(),
+        &input.max_batch_bytes.unwrap_or_default().to_string(),
+        &input.interval_seconds.unwrap_or_default().to_string(),
+        &input.expires_in_seconds.unwrap_or_default().to_string(),
+        &input.confirm,
+    ])
+}
+
+fn policy_outcome_from_row(row: &PolicyRow, action: &str, replayed: bool) -> PolicyOutcome {
+    PolicyOutcome {
+        channel_id: String::new(),
+        action: action.to_owned(),
+        enabled: row.enabled == 1 && row.revoked_at.is_none(),
+        min_age_seconds: row.min_age_seconds,
+        max_batch_threads: row.max_batch_threads,
+        max_batch_bytes: row.max_batch_bytes,
+        interval_seconds: row.interval_seconds,
+        granted_at: row.granted_at.clone(),
+        expires_at: row.expires_at.clone(),
+        revoked_at: row.revoked_at.clone(),
+        next_due_at: row.next_due_at.clone(),
+        replayed,
+    }
+}
+
+/// Insert a fresh grant or update the existing row in place (F-048). The
+/// conflict branch keeps the grantor, grant time, expiry unless replaced, last
+/// run, last job, last outcome and last content-free report; it clears only
+/// revocation and the pause reason. A running policy job therefore still
+/// records its terminal outcome, and the History screen keeps the last report.
+fn upsert_policy(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    org_id: &str,
+    account_id: &str,
+    values: (i64, i64, i64, i64, i64, &str, &str, &str, &str),
+) -> Result<(), AuthError> {
+    let (
+        min_age_seconds,
+        max_batch_threads,
+        max_batch_bytes,
+        interval_seconds,
+        enabled,
+        granted_at,
+        expires_at,
+        next_due_at,
+        updated_at,
+    ) = values;
+    transaction
+        .execute(
+            "INSERT INTO retention_policies
+             (channel_id, org_id, enabled, min_age_seconds, max_batch_threads,
+              max_batch_bytes, interval_seconds, granted_by_account_id, granted_at,
+              expires_at, revoked_at, revoked_by_account_id, last_run_at,
+              next_due_at, last_job_id, last_outcome, pause_reason,
+              last_report_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL,
+                     NULL, ?11, NULL, NULL, NULL, '{}', ?12)
+             ON CONFLICT(channel_id) DO UPDATE SET
+                 org_id = excluded.org_id,
+                 enabled = excluded.enabled,
+                 min_age_seconds = excluded.min_age_seconds,
+                 max_batch_threads = excluded.max_batch_threads,
+                 max_batch_bytes = excluded.max_batch_bytes,
+                 interval_seconds = excluded.interval_seconds,
+                 granted_by_account_id = excluded.granted_by_account_id,
+                 granted_at = excluded.granted_at,
+                 expires_at = excluded.expires_at,
+                 revoked_at = NULL,
+                 revoked_by_account_id = NULL,
+                 next_due_at = excluded.next_due_at,
+                 pause_reason = NULL,
+                 updated_at = excluded.updated_at",
+            params![
+                channel_id,
+                org_id,
+                enabled,
+                min_age_seconds,
+                max_batch_threads,
+                max_batch_bytes,
+                interval_seconds,
+                account_id,
+                granted_at,
+                expires_at,
+                next_due_at,
+                updated_at
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
+/// Grant, update or revoke one standing server policy in one immediate
+/// transaction (F-048, S8-R4). A human channel or organisation administrator
+/// with a fresh sign-in must type the exact immutable-ID phrase; one audit row
+/// and one account-keyed receipt are written with the policy row.
+pub fn policy_change(
+    connection: &mut Connection,
+    context: &AuthContext,
+    input: &PolicyInput,
+    now: SystemTime,
+    settings: &LifecycleConfig,
+) -> Result<PolicyOutcome, AuthError> {
+    validate_policy(input)?;
+    let now_text = rfc3339_utc(now);
+    let expected_digest = policy_digest(input);
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    let org: Option<String> = transaction
+        .query_row(
+            "SELECT org_id FROM channels WHERE channel_id = ?1",
+            params![&input.channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    if org.as_deref() != Some(context.org.org_id.as_str()) {
+        return Err(AuthError::NotFound);
+    }
+    if let Some(result_json) = stored_receipt(
+        &transaction,
+        &input.channel_id,
+        &context.account_id,
+        &input.operation_id,
+        &expected_digest,
+    )? {
+        let mut outcome: PolicyOutcome =
+            serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
+        outcome.replayed = true;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(outcome);
+    }
+    require_active_member(&transaction, context)?;
+    require_human_member(&transaction, context)?;
+    let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
+        .ok_or(AuthError::NotFound)?;
+    require_channel_admin(&transaction, context, &channel.channel_id)?;
+    require_recent_sign_in(&transaction, context, now)?;
+    let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
+    if phase.phase != "open" {
+        return Err(AuthError::ChannelNotOpen);
+    }
+    if settings.legal_hold && input.action != "revoke" {
+        return Err(AuthError::RetentionBlocked {
+            reason: "legal_hold",
+        });
+    }
+    let existing = load_policy(&transaction, &channel.channel_id)?;
+    let (row, audit_action) = match input.action.as_str() {
+        "grant" => {
+            let min_age = input
+                .min_age_seconds
+                .unwrap_or(POLICY_DEFAULT_MIN_AGE_SECONDS);
+            let threads = input
+                .max_batch_threads
+                .unwrap_or(POLICY_DEFAULT_MAX_BATCH_THREADS);
+            let bytes = input
+                .max_batch_bytes
+                .unwrap_or(POLICY_DEFAULT_MAX_BATCH_BYTES);
+            let interval = input
+                .interval_seconds
+                .unwrap_or(POLICY_DEFAULT_INTERVAL_SECONDS);
+            let expires_in = input
+                .expires_in_seconds
+                .unwrap_or(POLICY_DEFAULT_EXPIRES_IN_SECONDS);
+            let phrase = policy_phrase(&channel.name, &channel.channel_id, min_age, "grant")
+                .ok_or(AuthError::InvalidPayload)?;
+            if input.confirm != phrase {
+                return Err(AuthError::ConfirmationRequired);
+            }
+            let expires_at = rfc3339_utc(now + Duration::from_secs(expires_in.max(1) as u64));
+            let next_due_at = rfc3339_utc(now + Duration::from_secs(interval.max(1) as u64));
+            upsert_policy(
+                &transaction,
+                &channel.channel_id,
+                &context.org.org_id,
+                &context.account_id,
+                (
+                    min_age,
+                    threads,
+                    bytes,
+                    interval,
+                    1,
+                    &now_text,
+                    &expires_at,
+                    &next_due_at,
+                    &now_text,
+                ),
+            )?;
+            let row = load_policy(&transaction, &channel.channel_id)?.ok_or(AuthError::Internal)?;
+            (row, "policy_grant")
+        }
+        "update" => {
+            let Some(existing) = existing.as_ref().filter(|row| {
+                row.enabled == 1 && row.revoked_at.is_none() && row.org_id == context.org.org_id
+            }) else {
+                return Err(AuthError::RetentionBlocked { reason: "policy" });
+            };
+            // An update keeps the grantor (S8-R4), so an update cannot resume a
+            // policy whose grantor has lost administrator rights. Refuse it and
+            // name the reason, so the administrator issues a new grant instead.
+            if !operator_qualifies(
+                &transaction,
+                &existing.org_id,
+                &channel.channel_id,
+                &existing.granted_by_account_id,
+            )? {
+                return Err(AuthError::RetentionBlocked {
+                    reason: "operator_revoked",
+                });
+            }
+            let min_age = input.min_age_seconds.unwrap_or(existing.min_age_seconds);
+            let threads = input
+                .max_batch_threads
+                .unwrap_or(existing.max_batch_threads);
+            let bytes = input.max_batch_bytes.unwrap_or(existing.max_batch_bytes);
+            let interval = input.interval_seconds.unwrap_or(existing.interval_seconds);
+            let phrase = policy_phrase(&channel.name, &channel.channel_id, min_age, "update")
+                .ok_or(AuthError::InvalidPayload)?;
+            if input.confirm != phrase {
+                return Err(AuthError::ConfirmationRequired);
+            }
+            let expires_at = match input.expires_in_seconds {
+                Some(seconds) => rfc3339_utc(now + Duration::from_secs(seconds.max(1) as u64)),
+                None => existing.expires_at.clone(),
+            };
+            let next_due_at = rfc3339_utc(now + Duration::from_secs(interval.max(1) as u64));
+            upsert_policy(
+                &transaction,
+                &channel.channel_id,
+                &context.org.org_id,
+                &existing.granted_by_account_id,
+                (
+                    min_age,
+                    threads,
+                    bytes,
+                    interval,
+                    1,
+                    &existing.granted_at,
+                    &expires_at,
+                    &next_due_at,
+                    &now_text,
+                ),
+            )?;
+            let row = load_policy(&transaction, &channel.channel_id)?.ok_or(AuthError::Internal)?;
+            (row, "policy_update")
+        }
+        _ => {
+            let Some(_existing) = existing.as_ref().filter(|row| {
+                row.enabled == 1 && row.revoked_at.is_none() && row.org_id == context.org.org_id
+            }) else {
+                return Err(AuthError::RetentionBlocked { reason: "policy" });
+            };
+            let phrase = policy_phrase(&channel.name, &channel.channel_id, 0, "revoke")
+                .ok_or(AuthError::Internal)?;
+            if input.confirm != phrase {
+                return Err(AuthError::ConfirmationRequired);
+            }
+            transaction
+                .execute(
+                    "UPDATE retention_policies
+                     SET enabled = 0, revoked_at = ?2, revoked_by_account_id = ?3,
+                         pause_reason = NULL, updated_at = ?2
+                     WHERE channel_id = ?1",
+                    params![&channel.channel_id, &now_text, &context.account_id],
+                )
+                .map_err(|_| AuthError::Internal)?;
+            let row = load_policy(&transaction, &channel.channel_id)?.ok_or(AuthError::Internal)?;
+            (row, "policy_revoke")
+        }
+    };
+    let detail = json!({
+        "action": audit_action,
+        "enabled": row.enabled,
+        "min_age_seconds": row.min_age_seconds,
+        "max_batch_threads": row.max_batch_threads,
+        "max_batch_bytes": row.max_batch_bytes,
+        "interval_seconds": row.interval_seconds,
+        "granted_at": row.granted_at,
+        "expires_at": row.expires_at,
+        "revoked_at": row.revoked_at,
+        "next_due_at": row.next_due_at,
+    });
+    write_retention_audit(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+        audit_action,
+        &detail,
+        &now_text,
+    )?;
+    let mut outcome = policy_outcome_from_row(&row, &input.action, false);
+    outcome.channel_id = channel.channel_id.clone();
+    write_receipt(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+        None,
+        &input.operation_id,
+        &expected_digest,
+        "retention_policy",
+        &json!({
+            "channel_id": channel.channel_id,
+            "action": input.action,
+            "enabled": outcome.enabled,
+            "min_age_seconds": outcome.min_age_seconds,
+            "max_batch_threads": outcome.max_batch_threads,
+            "max_batch_bytes": outcome.max_batch_bytes,
+            "interval_seconds": outcome.interval_seconds,
+            "granted_at": outcome.granted_at,
+            "expires_at": outcome.expires_at,
+            "revoked_at": outcome.revoked_at,
+            "next_due_at": outcome.next_due_at,
+            "replayed": false,
+        }),
+        &now_text,
+    )?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(outcome)
+}
+
+fn policy_report(
+    row: &PolicyRow,
+    enabled: bool,
+    estimate: &crate::retention::RetentionResult,
+) -> Value {
+    json!({
+        "scope": "server",
+        "enabled": enabled,
+        "min_age_seconds": row.min_age_seconds,
+        "max_batch_threads": row.max_batch_threads,
+        "max_batch_bytes": row.max_batch_bytes,
+        "interval_seconds": row.interval_seconds,
+        "granted_by_account_id": row.granted_by_account_id,
+        "granted_at": row.granted_at,
+        "expires_at": row.expires_at,
+        "revoked_at": row.revoked_at,
+        "revoked_by_account_id": row.revoked_by_account_id,
+        "last_run_at": row.last_run_at,
+        "next_due_at": row.next_due_at,
+        "last_job_id": row.last_job_id,
+        "last_outcome": row.last_outcome,
+        "pause_reason": row.pause_reason,
+        "last_report": trim_checkpoint(&row.last_report_json),
+        "estimate": {
+            "threads": estimate.counts.threads,
+            "messages": estimate.counts.messages,
+            "attachments": estimate.counts.attachments,
+            "bytes": estimate.counts.bytes,
+            "empty": estimate.empty,
+        },
+    })
+}
+
+/// Read the standing policy and an on-demand estimate without minting a ticket
+/// (F-048). The estimate is recomputed by F-044's engine at the current cutoff.
+pub fn policy_status(
+    connection: &Connection,
+    context: &AuthContext,
+    channel_id: &str,
+    now: SystemTime,
+    settings: &LifecycleConfig,
+) -> Result<Value, AuthError> {
+    if Uuid::parse_str(channel_id).is_err() {
+        return Err(AuthError::NotFound);
+    }
+    let now_text = rfc3339_utc(now);
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| AuthError::Internal)?;
+    require_active_member(&transaction, context)?;
+    require_human_member(&transaction, context)?;
+    let channel = resolve_channel_any(&transaction, &context.org.org_id, channel_id)?
+        .ok_or(AuthError::NotFound)?;
+    require_channel_admin(&transaction, context, &channel.channel_id)?;
+    let row = load_policy(&transaction, &channel.channel_id)?;
+    let min_age = row
+        .as_ref()
+        .map(|row| row.min_age_seconds)
+        .unwrap_or(POLICY_DEFAULT_MIN_AGE_SECONDS);
+    let cutoff = retention::cutoff_from_age(now, min_age.max(0) as u64);
+    let (retention_input, _counts) = load_input(
+        &transaction,
+        &channel.channel_id,
+        &cutoff,
+        channel.head_seq,
+        &now_text,
+        settings.legal_hold,
+    )?;
+    let estimate = retention::evaluate(&retention_input);
+    let mut body = match &row {
+        Some(row) => policy_report(row, row.enabled == 1 && row.revoked_at.is_none(), &estimate),
+        None => json!({
+            "scope": "server",
+            "enabled": false,
+            "min_age_seconds": POLICY_DEFAULT_MIN_AGE_SECONDS,
+            "max_batch_threads": POLICY_DEFAULT_MAX_BATCH_THREADS,
+            "max_batch_bytes": POLICY_DEFAULT_MAX_BATCH_BYTES,
+            "interval_seconds": POLICY_DEFAULT_INTERVAL_SECONDS,
+            "granted_by_account_id": Value::Null,
+            "granted_at": Value::Null,
+            "expires_at": Value::Null,
+            "revoked_at": Value::Null,
+            "revoked_by_account_id": Value::Null,
+            "last_run_at": Value::Null,
+            "next_due_at": Value::Null,
+            "last_job_id": Value::Null,
+            "last_outcome": Value::Null,
+            "pause_reason": Value::Null,
+            "last_report": json!({}),
+            "estimate": {
+                "threads": estimate.counts.threads,
+                "messages": estimate.counts.messages,
+                "attachments": estimate.counts.attachments,
+                "bytes": estimate.counts.bytes,
+                "empty": estimate.empty,
+            },
+        }),
+    };
+    if let Some(object) = body.as_object_mut() {
+        object.insert("channel_id".into(), json!(channel.channel_id));
+        object.insert("channel".into(), json!(channel.name));
+        object.insert("cutoff".into(), json!(cutoff));
+        object.insert("legal_hold".into(), json!(settings.legal_hold));
+    }
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(body)
+}
+
+/// Record one policy job's terminal outcome on the policy row (F-048). The
+/// report is content-free; a failure pauses the policy visibly.
+fn record_policy_job_outcome(
+    transaction: &Transaction<'_>,
+    job: &TrimJobRow,
+    outcome: &str,
+    report_text: &str,
+    pause_reason: Option<&str>,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    if job.source != "policy" {
+        return Ok(());
+    }
+    transaction
+        .execute(
+            "UPDATE retention_policies
+             SET last_outcome = ?2, last_report_json = ?3, pause_reason = ?4,
+                 updated_at = ?5
+             WHERE channel_id = ?1 AND last_job_id = ?6",
+            params![
+                &job.channel_id,
+                outcome,
+                report_text,
+                pause_reason,
+                now_text,
+                &job.job_id
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
+fn policy_pause(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    account_id: &str,
+    reason: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    transaction
+        .execute(
+            "UPDATE retention_policies
+             SET last_outcome = 'paused', pause_reason = ?2, updated_at = ?3
+             WHERE channel_id = ?1",
+            params![channel_id, reason, now_text],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    write_retention_audit(
+        transaction,
+        channel_id,
+        account_id,
+        "policy_pause",
+        &json!({"reason": reason}),
+        now_text,
+    )?;
+    Ok(())
+}
+
+/// One scheduler decision in one immediate transaction (F-048). A due policy
+/// re-checks its grantor (S8-R4), pauses on volume, expiry or an unavailable
+/// channel, and otherwise creates one system-issued trim job bound to the
+/// current retention revision. A missed slot runs once, never once per slot.
+pub fn policy_run(
+    connection: &mut Connection,
+    channel_id: &str,
+    now: SystemTime,
+    settings: &LifecycleConfig,
+    hints: Option<&StreamHub>,
+) -> Result<PolicyRunOutcome, AuthError> {
+    if Uuid::parse_str(channel_id).is_err() {
+        return Ok(PolicyRunOutcome::Skipped);
+    }
+    let now_text = rfc3339_utc(now);
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    let Some(policy) = load_policy(&transaction, channel_id)? else {
+        return Ok(PolicyRunOutcome::Skipped);
+    };
+    if policy.enabled != 1
+        || policy.revoked_at.is_some()
+        || policy.pause_reason.is_some()
+        || policy.next_due_at.as_str() > now_text.as_str()
+    {
+        return Ok(PolicyRunOutcome::Skipped);
+    }
+    let channel: Option<(String, String, i64, i64, String)> = transaction
+        .query_row(
+            "SELECT org_id, name, head_seq, generation, state
+             FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some((org_id, _channel_name, head_seq, generation, state)) = channel else {
+        return Ok(PolicyRunOutcome::Skipped);
+    };
+    if org_id != policy.org_id {
+        return Ok(PolicyRunOutcome::Skipped);
+    }
+    let phase = load_phase(
+        &transaction,
+        channel_id,
+        crate::server::membership::ChannelState::parse(&state)
+            .unwrap_or(crate::server::membership::ChannelState::Open),
+    )?;
+    let next_due_at = rfc3339_utc(now + Duration::from_secs(policy.interval_seconds.max(1) as u64));
+    if phase.phase != "open" {
+        // An archived or purging channel is never trimmed. Advance the slot so
+        // the scheduler does not retry it every hour.
+        transaction
+            .execute(
+                "UPDATE retention_policies SET next_due_at = ?2, updated_at = ?3
+                 WHERE channel_id = ?1",
+                params![channel_id, &next_due_at, &now_text],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(PolicyRunOutcome::Skipped);
+    }
+    if settings.legal_hold {
+        policy_pause(
+            &transaction,
+            channel_id,
+            &policy.granted_by_account_id,
+            "legal_hold",
+            &now_text,
+        )?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(PolicyRunOutcome::Skipped);
+    }
+    if !operator_qualifies(
+        &transaction,
+        &policy.org_id,
+        channel_id,
+        &policy.granted_by_account_id,
+    )? {
+        policy_pause(
+            &transaction,
+            channel_id,
+            &policy.granted_by_account_id,
+            "operator_revoked",
+            &now_text,
+        )?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(PolicyRunOutcome::Skipped);
+    }
+    if policy.expires_at.as_str() <= now_text.as_str() {
+        policy_pause(
+            &transaction,
+            channel_id,
+            &policy.granted_by_account_id,
+            "grant_expired",
+            &now_text,
+        )?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(PolicyRunOutcome::Skipped);
+    }
+    let active: Option<String> = transaction
+        .query_row(
+            "SELECT job_id FROM trim_jobs
+             WHERE channel_id = ?1 AND phase NOT IN ('completed', 'failed', 'cancelled')
+             ORDER BY created_at LIMIT 1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    if active.is_some() {
+        // Leave the slot due; the next tick tries again after the job settles.
+        return Ok(PolicyRunOutcome::Skipped);
+    }
+    let cutoff = retention::cutoff_from_age(now, policy.min_age_seconds.max(1) as u64);
+    let (retention_input, _counts) = load_input(
+        &transaction,
+        channel_id,
+        &cutoff,
+        head_seq,
+        &now_text,
+        settings.legal_hold,
+    )?;
+    let result = retention::evaluate(&retention_input);
+    if result.counts.threads > policy.max_batch_threads
+        || result.counts.bytes > policy.max_batch_bytes as u64
+    {
+        policy_pause(
+            &transaction,
+            channel_id,
+            &policy.granted_by_account_id,
+            "volume_exceeded",
+            &now_text,
+        )?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(PolicyRunOutcome::Skipped);
+    }
+    let revision = retention_revision(&transaction, channel_id)?;
+    let report_text = counts_json(&result);
+    if result.empty {
+        transaction
+            .execute(
+                "UPDATE retention_policies
+                 SET last_run_at = ?2, next_due_at = ?3, last_job_id = NULL,
+                     last_outcome = 'completed', pause_reason = NULL,
+                     last_report_json = ?4, updated_at = ?2
+                 WHERE channel_id = ?1",
+                params![channel_id, &now_text, &next_due_at, &report_text],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        write_retention_audit(
+            &transaction,
+            channel_id,
+            &policy.granted_by_account_id,
+            "policy_run",
+            &json!({
+                "job_id": Value::Null,
+                "threads": 0,
+                "messages": 0,
+                "attachments": 0,
+                "bytes": 0,
+                "cutoff": cutoff,
+                "retention_revision": revision,
+            }),
+            &now_text,
+        )?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(PolicyRunOutcome::Created {
+            job_id: String::new(),
+            threads: 0,
+            messages: 0,
+            bytes: 0,
+        });
+    }
+    let preview_id = Uuid::new_v4().to_string();
+    transaction
+        .execute(
+            "INSERT INTO retention_previews
+             (preview_id, channel_id, actor_account_id, scope, cutoff, high_water_seq,
+              generation, retention_revision, eligible_digest, counts_json,
+              reclaimable_bytes, created_at, expires_at, consumed_at)
+             VALUES (?1, ?2, ?3, 'server', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?11)",
+            params![
+                &preview_id,
+                channel_id,
+                &policy.granted_by_account_id,
+                &cutoff,
+                head_seq,
+                generation,
+                revision,
+                &result.digest,
+                &report_text,
+                result.counts.bytes as i64,
+                &now_text,
+                rfc3339_utc(now + Duration::from_secs(SERVER_PREVIEW_TTL_SECONDS)),
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    let job_id = Uuid::new_v4().to_string();
+    let mut sizes: BTreeMap<String, i64> = BTreeMap::new();
+    for attachment in &retention_input.attachments {
+        *sizes.entry(attachment.thread_id.clone()).or_insert(0) +=
+            attachment.size_bytes.min(i64::MAX as u64) as i64;
+    }
+    transaction
+        .execute(
+            "INSERT INTO trim_jobs
+             (job_id, channel_id, org_id, source, actor_account_id, generation,
+              retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+              checkpoint_json, counts_json, report_json, created_at, updated_at,
+              completed_at, outcome, error_class)
+             VALUES (?1, ?2, ?3, 'policy', ?4, ?5, ?6, ?7, ?8, ?9, 'requested',
+                     ?10, ?11, ?11, ?12, ?12, NULL, NULL, NULL)",
+            params![
+                &job_id,
+                channel_id,
+                &policy.org_id,
+                &policy.granted_by_account_id,
+                generation,
+                revision,
+                &cutoff,
+                head_seq,
+                &result.digest,
+                json!({"phase": "requested"}).to_string(),
+                &report_text,
+                &now_text,
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    for thread_id in &result.eligible_threads {
+        transaction
+            .execute(
+                "INSERT INTO trim_items (job_id, thread_id, size_bytes, state, reason)
+                 VALUES (?1, ?2, ?3, 'pending', NULL)",
+                params![
+                    &job_id,
+                    thread_id,
+                    sizes.get(thread_id).copied().unwrap_or(0)
+                ],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
+    transaction
+        .execute(
+            "UPDATE retention_policies
+             SET last_run_at = ?2, next_due_at = ?3, last_job_id = ?4,
+                 last_outcome = NULL, pause_reason = NULL,
+                 last_report_json = ?5, updated_at = ?2
+             WHERE channel_id = ?1",
+            params![channel_id, &now_text, &next_due_at, &job_id, &report_text],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    write_retention_audit(
+        &transaction,
+        channel_id,
+        &policy.granted_by_account_id,
+        "policy_run",
+        &json!({
+            "job_id": job_id,
+            "preview_id": preview_id,
+            "threads": result.counts.threads,
+            "messages": result.counts.messages,
+            "attachments": result.counts.attachments,
+            "bytes": result.counts.bytes,
+            "cutoff": cutoff,
+            "high_water_seq": head_seq,
+            "retention_revision": revision,
+        }),
+        &now_text,
+    )?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    if let Some(hints) = hints {
+        hints.publish_hint(&policy.org_id, channel_id, 0, generation);
+    }
+    Ok(PolicyRunOutcome::Created {
+        job_id,
+        threads: result.counts.threads,
+        messages: result.counts.messages,
+        bytes: result.counts.bytes.min(i64::MAX as u64) as i64,
+    })
+}
+
+/// Run the hourly policy tick. Every due, enabled, unpaused policy is evaluated
+/// through the writer; a created job wakes the trim worker.
+pub async fn policy_tick(state: &crate::server::AppState, database: &Path) {
+    let now_text = rfc3339_utc(state.clock().now());
+    let due: Vec<String> = match tokio::task::spawn_blocking({
+        let database = database.to_path_buf();
+        let now_text = now_text.clone();
+        move || -> Result<Vec<String>, AuthError> {
+            let connection =
+                crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+            let mut statement = connection
+                .prepare(
+                    "SELECT channel_id FROM retention_policies
+                     WHERE enabled = 1 AND revoked_at IS NULL
+                       AND pause_reason IS NULL AND next_due_at <= ?1
+                     ORDER BY next_due_at, channel_id LIMIT 50",
+                )
+                .map_err(|_| AuthError::Internal)?;
+            let rows = statement
+                .query_map(params![now_text], |row| row.get::<_, String>(0))
+                .map_err(|_| AuthError::Internal)?;
+            rows.map(|row| row.map_err(|_| AuthError::Internal))
+                .collect()
+        }
+    })
+    .await
+    {
+        Ok(Ok(due)) => due,
+        _ => {
+            tracing::warn!("retention policy tick could not read due policies");
+            return;
+        }
+    };
+    let Some(runtime) = state.auth() else {
+        return;
+    };
+    for channel_id in due {
+        let receiver = match runtime.writer.try_policy_run(channel_id.clone()) {
+            Ok(receiver) => receiver,
+            Err(_) => {
+                tracing::warn!("retention policy tick could not queue a run");
+                return;
+            }
+        };
+        match receiver.await {
+            Ok(Ok(PolicyRunOutcome::Created {
+                job_id, threads, ..
+            })) => {
+                if !job_id.is_empty() {
+                    tracing::info!(
+                        job_id = %job_id,
+                        threads = threads,
+                        "retention policy run created a trim job"
+                    );
+                    state.trim_notify().notify_one();
+                }
+            }
+            Ok(Ok(PolicyRunOutcome::Skipped)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(code = error.code(), "retention policy run failed");
+            }
+            Err(_) => {
+                tracing::warn!("retention policy tick writer stopped");
+                return;
+            }
+        }
+    }
+}
+
+/// The policy scheduler. It runs at start and then hourly.
+pub async fn policy_scheduler(state: crate::server::AppState, database: std::path::PathBuf) {
+    loop {
+        policy_tick(&state, &database).await;
+        tokio::time::sleep(Duration::from_secs(POLICY_SCHEDULER_INTERVAL_SECONDS)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2918,6 +4144,21 @@ mod tests {
         phase: &str,
         now_text: &str,
     ) {
+        insert_trim_job_from(
+            connection, job_id, channel_id, org_id, "operator", phase, now_text,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_trim_job_from(
+        connection: &Connection,
+        job_id: &str,
+        channel_id: &str,
+        org_id: &str,
+        source: &str,
+        phase: &str,
+        now_text: &str,
+    ) {
         connection
             .execute(
                 "INSERT INTO trim_jobs
@@ -2925,14 +4166,15 @@ mod tests {
                   retention_revision, cutoff, high_water_seq, eligible_digest, phase,
                   checkpoint_json, counts_json, report_json, created_at, updated_at,
                   completed_at, outcome, error_class)
-                 VALUES (?1, ?2, ?3, 'operator', ?4, 1, 0,
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, 0,
                          '2030-01-01T00:00:00Z', 0,
                          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-                         ?5, ?6, '{}', '{}', ?7, ?7, NULL, NULL, NULL)",
+                         ?6, ?7, '{}', '{}', ?8, ?8, NULL, NULL, NULL)",
                 params![
                     job_id,
                     channel_id,
                     org_id,
+                    source,
                     ACCOUNT,
                     phase,
                     json!({"phase": phase}).to_string(),
@@ -3694,5 +4936,627 @@ mod tests {
             "a superseded job is never retried"
         );
         drop(directory);
+    }
+
+    const SECOND_ACCOUNT: &str = "00000000-0000-4000-8000-0000000000a2";
+    const SECOND_DEVICE: &str = "00000000-0000-4000-8000-0000000000d2";
+    const SECOND_GRANT: &str = "00000000-0000-4000-8000-000000000092";
+
+    /// A second synthetic organisation administrator with a fresh sign-in.
+    fn second_admin(connection: &Connection, org_id: &str, now: SystemTime) -> AuthContext {
+        let now_text = rfc3339_utc(now);
+        let authenticated = rfc3339_utc(now - Duration::from_secs(60));
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES ('{SECOND_ACCOUNT}', 'https://id.example.test', 'subject-second', 'blair',
+                         '{now_text}', '{now_text}');
+                 INSERT INTO devices
+                 (device_id, account_id, hostname_label, platform, created_at, updated_at, last_seen_at)
+                 VALUES ('{SECOND_DEVICE}', '{SECOND_ACCOUNT}', 'second-host', 'linux',
+                         '{now_text}', '{now_text}', '{now_text}');
+                 INSERT INTO refresh_credentials
+                 (grant_id, device_id, account_id, org_id, refresh_hash, issued_at, expires_at,
+                  authenticated_at)
+                 VALUES ('{SECOND_GRANT}', '{SECOND_DEVICE}', '{SECOND_ACCOUNT}', '{org_id}',
+                         randomblob(32), '{now_text}', '{now_text}', '{authenticated}');
+                 INSERT INTO org_memberships
+                 (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES ('{org_id}', '{SECOND_ACCOUNT}', 'admin', 'human', 'active',
+                         '{now_text}', '{now_text}');"
+            ))
+            .expect("second admin rows");
+        AuthContext {
+            account_id: SECOND_ACCOUNT.to_owned(),
+            device_id: SECOND_DEVICE.to_owned(),
+            credential_id: SECOND_GRANT.to_owned(),
+            token_hash: None,
+            expires_at: rfc3339_utc(now + Duration::from_secs(900)),
+            org: OrgContext {
+                org_id: org_id.to_owned(),
+                name: "Synthetic".to_owned(),
+                role: OrgRole::Admin,
+                kind: OrgKind::Human,
+            },
+        }
+    }
+
+    /// Insert one old, standalone informational thread that F-044's engine
+    /// counts as eligible at a one-day cutoff.
+    fn insert_old_status(connection: &Connection, channel_id: &str, seq: i64) {
+        let message_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO events (channel_id, seq, event_id, kind, payload, created_at)
+                 VALUES (?1, ?2, ?3, 'message_published', ?4, '1969-06-01T00:00:00Z')",
+                params![
+                    channel_id,
+                    seq,
+                    Uuid::new_v4().to_string(),
+                    json!({
+                        "message_id": message_id,
+                        "kind": "status",
+                        "thread_id": message_id,
+                    })
+                    .to_string()
+                ],
+            )
+            .expect("event");
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'status', 0, 'synthetic subject',
+                         'synthetic body', '1969-06-01T00:00:00Z')",
+                params![channel_id, message_id, AGENT],
+            )
+            .expect("message");
+        connection
+            .execute(
+                "UPDATE channels SET head_seq = ?2 WHERE channel_id = ?1",
+                params![channel_id, seq],
+            )
+            .expect("head");
+    }
+
+    fn granted_policy(
+        connection: &mut Connection,
+        channel_id: &str,
+        context: &AuthContext,
+        now: SystemTime,
+    ) -> String {
+        let name: String = connection
+            .query_row(
+                "SELECT name FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("channel name");
+        let phrase = policy_phrase(&name, channel_id, 86_400, "grant").expect("phrase");
+        policy_change(
+            connection,
+            context,
+            &PolicyInput {
+                channel_id: channel_id.to_owned(),
+                operation_id: Uuid::new_v4().to_string(),
+                action: "grant".to_owned(),
+                min_age_seconds: Some(86_400),
+                max_batch_threads: Some(10),
+                max_batch_bytes: Some(1_000_000),
+                interval_seconds: Some(3_600),
+                expires_in_seconds: Some(86_400),
+                confirm: phrase.clone(),
+            },
+            now,
+            &LifecycleConfig::default(),
+        )
+        .expect("grant");
+        phrase
+    }
+
+    #[test]
+    fn a_policy_change_requires_a_fresh_sign_in() {
+        let (mut connection, channel_id, _, context, now) = fixture();
+        let name: String = connection
+            .query_row(
+                "SELECT name FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("channel name");
+        connection
+            .execute(
+                "UPDATE refresh_credentials SET authenticated_at = ?1
+                 WHERE grant_id = ?2",
+                params![rfc3339_utc(now - Duration::from_secs(601)), GRANT],
+            )
+            .expect("stale sign-in");
+        let phrase = policy_phrase(&name, &channel_id, 86_400, "grant").expect("phrase");
+        let error = policy_change(
+            &mut connection,
+            &context,
+            &PolicyInput {
+                channel_id: channel_id.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+                action: "grant".to_owned(),
+                min_age_seconds: Some(86_400),
+                max_batch_threads: Some(10),
+                max_batch_bytes: Some(1_000_000),
+                interval_seconds: Some(3_600),
+                expires_in_seconds: Some(86_400),
+                confirm: phrase,
+            },
+            now,
+            &LifecycleConfig::default(),
+        )
+        .expect_err("reauth required");
+        assert_eq!(error.code(), "reauth_required");
+        let row: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM retention_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("policy count");
+        assert_eq!(row, 0, "a stale sign-in writes no policy");
+    }
+
+    #[test]
+    fn a_due_policy_pauses_when_its_grant_expires() {
+        let (mut connection, channel_id, _, context, now) = fixture();
+        granted_policy(&mut connection, &channel_id, &context, now);
+        connection
+            .execute(
+                "UPDATE retention_policies SET expires_at = ?2, next_due_at = ?2
+                 WHERE channel_id = ?1",
+                params![channel_id, rfc3339_utc(now - Duration::from_secs(3_600))],
+            )
+            .expect("expired grant");
+        let outcome = policy_run(
+            &mut connection,
+            &channel_id,
+            now,
+            &LifecycleConfig::default(),
+            None,
+        )
+        .expect("run");
+        assert_eq!(outcome, PolicyRunOutcome::Skipped);
+        let (pause, last): (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT pause_reason, last_outcome FROM retention_policies
+                 WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("policy");
+        assert_eq!(pause.as_deref(), Some("grant_expired"));
+        assert_eq!(last.as_deref(), Some("paused"));
+        let jobs: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM trim_jobs WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("jobs");
+        assert_eq!(jobs, 0, "an expired grant creates no job");
+        let pauses: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM retention_audit
+                 WHERE channel_id = ?1 AND action = 'policy_pause'",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("pause audit");
+        assert_eq!(pauses, 1);
+    }
+
+    #[test]
+    fn a_due_policy_pauses_when_the_grantor_is_revoked() {
+        let (mut connection, channel_id, org_id, context, now) = fixture();
+        granted_policy(&mut connection, &channel_id, &context, now);
+        connection
+            .execute(
+                "UPDATE org_memberships SET state = 'disabled'
+                 WHERE org_id = ?1 AND account_id = ?2",
+                params![org_id, ACCOUNT],
+            )
+            .expect("revoke grantor");
+        connection
+            .execute(
+                "UPDATE retention_policies SET next_due_at = ?2 WHERE channel_id = ?1",
+                params![channel_id, rfc3339_utc(now - Duration::from_secs(3_600))],
+            )
+            .expect("due slot");
+        let outcome = policy_run(
+            &mut connection,
+            &channel_id,
+            now,
+            &LifecycleConfig::default(),
+            None,
+        )
+        .expect("run");
+        assert_eq!(outcome, PolicyRunOutcome::Skipped);
+        let pause: Option<String> = connection
+            .query_row(
+                "SELECT pause_reason FROM retention_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("policy");
+        assert_eq!(pause.as_deref(), Some("operator_revoked"));
+        let jobs: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM trim_jobs WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("jobs");
+        assert_eq!(jobs, 0, "a revoked grantor creates no job");
+    }
+
+    #[test]
+    fn a_cancelled_policy_job_records_its_outcome_on_the_policy() {
+        let (mut connection, channel_id, org_id, context, now) = fixture();
+        granted_policy(&mut connection, &channel_id, &context, now);
+        let job_id = Uuid::new_v4().to_string();
+        insert_trim_job_from(
+            &connection,
+            &job_id,
+            &channel_id,
+            &org_id,
+            "policy",
+            "retiring",
+            &rfc3339_utc(now),
+        );
+        connection
+            .execute(
+                "UPDATE retention_policies SET last_job_id = ?2, enabled = 1
+                 WHERE channel_id = ?1",
+                params![channel_id, job_id],
+            )
+            .expect("policy job");
+        let outcome = trim_cancel(
+            &mut connection,
+            &context,
+            &TrimCancelInput {
+                job_id: job_id.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+            },
+            now,
+        )
+        .expect("cancel");
+        assert_eq!(outcome.phase, "cancelled");
+        let (last, pause, report): (Option<String>, Option<String>, String) = connection
+            .query_row(
+                "SELECT last_outcome, pause_reason, last_report_json
+                 FROM retention_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("policy");
+        assert_eq!(last.as_deref(), Some("cancelled"));
+        assert_eq!(pause, None);
+        assert!(
+            report.contains("\"outcome\":\"cancelled\""),
+            "the policy report carries the cancel outcome: {report}"
+        );
+        let audits: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM retention_audit
+                 WHERE channel_id = ?1 AND action = 'trim_cancel'",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("cancel audit");
+        assert_eq!(audits, 1);
+    }
+
+    /// Finding 1 (pass 3): an update keeps the grantor, so when that grantor no
+    /// longer qualifies the update is refused `operator_revoked` (S8-R4) and the
+    /// administrator must issue a new grant, which records the new grantor.
+    #[test]
+    fn an_update_is_refused_when_the_grantor_is_revoked_and_a_new_grant_resumes() {
+        let (mut connection, channel_id, org_id, context, now) = fixture();
+        granted_policy(&mut connection, &channel_id, &context, now);
+        connection
+            .execute(
+                "UPDATE org_memberships SET role = 'member'
+                 WHERE org_id = ?1 AND account_id = ?2",
+                params![org_id, ACCOUNT],
+            )
+            .expect("revoke the grantor's organisation admin role");
+        connection
+            .execute(
+                "UPDATE channel_memberships SET role = 'member'
+                 WHERE channel_id = ?1 AND account_id = ?2",
+                params![channel_id, ACCOUNT],
+            )
+            .expect("revoke the grantor's channel admin role");
+        let second = second_admin(&connection, &org_id, now);
+        let name: String = connection
+            .query_row(
+                "SELECT name FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("channel name");
+        let phrase = policy_phrase(&name, &channel_id, 86_400, "update").expect("phrase");
+        let error = policy_change(
+            &mut connection,
+            &second,
+            &PolicyInput {
+                channel_id: channel_id.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+                action: "update".to_owned(),
+                min_age_seconds: Some(86_400),
+                max_batch_threads: Some(20),
+                max_batch_bytes: None,
+                interval_seconds: Some(3_600),
+                expires_in_seconds: None,
+                confirm: phrase.clone(),
+            },
+            now,
+            &LifecycleConfig::default(),
+        )
+        .expect_err("an update cannot resume a revoked grantor");
+        match error {
+            AuthError::RetentionBlocked { reason } => {
+                assert_eq!(reason, "operator_revoked");
+            }
+            other => panic!("expected retention_blocked, got {other:?}"),
+        }
+        let (grantor, threads, pause): (String, i64, Option<String>) = connection
+            .query_row(
+                "SELECT granted_by_account_id, max_batch_threads, pause_reason
+                 FROM retention_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("policy");
+        assert_eq!(grantor, ACCOUNT, "a refused update changes nothing");
+        assert_eq!(threads, 10);
+        assert_eq!(pause, None);
+        let updates: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM retention_audit
+                 WHERE channel_id = ?1 AND action = 'policy_update'",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("update audits");
+        assert_eq!(updates, 0, "a refused update writes no audit row");
+
+        // A grant from the second administrator resumes the policy and records
+        // that administrator as the grantor.
+        let outcome = policy_change(
+            &mut connection,
+            &second,
+            &PolicyInput {
+                channel_id: channel_id.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+                action: "grant".to_owned(),
+                min_age_seconds: Some(86_400),
+                max_batch_threads: Some(20),
+                max_batch_bytes: None,
+                interval_seconds: Some(3_600),
+                expires_in_seconds: Some(86_400),
+                confirm: phrase,
+            },
+            now,
+            &LifecycleConfig::default(),
+        )
+        .expect("the new administrator grants");
+        assert!(outcome.enabled);
+        let (grantor, threads, pause): (String, i64, Option<String>) = connection
+            .query_row(
+                "SELECT granted_by_account_id, max_batch_threads, pause_reason
+                 FROM retention_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("policy");
+        assert_eq!(grantor, SECOND_ACCOUNT);
+        assert_eq!(threads, 20);
+        assert_eq!(pause, None);
+        let grants: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM retention_audit
+                 WHERE channel_id = ?1 AND action = 'policy_grant'",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("grant audits");
+        assert_eq!(grants, 2, "the new grant is audited");
+    }
+
+    /// Finding 2 (pass 3): grant and update keep the last run, job, outcome and
+    /// report. A running policy job still records its cancellation, and a report
+    /// present at a volume pause survives an update that clears the pause.
+    #[test]
+    fn an_update_keeps_the_last_report_and_a_running_policy_job() {
+        let (mut connection, channel_id, org_id, context, now) = fixture();
+        granted_policy(&mut connection, &channel_id, &context, now);
+        let now_text = rfc3339_utc(now);
+        // An empty run writes a content-free report with zero counts.
+        connection
+            .execute(
+                "UPDATE retention_policies SET next_due_at = ?2
+                 WHERE channel_id = ?1",
+                params![channel_id, rfc3339_utc(now - Duration::from_secs(3_600))],
+            )
+            .expect("due slot");
+        let outcome = policy_run(
+            &mut connection,
+            &channel_id,
+            now,
+            &LifecycleConfig::default(),
+            None,
+        )
+        .expect("empty run");
+        assert_eq!(
+            outcome,
+            PolicyRunOutcome::Created {
+                job_id: String::new(),
+                threads: 0,
+                messages: 0,
+                bytes: 0,
+            }
+        );
+        let completed_report: String = connection
+            .query_row(
+                "SELECT last_report_json FROM retention_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("completed report");
+        assert!(
+            completed_report.contains("\"counts\""),
+            "the empty run writes its report: {completed_report}"
+        );
+
+        // Two eligible threads exceed a one-thread batch, so the next run pauses.
+        insert_old_status(&connection, &channel_id, 1);
+        insert_old_status(&connection, &channel_id, 2);
+        connection
+            .execute(
+                "UPDATE retention_policies
+                 SET max_batch_threads = 1, next_due_at = ?2
+                 WHERE channel_id = ?1",
+                params![channel_id, rfc3339_utc(now - Duration::from_secs(3_600))],
+            )
+            .expect("volume fixture");
+        let outcome = policy_run(
+            &mut connection,
+            &channel_id,
+            now,
+            &LifecycleConfig::default(),
+            None,
+        )
+        .expect("volume run");
+        assert_eq!(outcome, PolicyRunOutcome::Skipped);
+        let (pause, last, report): (Option<String>, Option<String>, String) = connection
+            .query_row(
+                "SELECT pause_reason, last_outcome, last_report_json
+                 FROM retention_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("paused policy");
+        assert_eq!(pause.as_deref(), Some("volume_exceeded"));
+        assert_eq!(last.as_deref(), Some("paused"));
+        assert_eq!(
+            report, completed_report,
+            "a pause leaves the last content-free report in place"
+        );
+
+        // A policy job is running when the administrator updates the bounds.
+        let job_id = Uuid::new_v4().to_string();
+        insert_trim_job_from(
+            &connection,
+            &job_id,
+            &channel_id,
+            &org_id,
+            "policy",
+            "retiring",
+            &now_text,
+        );
+        connection
+            .execute(
+                "UPDATE retention_policies SET last_job_id = ?2, last_run_at = ?3
+                 WHERE channel_id = ?1",
+                params![channel_id, job_id, now_text],
+            )
+            .expect("running policy job");
+        let name: String = connection
+            .query_row(
+                "SELECT name FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("channel name");
+        let phrase = policy_phrase(&name, &channel_id, 86_400, "update").expect("phrase");
+        let outcome = policy_change(
+            &mut connection,
+            &context,
+            &PolicyInput {
+                channel_id: channel_id.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+                action: "update".to_owned(),
+                min_age_seconds: Some(86_400),
+                max_batch_threads: Some(10),
+                max_batch_bytes: None,
+                interval_seconds: Some(3_600),
+                expires_in_seconds: None,
+                confirm: phrase,
+            },
+            now,
+            &LifecycleConfig::default(),
+        )
+        .expect("update");
+        assert!(outcome.enabled);
+        let (pause, last, report, last_job, last_run): (
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = connection
+            .query_row(
+                "SELECT pause_reason, last_outcome, last_report_json, last_job_id,
+                        last_run_at
+                 FROM retention_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("updated policy");
+        assert_eq!(pause, None, "an update clears the pause");
+        assert_eq!(last.as_deref(), Some("paused"), "the last outcome is kept");
+        assert_eq!(report, completed_report, "the last report is kept");
+        assert_eq!(
+            last_job.as_deref(),
+            Some(job_id.as_str()),
+            "the job is kept"
+        );
+        assert_eq!(
+            last_run.as_deref(),
+            Some(now_text.as_str()),
+            "the run is kept"
+        );
+
+        // The running job is cancelled and its outcome reaches the policy row.
+        let outcome = trim_cancel(
+            &mut connection,
+            &context,
+            &TrimCancelInput {
+                job_id: job_id.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+            },
+            now,
+        )
+        .expect("cancel");
+        assert_eq!(outcome.phase, "cancelled");
+        let (last, pause, report): (Option<String>, Option<String>, String) = connection
+            .query_row(
+                "SELECT last_outcome, pause_reason, last_report_json
+                 FROM retention_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("cancelled policy");
+        assert_eq!(last.as_deref(), Some("cancelled"));
+        assert_eq!(pause, None);
+        assert!(
+            report.contains("\"outcome\":\"cancelled\""),
+            "the kept job records the cancellation report: {report}"
+        );
     }
 }

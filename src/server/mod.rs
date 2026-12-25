@@ -97,6 +97,8 @@ pub struct AuthRuntime {
     /// Read-only tenant queries (organisation, member, channel and roster
     /// reads) open their own connection to this database.
     pub database: std::path::PathBuf,
+    /// The lifecycle settings needed by read-only policy estimates.
+    pub lifecycle: crate::server::config::LifecycleConfig,
     /// Public origin used in invitation links. Required for invite creation
     /// and preview; unset is reported as `unavailable`.
     pub public_origin: Option<String>,
@@ -462,6 +464,7 @@ async fn serve_async(
         reader: Arc::new(DbAccessTokenReader::new(database.clone())),
         database: database.clone(),
         public_origin: config.public_origin.clone(),
+        lifecycle: config.lifecycle.clone(),
     });
     // Resume every non-completed purge job before readiness. The worker lists
     // jobs on a read connection and never blocks startup on a draining wait.
@@ -484,6 +487,15 @@ async fn serve_async(
             retention::worker(worker_state, worker_database, worker_data).await;
         });
         state.trim_notify().notify_one();
+    }
+    // Evaluate every due standing retention policy at start and then hourly
+    // (F-048). A created job wakes the trim worker.
+    {
+        let policy_state = state.clone();
+        let policy_database = database.clone();
+        tokio::spawn(async move {
+            retention::policy_scheduler(policy_state, policy_database).await;
+        });
     }
     state.set_ready();
     if state.readiness() != Readiness::Ready {

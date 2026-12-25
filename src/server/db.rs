@@ -293,6 +293,17 @@ pub enum WriteRequest {
         input: crate::server::retention::HistoryPreviewInput,
         reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
     },
+    /// Grant, update or revoke one standing server policy (F-048).
+    PolicyChange {
+        context: AuthContext,
+        input: crate::server::retention::PolicyInput,
+        reply: oneshot::Sender<Result<crate::server::retention::PolicyOutcome, AuthError>>,
+    },
+    /// Run one due standing policy inside the writer (F-048).
+    PolicyRun {
+        channel_id: String,
+        reply: oneshot::Sender<Result<crate::server::retention::PolicyRunOutcome, AuthError>>,
+    },
     /// Archive one channel (F-040).
     LifecycleArchive {
         context: AuthContext,
@@ -1058,6 +1069,30 @@ impl Writer {
                                 &input,
                                 clock.now(),
                                 &lifecycle,
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PolicyChange {
+                            context,
+                            input,
+                            reply,
+                        } => {
+                            let result = crate::server::retention::policy_change(
+                                &mut connection,
+                                &context,
+                                &input,
+                                clock.now(),
+                                &lifecycle,
+                            );
+                            let _ = reply.send(result);
+                        }
+                        WriteRequest::PolicyRun { channel_id, reply } => {
+                            let result = crate::server::retention::policy_run(
+                                &mut connection,
+                                &channel_id,
+                                clock.now(),
+                                &lifecycle,
+                                hints.as_deref(),
                             );
                             let _ = reply.send(result);
                         }
@@ -2298,6 +2333,44 @@ impl WriterClient {
                 reply,
             },
         )?;
+        Ok(receiver)
+    }
+
+    pub fn try_policy_change(
+        &self,
+        context: AuthContext,
+        input: crate::server::retention::PolicyInput,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::retention::PolicyOutcome, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(
+            &self.sender,
+            WriteRequest::PolicyChange {
+                context,
+                input,
+                reply,
+            },
+        )?;
+        Ok(receiver)
+    }
+
+    pub fn try_policy_run(
+        &self,
+        channel_id: String,
+    ) -> Result<
+        oneshot::Receiver<Result<crate::server::retention::PolicyRunOutcome, AuthError>>,
+        WriterError,
+    > {
+        if !self.is_up() {
+            return Err(WriterError::WriterDown);
+        }
+        let (reply, receiver) = oneshot::channel();
+        send_request(&self.sender, WriteRequest::PolicyRun { channel_id, reply })?;
         Ok(receiver)
     }
 

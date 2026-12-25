@@ -281,6 +281,16 @@ pub enum WorkerRequest {
         body: Value,
         operation_id: String,
     },
+    /// Grant, update or revoke one standing server policy (F-048).
+    HistoryPolicy {
+        channel_id: String,
+        body: Value,
+        operation_id: String,
+    },
+    /// Read one standing server policy and its on-demand estimate (F-048).
+    HistoryPolicyStatus {
+        channel_id: String,
+    },
     /// Fetch one evicted thread's events for explicit retrieval (F-045).
     HistoryRetrieve {
         channel_id: String,
@@ -680,6 +690,10 @@ pub enum WorkerOutcome {
     HistoryTrimmed(Value),
     /// One cancelled trim job (F-046).
     HistoryCancelled(Value),
+    /// One committed server policy change (F-048).
+    HistoryPolicy(Value),
+    /// One server policy status read (F-048).
+    HistoryPolicyStatus(Value),
     /// One explicit retrieval page set (F-045).
     HistoryRetrieved(Value),
     /// One committed archive, restore or purge request (F-040, F-043).
@@ -2038,6 +2052,32 @@ fn run_job(
             },
             Err(failure) => WorkerReport::failed(failure),
         },
+        WorkerRequest::HistoryPolicy {
+            channel_id,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            remote.history_policy(&identity.origin, token, &channel_id, &body)
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::HistoryPolicy(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::HistoryPolicyStatus { channel_id } => {
+            match remote_body(cache, identity, store, remote, |token| {
+                remote.history_policy_status(&identity.origin, token, &channel_id)
+            }) {
+                Ok(body) => WorkerReport {
+                    outcome: WorkerOutcome::HistoryPolicyStatus(body),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::HistoryRetrieve {
             channel_id,
             thread_id,
@@ -4042,14 +4082,34 @@ pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool
     match failure {
         WorkerFailure::GrantRevoked => Some(("grant_revoked", true)),
         WorkerFailure::Remote(code)
-            if matches!(code.as_str(), "membership_revoked" | "not_found") =>
+            if matches!(
+                code.as_str(),
+                "membership_revoked" | "not_found" | "thread_retired"
+            ) =>
         {
-            Some(("membership_revoked", false))
+            Some((
+                if code == "thread_retired" {
+                    "thread_retired"
+                } else {
+                    "membership_revoked"
+                },
+                false,
+            ))
         }
         WorkerFailure::RemoteDetailed { code, .. }
-            if matches!(code.as_str(), "membership_revoked" | "not_found") =>
+            if matches!(
+                code.as_str(),
+                "membership_revoked" | "not_found" | "thread_retired"
+            ) =>
         {
-            Some(("membership_revoked", false))
+            Some((
+                if code == "thread_retired" {
+                    "thread_retired"
+                } else {
+                    "membership_revoked"
+                },
+                false,
+            ))
         }
         WorkerFailure::Remote(code)
             if matches!(code.as_str(), "stale_generation" | "channel_not_open") =>

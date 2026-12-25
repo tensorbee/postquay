@@ -1260,6 +1260,122 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     if let Some(error) = &state.history_error {
         lines.push(Line::from(format!("Preview failed · {error}").fg(ROSE)));
     }
+    if let Some(error) = &state.history_policy_error {
+        lines.push(Line::from(format!("Policy failed · {error}").fg(ROSE)));
+    }
+    if state.history_is_stale() {
+        lines.push(Line::from(
+            "STALE · press R to re-read before trimming, editing a policy or cancelling.".fg(GOLD),
+        ));
+    }
+    if state.history_policy_loading {
+        lines.push(Line::from("Reading retention policy…".fg(MUTED)));
+    }
+    if let Some(policy) = &state.history_policy {
+        let interval = match policy.interval_seconds {
+            86_400 => "daily",
+            604_800 => "weekly",
+            0 => "off",
+            _ => "custom",
+        };
+        lines.push(Line::from(vec![
+            "Policy  ".fg(MUTED),
+            format!(
+                "{} · {} · older than {}d · {} · max {} threads · {}",
+                policy.scope,
+                if policy.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                policy.older_than_seconds.max(0) / 86_400,
+                interval,
+                policy.max_batch_threads,
+                size_label(policy.max_batch_bytes.max(0) as u64)
+            )
+            .fg(if policy.enabled { MINT } else { TEXT }),
+        ]));
+        lines.push(Line::from(vec![
+            "Schedule  ".fg(MUTED),
+            format!(
+                "granted {} · expires {} · next due {} · last run {} · outcome {}",
+                policy.granted_at.clone().unwrap_or_else(|| "—".to_owned()),
+                policy.expires_at.clone().unwrap_or_else(|| "—".to_owned()),
+                policy.next_due_at.clone().unwrap_or_else(|| "—".to_owned()),
+                policy.last_run_at.clone().unwrap_or_else(|| "—".to_owned()),
+                policy
+                    .last_outcome
+                    .clone()
+                    .unwrap_or_else(|| "—".to_owned()),
+            )
+            .fg(TEXT),
+        ]));
+        if let Some(reason) = &policy.pause_reason {
+            lines.push(Line::from(format!("Paused · {reason}").fg(GOLD)));
+        }
+        if let Some(revoked) = &policy.revoked_at {
+            lines.push(Line::from(format!("Revoked · {revoked}").fg(GOLD)));
+        }
+        lines.push(Line::from(vec![
+            "Estimate  ".fg(MUTED),
+            format!(
+                "{} threads · {} messages · {} attachments · {}",
+                policy.estimate_threads,
+                policy.estimate_messages,
+                policy.estimate_attachments,
+                size_label(policy.estimate_bytes)
+            )
+            .fg(TEXT),
+            "   Last job  ".fg(MUTED),
+            policy
+                .last_job_id
+                .clone()
+                .or_else(|| policy.last_trim_id.clone())
+                .unwrap_or_else(|| "—".to_owned())
+                .fg(TEXT),
+        ]));
+        if let Some(report) = &policy.last_report {
+            let number = |keys: &[&str]| {
+                keys.iter()
+                    .find_map(|key| report.get(*key).and_then(|value| value.as_i64()))
+            };
+            let threads = number(&["retired_threads"])
+                .or_else(|| {
+                    report
+                        .pointer("/committed/threads")
+                        .and_then(|v| v.as_i64())
+                })
+                .or_else(|| number(&["threads"]));
+            let messages = number(&["retired_messages"])
+                .or_else(|| {
+                    report
+                        .pointer("/committed/messages")
+                        .and_then(|v| v.as_i64())
+                })
+                .or_else(|| number(&["messages"]));
+            let bytes = number(&["bytes_reclaimed"])
+                .or_else(|| report.pointer("/committed/bytes").and_then(|v| v.as_i64()))
+                .or_else(|| number(&["bytes"]));
+            let live = number(&["live_rows"]);
+            if threads.is_some() || messages.is_some() || bytes.is_some() || live.is_some() {
+                lines.push(
+                    Line::from(format!(
+                        "Last report · {} threads · {} messages · {} · live rows {}",
+                        threads.unwrap_or(0),
+                        messages.unwrap_or(0),
+                        size_label(bytes.unwrap_or(0).max(0) as u64),
+                        live.unwrap_or(0),
+                    ))
+                    .fg(TEXT),
+                );
+            }
+        }
+    } else {
+        lines.push(Line::from(
+            "G edits the local or server standing policy and schedule · C cancels a running job."
+                .fg(MUTED),
+        ));
+    }
     match &state.history {
         Some(preview) => {
             lines.push(Line::from(vec![
@@ -1419,7 +1535,7 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 ]));
             }
             lines.push(Line::from(
-                "F previews local and applies it · no body, subject, name, label, path or token is shown."
+                "F previews local and applies it · T previews server and applies the TRIM phrase · no body, subject, name, label, path or token is shown."
                     .fg(MUTED),
             ));
         }
@@ -1461,13 +1577,24 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
             "purge" => "CONFIRM · PURGE",
             _ => "CONFIRM · LIFECYCLE",
         },
+        crate::tui::CoordFormKind::HistoryTrimConfirm { .. } => "CONFIRM · TRIM",
+        crate::tui::CoordFormKind::HistoryPolicy { .. } => "POLICY · RETENTION",
     };
     let mut lines = Vec::new();
-    if let crate::tui::CoordFormKind::LifecycleConfirm { phrase, .. } = &form.kind {
-        lines.push(Line::from(vec![
-            "Phrase  ".fg(MUTED),
-            phrase.clone().fg(MINT),
-        ]));
+    match &form.kind {
+        crate::tui::CoordFormKind::LifecycleConfirm { phrase, .. }
+        | crate::tui::CoordFormKind::HistoryTrimConfirm { phrase, .. } => {
+            lines.push(Line::from(vec![
+                "Phrase  ".fg(MUTED),
+                phrase.clone().fg(MINT),
+            ]));
+        }
+        crate::tui::CoordFormKind::HistoryPolicy { .. } => {
+            if let Some(phrase) = form.history_policy_phrase() {
+                lines.push(Line::from(vec!["Phrase  ".fg(MUTED), phrase.fg(MINT)]));
+            }
+        }
+        _ => {}
     }
     for (index, field) in form.fields.iter().enumerate() {
         lines.push(form_field(

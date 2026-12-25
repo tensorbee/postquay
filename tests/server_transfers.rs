@@ -2740,8 +2740,8 @@ fn no_migration_and_no_checkpoint_table_are_added() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
     assert_eq!(
-        version, 14,
-        "F-046 owns server schema 014; F-036 adds no table"
+        version, 15,
+        "F-048 owns server schema 015; F-036 adds no table"
     );
     let checkpoint: i64 = connection
         .query_row(

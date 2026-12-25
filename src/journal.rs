@@ -19,7 +19,8 @@
 //! generation (F-042); schema 13 adds local cache-trim markers, `remote_seq`
 //! and `local_trims` (F-045); schema 14 rebuilds `held_drafts` to accept the
 //! `thread_retired` reason and adds `channels.retirement_applied_revision`
-//! (F-047).
+//! (F-047); schema 15 adds the owner-approved local retention policy and its
+//! content-free audit (F-048).
 //! Unknown future versions, nonempty unversioned databases and incomplete
 //! journals are refused before any migration runs. Each migration is one
 //! transaction, so a failure leaves the previous version intact.
@@ -28,7 +29,7 @@ use rusqlite::Connection;
 use std::fmt;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -45,6 +46,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (12, include_str!("schema_012.sql")),
     (13, include_str!("schema_013.sql")),
     (14, include_str!("schema_014.sql")),
+    (15, include_str!("schema_015.sql")),
 ];
 
 #[derive(Debug)]
@@ -271,6 +273,8 @@ const V13_TABLES: &[&str] = &["local_trims"];
 const V13_INDEXES: &[&str] = &["local_trims_by_channel"];
 const V14_CHANNEL_COLUMNS: &[&str] = &["retirement_applied_revision"];
 const V14_INDEXES: &[&str] = &["held_drafts_by_channel"];
+const V15_TABLES: &[&str] = &["retention_policies", "retention_policy_audit"];
+const V15_INDEXES: &[&str] = &["retention_policy_audit_by_channel"];
 
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
@@ -313,6 +317,9 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     }
     if version >= 13 {
         required.extend_from_slice(V13_TABLES);
+    }
+    if version >= 15 {
+        required.extend_from_slice(V15_TABLES);
     }
     let mut missing = missing_schema_objects(connection, &required)?;
     if version >= 3 {
@@ -448,6 +455,13 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             V14_CHANNEL_COLUMNS,
         )?);
         for index in V14_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
+        }
+    }
+    if version >= 15 {
+        for index in V15_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(*index);
             }
@@ -718,12 +732,12 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(table_count(journal.connection()), 17);
+            assert_eq!(table_count(journal.connection()), 19);
         }
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen migrated database");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-            assert_eq!(table_count(journal.connection()), 17);
+            assert_eq!(table_count(journal.connection()), 19);
         }
         cleanup(&path);
     }
@@ -1135,7 +1149,7 @@ mod tests {
         }
         let journal = Journal::open(&path).expect("upgrade");
         assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(table_count(journal.connection()), 17);
+        assert_eq!(table_count(journal.connection()), 19);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
         assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());
@@ -1282,19 +1296,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_fifteen_journal() {
+    fn refuses_a_version_sixteen_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 15).unwrap();
+            connection.pragma_update(None, "user_version", 16).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 15 must be refused"),
+            Ok(_) => panic!("schema 16 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 15);
+                assert_eq!(found, 16);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),
@@ -2994,6 +3008,32 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(present, 0, "the failed migration adds no column");
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_version_fifteen_migration_leaves_version_fourteen_intact() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..14] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            let error = apply_migration(
+                &mut connection,
+                15,
+                "CREATE TABLE partial_policy (x INTEGER); CREATE TABLE broken (",
+            )
+            .expect_err("failed migration");
+            assert!(
+                error.to_string().contains("syntax error")
+                    || error.to_string().contains("incomplete")
+            );
+            assert_eq!(read_schema_version(&connection).unwrap(), 14);
+            assert!(!object_exists(&connection, "table", "partial_policy").unwrap());
+            assert!(!object_exists(&connection, "table", "retention_policies").unwrap());
+            assert!(!object_exists(&connection, "table", "retention_policy_audit").unwrap());
         }
         cleanup(&path);
     }

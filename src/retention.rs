@@ -977,6 +977,26 @@ pub fn start_local_trim(
     high_water_seq: i64,
     counts_json: &str,
 ) -> Result<String, ErrorBody> {
+    start_local_trim_triggered(
+        connection,
+        channel_id,
+        cutoff,
+        high_water_seq,
+        counts_json,
+        "manual",
+    )
+}
+
+/// Start one local trim with an explicit trigger. A scheduled policy run uses
+/// `schedule`; a manual apply uses `manual` (F-045/F-048).
+pub fn start_local_trim_triggered(
+    connection: &Connection,
+    channel_id: &str,
+    cutoff: &str,
+    high_water_seq: i64,
+    counts_json: &str,
+    trigger: &str,
+) -> Result<String, ErrorBody> {
     let generation: i64 = connection
         .query_row(
             "SELECT generation FROM channels WHERE channel_id = ?1",
@@ -991,12 +1011,13 @@ pub fn start_local_trim(
              (trim_id, channel_id, scope, trigger, cutoff, high_water_seq,
               generation, state, counts_json, error_class, created_at,
               updated_at, completed_at)
-             VALUES (?1, ?2, 'local', 'manual', ?3, ?4, ?5, 'pending', ?6, NULL,
+             VALUES (?1, ?2, 'local', ?3, ?4, ?5, ?6, 'pending', ?7, NULL,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), NULL)",
             params![
                 trim_id,
                 channel_id,
+                trigger,
                 cutoff,
                 high_water_seq,
                 generation,
@@ -1005,6 +1026,392 @@ pub fn start_local_trim(
         )
         .map_err(|_| journal_error())?;
     Ok(trim_id)
+}
+
+// ---------------------------------------------------------------------------
+// F-048, local retention controls and automation
+// ---------------------------------------------------------------------------
+
+/// A local policy defaults to a ninety-day minimum age.
+pub const LOCAL_POLICY_DEFAULT_OLDER_THAN_SECONDS: u64 = 7_776_000;
+/// A local policy defaults to a weekly interval.
+pub const LOCAL_POLICY_DEFAULT_INTERVAL_SECONDS: u64 = 604_800;
+/// A local policy defaults to a hundred threads per run.
+pub const LOCAL_POLICY_DEFAULT_MAX_BATCH_THREADS: i64 = 100;
+/// A local policy defaults to 512 MiB per run.
+pub const LOCAL_POLICY_DEFAULT_MAX_BATCH_BYTES: i64 = 536_870_912;
+/// The local scheduler runs at start and then hourly.
+pub const LOCAL_POLICY_INTERVAL_SECONDS: u64 = 3_600;
+pub const LOCAL_POLICY_MIN_INTERVAL_SECONDS: u64 = 3_600;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPolicyDue {
+    pub channel_id: String,
+    pub older_than_seconds: u64,
+    pub interval_seconds: u64,
+    pub max_batch_threads: i64,
+    pub max_batch_bytes: i64,
+}
+
+fn local_policy_audit(
+    connection: &Connection,
+    channel_id: &str,
+    action: &str,
+    detail: &serde_json::Value,
+    now_text: &str,
+) -> Result<(), ErrorBody> {
+    let detail_json = detail.to_string();
+    if detail_json.len() > 8192 {
+        return Err(journal_error());
+    }
+    connection
+        .execute(
+            "INSERT INTO retention_policy_audit
+             (channel_id, audit_id, actor, action, detail_json, created_at)
+             VALUES (?1, ?2, 'local_operator', ?3, ?4, ?5)",
+            params![
+                channel_id,
+                uuid::Uuid::new_v4().to_string(),
+                action,
+                detail_json,
+                now_text
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Enable, update or disable one local policy. `next_due_at` is set to one
+/// interval after the change so the operator can preview before the first run;
+/// a test or an operator can move it with the journal fixture (S8-R11).
+#[allow(clippy::too_many_arguments)]
+pub fn local_policy_set(
+    connection: &Connection,
+    channel_id: &str,
+    enabled: bool,
+    older_than_seconds: u64,
+    interval_seconds: u64,
+    max_batch_threads: i64,
+    max_batch_bytes: i64,
+    now: SystemTime,
+) -> Result<serde_json::Value, ErrorBody> {
+    if !(86_400..=MAX_OLDER_THAN_SECONDS).contains(&older_than_seconds) {
+        return Err(ErrorBody::invalid_request());
+    }
+    if !(LOCAL_POLICY_MIN_INTERVAL_SECONDS..=31_536_000).contains(&interval_seconds) {
+        return Err(ErrorBody::invalid_request());
+    }
+    if !(1..=10_000).contains(&max_batch_threads) {
+        return Err(ErrorBody::invalid_request());
+    }
+    if !(1..=1_000_000_000_000).contains(&max_batch_bytes) {
+        return Err(ErrorBody::invalid_request());
+    }
+    let now_text = crate::server::events::rfc3339_utc(now);
+    let next_due_at = crate::server::events::rfc3339_utc(
+        now + Duration::from_secs(if enabled { interval_seconds } else { 0 }),
+    );
+    let existing: Option<i64> = connection
+        .query_row(
+            "SELECT enabled FROM retention_policies WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .ok();
+    connection
+        .execute(
+            "INSERT INTO retention_policies
+             (channel_id, enabled, older_than_seconds, interval_seconds,
+              max_batch_threads, max_batch_bytes, last_run_at, next_due_at,
+              last_trim_id, last_outcome, pause_reason, last_report_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, NULL, NULL, NULL, '{}', ?8)
+             ON CONFLICT(channel_id) DO UPDATE SET
+                 enabled = excluded.enabled,
+                 older_than_seconds = excluded.older_than_seconds,
+                 interval_seconds = excluded.interval_seconds,
+                 max_batch_threads = excluded.max_batch_threads,
+                 max_batch_bytes = excluded.max_batch_bytes,
+                 next_due_at = excluded.next_due_at,
+                 last_outcome = NULL,
+                 pause_reason = NULL,
+                 last_report_json = '{}',
+                 updated_at = excluded.updated_at",
+            params![
+                channel_id,
+                i64::from(enabled),
+                older_than_seconds as i64,
+                interval_seconds as i64,
+                max_batch_threads,
+                max_batch_bytes,
+                next_due_at,
+                now_text
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    let action = if !enabled {
+        "policy_disable"
+    } else if existing.is_some() {
+        "policy_update"
+    } else {
+        "policy_enable"
+    };
+    local_policy_audit(
+        connection,
+        channel_id,
+        action,
+        &serde_json::json!({
+            "enabled": enabled,
+            "older_than_seconds": older_than_seconds,
+            "interval_seconds": interval_seconds,
+            "max_batch_threads": max_batch_threads,
+            "max_batch_bytes": max_batch_bytes,
+            "next_due_at": next_due_at,
+        }),
+        &now_text,
+    )?;
+    local_policy_status(connection, channel_id, now)
+}
+
+/// Read one local policy and an on-demand estimate. A missing row reports the
+/// disabled defaults. The estimate never writes a ticket.
+pub fn local_policy_status(
+    connection: &Connection,
+    channel_id: &str,
+    now: SystemTime,
+) -> Result<serde_json::Value, ErrorBody> {
+    type LocalPolicyRow = (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    );
+    let row: Option<LocalPolicyRow> = connection
+        .query_row(
+            "SELECT enabled, older_than_seconds, interval_seconds,
+                    max_batch_threads, max_batch_bytes, last_run_at,
+                    next_due_at, last_trim_id, last_outcome, pause_reason,
+                    last_report_json, updated_at
+             FROM retention_policies WHERE channel_id = ?1",
+            params![channel_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                ))
+            },
+        )
+        .ok();
+    let (
+        enabled,
+        older_than,
+        interval,
+        threads,
+        bytes,
+        last_run,
+        next_due,
+        trim_id,
+        outcome,
+        pause,
+        report,
+        updated,
+    ) = match row {
+        Some((
+            enabled,
+            older_than,
+            interval,
+            threads,
+            bytes,
+            last_run,
+            next_due,
+            trim_id,
+            outcome,
+            pause,
+            report,
+            updated,
+        )) => (
+            enabled == 1,
+            older_than as u64,
+            interval as u64,
+            threads,
+            bytes,
+            last_run,
+            Some(next_due),
+            trim_id,
+            outcome,
+            pause,
+            report,
+            Some(updated),
+        ),
+        None => (
+            false,
+            LOCAL_POLICY_DEFAULT_OLDER_THAN_SECONDS,
+            LOCAL_POLICY_DEFAULT_INTERVAL_SECONDS,
+            LOCAL_POLICY_DEFAULT_MAX_BATCH_THREADS,
+            LOCAL_POLICY_DEFAULT_MAX_BATCH_BYTES,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "{}".to_owned(),
+            None,
+        ),
+    };
+    let cutoff = cutoff_from_age(now, older_than);
+    let estimate = local_preview(connection, channel_id, &cutoff, false)?;
+    let report_value: serde_json::Value =
+        serde_json::from_str(&report).unwrap_or_else(|_| serde_json::json!({}));
+    Ok(serde_json::json!({
+        "channel_id": channel_id,
+        "scope": "local",
+        "enabled": enabled,
+        "older_than_seconds": older_than,
+        "interval_seconds": interval,
+        "max_batch_threads": threads,
+        "max_batch_bytes": bytes,
+        "last_run_at": last_run,
+        "next_due_at": next_due,
+        "last_trim_id": trim_id,
+        "last_outcome": outcome,
+        "pause_reason": pause,
+        "last_report": report_value,
+        "updated_at": updated,
+        "cutoff": cutoff,
+        "estimate": {
+            "threads": estimate.counts.threads,
+            "messages": estimate.counts.messages,
+            "attachments": estimate.counts.attachments,
+            "bytes": estimate.counts.bytes,
+            "empty": estimate.empty,
+        },
+    }))
+}
+
+/// Every enabled, unpaused, due local policy. The scheduler runs at most one
+/// local trim per policy per tick; a missed slot is not replayed per slot.
+pub fn local_policy_due(
+    connection: &Connection,
+    now: SystemTime,
+) -> Result<Vec<LocalPolicyDue>, ErrorBody> {
+    let now_text = crate::server::events::rfc3339_utc(now);
+    let mut statement = connection
+        .prepare(
+            "SELECT channel_id, older_than_seconds, interval_seconds,
+                    max_batch_threads, max_batch_bytes
+             FROM retention_policies
+             WHERE enabled = 1 AND pause_reason IS NULL AND next_due_at <= ?1
+             ORDER BY next_due_at, channel_id LIMIT 50",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![now_text], |row| {
+            Ok(LocalPolicyDue {
+                channel_id: row.get(0)?,
+                older_than_seconds: row.get::<_, i64>(1)?.max(1) as u64,
+                interval_seconds: row.get::<_, i64>(2)?.max(1) as u64,
+                max_batch_threads: row.get(3)?,
+                max_batch_bytes: row.get(4)?,
+            })
+        })
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
+/// Record one completed, empty or failed local policy run.
+pub fn local_policy_record_run(
+    connection: &Connection,
+    channel_id: &str,
+    trim_id: Option<&str>,
+    outcome: &str,
+    report: &serde_json::Value,
+    next_due_at: &str,
+    now_text: &str,
+) -> Result<(), ErrorBody> {
+    let report_json = report.to_string();
+    if report_json.len() > 8192 {
+        return Err(journal_error());
+    }
+    connection
+        .execute(
+            "UPDATE retention_policies
+             SET last_run_at = ?2, next_due_at = ?3, last_trim_id = ?4,
+                 last_outcome = ?5, pause_reason = NULL, last_report_json = ?6,
+                 updated_at = ?2
+             WHERE channel_id = ?1",
+            params![
+                channel_id,
+                now_text,
+                next_due_at,
+                trim_id,
+                outcome,
+                report_json
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    local_policy_audit(
+        connection,
+        channel_id,
+        "policy_run",
+        &serde_json::json!({
+            "trim_id": trim_id,
+            "outcome": outcome,
+            "threads": report.get("threads").and_then(serde_json::Value::as_i64),
+            "messages": report.get("messages").and_then(serde_json::Value::as_i64),
+            "bytes": report.get("bytes").and_then(serde_json::Value::as_u64),
+        }),
+        now_text,
+    )?;
+    Ok(())
+}
+
+/// Pause one local policy visibly. It never resumes without an operator change.
+pub fn local_policy_pause(
+    connection: &Connection,
+    channel_id: &str,
+    reason: &str,
+    report: &serde_json::Value,
+    now_text: &str,
+) -> Result<(), ErrorBody> {
+    let report_json = report.to_string();
+    if report_json.len() > 8192 {
+        return Err(journal_error());
+    }
+    connection
+        .execute(
+            "UPDATE retention_policies
+             SET last_outcome = 'paused', pause_reason = ?2,
+                 last_report_json = ?3, updated_at = ?4
+             WHERE channel_id = ?1",
+            params![channel_id, reason, report_json, now_text],
+        )
+        .map_err(|_| journal_error())?;
+    local_policy_audit(
+        connection,
+        channel_id,
+        "policy_pause",
+        &serde_json::json!({"reason": reason}),
+        now_text,
+    )?;
+    Ok(())
 }
 
 /// Record a trim's honest state. `completed`, `failed` and `cancelled` also set
@@ -1652,6 +2059,116 @@ mod tests {
                 .expect("membership");
         }
         (journal, channel_id.to_owned(), agent_id.to_owned())
+    }
+
+    #[test]
+    fn a_local_policy_defaults_off_runs_once_after_missed_slots_and_pauses_visibly() {
+        let (journal, channel_id, _) = remote_journal();
+        let connection = journal.connection();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+
+        let status = local_policy_status(connection, &channel_id, now).expect("status");
+        assert_eq!(status["enabled"].as_bool(), Some(false));
+        assert_eq!(
+            status["older_than_seconds"].as_u64(),
+            Some(LOCAL_POLICY_DEFAULT_OLDER_THAN_SECONDS)
+        );
+        assert_eq!(
+            status["interval_seconds"].as_u64(),
+            Some(LOCAL_POLICY_DEFAULT_INTERVAL_SECONDS)
+        );
+        assert!(local_policy_due(connection, now).expect("due").is_empty());
+
+        local_policy_set(
+            connection,
+            &channel_id,
+            true,
+            86_400,
+            3_600,
+            100,
+            536_870_912,
+            now,
+        )
+        .expect("enable");
+        let status = local_policy_status(connection, &channel_id, now).expect("status");
+        assert_eq!(status["enabled"].as_bool(), Some(true));
+        assert_eq!(status["older_than_seconds"].as_u64(), Some(86_400));
+        assert_eq!(status["interval_seconds"].as_u64(), Some(3_600));
+        assert!(status["next_due_at"].as_str().is_some());
+        assert!(local_policy_due(connection, now).expect("due").is_empty());
+
+        // Two missed slots collapse to one due entry. Recording one run moves
+        // the next due forward and writes one audit row.
+        connection
+            .execute(
+                "UPDATE retention_policies SET next_due_at = '2020-01-01T00:00:00Z'
+                 WHERE channel_id = ?1",
+                params![channel_id],
+            )
+            .expect("due fixture");
+        let due = local_policy_due(connection, now).expect("due");
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].channel_id, channel_id);
+        let next_due = crate::server::events::rfc3339_utc(now + Duration::from_secs(3_600));
+        local_policy_record_run(
+            connection,
+            &channel_id,
+            None,
+            "completed",
+            &serde_json::json!({"threads": 0, "messages": 0, "bytes": 0}),
+            &next_due,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("record");
+        assert!(local_policy_due(connection, now).expect("due").is_empty());
+        let status = local_policy_status(connection, &channel_id, now).expect("status");
+        assert_eq!(status["last_outcome"].as_str(), Some("completed"));
+        assert_eq!(status["pause_reason"], serde_json::Value::Null);
+
+        local_policy_pause(
+            connection,
+            &channel_id,
+            "volume_exceeded",
+            &serde_json::json!({"threads": 200}),
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("pause");
+        let status = local_policy_status(connection, &channel_id, now).expect("status");
+        assert_eq!(status["pause_reason"].as_str(), Some("volume_exceeded"));
+        assert_eq!(status["last_outcome"].as_str(), Some("paused"));
+        assert!(local_policy_due(connection, now).expect("due").is_empty());
+        let audits: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM retention_policy_audit
+                 WHERE channel_id = ?1 AND action = 'policy_pause'",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("audit");
+        assert_eq!(audits, 1);
+
+        // Disabling keeps a separate row and never touches a server policy.
+        local_policy_set(
+            connection,
+            &channel_id,
+            false,
+            86_400,
+            3_600,
+            100,
+            536_870_912,
+            now,
+        )
+        .expect("disable");
+        let status = local_policy_status(connection, &channel_id, now).expect("status");
+        assert_eq!(status["enabled"].as_bool(), Some(false));
+        let enabled: i64 = connection
+            .query_row(
+                "SELECT enabled FROM retention_policies WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("row");
+        assert_eq!(enabled, 0);
     }
 
     #[test]

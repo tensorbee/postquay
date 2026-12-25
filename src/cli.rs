@@ -195,6 +195,24 @@ enum HistoryCommand {
         profile: Option<String>,
         job_id: String,
     },
+    /// Enable, update or disable one local or server retention policy (F-048).
+    Policy {
+        profile: Option<String>,
+        channel: String,
+        scope: String,
+        enabled: bool,
+        older_than_seconds: Option<u64>,
+        interval_seconds: Option<u64>,
+        max_batch_threads: Option<i64>,
+        max_batch_bytes: Option<i64>,
+        expires_in_seconds: Option<i64>,
+        confirm: Option<String>,
+    },
+    /// Read one local or server retention policy and its estimate (F-048).
+    PolicyStatus {
+        profile: Option<String>,
+        channel: String,
+    },
 }
 
 enum Route {
@@ -1152,6 +1170,212 @@ fn backup_arguments_error() -> ErrorBody {
 
 fn route_history(args: &[String]) -> Route {
     match args {
+        [policy, status, rest @ ..] if policy == "policy" && status == "status" => {
+            let mut profile: Option<String> = None;
+            let mut channel: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let Some(channel) = channel else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            Route::History(HistoryCommand::PolicyStatus { profile, channel })
+        }
+        [policy, rest @ ..] if policy == "policy" => {
+            let mut profile: Option<String> = None;
+            let mut channel: Option<String> = None;
+            let mut scope: Option<String> = None;
+            let mut enable = false;
+            let mut disable = false;
+            let mut older_than: Option<u64> = None;
+            let mut interval: Option<u64> = None;
+            let mut max_batch: Option<i64> = None;
+            let mut expires_in: Option<i64> = None;
+            let mut confirm: Option<String> = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--profile" => {
+                        if profile.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => profile = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--channel" => {
+                        if channel.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => channel = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--scope" => {
+                        if scope.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => scope = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--enable" => {
+                        if enable {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        enable = true;
+                        index += 1;
+                    }
+                    "--disable" => {
+                        if disable {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        disable = true;
+                        index += 1;
+                    }
+                    "--older-than" => {
+                        if older_than.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest
+                            .get(index + 1)
+                            .and_then(|value| crate::retention::parse_age_seconds(value))
+                        {
+                            Some(value) => older_than = Some(value),
+                            None => return Route::Failure(ErrorBody::invalid_request()),
+                        }
+                        index += 2;
+                    }
+                    "--interval" => {
+                        if interval.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1).map(String::as_str) {
+                            Some("daily") => interval = Some(86_400),
+                            Some("weekly") => interval = Some(604_800),
+                            Some("off") => interval = Some(0),
+                            Some(_) => return Route::Failure(ErrorBody::invalid_request()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--max-batch" => {
+                        if max_batch.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest
+                            .get(index + 1)
+                            .and_then(|value| value.parse::<i64>().ok())
+                        {
+                            Some(value) if value > 0 => max_batch = Some(value),
+                            _ => return Route::Failure(ErrorBody::invalid_request()),
+                        }
+                        index += 2;
+                    }
+                    "--expires-in" => {
+                        if expires_in.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest
+                            .get(index + 1)
+                            .and_then(|value| value.parse::<i64>().ok())
+                        {
+                            Some(value) if value > 0 => {
+                                expires_in = value.checked_mul(86_400);
+                                if expires_in.is_none() {
+                                    return Route::Failure(ErrorBody::invalid_request());
+                                }
+                            }
+                            _ => return Route::Failure(ErrorBody::invalid_request()),
+                        }
+                        index += 2;
+                    }
+                    "--confirm" => {
+                        if confirm.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match rest.get(index + 1) {
+                            Some(value) => confirm = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::unsupported()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            if enable == disable {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            let (Some(channel), Some(scope)) = (channel, scope) else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            if !matches!(scope.as_str(), "local" | "server") {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            if scope == "server" && profile.is_none() {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            // `--interval off` disables the policy; `--enable` cannot be paired
+            // with `off`.
+            let enabled = enable && interval != Some(0);
+            Route::History(HistoryCommand::Policy {
+                profile,
+                channel,
+                scope,
+                enabled,
+                older_than_seconds: older_than,
+                interval_seconds: interval,
+                max_batch_threads: max_batch,
+                max_batch_bytes: None,
+                expires_in_seconds: expires_in,
+                confirm,
+            })
+        }
         [preview, rest @ ..] if preview == "preview" => {
             let mut profile: Option<String> = None;
             let mut channel: Option<String> = None;
@@ -1936,6 +2160,33 @@ fn history_command(command: HistoryCommand) -> ExitCode {
         }
         HistoryCommand::Cancel { profile, job_id } => {
             service_result(service::history_cancel(profile.as_deref(), &job_id))
+        }
+        HistoryCommand::Policy {
+            profile,
+            channel,
+            scope,
+            enabled,
+            older_than_seconds,
+            interval_seconds,
+            max_batch_threads,
+            max_batch_bytes,
+            expires_in_seconds,
+            confirm,
+        } => service_result(service::history_policy(
+            profile.as_deref(),
+            &channel,
+            &scope,
+            Some(enabled),
+            older_than_seconds,
+            interval_seconds,
+            max_batch_threads,
+            max_batch_bytes,
+            expires_in_seconds,
+            confirm.as_deref(),
+            None,
+        )),
+        HistoryCommand::PolicyStatus { profile, channel } => {
+            service_result(service::history_policy_status(profile.as_deref(), &channel))
         }
     }
 }
@@ -3503,6 +3754,30 @@ Usage:
                                 job_not_cancellable (exit 2); an unknown job is
                                 the uniform 404 (exit 3). It requires a fresh
                                 sign-in and a human administrator role.
+  postquay history policy --channel NAME_OR_ID [--profile NAME]
+                --scope local|server (--enable|--disable) [--older-than AGE]
+                [--interval daily|weekly|off] [--max-batch N]
+                [--expires-in DAYS] [--confirm PHRASE] --json
+                                Enable, update or disable one local or server
+                                standing retention policy. Both scopes default
+                                off and a local rule is never promoted to server
+                                scope. Local scope stays within the 2 s budget
+                                and reads the local journal; server scope is
+                                deferred to the worker and needs a profile, a
+                                human channel or organisation administrator, a
+                                fresh sign-in and the exact POLICY phrase. A
+                                server policy records its grantor, expiry, next
+                                due and last content-free outcome; a volume spike,
+                                an expired grant or a revoked grantor pauses it
+                                visibly rather than trimming.
+  postquay history policy status --channel NAME_OR_ID [--profile NAME] --json
+                                Read one local or server policy with its enabled
+                                state, minimum age, interval, maximum batch,
+                                grant and expiry, next due, last run and outcome,
+                                pause reason, last content-free report and the
+                                current estimate. A server status read is
+                                deferred; another organisation is the uniform
+                                404.
   postquay history retrieve --channel NAME_OR_ID --thread THREAD_ID
                 [--profile NAME] --json
                                 Rehydrate one evicted thread while the server

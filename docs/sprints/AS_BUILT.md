@@ -51,3 +51,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S08 · [F-045 Local cache trimming](as-built/S08/F-045.md) · 2026-12-24
 - S08 · [F-046 Authorised server history trim](as-built/S08/F-046.md) · 2026-12-25
 - S08 · [F-047 Offline and backup convergence](as-built/S08/F-047.md) · 2026-12-25
+- S08 · [F-048 Retention controls and automation](as-built/S08/F-048.md) · 2026-12-25

@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -28,6 +28,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (12, include_str!("schema/012_purge.sql")),
     (13, include_str!("schema/013_retention.sql")),
     (14, include_str!("schema/014_retention_jobs.sql")),
+    (15, include_str!("schema/015_retention_policy.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -191,6 +192,9 @@ const V14_DELETE_TRIGGERS: &[&str] = &[
     "blobs_immutable_delete",
 ];
 const V14_REBUILT_TABLES: &[&str] = &["message_receipts", "claim_fencing_counters"];
+
+const V15_TABLES: &[&str] = &["retention_policies"];
+const V15_INDEXES: &[&str] = &["retention_policies_by_due", "retention_policies_by_org"];
 
 #[derive(Debug)]
 #[allow(dead_code)] // Fields are diagnostics for tests and logs; public descriptions stay generic.
@@ -611,6 +615,35 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         }
         if !column_exists(connection, "claim_fencing_counters", "last_fencing")? {
             missing.push("column claim_fencing_counters.last_fencing".to_owned());
+        }
+    }
+    if version >= 15 {
+        for table in V15_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V15_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        for column in [
+            "channel_id",
+            "enabled",
+            "min_age_seconds",
+            "max_batch_threads",
+            "max_batch_bytes",
+            "interval_seconds",
+            "granted_by_account_id",
+            "expires_at",
+            "next_due_at",
+            "pause_reason",
+            "last_report_json",
+        ] {
+            if !column_exists(connection, "retention_policies", column)? {
+                missing.push(format!("column retention_policies.{column}"));
+            }
         }
     }
     if !missing.is_empty() {
@@ -2267,6 +2300,25 @@ mod tests {
         assert!(!object_exists(&connection, "table", "partial_retention").expect("lookup"));
         assert!(!object_exists(&connection, "table", "channel_retention").expect("lookup"));
         assert!(!object_exists(&connection, "index", "messages_by_thread").expect("lookup"));
+    }
+
+    #[test]
+    fn a_failed_version_fifteen_migration_leaves_version_fourteen_intact() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        for (version, sql) in &MIGRATIONS[..14] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        let error = apply_one(
+            &mut connection,
+            15,
+            "CREATE TABLE partial_policy (x INTEGER); CREATE TABLE broken (",
+        )
+        .expect_err("failed");
+        assert_eq!(error.code(), "migration_failed");
+        assert_eq!(read_user_version(&connection).unwrap(), 14);
+        assert!(!object_exists(&connection, "table", "partial_policy").expect("lookup"));
+        assert!(!object_exists(&connection, "table", "retention_policies").expect("lookup"));
+        assert!(!object_exists(&connection, "index", "retention_policies_by_due").expect("lookup"));
     }
 
     #[test]

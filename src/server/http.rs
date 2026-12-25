@@ -118,6 +118,11 @@ pub enum Handler {
     RetentionStatus,
     /// One authorised server history trim request (F-046).
     HistoryTrim,
+    /// Grant, update or revoke one standing server retention policy (F-048).
+    RetentionPolicy,
+    /// Read one standing server retention policy and its on-demand estimate
+    /// (F-048).
+    RetentionPolicyStatus,
     /// One trim job cancellation (F-046).
     JobCancel,
     /// One member-only retirement feed page (F-047).
@@ -488,6 +493,18 @@ pub const ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: Method::POST,
+        path: "/v1/admin/channels/{channel_id}/retention/policy",
+        auth: AuthClass::Tenant,
+        handler: Handler::RetentionPolicy,
+    },
+    RouteSpec {
+        method: Method::GET,
+        path: "/v1/admin/channels/{channel_id}/retention/policy",
+        auth: AuthClass::Tenant,
+        handler: Handler::RetentionPolicyStatus,
+    },
+    RouteSpec {
+        method: Method::POST,
         path: "/v1/admin/jobs/{job_id}/cancel",
         auth: AuthClass::Tenant,
         handler: Handler::JobCancel,
@@ -679,6 +696,8 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
         (Method::POST, Handler::HistoryPreview) => post(routes::retention::preview),
         (Method::GET, Handler::RetentionStatus) => get(routes::retention::status),
         (Method::POST, Handler::HistoryTrim) => post(routes::retention::trim),
+        (Method::POST, Handler::RetentionPolicy) => post(routes::retention::policy),
+        (Method::GET, Handler::RetentionPolicyStatus) => get(routes::retention::policy_status),
         (Method::POST, Handler::JobCancel) => post(routes::retention::cancel),
         (Method::POST, Handler::PurgeApprove) => post(routes::lifecycle::purge_approve),
         (Method::POST, Handler::PurgeRequest) => post(routes::lifecycle::purge),
@@ -1198,6 +1217,7 @@ mod tests {
             reader,
             database: std::path::PathBuf::from("/nonexistent/server.sqlite3"),
             public_origin: Some("https://comms.example.test".to_owned()),
+            lifecycle: crate::server::config::LifecycleConfig::default(),
         });
         state
     }
@@ -1268,7 +1288,7 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 69);
+        assert_eq!(ROUTES.len(), 71);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
@@ -1327,6 +1347,7 @@ mod tests {
                 | "/v1/admin/channels/{channel_id}/history/preview"
                 | "/v1/admin/channels/{channel_id}/history/trim"
                 | "/v1/admin/channels/{channel_id}/retention"
+                | "/v1/admin/channels/{channel_id}/retention/policy"
                 | "/v1/admin/jobs/{job_id}/cancel"
                 | "/v1/channels/{channel_id}/duties"
                 | "/v1/channels/{channel_id}/uploads"
@@ -1613,6 +1634,7 @@ mod tests {
             reader: Arc::new(DbAccessTokenReader::new(&path)),
             database: path.clone(),
             public_origin: Some("https://comms.example.test".to_owned()),
+            lifecycle: crate::server::config::LifecycleConfig::default(),
         });
         state.writer_up().store(true, Ordering::SeqCst);
         state.set_ready();

@@ -389,6 +389,25 @@ impl FormState {
     }
 }
 
+/// The server policy action chosen by the History form (F-048). Keeping this a
+/// small enum avoids growing every `KeyAction` for one short state word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryPolicyAction {
+    Grant,
+    Update,
+    Revoke,
+}
+
+impl HistoryPolicyAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grant => "grant",
+            Self::Update => "update",
+            Self::Revoke => "revoke",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum OperatorAction {
     CreateChannel {
@@ -497,6 +516,38 @@ pub enum OperatorAction {
     HistoryApply {
         preview_id: String,
     },
+    /// Apply one unexpired server preview with the exact phrase (F-046).
+    HistoryTrim {
+        channel: String,
+        profile: String,
+        preview_id: String,
+        confirm: String,
+    },
+    /// Enable, update or disable one local or server policy (F-048).
+    HistoryPolicy {
+        channel: String,
+        profile: Option<String>,
+        scope: String,
+        action: HistoryPolicyAction,
+        enabled: bool,
+        older_than_seconds: Option<u64>,
+        interval_seconds: Option<u64>,
+        max_batch_threads: Option<i64>,
+        max_batch_bytes: Option<i64>,
+        expires_in_seconds: Option<i64>,
+        confirm: Option<String>,
+    },
+    /// Read one local or server policy and its estimate (F-048).
+    HistoryPolicyStatus {
+        channel: String,
+        profile: Option<String>,
+        scope: String,
+    },
+    /// Cancel one trim job (F-046/F-048).
+    HistoryCancel {
+        profile: String,
+        job_id: String,
+    },
     /// Detach one remote channel locally and persistently (F-039/F-043).
     Detach {
         channel: String,
@@ -522,6 +573,9 @@ impl OperatorAction {
                 | Self::CoordinationGrant { .. }
                 | Self::ProposalRespond { .. }
                 | Self::LifecycleAction { .. }
+                | Self::HistoryTrim { .. }
+                | Self::HistoryPolicy { .. }
+                | Self::HistoryCancel { .. }
                 | Self::Detach { .. }
         )
     }
@@ -1311,6 +1365,8 @@ pub struct HistoryPreviewView {
     pub expires_at: Option<String>,
     pub phrase: Option<String>,
     pub retention_revision: i64,
+    pub last_job_id: Option<String>,
+    pub fetched_at: Instant,
     pub local: LifecycleLocalView,
 }
 
@@ -1334,6 +1390,110 @@ pub struct HistoryApplyView {
     pub cache_bytes_remaining: u64,
     pub sqlite_free_pages: i64,
     pub wal_bytes: i64,
+}
+
+/// One standing retention policy and its on-demand estimate (F-048). Scope,
+/// state words, integers and timestamps only; never a body, subject, name, path
+/// or token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPolicyView {
+    pub scope: String,
+    /// The server or local channel name the policy read reported. The server
+    /// phrase uses the server's short name, which may differ from the local
+    /// binding name.
+    pub channel: Option<String>,
+    pub enabled: bool,
+    pub older_than_seconds: i64,
+    pub interval_seconds: i64,
+    pub max_batch_threads: i64,
+    pub max_batch_bytes: i64,
+    pub granted_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub next_due_at: Option<String>,
+    pub last_run_at: Option<String>,
+    pub last_outcome: Option<String>,
+    pub pause_reason: Option<String>,
+    pub last_trim_id: Option<String>,
+    pub last_job_id: Option<String>,
+    /// The last content-free job report, used for the residual line.
+    pub last_report: Option<Value>,
+    pub estimate_threads: i64,
+    pub estimate_messages: i64,
+    pub estimate_attachments: i64,
+    pub estimate_bytes: u64,
+    pub fetched_at: Instant,
+}
+
+impl HistoryPolicyView {
+    fn from_value(value: &Value) -> Option<Self> {
+        let estimate = value.get("estimate");
+        let text = |key: &str, max: usize| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(|text| sanitize(text, max))
+        };
+        Some(Self {
+            scope: sanitize(
+                value
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local"),
+                8,
+            ),
+            channel: text("channel", 64),
+            enabled: value
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            older_than_seconds: value
+                .get("min_age_seconds")
+                .and_then(Value::as_i64)
+                .or_else(|| value.get("older_than_seconds").and_then(Value::as_i64))
+                .unwrap_or(0),
+            interval_seconds: value
+                .get("interval_seconds")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            max_batch_threads: value
+                .get("max_batch_threads")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            max_batch_bytes: value
+                .get("max_batch_bytes")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            granted_at: text("granted_at", 32),
+            expires_at: text("expires_at", 32),
+            revoked_at: text("revoked_at", 32),
+            next_due_at: text("next_due_at", 32),
+            last_run_at: text("last_run_at", 32),
+            last_outcome: text("last_outcome", 16),
+            pause_reason: text("pause_reason", 32),
+            last_trim_id: text("last_trim_id", 64),
+            last_job_id: text("last_job_id", 64),
+            last_report: value.get("last_report").cloned(),
+            estimate_threads: estimate
+                .and_then(|estimate| estimate.get("threads"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            estimate_messages: estimate
+                .and_then(|estimate| estimate.get("messages"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            estimate_attachments: estimate
+                .and_then(|estimate| estimate.get("attachments"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            estimate_bytes: estimate
+                .and_then(|estimate| estimate.get("bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            fetched_at: Instant::now(),
+        })
+    }
 }
 
 impl HistoryApplyView {
@@ -1483,6 +1643,12 @@ impl HistoryPreviewView {
                 .get("retention_revision")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
+            last_job_id: value
+                .get("last_job_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(|id| sanitize(id, 64)),
+            fetched_at: Instant::now(),
             local: LifecycleLocalView::from_value(value.get("local")),
         })
     }
@@ -1787,6 +1953,12 @@ pub enum CoordFormKind {
     },
     /// J: the typed invitation confirmation after a preview.
     JoinConfirm,
+    /// Z: the typed server trim phrase after a server preview (F-046).
+    HistoryTrimConfirm { preview_id: String, phrase: String },
+    /// Z: edit a local or server retention policy (F-048). `server_channel`
+    /// is the server's short name used in the `POLICY` phrase; it is empty for
+    /// a local policy.
+    HistoryPolicy { server_channel: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1815,6 +1987,39 @@ impl CoordForm {
             CoordFormKind::DetachConfirm => Some("DETACH".to_owned()),
             CoordFormKind::LifecycleConfirm { phrase, .. } => Some(phrase.clone()),
             CoordFormKind::JoinConfirm => Some("JOIN".to_owned()),
+            CoordFormKind::HistoryTrimConfirm { phrase, .. } => Some(phrase.clone()),
+            CoordFormKind::HistoryPolicy { .. } => None,
+        }
+    }
+
+    /// The exact server policy phrase for the values currently in the form, or
+    /// `None` for a local policy or an incomplete server form. The phrase uses
+    /// the server's short channel name and the immutable ID prefix (S8-R3).
+    pub fn history_policy_phrase(&self) -> Option<String> {
+        let CoordFormKind::HistoryPolicy { server_channel } = &self.kind else {
+            return None;
+        };
+        let scope = self.fields.first()?.value.trim().to_lowercase();
+        if scope != "server" {
+            return None;
+        }
+        let enabled = matches!(
+            self.fields.get(1)?.value.trim().to_lowercase().as_str(),
+            "yes" | "true" | "on"
+        );
+        let interval = self.fields.get(3)?.value.trim().to_lowercase();
+        let id8 = self.channel_id.get(..8)?;
+        if enabled && interval != "off" {
+            let seconds = crate::retention::parse_age_seconds(self.fields.get(2)?.value.trim())?;
+            if seconds < 86_400 || seconds % 86_400 != 0 {
+                return None;
+            }
+            Some(format!(
+                "POLICY {server_channel} {id8} {}",
+                seconds / 86_400
+            ))
+        } else {
+            Some(format!("POLICY {server_channel} {id8} REVOKE"))
         }
     }
 
@@ -2399,6 +2604,14 @@ pub struct LiveState {
     pub history_apply_after_preview: bool,
     /// The last requested scope (`local` or `server`), so R re-runs it.
     pub history_scope: String,
+    /// Set by T so a fresh server preview opens the trim confirmation.
+    pub history_trim_after_preview: bool,
+    /// The latest standing policy read (F-048).
+    pub history_policy: Option<HistoryPolicyView>,
+    pub history_policy_error: Option<String>,
+    pub history_policy_loading: bool,
+    /// The channel a History preview, policy and its confirmation are pinned to.
+    pub history_target: Option<(String, String, String)>,
     pub last_receipt: Option<ReceiptResultView>,
     pub coord_form: Option<CoordForm>,
     /// The selected row in a coordination list (eligible, proposal, item).
@@ -2967,6 +3180,10 @@ impl LiveState {
                         Some(preview) => {
                             let apply =
                                 self.history_apply_after_preview && preview.scope == "local";
+                            let trim = self.history_trim_after_preview
+                                && preview.scope == "server"
+                                && !preview.empty
+                                && preview.preview_id.is_some();
                             let preview_id = preview.preview_id.clone();
                             self.history = Some(preview);
                             self.history_error = None;
@@ -2982,18 +3199,24 @@ impl LiveState {
                                 // unrelated preview.
                                 self.history_apply_after_preview = false;
                             }
+                            self.history_trim_after_preview = false;
+                            if trim {
+                                self.open_history_trim_confirm();
+                            }
                         }
                         None => {
                             self.history = None;
                             self.history_error =
                                 Some("The retention preview returned no usable data.".to_owned());
                             self.history_apply_after_preview = false;
+                            self.history_trim_after_preview = false;
                         }
                     }
                 } else {
                     self.history = None;
                     self.history_error = Some(outcome.message.clone());
                     self.history_apply_after_preview = false;
+                    self.history_trim_after_preview = false;
                 }
             }
             OperatorAction::HistoryApply { .. } => {
@@ -3012,6 +3235,14 @@ impl LiveState {
                             }
                             self.history_apply_result = Some(applied);
                             self.history_error = None;
+                            if let Some((channel_id, _, _)) = self.history_target.clone() {
+                                self.history_policy_loading = true;
+                                self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
+                                    channel: channel_id,
+                                    profile: None,
+                                    scope: "local".to_owned(),
+                                });
+                            }
                         }
                         None => {
                             self.history_error =
@@ -3020,6 +3251,116 @@ impl LiveState {
                     }
                 } else {
                     self.history_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::HistoryTrim { .. } => {
+                self.history_loading = false;
+                if outcome.ok {
+                    if let Some(preview) = self.history.as_mut() {
+                        preview.preview_id = None;
+                        preview.expires_at = None;
+                    }
+                    if self.history_policy.is_some()
+                        && let Some((channel_id, channel, profile)) = self.history_target.clone()
+                    {
+                        let scope = self
+                            .history_policy
+                            .as_ref()
+                            .map(|policy| policy.scope.clone())
+                            .unwrap_or_else(|| self.history_scope.clone());
+                        self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
+                            channel: if scope == "server" {
+                                channel
+                            } else {
+                                channel_id
+                            },
+                            profile: (scope == "server").then_some(profile),
+                            scope,
+                        });
+                    }
+                } else {
+                    self.history_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::HistoryPolicy { scope, .. } => {
+                self.history_policy_loading = false;
+                if outcome.ok {
+                    match outcome
+                        .data
+                        .as_ref()
+                        .and_then(HistoryPolicyView::from_value)
+                    {
+                        Some(mut policy) => {
+                            policy.scope = scope.clone();
+                            self.history_policy = Some(policy);
+                            self.history_policy_error = None;
+                            if let Some((channel_id, channel, profile)) =
+                                self.history_target.clone()
+                            {
+                                self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
+                                    channel: if scope == "server" {
+                                        channel
+                                    } else {
+                                        channel_id
+                                    },
+                                    profile: (scope == "server").then_some(profile),
+                                    scope: scope.clone(),
+                                });
+                            }
+                        }
+                        None => {
+                            self.history_policy_error =
+                                Some("The policy change returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.history_policy_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::HistoryPolicyStatus { scope, .. } => {
+                self.history_policy_loading = false;
+                if outcome.ok {
+                    match outcome
+                        .data
+                        .as_ref()
+                        .and_then(HistoryPolicyView::from_value)
+                    {
+                        Some(mut policy) => {
+                            policy.scope = scope.clone();
+                            self.history_policy = Some(policy);
+                            self.history_policy_error = None;
+                        }
+                        None => {
+                            self.history_policy_error =
+                                Some("The policy read returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.history_policy_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::HistoryCancel { .. } => {
+                if outcome.ok {
+                    if self.history_policy.is_some()
+                        && let Some((channel_id, channel, profile)) = self.history_target.clone()
+                    {
+                        let scope = self
+                            .history_policy
+                            .as_ref()
+                            .map(|policy| policy.scope.clone())
+                            .unwrap_or_else(|| self.history_scope.clone());
+                        self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
+                            channel: if scope == "server" {
+                                channel
+                            } else {
+                                channel_id
+                            },
+                            profile: (scope == "server").then_some(profile),
+                            scope,
+                        });
+                    }
+                } else {
+                    self.history_policy_error = Some(outcome.message.clone());
                 }
             }
             OperatorAction::JobStatus { .. } => {
@@ -3142,6 +3483,79 @@ impl LiveState {
         }
         if self.lifecycle_is_stale() {
             return Some("Lifecycle is STALE · press R to re-read before changing.");
+        }
+        None
+    }
+
+    /// True when the History preview is missing or older than 30 s.
+    pub fn history_preview_is_stale(&self) -> bool {
+        self.history
+            .as_ref()
+            .is_none_or(|preview| preview.fetched_at.elapsed() > COORDINATION_STALE_AFTER)
+    }
+
+    /// True when the policy read for one scope is missing, belongs to another
+    /// scope or is older than 30 s.
+    pub fn history_policy_scope_is_stale(&self, scope: &str) -> bool {
+        self.history_policy.as_ref().is_none_or(|policy| {
+            policy.scope != scope || policy.fetched_at.elapsed() > COORDINATION_STALE_AFTER
+        })
+    }
+
+    /// True when the policy read for the current scope is missing, belongs to
+    /// another scope or is older than 30 s.
+    pub fn history_policy_is_stale(&self) -> bool {
+        self.history_policy_scope_is_stale(&self.history_scope)
+    }
+
+    /// True when either History read is missing or stale. A stale read still
+    /// allows previews and R; it blocks the matching mutation.
+    pub fn history_is_stale(&self) -> bool {
+        self.history_preview_is_stale() || self.history_policy_is_stale()
+    }
+
+    /// The mutation gate for a History action: the snapshot gate plus a fresh
+    /// retention read.
+    pub fn history_mutation_block(&self) -> Option<&'static str> {
+        if let Some(reason) = self.mutation_block() {
+            return Some(reason);
+        }
+        if self.history_is_stale() {
+            return Some("History is STALE · press R to re-read before changing.");
+        }
+        None
+    }
+
+    /// A trim uses the server preview ticket, so only that read must be fresh.
+    pub fn history_trim_mutation_block(&self) -> Option<&'static str> {
+        if let Some(reason) = self.mutation_block() {
+            return Some(reason);
+        }
+        if self.history_preview_is_stale() {
+            return Some("Preview is STALE · press R to re-read before trimming.");
+        }
+        None
+    }
+
+    /// A policy change must be based on a fresh policy read for the current
+    /// scope; otherwise a stale form could overwrite a newer grant.
+    pub fn history_policy_mutation_block(&self) -> Option<&'static str> {
+        if let Some(reason) = self.mutation_block() {
+            return Some(reason);
+        }
+        if self.history_policy_is_stale() {
+            return Some("Policy is STALE · press R to re-read before changing.");
+        }
+        None
+    }
+
+    /// A cancellation may use either fresh read for the job ID.
+    pub fn history_cancel_mutation_block(&self) -> Option<&'static str> {
+        if let Some(reason) = self.mutation_block() {
+            return Some(reason);
+        }
+        if self.history_preview_is_stale() && self.history_policy_is_stale() {
+            return Some("History is STALE · press R to re-read before cancelling.");
         }
         None
     }
@@ -3303,7 +3717,25 @@ impl LiveState {
                 self.history_error = None;
                 self.history_loading = true;
                 self.history_apply_result = None;
+                self.history_apply_after_preview = false;
+                self.history_trim_after_preview = false;
+                self.history_policy = None;
+                self.history_policy_error = None;
+                self.history_policy_loading = false;
                 self.history_scope = "local".to_owned();
+                self.history_target = self
+                    .selected_channel()
+                    .map(|selected| (selected.id.clone(), channel.clone(), profile.clone()));
+                // Read the local policy alongside the preview so G has a fresh
+                // row and the screen shows the schedule without an extra R.
+                if let Some((channel_id, _, _)) = self.history_target.clone() {
+                    self.history_policy_loading = true;
+                    self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
+                        channel: channel_id,
+                        profile: None,
+                        scope: "local".to_owned(),
+                    });
+                }
                 self.coord_form = None;
                 self.action_notice = None;
                 KeyAction::Submit(OperatorAction::HistoryPreview {
@@ -3364,6 +3796,10 @@ impl LiveState {
                 self.lifecycle_target = None;
                 self.history = None;
                 self.history_error = None;
+                self.history_policy = None;
+                self.history_policy_error = None;
+                self.history_policy_loading = false;
+                self.history_target = None;
                 self.clear_join();
                 self.set_action_notice("Closed · no changes", false, false);
                 KeyAction::Continue
@@ -3393,6 +3829,18 @@ impl LiveState {
                 }
                 if self.view == LiveView::History {
                     let scope = self.history_scope.clone();
+                    if let Some((channel_id, channel, profile)) = self.history_target.clone() {
+                        self.history_policy_loading = true;
+                        self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
+                            channel: if scope == "server" {
+                                channel
+                            } else {
+                                channel_id
+                            },
+                            profile: (scope == "server").then_some(profile),
+                            scope: scope.clone(),
+                        });
+                    }
                     return self.preview_history(&scope);
                 }
                 let Some((channel, profile)) = self.selected_remote() else {
@@ -3450,6 +3898,15 @@ impl LiveState {
                     }
                     action
                 }
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') if self.view == LiveView::History => {
+                self.preview_history_trim()
+            }
+            KeyCode::Char('g') | KeyCode::Char('G') if self.view == LiveView::History => {
+                self.open_history_policy_form()
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') if self.view == LiveView::History => {
+                self.cancel_history_job()
             }
             KeyCode::Enter => self.enter_view(),
             KeyCode::Char('a') | KeyCode::Char('A') if self.view == LiveView::Handover => {
@@ -3624,11 +4081,235 @@ impl LiveState {
         self.history_scope = scope.to_owned();
         self.history_loading = true;
         self.history_error = None;
+        // A scope switch must not leave the other scope's policy on screen or
+        // prefill the policy form with the wrong row. Read it after the
+        // preview; F and T replace this pending action with their apply step
+        // and re-read the policy when that step settles.
+        if self.history_policy_is_stale()
+            && let Some((channel_id, channel_name, profile)) = self.history_target.clone()
+        {
+            self.history_policy_loading = true;
+            self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
+                channel: if scope == "server" {
+                    channel_name
+                } else {
+                    channel_id
+                },
+                profile: (scope == "server").then_some(profile),
+                scope: scope.to_owned(),
+            });
+        }
         KeyAction::Submit(OperatorAction::HistoryPreview {
             channel,
             profile,
             scope: scope.to_owned(),
         })
+    }
+
+    fn preview_history_trim(&mut self) -> KeyAction {
+        if self.history.is_some()
+            && let Some(reason) = self.history_trim_mutation_block()
+        {
+            self.set_action_notice(reason, true, false);
+            return KeyAction::Continue;
+        }
+        let Some(preview) = self.history.clone() else {
+            self.history_trim_after_preview = true;
+            return self.preview_history("server");
+        };
+        if preview.scope != "server" {
+            self.history_trim_after_preview = true;
+            return self.preview_history("server");
+        }
+        if preview.empty {
+            self.set_action_notice(
+                "No eligible server thread · no trim ticket was minted.",
+                false,
+                false,
+            );
+            return KeyAction::Continue;
+        }
+        let Some(preview_id) = preview.preview_id.clone() else {
+            self.set_action_notice(
+                "The server preview expired · preview again with S.",
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        };
+        let _ = preview_id;
+        self.open_history_trim_confirm()
+    }
+
+    fn open_history_trim_confirm(&mut self) -> KeyAction {
+        let Some(preview) = self.history.as_ref() else {
+            self.set_action_notice("Preview server history with S first.", true, false);
+            return KeyAction::Continue;
+        };
+        let Some(preview_id) = preview.preview_id.clone() else {
+            self.set_action_notice(
+                "The server preview expired · preview again with S.",
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        };
+        let Some((channel_id, channel, profile)) = self.history_target.clone() else {
+            return KeyAction::Continue;
+        };
+        let phrase = preview.phrase.clone().unwrap_or_else(|| "TRIM".to_owned());
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::HistoryTrimConfirm {
+                preview_id,
+                phrase: phrase.clone(),
+            },
+            fields: vec![CoordField {
+                label: "Trim phrase",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id,
+            channel_name: channel,
+            profile,
+            error: String::new(),
+        });
+        self.set_action_notice(
+            format!("Type {phrase} exactly to trim server history."),
+            false,
+            false,
+        );
+        KeyAction::Continue
+    }
+
+    fn open_history_policy_form(&mut self) -> KeyAction {
+        if let Some(reason) = self.history_policy_mutation_block() {
+            self.set_action_notice(reason, true, false);
+            return KeyAction::Continue;
+        }
+        let Some((channel_id, channel, profile)) = self.history_target.clone() else {
+            self.set_action_notice(
+                "Open History on a remote profile channel first.",
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        };
+        let policy = self
+            .history_policy
+            .as_ref()
+            .filter(|policy| policy.scope == self.history_scope);
+        let scope = self.history_scope.clone();
+        let active = policy.is_some_and(|policy| {
+            policy.enabled
+                && policy.revoked_at.is_none()
+                && (policy.granted_at.is_some() || policy.next_due_at.is_some())
+        });
+        let paused = policy.is_some_and(|policy| policy.pause_reason.is_some());
+        let (enabled, older, interval, threads) = match policy {
+            Some(policy) => (
+                policy.enabled,
+                format!("{}d", (policy.older_than_seconds.max(86_400) / 86_400)),
+                match policy.interval_seconds {
+                    86_400 => "daily".to_owned(),
+                    604_800 => "weekly".to_owned(),
+                    0 => "off".to_owned(),
+                    _ => "weekly".to_owned(),
+                },
+                policy.max_batch_threads.max(1).to_string(),
+            ),
+            None => (
+                false,
+                "90d".to_owned(),
+                "weekly".to_owned(),
+                "100".to_owned(),
+            ),
+        };
+        // An active server grant keeps its expiry unless the operator fills in
+        // a new number; a blank field means "keep" for an update. A paused
+        // policy is re-granted, so it needs a fresh expiry default.
+        let expires = if scope == "server" && active && !paused {
+            String::new()
+        } else {
+            "30".to_owned()
+        };
+        let server_channel = policy
+            .and_then(|policy| policy.channel.clone())
+            .unwrap_or_else(|| channel.clone());
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::HistoryPolicy { server_channel },
+            fields: vec![
+                CoordField {
+                    label: "Scope (local/server)",
+                    value: scope,
+                    masked: false,
+                },
+                CoordField {
+                    label: "Enabled (yes/no)",
+                    value: if enabled { "yes" } else { "no" }.to_owned(),
+                    masked: false,
+                },
+                CoordField {
+                    label: "Older than (e.g. 90d)",
+                    value: older,
+                    masked: false,
+                },
+                CoordField {
+                    label: "Interval (daily/weekly/off)",
+                    value: interval,
+                    masked: false,
+                },
+                CoordField {
+                    label: "Max batch threads",
+                    value: threads,
+                    masked: false,
+                },
+                CoordField {
+                    label: "Expires in days (server)",
+                    value: expires,
+                    masked: false,
+                },
+                CoordField {
+                    label: "Policy phrase (server)",
+                    value: String::new(),
+                    masked: false,
+                },
+            ],
+            focus: 0,
+            channel_id,
+            channel_name: channel,
+            profile,
+            error: String::new(),
+        });
+        KeyAction::Continue
+    }
+
+    fn cancel_history_job(&mut self) -> KeyAction {
+        if let Some(reason) = self.history_cancel_mutation_block() {
+            self.set_action_notice(reason, true, false);
+            return KeyAction::Continue;
+        }
+        let job_id = self
+            .history_policy
+            .as_ref()
+            .and_then(|policy| policy.last_job_id.clone())
+            .or_else(|| {
+                self.history
+                    .as_ref()
+                    .and_then(|preview| preview.last_job_id.clone())
+            });
+        let Some(job_id) = job_id else {
+            self.set_action_notice(
+                "No trim job to cancel · the last run has no active job.",
+                false,
+                false,
+            );
+            return KeyAction::Continue;
+        };
+        let Some((_, _, profile)) = self.history_target.clone() else {
+            return KeyAction::Continue;
+        };
+        KeyAction::Submit(OperatorAction::HistoryCancel { profile, job_id })
     }
 
     fn open_lifecycle_confirm_from_preview(&mut self) -> KeyAction {
@@ -4118,6 +4799,172 @@ impl LiveState {
                 self.coord_form = None;
                 KeyAction::Submit(OperatorAction::Detach { channel, profile })
             }
+            CoordFormKind::HistoryTrimConfirm { preview_id, phrase } => {
+                if let Some(reason) = self.history_mutation_block() {
+                    form.error = reason.to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                let Some(preview) = self.history.as_ref() else {
+                    form.error = "The server preview expired; preview again with S.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                };
+                if preview.preview_id.as_deref() != Some(preview_id.as_str()) {
+                    form.error = "The server preview changed; preview again with S.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                self.coord_form = None;
+                KeyAction::Submit(OperatorAction::HistoryTrim {
+                    channel: form.channel_name.clone(),
+                    profile: form.profile.clone(),
+                    preview_id: preview_id.clone(),
+                    confirm: phrase.clone(),
+                })
+            }
+            CoordFormKind::HistoryPolicy { .. } => {
+                if let Some(reason) = self.history_policy_mutation_block() {
+                    form.error = reason.to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                let scope = form.fields[0].value.trim().to_lowercase();
+                if !matches!(scope.as_str(), "local" | "server") {
+                    form.error = "Scope must be local or server.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                if self.history_policy_scope_is_stale(&scope) {
+                    form.error = format!(
+                        "The {scope} policy read is stale · press R to re-read before changing."
+                    );
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                let enabled_text = form.fields[1].value.trim().to_lowercase();
+                let enabled = match enabled_text.as_str() {
+                    "yes" | "true" | "on" => true,
+                    "no" | "false" | "off" => false,
+                    _ => {
+                        form.error = "Enabled must be yes or no.".to_owned();
+                        self.coord_form = Some(form);
+                        return KeyAction::Continue;
+                    }
+                };
+                let Some(older_than_seconds) =
+                    crate::retention::parse_age_seconds(form.fields[2].value.trim())
+                else {
+                    form.error = "Older than must be a bounded age such as 90d.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                };
+                if older_than_seconds < 86_400 || older_than_seconds % 86_400 != 0 {
+                    form.error = "Older than must be a whole number of days.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                let interval = form.fields[3].value.trim().to_lowercase();
+                let interval_seconds = match interval.as_str() {
+                    "daily" => Some(86_400),
+                    "weekly" => Some(604_800),
+                    "off" => None,
+                    _ => {
+                        form.error = "Interval must be daily, weekly or off.".to_owned();
+                        self.coord_form = Some(form);
+                        return KeyAction::Continue;
+                    }
+                };
+                let Some(max_batch_threads) = form.fields[4]
+                    .value
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                else {
+                    form.error = "Max batch must be a positive thread count.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                };
+                let enabled = enabled && interval != "off";
+                let active = scope == "server"
+                    && self
+                        .history_policy
+                        .as_ref()
+                        .filter(|policy| policy.scope == self.history_scope)
+                        .is_some_and(|policy| {
+                            policy.enabled
+                                && policy.revoked_at.is_none()
+                                && (policy.granted_at.is_some() || policy.next_due_at.is_some())
+                        });
+                let paused = scope == "server"
+                    && self
+                        .history_policy
+                        .as_ref()
+                        .filter(|policy| policy.scope == self.history_scope)
+                        .is_some_and(|policy| policy.pause_reason.is_some());
+                let mut expires_in_seconds = None;
+                if scope == "server" {
+                    if !enabled && !active {
+                        form.error = "No active server policy to revoke · enable one to grant it."
+                            .to_owned();
+                        self.coord_form = Some(form);
+                        return KeyAction::Continue;
+                    }
+                    let expected = form
+                        .history_policy_phrase()
+                        .unwrap_or_else(|| "POLICY".to_owned());
+                    if form.fields[6].value.trim() != expected {
+                        form.error = format!("Type {expected} exactly to confirm.");
+                        self.coord_form = Some(form);
+                        return KeyAction::Continue;
+                    }
+                    if enabled && !form.fields[5].value.trim().is_empty() {
+                        let Some(days) = form.fields[5]
+                            .value
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|value| *value > 0)
+                        else {
+                            form.error =
+                                "Expires in days must be a positive number or blank.".to_owned();
+                            self.coord_form = Some(form);
+                            return KeyAction::Continue;
+                        };
+                        expires_in_seconds = days.checked_mul(86_400);
+                        if expires_in_seconds.is_none() {
+                            form.error = "Expires in days is too large.".to_owned();
+                            self.coord_form = Some(form);
+                            return KeyAction::Continue;
+                        }
+                    }
+                }
+                let action = if enabled {
+                    if active && !paused {
+                        HistoryPolicyAction::Update
+                    } else {
+                        HistoryPolicyAction::Grant
+                    }
+                } else {
+                    HistoryPolicyAction::Revoke
+                };
+                let confirm = form.fields[6].value.trim().to_owned();
+                self.coord_form = None;
+                KeyAction::Submit(OperatorAction::HistoryPolicy {
+                    channel: form.channel_name.clone(),
+                    profile: (scope == "server").then_some(form.profile.clone()),
+                    scope,
+                    action,
+                    enabled,
+                    older_than_seconds: Some(older_than_seconds),
+                    interval_seconds,
+                    max_batch_threads: Some(max_batch_threads),
+                    max_batch_bytes: None,
+                    expires_in_seconds,
+                    confirm: (!confirm.is_empty()).then_some(confirm),
+                })
+            }
             CoordFormKind::LifecycleConfirm {
                 action,
                 ticket_id,
@@ -4348,9 +5195,11 @@ impl ActionWorker {
         Self { requests, results }
     }
 
-    pub fn submit(&self, action: OperatorAction) -> Result<(), OperatorAction> {
+    pub fn submit(&self, action: OperatorAction) -> Result<(), Box<OperatorAction>> {
         self.requests.try_send(action).map_err(|error| match error {
-            mpsc::TrySendError::Full(action) | mpsc::TrySendError::Disconnected(action) => action,
+            mpsc::TrySendError::Full(action) | mpsc::TrySendError::Disconnected(action) => {
+                Box::new(action)
+            }
         })
     }
 
@@ -4446,6 +5295,45 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
             false,
         ),
         OperatorAction::HistoryApply { preview_id } => service::history_apply(preview_id),
+        OperatorAction::HistoryTrim {
+            channel,
+            profile,
+            preview_id,
+            confirm,
+        } => service::history_trim(profile, channel, preview_id, confirm),
+        OperatorAction::HistoryPolicy {
+            channel,
+            profile,
+            scope,
+            action,
+            enabled,
+            older_than_seconds,
+            interval_seconds,
+            max_batch_threads,
+            max_batch_bytes,
+            expires_in_seconds,
+            confirm,
+        } => service::history_policy(
+            profile.as_deref(),
+            channel,
+            scope,
+            Some(*enabled),
+            *older_than_seconds,
+            *interval_seconds,
+            *max_batch_threads,
+            *max_batch_bytes,
+            *expires_in_seconds,
+            confirm.as_deref(),
+            Some(action.as_str()),
+        ),
+        OperatorAction::HistoryPolicyStatus {
+            channel,
+            profile,
+            scope: _,
+        } => service::history_policy_status(profile.as_deref(), channel),
+        OperatorAction::HistoryCancel { profile, job_id } => {
+            service::history_cancel(Some(profile), job_id)
+        }
         OperatorAction::JobStatus { profile, job_id } => service::job_status(Some(profile), job_id),
         OperatorAction::Detach { channel, profile } => {
             // The terminal detach never settles pending work implicitly; the
@@ -4649,6 +5537,31 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
             } else {
                 format!("Local trim applied · {threads} threads · {bytes} bytes reclaimed.")
             }
+        }
+        OperatorAction::HistoryTrim { .. } => {
+            let job = data_str(data, "job_id");
+            if job.is_empty() {
+                "Server trim committed.".to_owned()
+            } else {
+                format!("Server trim committed · job {job}.")
+            }
+        }
+        OperatorAction::HistoryPolicy { scope, .. } => {
+            let enabled = data
+                .and_then(|data| data.get("enabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            format!(
+                "{scope} retention policy {} · last outcome {}.",
+                if enabled { "enabled" } else { "disabled" },
+                data_str(data, "last_outcome")
+            )
+        }
+        OperatorAction::HistoryPolicyStatus { scope, .. } => {
+            format!("{scope} retention policy read.")
+        }
+        OperatorAction::HistoryCancel { job_id, .. } => {
+            format!("Cancellation requested for job {job_id}.")
         }
         OperatorAction::JobStatus { job_id, .. } => format!("Job {job_id} read."),
         OperatorAction::Detach { channel, .. } => {
@@ -5897,6 +6810,216 @@ mod tests {
     }
 
     #[test]
+    fn a_server_policy_form_shows_the_exact_phrase_and_updates_an_existing_grant() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::History;
+        state.history_scope = "server".to_owned();
+        state.history_target = Some((
+            "00000000-0000-4000-8000-0000000000c1".to_owned(),
+            "pilot".to_owned(),
+            "ops".to_owned(),
+        ));
+        let mut policy = HistoryPolicyView::from_value(&serde_json::json!({
+            "scope": "server",
+            "channel": "pilot",
+            "enabled": true,
+            "min_age_seconds": 7_776_000,
+            "interval_seconds": 604_800,
+            "max_batch_threads": 100,
+            "max_batch_bytes": 536_870_912,
+            "granted_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-02-01T00:00:00Z",
+            "next_due_at": "2026-01-08T00:00:00Z",
+            "last_report": {},
+            "estimate": {"threads": 0, "messages": 0, "attachments": 0,
+                         "bytes": 0, "empty": true},
+        }))
+        .expect("policy");
+        policy.fetched_at = Instant::now();
+        state.history_policy = Some(policy);
+
+        assert_eq!(state.handle_key(KeyCode::Char('g')), KeyAction::Continue);
+        let form = state.coord_form.as_ref().expect("policy form");
+        assert_eq!(
+            form.history_policy_phrase().as_deref(),
+            Some("POLICY pilot 00000000 90")
+        );
+        state.coord_form.as_mut().expect("form").fields[6].value =
+            "POLICY pilot 00000000 30".to_owned();
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .expect("form")
+                .error
+                .contains("POLICY pilot 00000000 90")
+        );
+        state.coord_form.as_mut().expect("form").fields[6].value =
+            "POLICY pilot 00000000 90".to_owned();
+        let action = state.handle_key(KeyCode::Enter);
+        assert!(matches!(
+            action,
+            KeyAction::Submit(OperatorAction::HistoryPolicy {
+                action: HistoryPolicyAction::Update,
+                scope,
+                ..
+            }) if scope == "server"
+        ));
+
+        // A revoked row is a new grant, not an update that the server refuses.
+        let mut revoked = HistoryPolicyView::from_value(&serde_json::json!({
+            "scope": "server",
+            "channel": "pilot",
+            "enabled": false,
+            "min_age_seconds": 7_776_000,
+            "interval_seconds": 604_800,
+            "max_batch_threads": 100,
+            "max_batch_bytes": 536_870_912,
+            "granted_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-02-01T00:00:00Z",
+            "revoked_at": "2026-01-02T00:00:00Z",
+            "next_due_at": "2026-01-08T00:00:00Z",
+            "last_report": {},
+            "estimate": {"threads": 0, "messages": 0, "attachments": 0,
+                         "bytes": 0, "empty": true},
+        }))
+        .expect("revoked policy");
+        revoked.fetched_at = Instant::now();
+        state.history_policy = Some(revoked);
+        assert_eq!(state.handle_key(KeyCode::Char('g')), KeyAction::Continue);
+        state.coord_form.as_mut().expect("form").fields[1].value = "yes".to_owned();
+        state.coord_form.as_mut().expect("form").fields[6].value =
+            "POLICY pilot 00000000 90".to_owned();
+        let action = state.handle_key(KeyCode::Enter);
+        assert!(matches!(
+            action,
+            KeyAction::Submit(OperatorAction::HistoryPolicy {
+                action: HistoryPolicyAction::Grant,
+                scope,
+                ..
+            }) if scope == "server"
+        ));
+
+        // A paused policy is re-granted: an update would keep a revoked
+        // grantor or an expired expiry and pause again on the next run.
+        let mut paused = HistoryPolicyView::from_value(&serde_json::json!({
+            "scope": "server",
+            "channel": "pilot",
+            "enabled": true,
+            "min_age_seconds": 7_776_000,
+            "interval_seconds": 604_800,
+            "max_batch_threads": 100,
+            "max_batch_bytes": 536_870_912,
+            "granted_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-02-01T00:00:00Z",
+            "next_due_at": "2026-01-08T00:00:00Z",
+            "pause_reason": "operator_revoked",
+            "last_report": {},
+            "estimate": {"threads": 0, "messages": 0, "attachments": 0,
+                         "bytes": 0, "empty": true},
+        }))
+        .expect("paused policy");
+        paused.fetched_at = Instant::now();
+        state.history_policy = Some(paused);
+        assert_eq!(state.handle_key(KeyCode::Char('g')), KeyAction::Continue);
+        assert_eq!(
+            state.coord_form.as_ref().expect("form").fields[5].value,
+            "30"
+        );
+        state.coord_form.as_mut().expect("form").fields[6].value =
+            "POLICY pilot 00000000 90".to_owned();
+        let action = state.handle_key(KeyCode::Enter);
+        assert!(matches!(
+            action,
+            KeyAction::Submit(OperatorAction::HistoryPolicy {
+                action: HistoryPolicyAction::Grant,
+                scope,
+                ..
+            }) if scope == "server"
+        ));
+    }
+
+    #[test]
+    fn a_stale_history_read_blocks_mutations_but_not_previews_or_reads() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::History;
+        state.history_target = Some(("c1".to_owned(), "pilot".to_owned(), "ops".to_owned()));
+        let stale = Instant::now()
+            .checked_sub(COORDINATION_STALE_AFTER + Duration::from_secs(1))
+            .expect("backdate");
+        state.history = Some(HistoryPreviewView {
+            scope: "server".to_owned(),
+            channel: "pilot".to_owned(),
+            cutoff: "2026-01-01T00:00:00Z".to_owned(),
+            cutoff_local: None,
+            high_water_seq: 3,
+            empty: false,
+            threads: 1,
+            messages: 3,
+            attachments: 0,
+            bytes: 10,
+            estimated_delay_seconds: 0,
+            reasons: Vec::new(),
+            devices: Vec::new(),
+            legal_hold: false,
+            held_backups: 0,
+            backup_expiry_known: false,
+            preview_id: Some("preview".to_owned()),
+            expires_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            phrase: Some("TRIM pilot c1 1".to_owned()),
+            retention_revision: 0,
+            last_job_id: Some("job".to_owned()),
+            fetched_at: stale,
+            local: LifecycleLocalView::default(),
+        });
+        assert!(state.history_is_stale());
+        assert!(state.history_mutation_block().is_some());
+        // G is a policy mutation: the missing policy read refuses it.
+        let action = state.handle_key(KeyCode::Char('g'));
+        assert_eq!(action, KeyAction::Continue);
+        assert!(
+            state
+                .action_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("STALE")
+        );
+        // L is a read and still starts a fresh preview.
+        let action = state.handle_key(KeyCode::Char('l'));
+        assert!(matches!(
+            action,
+            KeyAction::Submit(OperatorAction::HistoryPreview { scope, .. }) if scope == "local"
+        ));
+        // A fresh preview alone does not clear the policy gate.
+        state.history.as_mut().expect("preview").fetched_at = Instant::now();
+        assert!(!state.history_preview_is_stale());
+        assert!(state.history_policy_is_stale());
+        assert!(state.history_is_stale());
+        // A fresh policy read for the current local scope clears it.
+        let mut policy = HistoryPolicyView::from_value(&serde_json::json!({
+            "scope": "local",
+            "channel": "pilot",
+            "enabled": false,
+            "older_than_seconds": 7_776_000,
+            "interval_seconds": 604_800,
+            "max_batch_threads": 100,
+            "max_batch_bytes": 536_870_912,
+            "estimate": {"threads": 0, "messages": 0, "attachments": 0,
+                         "bytes": 0, "empty": true},
+        }))
+        .expect("policy");
+        policy.fetched_at = Instant::now();
+        state.history_policy = Some(policy);
+        assert!(!state.history_is_stale());
+        assert!(state.history_mutation_block().is_none());
+        assert!(state.history_policy_mutation_block().is_none());
+        assert!(state.history_trim_mutation_block().is_none());
+    }
+
+    #[test]
     fn a_masked_invitation_is_never_rendered() {
         let mut state = LiveState::default();
         state.apply(snapshot(vec![remote_channel(false)]));
@@ -6564,6 +7687,9 @@ mod tests {
             state.handle_key(KeyCode::Char('z')),
             KeyAction::Submit(OperatorAction::HistoryPreview { .. })
         ));
+        // Opening History also queues the local policy read; this test is about
+        // the apply action, so clear that independent pending read.
+        state.pending_action = None;
         // A server preview is in flight; F must not claim its ticket for a
         // local apply, because the daemon's local store does not hold it.
         state.history_loading = true;

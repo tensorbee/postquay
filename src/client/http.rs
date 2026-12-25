@@ -663,6 +663,25 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Grant, update or revoke one standing server policy (F-048).
+    fn history_policy(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+        _body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    /// Read one standing server policy and its estimate (F-048).
+    fn history_policy_status(
+        &self,
+        _origin: &str,
+        _access_token: &str,
+        _channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
     /// Archive one channel (F-040).
     fn lifecycle_archive(
         &self,
@@ -1436,6 +1455,32 @@ impl RemoteApi for UreqRemoteApi {
             &format!("{origin}/v1/admin/jobs/{job_id}/cancel"),
             access_token,
             body,
+        )
+    }
+
+    fn history_policy(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        body: &Value,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/admin/channels/{channel_id}/retention/policy"),
+            access_token,
+            body,
+        )
+    }
+
+    fn history_policy_status(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/admin/channels/{channel_id}/retention/policy"),
+            access_token,
         )
     }
 

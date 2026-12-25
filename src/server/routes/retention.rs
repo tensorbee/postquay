@@ -113,6 +113,121 @@ async fn merge_backup_observations(
     object.insert("backup_expiry_known".into(), json!(false));
 }
 
+fn parse_policy(
+    value: &Value,
+    channel_id: String,
+) -> Result<crate::server::retention::PolicyInput, AuthError> {
+    let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
+    if object.contains_key("session_id") {
+        return Err(AuthError::OperatorForbidden);
+    }
+    if object.contains_key("account_id") || object.contains_key("agent_id") {
+        return Err(AuthError::InvalidPayload);
+    }
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "operation_id"
+                | "action"
+                | "min_age_seconds"
+                | "max_batch_threads"
+                | "max_batch_bytes"
+                | "interval_seconds"
+                | "expires_in_seconds"
+                | "confirm"
+        )
+    }) {
+        return Err(AuthError::InvalidPayload);
+    }
+    let operation_id = object
+        .get("operation_id")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?
+        .to_owned();
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::InvalidPayload)?
+        .to_owned();
+    let confirm = object
+        .get("confirm")
+        .and_then(Value::as_str)
+        .ok_or(AuthError::ConfirmationRequired)?
+        .to_owned();
+    let number = |key: &str| -> Result<Option<i64>, AuthError> {
+        match object.get(key) {
+            None => Ok(None),
+            Some(value) => value.as_i64().map(Some).ok_or(AuthError::InvalidPayload),
+        }
+    };
+    Ok(crate::server::retention::PolicyInput {
+        channel_id,
+        operation_id,
+        action,
+        min_age_seconds: number("min_age_seconds")?,
+        max_batch_threads: number("max_batch_threads")?,
+        max_batch_bytes: number("max_batch_bytes")?,
+        interval_seconds: number("interval_seconds")?,
+        expires_in_seconds: number("expires_in_seconds")?,
+        confirm,
+    })
+}
+
+/// `POST /v1/admin/channels/{channel_id}/retention/policy` (F-048).
+pub async fn policy(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let value = match payload {
+        Ok(Json(value)) => value,
+        Err(_) => return AuthError::InvalidPayload.into_response(),
+    };
+    let input = match parse_policy(&value, channel_id) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let receiver = match runtime.writer.try_policy_change(context, input) {
+        Ok(receiver) => receiver,
+        Err(error) => return writer_error_response(error),
+    };
+    match receiver.await {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+/// `GET /v1/admin/channels/{channel_id}/retention/policy` (F-048). The estimate
+/// is computed by F-044's engine on demand and never mints a ticket.
+pub async fn policy_status(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let database = runtime.database.clone();
+    let lifecycle = runtime.lifecycle.clone();
+    let now = state.clock().now();
+    let result = tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        crate::server::retention::policy_status(&connection, &context, &channel_id, now, &lifecycle)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
 /// `GET /v1/channels/{channel_id}/retirements?after_revision=N` (F-047). A
 /// member-only, bounded, content-free feed of retirement records. Another
 /// organisation, a revoked membership or an unknown channel is the uniform 404.

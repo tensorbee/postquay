@@ -32,6 +32,7 @@ use crate::workers::{
     WorkerEvent, WorkerFailure, WorkerIdentity, WorkerOutcome, WorkerRegistry, WorkerReport,
     WorkerRequest, WorkerStatus,
 };
+use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -485,6 +486,10 @@ fn run_daemon(
         });
     }
 
+    // Run every due owner-approved local policy once at start (F-048). A
+    // missed slot runs once and never once per slot.
+    let _ = run_local_policy_due_at(&mut journal, &files, SystemTime::now());
+
     let result = daemon_loop(
         &mut journal,
         &mut lifecycle,
@@ -548,6 +553,7 @@ fn daemon_loop(
     coordination: &mut snapshot::CoordinationCache,
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
+    let mut last_policy_tick = Instant::now();
     let mut pending_attachments: Vec<PendingAttach> = Vec::new();
     let mut pending_uploads: Vec<PendingUpload> = Vec::new();
     let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
@@ -775,6 +781,15 @@ fn daemon_loop(
                     });
                 }
             }
+        }
+
+        // A local retention policy runs at start and hourly (F-048). The
+        // scheduler uses the journal only and never contacts the server.
+        if last_policy_tick.elapsed()
+            >= Duration::from_secs(crate::retention::LOCAL_POLICY_INTERVAL_SECONDS)
+        {
+            last_policy_tick = Instant::now();
+            let _ = run_local_policy_due_at(journal, files, SystemTime::now());
         }
 
         // Ask each profile with running channels to open its hint socket once.
@@ -1240,6 +1255,90 @@ pub fn history_cancel(profile: Option<&str>, job_id: &str) -> Result<Value, Serv
     }
     fields.insert("job_id".into(), json!(job_id));
     request_with("history_cancel", Value::Object(fields), false)
+}
+
+/// Enable, update or disable one retention policy (F-048). A local policy keeps
+/// the 2 s local budget; a server policy joins the deferred worker budget.
+#[allow(clippy::too_many_arguments)]
+pub fn history_policy(
+    profile: Option<&str>,
+    channel: &str,
+    scope: &str,
+    enabled: Option<bool>,
+    older_than_seconds: Option<u64>,
+    interval_seconds: Option<u64>,
+    max_batch_threads: Option<i64>,
+    max_batch_bytes: Option<i64>,
+    expires_in_seconds: Option<i64>,
+    confirm: Option<&str>,
+    action: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("channel".into(), json!(channel));
+    fields.insert("scope".into(), json!(scope));
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    if let Some(enabled) = enabled {
+        fields.insert("enabled".into(), json!(enabled));
+    }
+    if let Some(seconds) = older_than_seconds {
+        fields.insert("older_than_seconds".into(), json!(seconds));
+    }
+    if let Some(seconds) = interval_seconds {
+        fields.insert("interval_seconds".into(), json!(seconds));
+    }
+    if let Some(threads) = max_batch_threads {
+        fields.insert("max_batch_threads".into(), json!(threads));
+    }
+    if let Some(bytes) = max_batch_bytes {
+        fields.insert("max_batch_bytes".into(), json!(bytes));
+    }
+    if let Some(seconds) = expires_in_seconds {
+        fields.insert("expires_in_seconds".into(), json!(seconds));
+    }
+    if let Some(confirm) = confirm {
+        fields.insert("confirm".into(), json!(confirm));
+    }
+    if let Some(action) = action {
+        fields.insert("action".into(), json!(action));
+    }
+    let path = state_dir()?;
+    let timeout = if scope == "local" {
+        ipc::IO_TIMEOUT
+    } else {
+        ipc::DEFERRED_READ_TIMEOUT
+    };
+    request_at_with(
+        &path,
+        "history_policy",
+        Value::Object(fields),
+        false,
+        timeout,
+    )
+}
+
+/// Read one retention policy and its on-demand estimate (F-048). A profile
+/// selects the server policy; without one the local policy is read.
+pub fn history_policy_status(profile: Option<&str>, channel: &str) -> Result<Value, ServiceError> {
+    let mut fields = Map::new();
+    fields.insert("channel".into(), json!(channel));
+    if let Some(profile) = profile {
+        fields.insert("profile".into(), json!(profile));
+    }
+    let path = state_dir()?;
+    let timeout = if profile.is_some() {
+        ipc::DEFERRED_READ_TIMEOUT
+    } else {
+        ipc::IO_TIMEOUT
+    };
+    request_at_with(
+        &path,
+        "history_policy_status",
+        Value::Object(fields),
+        false,
+        timeout,
+    )
 }
 
 pub fn channel_archive(
@@ -1981,6 +2080,8 @@ fn client_read_timeout(command: &str) -> Duration {
         | "history_retrieve"
         | "history_trim"
         | "history_cancel"
+        | "history_policy"
+        | "history_policy_status"
         | "channel_archive"
         | "channel_restore"
         | "channel_purge"
@@ -2364,6 +2465,21 @@ enum DeferredKind {
         profile_id: String,
         job_id: String,
         operation_id: String,
+    },
+    /// One server policy change (F-048).
+    HistoryPolicy {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
+        action: String,
+    },
+    /// One server policy status read (F-048).
+    HistoryPolicyStatus {
+        profile: String,
+        profile_id: String,
+        channel_id: String,
+        channel: String,
     },
     /// One archive or restore (F-040).
     LifecycleAction {
@@ -4800,6 +4916,26 @@ fn dispatch_async(
         }
         "history_retrieve" => {
             pending_result = Some(history_retrieve_command(
+                value,
+                &request_id,
+                journal,
+                profiles,
+                workers,
+            ));
+            (success(domain::request_id(), Value::Null), false)
+        }
+        "history_policy" => {
+            pending_result = Some(history_policy_command(
+                value,
+                &request_id,
+                journal,
+                profiles,
+                workers,
+            ));
+            (success(domain::request_id(), Value::Null), false)
+        }
+        "history_policy_status" => {
+            pending_result = Some(history_policy_status_command(
                 value,
                 &request_id,
                 journal,
@@ -7459,6 +7595,455 @@ fn history_stale_preview(reason: &str) -> ErrorBody {
         "The local preview expired or changed; run the preview again.",
     )
     .with_details(json!({"reason": reason}))
+}
+
+/// Enable, update or disable one retention policy (F-048). A local policy is a
+/// separate journal row and never calls the server. A server policy is a
+/// deferred worker request and the server validates the phrase and fresh
+/// sign-in.
+fn history_policy_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DispatchResult, ErrorBody> {
+        reject_fields(
+            value,
+            &[
+                "version",
+                "request_id",
+                "command",
+                "profile",
+                "channel",
+                "scope",
+                "enabled",
+                "older_than_seconds",
+                "interval_seconds",
+                "max_batch_threads",
+                "max_batch_bytes",
+                "expires_in_seconds",
+                "confirm",
+                "action",
+            ],
+        )?;
+        let channel = field(value, "channel")?;
+        let scope = field(value, "scope")?;
+        if !matches!(scope, "local" | "server") {
+            return Err(invalid_request());
+        }
+        let requested_action = value.get("action").and_then(Value::as_str);
+        if let Some(action) = requested_action
+            && !matches!(action, "grant" | "update" | "revoke")
+        {
+            return Err(invalid_request());
+        }
+        let enabled = value
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .ok_or_else(invalid_request)?;
+        if let Some(action) = requested_action
+            && (action == "revoke") == enabled
+        {
+            return Err(invalid_request());
+        }
+        let profile = value.get("profile").and_then(Value::as_str);
+        if scope == "server" && profile.is_none() {
+            return Err(invalid_request());
+        }
+        let resolved = resolve_history_channel(journal.connection(), channel, profile)?;
+        if resolved.remote_channel_id.is_none() {
+            return Err(ErrorBody::unsupported_history());
+        }
+        if scope == "local" {
+            if let Some(error) =
+                history_channel_refusal(journal.connection(), &resolved.channel_id)?
+            {
+                return Err(error);
+            }
+            let current = local_policy_values(journal.connection(), &resolved.channel_id)?;
+            let older_than = value
+                .get("older_than_seconds")
+                .and_then(Value::as_u64)
+                .or(current.map(|row| row.0))
+                .unwrap_or(crate::retention::LOCAL_POLICY_DEFAULT_OLDER_THAN_SECONDS);
+            let interval = value
+                .get("interval_seconds")
+                .and_then(Value::as_u64)
+                .or(current.map(|row| row.1))
+                .unwrap_or(crate::retention::LOCAL_POLICY_DEFAULT_INTERVAL_SECONDS);
+            let threads = value
+                .get("max_batch_threads")
+                .and_then(Value::as_i64)
+                .or(current.map(|row| row.2))
+                .unwrap_or(crate::retention::LOCAL_POLICY_DEFAULT_MAX_BATCH_THREADS);
+            let bytes = value
+                .get("max_batch_bytes")
+                .and_then(Value::as_i64)
+                .or(current.map(|row| row.3))
+                .unwrap_or(crate::retention::LOCAL_POLICY_DEFAULT_MAX_BATCH_BYTES);
+            // `off` maps to disabled; the interval stays the previous value so a
+            // later enable does not lose the schedule.
+            let (enabled, interval) = if interval == 0 {
+                (
+                    false,
+                    current
+                        .map(|row| row.1)
+                        .unwrap_or(crate::retention::LOCAL_POLICY_DEFAULT_INTERVAL_SECONDS),
+                )
+            } else {
+                (enabled, interval)
+            };
+            let status = crate::retention::local_policy_set(
+                journal.connection(),
+                &resolved.channel_id,
+                enabled,
+                older_than,
+                interval,
+                threads,
+                bytes,
+                SystemTime::now(),
+            )?;
+            let mut body = status;
+            if let Some(object) = body.as_object_mut() {
+                object.insert("channel".into(), json!(resolved.name));
+                object.insert("profile".into(), json!(resolved.profile));
+                object.insert("profile_id".into(), json!(resolved.profile_id));
+            }
+            return Ok(DispatchResult::Reply(
+                success(request_id.to_owned(), body),
+                false,
+            ));
+        }
+        let profile = profile.expect("server scope requires a profile");
+        let row = profile_access(journal, profiles, workers, profile)?;
+        let remote_channel_id = resolved
+            .remote_channel_id
+            .clone()
+            .ok_or_else(ErrorBody::unsupported_history)?;
+        let operation_id = Uuid::new_v4().to_string();
+        let action = requested_action.unwrap_or(if enabled { "grant" } else { "revoke" });
+        let mut body = serde_json::Map::new();
+        body.insert("operation_id".into(), json!(operation_id));
+        body.insert("action".into(), json!(action));
+        for (key, field_name) in [
+            ("min_age_seconds", "older_than_seconds"),
+            ("max_batch_threads", "max_batch_threads"),
+            ("max_batch_bytes", "max_batch_bytes"),
+            ("interval_seconds", "interval_seconds"),
+            ("expires_in_seconds", "expires_in_seconds"),
+        ] {
+            if let Some(value) = value.get(field_name) {
+                body.insert(key.into(), value.clone());
+            }
+        }
+        if let Some(confirm) = value.get("confirm") {
+            body.insert("confirm".into(), confirm.clone());
+        }
+        let receiver = workers
+            .submit(
+                &row.profile_id,
+                WorkerRequest::HistoryPolicy {
+                    channel_id: remote_channel_id,
+                    body: Value::Object(body),
+                    operation_id: operation_id.clone(),
+                },
+            )
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DispatchResult::Deferred(Box::new(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::HistoryPolicy {
+                profile: resolved.profile.clone().unwrap_or_default(),
+                profile_id: row.profile_id.clone(),
+                channel_id: resolved.channel_id,
+                channel: resolved.name,
+                action: action.to_owned(),
+            },
+            replies: vec![PendingReply {
+                profile_id: row.profile_id,
+                receiver,
+                report: None,
+            }],
+        })))
+    })();
+    match result {
+        Ok(result) => result,
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+type LocalPolicyValues = (u64, u64, i64, i64);
+
+fn local_policy_values(
+    connection: &rusqlite::Connection,
+    channel_id: &str,
+) -> Result<Option<LocalPolicyValues>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT older_than_seconds, interval_seconds, max_batch_threads,
+                    max_batch_bytes
+             FROM retention_policies WHERE channel_id = ?1",
+            rusqlite::params![channel_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(1) as u64,
+                    row.get::<_, i64>(1)?.max(1) as u64,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| bindings::journal_error())
+}
+
+/// Read one local policy or one server policy (F-048). A profile selects the
+/// server read; without one the local journal is read.
+fn history_policy_status_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DispatchResult, ErrorBody> {
+        reject_fields(
+            value,
+            &["version", "request_id", "command", "profile", "channel"],
+        )?;
+        let channel = field(value, "channel")?;
+        let profile = value.get("profile").and_then(Value::as_str);
+        let resolved = resolve_history_channel(journal.connection(), channel, profile)?;
+        if resolved.remote_channel_id.is_none() {
+            return Err(ErrorBody::unsupported_history());
+        }
+        if let Some(profile) = profile {
+            let row = profile_access(journal, profiles, workers, profile)?;
+            let remote_channel_id = resolved
+                .remote_channel_id
+                .clone()
+                .ok_or_else(ErrorBody::unsupported_history)?;
+            let receiver = workers
+                .submit(
+                    &row.profile_id,
+                    WorkerRequest::HistoryPolicyStatus {
+                        channel_id: remote_channel_id,
+                    },
+                )
+                .ok_or_else(ErrorBody::profile_offline)?;
+            return Ok(DispatchResult::Deferred(Box::new(DeferredRemote {
+                request_id: request_id.to_owned(),
+                kind: DeferredKind::HistoryPolicyStatus {
+                    profile: resolved.profile.clone().unwrap_or_default(),
+                    profile_id: row.profile_id.clone(),
+                    channel_id: resolved.channel_id,
+                    channel: resolved.name,
+                },
+                replies: vec![PendingReply {
+                    profile_id: row.profile_id,
+                    receiver,
+                    report: None,
+                }],
+            })));
+        }
+        if let Some(error) = history_channel_refusal(journal.connection(), &resolved.channel_id)? {
+            return Err(error);
+        }
+        let status = crate::retention::local_policy_status(
+            journal.connection(),
+            &resolved.channel_id,
+            SystemTime::now(),
+        )?;
+        let mut body = status;
+        if let Some(object) = body.as_object_mut() {
+            object.insert("channel".into(), json!(resolved.name));
+            object.insert("profile".into(), json!(resolved.profile));
+            object.insert("profile_id".into(), json!(resolved.profile_id));
+        }
+        Ok(DispatchResult::Reply(
+            success(request_id.to_owned(), body),
+            false,
+        ))
+    })();
+    match result {
+        Ok(result) => result,
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
+/// Run every due local retention policy at one instant (F-048). It uses F-045's
+/// apply path, records a content-free result, collapses missed slots to one run
+/// and pauses visibly on a volume spike, a partial failure or an unavailable
+/// channel. It never calls the server.
+fn run_local_policy_due_at(
+    journal: &mut Journal,
+    files: &FilePool,
+    now: SystemTime,
+) -> Result<(), ErrorBody> {
+    let now_text = crate::server::events::rfc3339_utc(now);
+    let due = crate::retention::local_policy_due(journal.connection(), now)?;
+    for policy in due {
+        let channel_id = policy.channel_id.clone();
+        let next_due_at =
+            crate::server::events::rfc3339_utc(now + Duration::from_secs(policy.interval_seconds));
+        if bindings::channel_purged(journal.connection(), &channel_id)? {
+            let report = json!({"outcome": "paused", "reason": "channel_unavailable"});
+            crate::retention::local_policy_pause(
+                journal.connection(),
+                &channel_id,
+                "channel_unavailable",
+                &report,
+                &now_text,
+            )?;
+            continue;
+        }
+        if history_membership_revoked(journal.connection(), &channel_id)? {
+            let report = json!({"outcome": "paused", "reason": "channel_unavailable"});
+            crate::retention::local_policy_pause(
+                journal.connection(),
+                &channel_id,
+                "channel_unavailable",
+                &report,
+                &now_text,
+            )?;
+            continue;
+        }
+        let cutoff = crate::retention::cutoff_from_age(now, policy.older_than_seconds);
+        let preview =
+            crate::retention::local_preview(journal.connection(), &channel_id, &cutoff, false)?;
+        if preview.counts.threads > policy.max_batch_threads
+            || preview.counts.bytes > policy.max_batch_bytes as u64
+        {
+            let report = json!({
+                "outcome": "paused",
+                "reason": "volume_exceeded",
+                "threads": preview.counts.threads,
+                "messages": preview.counts.messages,
+                "attachments": preview.counts.attachments,
+                "bytes": preview.counts.bytes,
+            });
+            crate::retention::local_policy_pause(
+                journal.connection(),
+                &channel_id,
+                "volume_exceeded",
+                &report,
+                &now_text,
+            )?;
+            continue;
+        }
+        if preview.empty {
+            let report = json!({
+                "threads": 0,
+                "messages": 0,
+                "attachments": 0,
+                "files": 0,
+                "bytes": 0,
+            });
+            crate::retention::local_policy_record_run(
+                journal.connection(),
+                &channel_id,
+                None,
+                "completed",
+                &report,
+                &next_due_at,
+                &now_text,
+            )?;
+            continue;
+        }
+        let high_water: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| bindings::journal_error())?;
+        let counts_json = json!({
+            "threads": preview.counts.threads,
+            "messages": preview.counts.messages,
+            "attachments": preview.counts.attachments,
+            "bytes": preview.counts.bytes,
+        })
+        .to_string();
+        let trim_id = crate::retention::start_local_trim_triggered(
+            journal.connection(),
+            &channel_id,
+            &cutoff,
+            high_water,
+            &counts_json,
+            "schedule",
+        )?;
+        let rows = match crate::retention::apply_local_rows(
+            journal.connection_mut(),
+            &channel_id,
+            &preview.eligible_threads,
+            false,
+        ) {
+            Ok(rows) => rows,
+            Err(error) => {
+                let code = error.code;
+                let _ = crate::retention::set_local_trim_state(
+                    journal.connection(),
+                    &trim_id,
+                    "failed",
+                    &counts_json,
+                    Some(code),
+                );
+                let report = json!({
+                    "outcome": "failed",
+                    "error_class": code,
+                    "threads": preview.counts.threads,
+                    "messages": preview.counts.messages,
+                    "attachments": preview.counts.attachments,
+                    "bytes": preview.counts.bytes,
+                });
+                crate::retention::local_policy_pause(
+                    journal.connection(),
+                    &channel_id,
+                    "local_failure",
+                    &report,
+                    &now_text,
+                )?;
+                continue;
+            }
+        };
+        let done_counts = json!({
+            "threads": rows.threads,
+            "messages": rows.messages,
+            "attachments": rows.attachments,
+            "files": rows.cache_files.len(),
+            "bytes": rows.bytes,
+        });
+        let done_json = done_counts.to_string();
+        crate::retention::set_local_trim_state(
+            journal.connection(),
+            &trim_id,
+            "rows_done",
+            &done_json,
+            None,
+        )?;
+        for path in &rows.cache_files {
+            files.remove(path);
+        }
+        crate::retention::set_local_trim_state(
+            journal.connection(),
+            &trim_id,
+            "completed",
+            &done_json,
+            None,
+        )?;
+        crate::retention::local_policy_record_run(
+            journal.connection(),
+            &channel_id,
+            Some(&trim_id),
+            "completed",
+            &done_counts,
+            &next_due_at,
+            &now_text,
+        )?;
+    }
+    Ok(())
 }
 
 /// The journal WAL sidecar's size. A missing sidecar is zero.
@@ -12101,6 +12686,78 @@ fn resolve_deferred(
                     request_id,
                     ErrorBody::uncertain_outcome().with_operation_id(operation_id),
                 ),
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::HistoryPolicy {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+            action,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::HistoryPolicy(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                        object.insert("action".into(), json!(action));
+                    }
+                    success(request_id, body)
+                }
+                WorkerOutcome::Failed(worker_failure) => failure(
+                    request_id,
+                    remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
+                ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                _ => failure(request_id, invalid_remote_response()),
+            }
+        }
+        DeferredKind::HistoryPolicyStatus {
+            profile,
+            profile_id: deferred_profile_id,
+            channel_id,
+            channel,
+        } => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::HistoryPolicyStatus(mut body) => {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("channel_id".into(), json!(channel_id));
+                        object.insert("channel".into(), json!(channel));
+                        object.insert("profile".into(), json!(profile));
+                        object.insert("profile_id".into(), json!(deferred_profile_id));
+                    }
+                    success(request_id, body)
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
@@ -24256,5 +24913,136 @@ mod tests {
             again.error.as_ref().map(|error| error.code),
             Some("stale_preview")
         );
+    }
+
+    #[test]
+    fn a_due_local_policy_runs_one_scheduled_trim_and_records_it() {
+        let mut harness = Harness::new();
+        let state_path = harness.state.path().to_path_buf();
+        let _capability = harness.remote_capability(&state_path);
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id FROM channels WHERE name = 'remote'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("channel");
+        let agent_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1 LIMIT 1",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("agent");
+        let message_id = Uuid::new_v4().to_string();
+        {
+            let connection = harness.journal.connection();
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, 1, ?2, 'message_published', ?3, 1,
+                             '2020-01-01T00:00:00Z', ?4)",
+                    rusqlite::params![
+                        channel_id,
+                        Uuid::new_v4().to_string(),
+                        agent_id,
+                        json!({"message_id": message_id}).to_string()
+                    ],
+                )
+                .expect("event");
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, sender_agent_id, kind, subject,
+                      body, created_at)
+                     VALUES (?1, ?2, ?2, ?3, 'status', 'kept', 'synthetic body',
+                             '2020-01-01T00:00:00Z')",
+                    rusqlite::params![channel_id, message_id, agent_id],
+                )
+                .expect("message");
+            crate::retention::local_policy_set(
+                connection,
+                &channel_id,
+                true,
+                86_400,
+                3_600,
+                100,
+                536_870_912,
+                SystemTime::now(),
+            )
+            .expect("enable");
+            connection
+                .execute(
+                    "UPDATE retention_policies SET next_due_at = '2020-01-01T00:00:00Z'
+                     WHERE channel_id = ?1",
+                    rusqlite::params![channel_id],
+                )
+                .expect("due slot");
+        }
+        run_local_policy_due_at(
+            &mut harness.journal,
+            harness.files.as_ref(),
+            SystemTime::now(),
+        )
+        .expect("policy run");
+
+        let connection = harness.journal.connection();
+        let (body, evicted): (String, Option<String>) = connection
+            .query_row(
+                "SELECT body, evicted_at FROM messages WHERE message_id = ?1",
+                rusqlite::params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("message");
+        assert_eq!(body, "");
+        assert!(
+            evicted.is_some(),
+            "the scheduled local trim evicted content"
+        );
+        let (trim_id, trigger, state): (String, String, String) = connection
+            .query_row(
+                "SELECT trim_id, trigger, state FROM local_trims
+                 WHERE channel_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                rusqlite::params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("local trim");
+        assert_eq!(trigger, "schedule");
+        assert_eq!(state, "completed");
+        let (last, pause, last_trim, report): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = connection
+            .query_row(
+                "SELECT last_outcome, pause_reason, last_trim_id, last_report_json
+                     FROM retention_policies WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("policy");
+        assert_eq!(last.as_deref(), Some("completed"));
+        assert_eq!(pause, None);
+        assert_eq!(last_trim.as_deref(), Some(trim_id.as_str()));
+        assert!(
+            report.contains("\"threads\":1"),
+            "the policy report carries the trim result: {report}"
+        );
+        let audits: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM retention_policy_audit
+                 WHERE channel_id = ?1 AND action = 'policy_run'",
+                rusqlite::params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("audit");
+        assert_eq!(audits, 1);
     }
 }
