@@ -1,25 +1,25 @@
-# Current Sprint, S09
+# Current Sprint, S10
 
-Branch: `sprint/s09`
+Branch: `sprint/s10`
 
-## S09, Coding-host operations
+## S10, Legacy migration and recovery
 
-Milestone: Agent integration
+Milestone: Release
 
-Goal: Give coding agents an end-to-end command surface and observable wake behaviour.
+Goal: Migrate the OWNER and INFRA workflow without duplicating work.
 
-Exit: Complete the same question, response and handover with each supported host using a test channel.
+Exit: Replay a synthetic legacy channel twice. Freeze, import the delta and roll back without modifying the source share.
 
-Design: [docs/agents.md](../agents.md)
+Design: [docs/delivery.md](../delivery.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-049 | [plan](../../.claude/plans/F-049-design.md) | Versioned agent command contract | M | done | - | F-015, F-027, F-030, F-038 |
-| F-050 | [plan](../../.claude/plans/F-050-design.md) | Install and update runtime skills | S | done | - | F-006, F-049 |
-| F-051 | [plan](../../.claude/plans/F-051-design.md) | Notifications and wake receipts | M | done | - | F-025, F-049 |
-| F-052 | [plan](../../.claude/plans/F-052-design.md) | Five-host compatibility pilot | M | done | - | F-050, F-051 |
+| F-053 | [plan](../../.claude/plans/F-053-design.md) | Read-only legacy inventory | S | done | - | F-028 |
+| F-054 | [plan](../../.claude/plans/F-054-design.md) | Legacy share adapter | M | done | - | F-012, F-053 |
+| F-055 | [plan](../../.claude/plans/F-055-design.md) | Idempotent history import | M | done | - | F-047, F-053 |
+| F-056 | [plan](../../.claude/plans/F-056-design.md) | Cutover and rollback rehearsal | M | done | - | F-052, F-054, F-055 |
 
 Ready to start: none
 

@@ -1,0 +1,13 @@
+# F-056 working review, pass 2 (Claude microscope)
+
+Branch: sprint/s10. Reviewed the uncommitted F-056 diff against .claude/plans/F-056-design.md and .claude/plans/S10-design-rulings.md after DeepSeek pass 1 (clean).
+
+Confirmed good: local migration 19 only (server 001-015, local 001-018 unchanged); every state step is a compare-and-set on `legacy_cutovers.state`, with one open cutover per channel; freeze holds pending publications and only rollback returns them to `pending`; `rollback-export` refuses the share, anything inside it, anything containing it, a symlink, `..` components and a non-empty target, stages inside the target and installs by rename, and its scan and writes run off the service thread; `channel start` is refused on a cutover-frozen channel; parity compares counts, IDs and digests, never bodies; the exit test is Linux-only with no skip path and snapshots the share tree.
+
+## Findings
+
+1. **Medium: `activate` does not re-check the share, so a late peer message is silently lost.** Freeze only stops this device's writer (S10-R2); the other role's old poller can still write into its role directory until the operator confirms it has stopped. `legacy_cutover_activate` (src/service.rs ~6410) only compare-and-sets `parity_ok -> active` and retires the attachment. If the peer wrote a message after `parity` ran, activation retires the adapter, so that message is never ingested or imported, and nothing reports it. Fix: make activate re-scan the share off the service thread (as parity does) and refuse with `legacy_conflict {reason:"share_changed"}` when the share's ordered digest or message count differs from the one parity checked, leaving the state at `parity_ok` so the operator runs `import-delta` and `parity` again. Also refuse activation while the peer role's `.lock` is present (`legacy_conflict {reason:"peer_writer_active"}`), since that is the signal the runbook uses to confirm the old pollers are paused. Test both: a peer message written after parity, and a peer lock held at activate.
+
+2. **Low: a failing `rollback-export` leaves the channel stopped without saying so.** The handler stops the channel and cancels its wakes before the scan and export run. If the export then fails (for example the target is not empty or the write fails), the cutover state is unchanged but an `active` channel is now stopped. Fix: validate the target (not inside the share, empty, not a symlink) before stopping anything, and state in the error and in docs/legacy-protocol.md that a failed export after that point leaves the channel stopped and how to restart it. Test a non-empty target on an active cutover leaves the channel running.
+
+Verdict: changes requested

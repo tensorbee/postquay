@@ -743,3 +743,186 @@ fn an_expired_or_changed_preview_is_refused_and_writes_nothing() {
     stop(&home, guard);
     let _ = fs::remove_dir_all(&home);
 }
+
+/// F-056: a thread retired by a completed local trim stays an empty placeholder
+/// when a later legacy import (or a repeat delta import) sees the same message
+/// again. The import honours the retirement, writes no body and reports it.
+#[test]
+fn a_retired_thread_is_honoured_by_a_repeat_legacy_import() {
+    use sha2::{Digest, Sha256};
+
+    fn hex_sha(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn manifest_digest(files: &[(String, u64, String)]) -> String {
+        let mut hasher = Sha256::new();
+        let mut first = true;
+        for (offset, (name, size, sha)) in files.iter().enumerate() {
+            for field in [
+                (offset + 1).to_string(),
+                name.clone(),
+                size.to_string(),
+                sha.clone(),
+            ] {
+                if !first {
+                    hasher.update([0]);
+                }
+                hasher.update(field.as_bytes());
+                first = false;
+            }
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    let home = home_dir();
+    let database = home.join("journal.sqlite");
+    migrate(&home);
+    seed(
+        &database,
+        &home,
+        Seed {
+            local: true,
+            ..Seed::default()
+        },
+    );
+
+    // Simulate the durable effect of a completed local trim: the root is an
+    // evicted placeholder with no body or subject.
+    {
+        let connection = open(&database);
+        connection
+            .execute(
+                "UPDATE messages
+                 SET body = '', subject = '', evicted_at = '2026-02-01T00:00:00Z',
+                     eviction_reason = 'local_trim'
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                rusqlite::params![CHANNEL_ID, QUESTION_ID],
+            )
+            .expect("evict");
+    }
+
+    // A synthetic one-message share containing the retired root.
+    let share = home.join("synthetic-share");
+    fs::create_dir_all(share.join("OWNER")).expect("owner");
+    fs::create_dir_all(share.join("INFRA")).expect("infra");
+    fs::write(
+        share.join("channel.json"),
+        serde_json::json!({
+            "protocol_version": 1,
+            "channel_id": "99999999-9999-4999-8999-999999999999",
+            "roles": ["OWNER", "INFRA"],
+            "poll_interval_ms": 250,
+            "created_at": "2026-01-02T03:04:05.678Z",
+        })
+        .to_string(),
+    )
+    .expect("channel");
+    let dir = share.join("OWNER").join(QUESTION_ID);
+    fs::create_dir_all(&dir).expect("message dir");
+    let body = b"synthetic retired body";
+    fs::write(dir.join("body.txt"), body).expect("body");
+    let message = serde_json::json!({
+        "message_id": QUESTION_ID,
+        "thread_id": QUESTION_ID,
+        "parent_id": null,
+        "sender_role": "OWNER",
+        "recipient_role": "INFRA",
+        "kind": "question",
+        "subject": "synthetic retired subject",
+        "requires_response": true,
+        "created_at": "2026-01-02T03:00:00.000Z",
+        "body_file": "body.txt",
+    })
+    .to_string();
+    fs::write(dir.join("message.json"), &message).expect("message");
+    let files = vec![
+        (
+            "message.json".to_owned(),
+            message.len() as u64,
+            hex_sha(message.as_bytes()),
+        ),
+        ("body.txt".to_owned(), body.len() as u64, hex_sha(body)),
+    ];
+    let manifest = serde_json::json!({
+        "files": files
+            .iter()
+            .map(|(name, size, sha)| serde_json::json!({
+                "name": name,
+                "size_bytes": size,
+                "sha256": sha,
+            }))
+            .collect::<Vec<_>>(),
+        "manifest_digest": manifest_digest(&files),
+    })
+    .to_string();
+    fs::write(dir.join("manifest.json"), manifest).expect("manifest");
+
+    let guard = start(&home);
+    wait_ready(&home);
+    assert!(run(&home, &["channel", "stop", "pilot"]).status.success());
+    let attached = run(
+        &home,
+        &[
+            "legacy",
+            "attach",
+            "--share",
+            share.to_str().expect("share path"),
+            "--role",
+            "OWNER",
+            "--channel",
+            "pilot",
+            "--map",
+            "OWNER=owner,INFRA=infra",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        attached.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&attached.stdout)
+    );
+
+    for attempt in 0..2 {
+        let imported = run(
+            &home,
+            &[
+                "legacy",
+                "import",
+                "--share",
+                share.to_str().expect("share path"),
+                "--channel",
+                "pilot",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            imported.status.code(),
+            Some(0),
+            "attempt {attempt}: {}",
+            String::from_utf8_lossy(&imported.stdout)
+        );
+        let value = envelope(&imported);
+        assert_eq!(value["data"]["inserted"].as_i64(), Some(0));
+        assert_eq!(value["data"]["honoured_retirements"].as_i64(), Some(1));
+        assert_eq!(value["data"]["complete"].as_bool(), Some(true));
+    }
+    {
+        let connection = open(&database);
+        let (body, evicted): (String, Option<String>) = connection
+            .query_row(
+                "SELECT body, evicted_at FROM messages
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                rusqlite::params![CHANNEL_ID, QUESTION_ID],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("placeholder");
+        assert_eq!(body, "", "a retired placeholder stays empty");
+        assert!(evicted.is_some());
+    }
+    stop(&home, guard);
+    let _ = fs::remove_dir_all(&home);
+}

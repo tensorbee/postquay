@@ -153,6 +153,135 @@ impl ErrorBody {
         Self::new("invalid_request", false, "The request is invalid.")
     }
 
+    /// A missing path or an unmounted legacy share is retryable (F-053).
+    pub fn legacy_share_unavailable() -> Self {
+        Self::new(
+            "legacy_share_unavailable",
+            true,
+            "The legacy share is missing or not mounted; retry once it is available.",
+        )
+    }
+
+    /// A missing, unreadable or malformed channel.json, an unknown protocol
+    /// version or an unexpected role set (F-053).
+    pub fn legacy_channel_invalid() -> Self {
+        Self::new(
+            "legacy_channel_invalid",
+            false,
+            "The legacy channel descriptor is missing, unreadable or unsupported.",
+        )
+    }
+
+    /// The requested channel ID differs from the share's channel.json (F-053).
+    pub fn legacy_channel_mismatch() -> Self {
+        Self::new(
+            "legacy_channel_mismatch",
+            false,
+            "The requested channel ID does not match the legacy share.",
+        )
+    }
+
+    /// A local channel is already bound to a legacy share role (F-054).
+    pub fn legacy_conflict(reason: &str) -> Self {
+        Self::new(
+            "legacy_conflict",
+            false,
+            "The legacy attachment cannot perform this operation in its current state.",
+        )
+        .with_details(json!({"reason": reason}))
+    }
+
+    /// Another writer holds the role's advisory lock (F-054).
+    pub fn legacy_writer_conflict() -> Self {
+        Self::new(
+            "legacy_writer_conflict",
+            false,
+            "Another writer holds this legacy role's lock; stop the other poller first.",
+        )
+    }
+
+    /// A channel cannot become a legacy attachment because it already has a
+    /// remote transport or pending work (F-054).
+    pub fn legacy_not_isolated(reason: &str, counts: Option<Value>) -> Self {
+        Self::new(
+            "legacy_not_isolated",
+            false,
+            "Only a stopped local channel without another transport or pending work can be attached.",
+        )
+        .with_details(match counts {
+            Some(counts) => json!({"reason": reason, "counts": counts}),
+            None => json!({"reason": reason}),
+        })
+    }
+
+    /// The role map must name exactly OWNER and INFRA with two distinct agents
+    /// (F-054).
+    pub fn legacy_role_map_conflict() -> Self {
+        Self::new(
+            "legacy_role_map_conflict",
+            false,
+            "The role map must name two distinct agents for OWNER and INFRA.",
+        )
+    }
+
+    /// A legacy message or manifest failed verification (F-055). The import
+    /// refuses the whole run before any write; a damaged share is never
+    /// imported partially.
+    pub fn legacy_manifest_mismatch() -> Self {
+        Self::new(
+            "legacy_manifest_mismatch",
+            false,
+            "A legacy message, manifest or file digest does not match; nothing was imported.",
+        )
+    }
+
+    /// A legacy channel does not support this operation (F-054).
+    pub fn unsupported_legacy(capability: &str, capabilities: &[&str]) -> Self {
+        Self::new(
+            "unsupported_legacy",
+            false,
+            "This operation is not available on a legacy share channel.",
+        )
+        .with_details(json!({
+            "capability": capability,
+            "capabilities": capabilities,
+        }))
+    }
+
+    /// A cutover parity comparison found a mismatch (F-056). The details carry
+    /// the mismatched field names and content-free counts only.
+    pub fn legacy_parity_failed(fields: Vec<&str>, counts: Value) -> Self {
+        Self::new(
+            "legacy_parity_failed",
+            false,
+            "The legacy share and the imported channel differ; the cutover is not ready to activate.",
+        )
+        .with_details(json!({"fields": fields, "counts": counts}))
+    }
+
+    /// A rollback bundle could not be written (F-056). The state and the
+    /// attachment are unchanged and the operator retries into a fresh target.
+    pub fn legacy_export_failed(reason: &str) -> Self {
+        Self::new(
+            "legacy_export_failed",
+            false,
+            "The rollback bundle could not be written; nothing was changed.",
+        )
+        .with_details(json!({"reason": reason}))
+    }
+
+    /// A rollback bundle could not be written after the target was validated
+    /// and the channel was stopped (F-056). The channel stays stopped and the
+    /// operator must start it again before retrying.
+    pub fn legacy_export_failed_after_stop(reason: &str) -> Self {
+        Self::new(
+            "legacy_export_failed",
+            false,
+            "The rollback bundle could not be written after the channel was stopped; the channel stays stopped. Run `postquay channel start NAME` to resume, then retry into a fresh target.",
+        )
+        .with_details(json!({"reason": reason, "channel_stopped": true}))
+    }
+
     pub fn input_too_large() -> Self {
         Self::new(
             "input_too_large",
@@ -1004,7 +1133,8 @@ impl ErrorBody {
             | "insufficient_storage"
             | "backup_in_progress"
             | "backup_source_unavailable"
-            | "encryptor_unavailable" => 4,
+            | "encryptor_unavailable"
+            | "legacy_share_unavailable" => 4,
             "missing_context"
             | "ambiguous_binding"
             | "unknown_binding"
@@ -1094,6 +1224,20 @@ impl ErrorBody {
             // F-049: a usage refusal and a protocol mismatch are documented
             // exit 2, not the catch-all by accident.
             "unsupported_command" | "unsupported_protocol" => 2,
+            // F-053: an invalid or mismatched legacy channel is a usage
+            // refusal; the share itself being unavailable is exit 4 above.
+            "legacy_channel_invalid" | "legacy_channel_mismatch" => 2,
+            // F-054: a held writer lock or an attachment conflict is a
+            // conflict; the remaining legacy refusals are usage refusals.
+            "legacy_writer_conflict" | "legacy_conflict" => 6,
+            "legacy_not_isolated" | "legacy_role_map_conflict" | "unsupported_legacy" => 2,
+            // F-055: a verified share whose bytes no longer match the manifest is
+            // exit 8, distinct from a usage refusal or a conflict.
+            "legacy_manifest_mismatch" => 8,
+            // F-056: a parity mismatch is exit 8; a refused rollback target is
+            // a usage refusal.
+            "legacy_parity_failed" => 8,
+            "legacy_export_failed" => 2,
             // F-050: a target that drifted from the manifest is a conflict, not
             // a usage error; the remaining local refusals are exit 2.
             "skill_conflict" => 6,
@@ -1190,6 +1334,26 @@ mod tests {
         assert_eq!(value["error"]["code"].as_str(), Some("unsupported_command"));
         assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
         assert!(value.get("data").is_none());
+    }
+
+    #[test]
+    fn legacy_refusals_keep_the_documented_exit_codes() {
+        assert_eq!(ErrorBody::legacy_share_unavailable().exit_code(), 4);
+        assert!(ErrorBody::legacy_share_unavailable().retryable);
+        assert_eq!(ErrorBody::legacy_channel_invalid().exit_code(), 2);
+        assert_eq!(ErrorBody::legacy_channel_mismatch().exit_code(), 2);
+        assert_eq!(
+            ErrorBody::legacy_channel_invalid()
+                .with_details(json!({"protocol_version": 2, "supported": [1]}))
+                .details
+                .expect("details")["supported"],
+            json!([1])
+        );
+        assert_eq!(
+            ErrorBody::legacy_parity_failed(vec!["counts"], json!({"share": 2})).exit_code(),
+            8
+        );
+        assert_eq!(ErrorBody::legacy_export_failed("not_empty").exit_code(), 2);
     }
 
     #[test]

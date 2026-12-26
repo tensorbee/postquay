@@ -1,0 +1,17 @@
+# F-054 working review, pass 2 (Claude microscope)
+
+Branch: sprint/s10. Reviewed the uncommitted F-054 diff against .claude/plans/F-054-design.md and .claude/plans/S10-design-rulings.md after DeepSeek pass 1 (clean).
+
+Confirmed good: local migration 17 only (server 001-015, local 001-016 unchanged); the writer publishes temp-then-rename inside its own role directory only; manifest and file digests are verified before a body is read; symlinks refused; peer role and recipient role checked; lock conflict reported as legacy_writer_conflict (6); share file I/O runs on the adapter thread; ingest attribution is legacy provenance, never this device or session (S10-R5); unsupported_legacy covers the capability list; the two-home interop test is real.
+
+## Findings
+
+1. **Medium: ingest bypasses the F-028 spool bounds.** `verify_message` (src/legacy/adapter.rs ~860-890) copies every peer attachment into the spool with no per-file limit (`spool::MAX_FILE_BYTES`), no per-message count or byte limit (`MAX_MESSAGE_FILES`, `MAX_MESSAGE_BYTES`) and no scope quota (`MAX_SCOPE_BYTES` via the F-028 reservation). `protocol::parse_manifest` has no caps either. A peer manifest naming a huge or numerous file set fills the disk. Fix: check the manifest against the F-028 limits before any copy and reserve quota through the same accounting the local send path uses; refuse with a reported problem (for example `attachment_too_large` / `spool_quota_exceeded`) and copy nothing. Test each refusal.
+
+2. **Medium: copied spool files leak, and a waiting reply is recopied every poll.** Attachments are copied during verification, before `apply_ingest`. When `apply_ingest` returns `Retry` (parent or thread root not yet local), returns `Err`, or returns `Applied { inserted: false }`, the copied files have no `spool_files` row and stay on disk until the next service start sweep. `Retry` also removes the name from `seen`, so the next scan (default 1 s) re-hashes and re-copies every attachment again, leaking a fresh copy each poll for as long as the parent is missing. Fix: remove the copied files on every non-inserting outcome (off the service thread, through the adapter or file pool), and back off re-verification of a message waiting for its parent (for example re-check only after a new peer message is ingested or after an increasing delay, capped). Test that a reply whose parent is missing for many polls leaves no extra spool files and is ingested once the parent arrives.
+
+3. **Medium: an ID collision is absorbed silently.** `apply_ingest` uses `INSERT OR IGNORE INTO messages`; if a peer message ID equals an existing message in the channel with different content (for example a message this device authored, or a different earlier message), nothing is inserted, no problem is reported, and a `legacy_ingest` row is still written mapping the peer ID to the unrelated message. Fix: when the insert is ignored and there is no existing `legacy_ingest` row for that ID with the same `manifest_digest`, report `legacy_conflict` (with the role and relative directory, no content), write no ingest row and overwrite nothing (same rule as S10-R6). Test it.
+
+4. **Low: a transient journal error drops the message until restart.** On `Err` from `apply_ingest` the name stays in the adapter's `seen` set, so it is never retried in this run. Fix: send it back for a backed-off retry as in finding 2.
+
+Verdict: changes requested

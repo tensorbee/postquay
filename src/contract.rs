@@ -165,6 +165,9 @@ pub fn features(context: &Context, grant: &Grant) -> Value {
         // F-051: the real per-binding wake state is filled in by the service;
         // the static default is the local-notification mode.
         "wake": {"enabled": false, "verified": false, "host": Value::Null, "mode": "local"},
+        // F-054: the real attachment block is filled in by the service; every
+        // other channel keeps the disabled default.
+        "legacy": {"enabled": false},
     })
 }
 
@@ -383,6 +386,7 @@ mod tests {
         assert_eq!(features["claims"].as_bool(), Some(false));
         assert_eq!(features["coordination"].as_bool(), Some(false));
         assert_eq!(features["handovers"].as_bool(), Some(false));
+        assert_eq!(features["legacy"], json!({"enabled": false}));
     }
 
     #[test]

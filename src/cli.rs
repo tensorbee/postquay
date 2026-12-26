@@ -186,6 +186,38 @@ enum SkillsCommand {
     },
 }
 
+/// One read-only legacy inspection command (F-053).
+enum LegacyCommand {
+    Inventory {
+        share: String,
+        channel_id: Option<String>,
+    },
+    Attach {
+        share: String,
+        role: String,
+        channel: String,
+        map: String,
+    },
+    Detach {
+        channel: String,
+    },
+    Status {
+        channel: Option<String>,
+    },
+    Import {
+        share: String,
+        channel: String,
+        map: String,
+        dry_run: bool,
+    },
+    Cutover {
+        action: String,
+        channel: String,
+        out: Option<String>,
+        accept_unresolved: Option<u64>,
+    },
+}
+
 enum HistoryCommand {
     /// Preview retention eligibility for one channel (F-044).
     Preview {
@@ -319,6 +351,7 @@ enum Route {
     Backup(BackupCommand),
     Job(JobCommand),
     Skills(SkillsCommand),
+    Legacy(LegacyCommand),
     Bind {
         path: String,
         channel: String,
@@ -468,6 +501,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::Backup(command) => backup_command(command),
         Route::Job(command) => job_command(command),
         Route::Skills(command) => skills_command(command),
+        Route::Legacy(command) => legacy_command(command),
         Route::Bind {
             path,
             channel,
@@ -553,6 +587,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "coordination"
                         | "skills"
                         | "wake"
+                        | "legacy"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -568,6 +603,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "backup" => route_backup(rest),
         [first, rest @ ..] if first == "job" => route_job(rest),
         [first, rest @ ..] if first == "skills" => route_skills(rest),
+        [first, rest @ ..] if first == "legacy" => route_legacy(rest),
         [first, rest @ ..] if first == "bind" => route_bind(rest),
         [first, rest @ ..] if first == "roster" => route_roster(rest),
         [first, rest @ ..] if first == "sync" => route_sync(rest),
@@ -2087,6 +2123,342 @@ fn route_skills(args: &[String]) -> Route {
         },
         crate::skills::Action::Uninstall => SkillsCommand::Uninstall { host, project },
     })
+}
+
+/// `postquay legacy inventory --share PATH [--channel-id UUID] --json` (F-053),
+/// plus `legacy attach|detach|status` (F-054). Inventory is a standalone read
+/// that works with the service stopped; attach, detach and status go through
+/// the daemon. Every subcommand is refused inside an approved agent session
+/// before any parsing or read.
+fn route_legacy(args: &[String]) -> Route {
+    let Some(command) = args.first() else {
+        return Route::Failure(ErrorBody::missing_command());
+    };
+    match command.as_str() {
+        "inventory" => {
+            let mut share: Option<String> = None;
+            let mut channel_id: Option<String> = None;
+            let mut json = false;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--share" => {
+                        if share.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match args.get(index + 1) {
+                            Some(value) => share = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::invalid_request()),
+                        }
+                        index += 2;
+                    }
+                    "--channel-id" => {
+                        if channel_id.is_some() {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        match args.get(index + 1) {
+                            Some(value) => channel_id = Some(value.clone()),
+                            None => return Route::Failure(ErrorBody::invalid_request()),
+                        }
+                        index += 2;
+                    }
+                    "--json" => {
+                        if json {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        json = true;
+                        index += 1;
+                    }
+                    _ => return Route::Failure(ErrorBody::unsupported()),
+                }
+            }
+            if !json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let Some(share) = share else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            if let Some(channel_id) = &channel_id
+                && !crate::legacy::protocol::canonical_uuid(channel_id)
+            {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            Route::Legacy(LegacyCommand::Inventory { share, channel_id })
+        }
+        "cutover" => {
+            let Some(action) = args.get(1) else {
+                return Route::Failure(ErrorBody::missing_command());
+            };
+            let parsed = match parse_legacy_flags(&args[2..]) {
+                Ok(parsed) => parsed,
+                Err(error) => return Route::Failure(error),
+            };
+            if !parsed.json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            if parsed.share.is_some()
+                || parsed.role.is_some()
+                || parsed.map.is_some()
+                || parsed.dry_run
+            {
+                return Route::Failure(ErrorBody::unsupported());
+            }
+            let Some(channel) = parsed.channel else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            match action.as_str() {
+                "plan" | "freeze" | "import-delta" | "parity" | "activate" | "status" => {
+                    if parsed.out.is_some() {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
+                    if parsed.accept_unresolved.is_some() && action != "activate" {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
+                    Route::Legacy(LegacyCommand::Cutover {
+                        action: action.clone(),
+                        channel,
+                        out: None,
+                        accept_unresolved: parsed.accept_unresolved,
+                    })
+                }
+                "rollback-export" => {
+                    if parsed.accept_unresolved.is_some() {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
+                    let Some(out) = parsed.out else {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    };
+                    Route::Legacy(LegacyCommand::Cutover {
+                        action: "rollback-export".into(),
+                        channel,
+                        out: Some(out),
+                        accept_unresolved: None,
+                    })
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
+        "attach" | "detach" | "status" | "import" => {
+            let parsed = match parse_legacy_flags(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(error) => return Route::Failure(error),
+            };
+            if !parsed.json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            if parsed.accept_unresolved.is_some() {
+                return Route::Failure(ErrorBody::unsupported());
+            }
+            match command.as_str() {
+                "attach" => {
+                    if parsed.dry_run {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
+                    let (Some(share), Some(role), Some(channel), Some(map)) =
+                        (parsed.share, parsed.role, parsed.channel, parsed.map)
+                    else {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    };
+                    if !matches!(role.as_str(), "OWNER" | "INFRA") {
+                        return Route::Failure(ErrorBody::legacy_channel_invalid());
+                    }
+                    Route::Legacy(LegacyCommand::Attach {
+                        share,
+                        role,
+                        channel,
+                        map,
+                    })
+                }
+                "detach" => {
+                    if parsed.share.is_some()
+                        || parsed.role.is_some()
+                        || parsed.map.is_some()
+                        || parsed.dry_run
+                    {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
+                    let Some(channel) = parsed.channel else {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    };
+                    Route::Legacy(LegacyCommand::Detach { channel })
+                }
+                "import" => {
+                    if parsed.role.is_some() {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
+                    let (Some(share), Some(channel), Some(map)) =
+                        (parsed.share, parsed.channel, parsed.map)
+                    else {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    };
+                    Route::Legacy(LegacyCommand::Import {
+                        share,
+                        channel,
+                        map,
+                        dry_run: parsed.dry_run,
+                    })
+                }
+                _ => {
+                    if parsed.share.is_some()
+                        || parsed.role.is_some()
+                        || parsed.map.is_some()
+                        || parsed.dry_run
+                    {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
+                    Route::Legacy(LegacyCommand::Status {
+                        channel: parsed.channel,
+                    })
+                }
+            }
+        }
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+#[derive(Default)]
+struct LegacyFlags {
+    share: Option<String>,
+    role: Option<String>,
+    channel: Option<String>,
+    map: Option<String>,
+    out: Option<String>,
+    accept_unresolved: Option<u64>,
+    dry_run: bool,
+    json: bool,
+}
+
+fn parse_legacy_flags(args: &[String]) -> Result<LegacyFlags, ErrorBody> {
+    let mut flags = LegacyFlags::default();
+    let mut index = 0;
+    while index < args.len() {
+        let value = args.get(index + 1);
+        match args[index].as_str() {
+            "--share" => {
+                if flags.share.is_some() {
+                    return Err(ErrorBody::unsupported());
+                }
+                flags.share = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
+                index += 2;
+            }
+            "--role" => {
+                if flags.role.is_some() {
+                    return Err(ErrorBody::unsupported());
+                }
+                flags.role = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
+                index += 2;
+            }
+            "--channel" => {
+                if flags.channel.is_some() {
+                    return Err(ErrorBody::unsupported());
+                }
+                flags.channel = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
+                index += 2;
+            }
+            "--map" => {
+                if flags.map.is_some() {
+                    return Err(ErrorBody::unsupported());
+                }
+                flags.map = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
+                index += 2;
+            }
+            "--out" => {
+                if flags.out.is_some() {
+                    return Err(ErrorBody::unsupported());
+                }
+                flags.out = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
+                index += 2;
+            }
+            "--accept-unresolved" => {
+                if flags.accept_unresolved.is_some() {
+                    return Err(ErrorBody::unsupported());
+                }
+                let text = value.ok_or_else(ErrorBody::invalid_request)?;
+                if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(ErrorBody::invalid_request());
+                }
+                flags.accept_unresolved = Some(
+                    text.parse::<u64>()
+                        .map_err(|_| ErrorBody::invalid_request())?,
+                );
+                index += 2;
+            }
+            "--dry-run" => {
+                if flags.dry_run {
+                    return Err(ErrorBody::unsupported());
+                }
+                flags.dry_run = true;
+                index += 1;
+            }
+            "--json" => {
+                if flags.json {
+                    return Err(ErrorBody::unsupported());
+                }
+                flags.json = true;
+                index += 1;
+            }
+            _ => return Err(ErrorBody::unsupported()),
+        }
+    }
+    Ok(flags)
+}
+
+fn legacy_command(command: LegacyCommand) -> ExitCode {
+    match command {
+        LegacyCommand::Inventory { share, channel_id } => {
+            match crate::legacy::inventory(std::path::Path::new(&share), channel_id.as_deref()) {
+                Ok(data) => {
+                    let envelope = Envelope::success(
+                        domain::request_id(),
+                        json!({"service": "operator"}),
+                        data,
+                    );
+                    println!("{envelope}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => failure(error),
+            }
+        }
+        LegacyCommand::Attach {
+            share,
+            role,
+            channel,
+            map,
+        } => service_result(service::legacy_attach(&share, &role, &channel, &map)),
+        LegacyCommand::Detach { channel } => service_result(service::legacy_detach(&channel)),
+        LegacyCommand::Status { channel } => {
+            service_result(service::legacy_status(channel.as_deref()))
+        }
+        LegacyCommand::Import {
+            share,
+            channel,
+            map,
+            dry_run,
+        } => service_result(service::legacy_import(&share, &channel, &map, dry_run)),
+        LegacyCommand::Cutover {
+            action,
+            channel,
+            out,
+            accept_unresolved,
+        } => match action.as_str() {
+            "plan" => service_result(service::legacy_cutover_plan(&channel)),
+            "freeze" => service_result(service::legacy_cutover_freeze(&channel)),
+            "import-delta" => service_result(service::legacy_cutover_import_delta(&channel)),
+            "parity" => service_result(service::legacy_cutover_parity(&channel)),
+            "activate" => service_result(service::legacy_cutover_activate(
+                &channel,
+                accept_unresolved,
+            )),
+            "rollback-export" => {
+                let Some(out) = out else {
+                    return failure(ErrorBody::invalid_request());
+                };
+                service_result(service::legacy_cutover_rollback_export(&channel, &out))
+            }
+            "status" => service_result(service::legacy_cutover_status(&channel)),
+            _ => failure(ErrorBody::unsupported()),
+        },
+    }
 }
 
 fn skills_command(command: SkillsCommand) -> ExitCode {
@@ -4047,7 +4419,8 @@ fn service_exit_code(code: &str) -> u8 {
         | "remote_unavailable"
         | "profile_offline"
         | "queue_expired"
-        | "cursor_expired" => 4,
+        | "cursor_expired"
+        | "legacy_share_unavailable" => 4,
         "missing_context"
         | "ambiguous_binding"
         | "unknown_binding"
@@ -4097,7 +4470,11 @@ fn service_exit_code(code: &str) -> u8 {
         | "duty_exists"
         | "successor_revoked"
         | "coordinator_vacant"
-        | "lifecycle_conflict" => 6,
+        | "lifecycle_conflict"
+        | "legacy_writer_conflict"
+        | "legacy_conflict" => 6,
+        "legacy_manifest_mismatch" | "legacy_parity_failed" => 8,
+        "legacy_export_failed" => 2,
         "uncertain_outcome" => 7,
         "channel_not_open"
         | "invalid_recipient"
@@ -4518,6 +4895,110 @@ Usage:
                                 leave a shared root while another host is still
                                 registered. HOST is codex, antigravity, opencode,
                                 claude-code, omp or all.
+  postquay legacy inventory --share PATH [--channel-id UUID] --json
+                                Inspect an assumed v1 Desktop/comms share
+                                read-only. It reports the protocol version,
+                                channel ID, role state, manifests, message
+                                counts, bytes, ordered digest, duplicate IDs,
+                                broken chains and incomplete temporary
+                                directories, with no body, subject, attachment
+                                name or absolute path. A damaged share exits 0
+                                with a problems list; a missing share is
+                                legacy_share_unavailable (exit 4), an invalid or
+                                mismatched channel is legacy_channel_invalid or
+                                legacy_channel_mismatch (exit 2). It never
+                                writes to the share, opens no journal and works
+                                with the service stopped.
+  postquay legacy attach --share PATH --role OWNER|INFRA --channel NAME
+                         --map OWNER=AGENT,INFRA=AGENT --json
+                                Bind a stopped local channel to one legacy share
+                                role. The role map must name two distinct local
+                                agents. The adapter writes only inside its own
+                                role directory, takes an advisory role lock and
+                                publishes by temporary directory plus rename. It
+                                never starts the channel.
+  postquay legacy detach --channel NAME --json
+                                Stop the adapter, release the role lock and
+                                remove the attachment. Local messages, events,
+                                attachments and ingest rows stay; the share is
+                                never written or deleted.
+  postquay legacy status [--channel NAME] --json
+                                Report attached role, protocol version, state,
+                                freeze reason, last scan/publish times,
+                                pending/published/failed/held and ingested
+                                counts, and the last error. It never reads a
+                                body or subject. On a legacy share claims,
+                                coordinator transfers, handovers, server trim
+                                and purge, self-service membership and
+                                archive/restore answer unsupported_legacy
+                                (exit 2).
+  postquay legacy import --share PATH --channel NAME
+                         --map OWNER=AGENT,INFRA=AGENT [--dry-run] --json
+                                Idempotently import an assumed v1 share into an
+                                existing stopped local channel. It preserves the
+                                original message, thread, parent IDs, timestamps,
+                                kind and legacy manifest bytes, copies verified
+                                attachments through the private spool and writes
+                                legacy provenance, never this device or session.
+                                A reply whose parent is absent is skipped and
+                                reported; a second run inserts nothing; a changed
+                                message under the same ID is legacy_conflict
+                                (exit 6); a retired placeholder stays empty. A run
+                                is bounded to 500 messages or 256 MiB with
+                                has_more. A malformed message, manifest or file
+                                digest is legacy_manifest_mismatch (exit 8).
+                                --dry-run runs every preflight and writes
+                                nothing. It never writes to the share and emits
+                                no wake, receipt, claim or notification.
+  postquay legacy cutover plan --channel NAME --json
+                                Read the attached share read-only and record
+                                the cutover watermark as one `planned` row.
+                                Re-running on a planned cutover is idempotent.
+                                A second open cutover is legacy_conflict
+                                (exit 6). It leaves the adapter running.
+  postquay legacy cutover freeze --channel NAME --json
+                                Stop this device's adapter, mark every pending
+                                legacy publication held and record the freeze
+                                watermark, CASing planned -> frozen. It never
+                                locks or writes the peer role or the share;
+                                status reports whether the peer's .lock exists.
+  postquay legacy cutover import-delta --channel NAME --json
+                                Reuse F-055's bounded, idempotent import on the
+                                frozen channel and CAS frozen -> delta_imported
+                                only when the run is complete with no more.
+  postquay legacy cutover parity --channel NAME --json
+                                Compare counts, ordered IDs, per-message and
+                                ordered manifest digests, attachment digests,
+                                invalid share names and unresolved threads
+                                without any body. A share message counts as
+                                present only through import provenance, a live
+                                ingest or a published local message with the
+                                same digest and timestamp. A mismatch is
+                                legacy_parity_failed (exit 8) and leaves the
+                                state at delta_imported.
+  postquay legacy cutover activate --channel NAME
+                                  [--accept-unresolved COUNT] --json
+                                CAS parity_ok -> active and retire the
+                                attachment, leaving a plain local channel that
+                                starts with no role lock. Held publications
+                                stay held. Unresolved share replies refuse
+                                activation with legacy_conflict
+                                unresolved_replies (exit 6) until the operator
+                                passes the exact count; each accepted reply is
+                                recorded in legacy_quarantine as missing_parent
+                                and appears in a later rollback bundle.
+  postquay legacy cutover rollback-export --channel NAME --out DIR --json
+                                Write a legacy-layout bundle plus
+                                quarantine.json into DIR, verify every manifest
+                                and CAS to rolled_back, then re-enable the
+                                legacy writer and return held publications to
+                                pending. DIR must be empty, outside the share
+                                and never contain it; a refusal is
+                                legacy_export_failed (exit 2).
+  postquay legacy cutover status --channel NAME --json
+                                Content-free read of the persisted state,
+                                watermarks, parity report, quarantine counts and
+                                export directory.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -4906,6 +5387,10 @@ mod tests {
         assert_eq!(service_exit_code("thread_not_answered"), 2);
         assert_eq!(service_exit_code("message_too_large"), 2);
         assert_eq!(service_exit_code("invalid_payload"), 2);
+        assert_eq!(service_exit_code("legacy_manifest_mismatch"), 8);
+        assert_eq!(service_exit_code("legacy_conflict"), 6);
+        assert_eq!(service_exit_code("legacy_role_map_conflict"), 2);
+        assert_eq!(service_exit_code("legacy_not_isolated"), 2);
     }
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -5424,5 +5909,308 @@ mod tests {
             supervisor::SupervisorError::Invalid("test".into()),
         ));
         assert_eq!(failed.code, "install_failed");
+    }
+
+    #[test]
+    fn routes_legacy_inventory_and_requires_json() {
+        let channel = "11111111-1111-4111-8111-111111111111";
+        match route(
+            &args(&[
+                "legacy",
+                "inventory",
+                "--share",
+                "/tmp/synthetic-share",
+                "--channel-id",
+                channel,
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::Legacy(LegacyCommand::Inventory { share, channel_id }) => {
+                assert_eq!(share, "/tmp/synthetic-share");
+                assert_eq!(channel_id.as_deref(), Some(channel));
+            }
+            _ => panic!("expected legacy inventory"),
+        }
+        match route(
+            &args(&[
+                "legacy",
+                "inventory",
+                "--share",
+                "/tmp/synthetic-share",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::Legacy(LegacyCommand::Inventory { channel_id, .. }) => {
+                assert!(channel_id.is_none());
+            }
+            _ => panic!("expected legacy inventory"),
+        }
+        for values in [
+            &["legacy", "inventory", "--share", "/tmp/synthetic-share"][..],
+            &["legacy", "inventory", "--json"][..],
+            &["legacy", "inventory", "--share"][..],
+            &["legacy", "inventory", "--channel-id"][..],
+            &[
+                "legacy",
+                "inventory",
+                "--share",
+                "a",
+                "--share",
+                "b",
+                "--json",
+            ][..],
+            &["legacy", "inventory", "--share", "a", "--json", "--json"][..],
+            &["legacy", "inventory", "--share", "a", "--bogus", "--json"][..],
+            &["legacy", "inventory", "--share", "a", "extra", "--json"][..],
+            &[
+                "legacy",
+                "inventory",
+                "--share",
+                "a",
+                "--channel-id",
+                "not-a-uuid",
+                "--json",
+            ][..],
+            &["legacy", "status", "--share", "a", "--json"][..],
+            &["legacy"][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => assert!(
+                    matches!(
+                        error.code,
+                        "json_required"
+                            | "invalid_request"
+                            | "unsupported_command"
+                            | "missing_command"
+                    ),
+                    "unexpected code {} for {values:?}",
+                    error.code
+                ),
+                _ => panic!("expected a refusal for {values:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn routes_legacy_cutover_actions_and_requires_out_for_export() {
+        for action in [
+            "plan",
+            "freeze",
+            "import-delta",
+            "parity",
+            "activate",
+            "status",
+        ] {
+            match route(
+                &args(&[
+                    "legacy",
+                    "cutover",
+                    action,
+                    "--channel",
+                    "cleanroom",
+                    "--json",
+                ]),
+                false,
+            ) {
+                Route::Legacy(LegacyCommand::Cutover {
+                    action: got,
+                    channel,
+                    out,
+                    accept_unresolved,
+                }) => {
+                    assert_eq!(got, action);
+                    assert_eq!(channel, "cleanroom");
+                    assert!(out.is_none());
+                    assert!(accept_unresolved.is_none());
+                }
+                _ => panic!("expected cutover {action}"),
+            }
+        }
+        match route(
+            &args(&[
+                "legacy",
+                "cutover",
+                "rollback-export",
+                "--channel",
+                "cleanroom",
+                "--out",
+                "/tmp/synthetic-bundle",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::Legacy(LegacyCommand::Cutover {
+                action,
+                channel,
+                out,
+                accept_unresolved,
+            }) => {
+                assert_eq!(action, "rollback-export");
+                assert_eq!(channel, "cleanroom");
+                assert_eq!(out.as_deref(), Some("/tmp/synthetic-bundle"));
+                assert!(accept_unresolved.is_none());
+            }
+            _ => panic!("expected rollback-export"),
+        }
+        for values in [
+            &["legacy", "cutover", "plan", "--channel", "c"][..],
+            &["legacy", "cutover", "plan", "--json"][..],
+            &[
+                "legacy",
+                "cutover",
+                "plan",
+                "--channel",
+                "c",
+                "--share",
+                "s",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "plan",
+                "--channel",
+                "c",
+                "--out",
+                "o",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "rollback-export",
+                "--channel",
+                "c",
+                "--json",
+            ][..],
+            &["legacy", "cutover", "bogus", "--channel", "c", "--json"][..],
+            &["legacy", "cutover"][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => assert!(
+                    matches!(
+                        error.code,
+                        "json_required"
+                            | "invalid_request"
+                            | "unsupported_command"
+                            | "missing_command"
+                    ),
+                    "unexpected code {} for {values:?}",
+                    error.code
+                ),
+                _ => panic!("expected a refusal for {values:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn routes_the_activate_unresolved_acceptance_count() {
+        match route(
+            &args(&[
+                "legacy",
+                "cutover",
+                "activate",
+                "--channel",
+                "cleanroom",
+                "--accept-unresolved",
+                "1",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::Legacy(LegacyCommand::Cutover {
+                action,
+                accept_unresolved,
+                ..
+            }) => {
+                assert_eq!(action, "activate");
+                assert_eq!(accept_unresolved, Some(1));
+            }
+            _ => panic!("expected activate with a count"),
+        }
+        for values in [
+            &[
+                "legacy",
+                "cutover",
+                "activate",
+                "--channel",
+                "c",
+                "--accept-unresolved",
+                "-1",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "activate",
+                "--channel",
+                "c",
+                "--accept-unresolved",
+                "many",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "activate",
+                "--channel",
+                "c",
+                "--accept-unresolved",
+                "1",
+                "--accept-unresolved",
+                "1",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "plan",
+                "--channel",
+                "c",
+                "--accept-unresolved",
+                "1",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "rollback-export",
+                "--channel",
+                "c",
+                "--out",
+                "o",
+                "--accept-unresolved",
+                "1",
+                "--json",
+            ][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => assert!(
+                    matches!(error.code, "invalid_request" | "unsupported_command"),
+                    "unexpected code {} for {values:?}",
+                    error.code
+                ),
+                _ => panic!("expected a refusal for {values:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_is_forbidden_inside_an_agent_session() {
+        match route(
+            &args(&[
+                "legacy",
+                "inventory",
+                "--share",
+                "/tmp/synthetic-share",
+                "--json",
+            ]),
+            true,
+        ) {
+            Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
+            _ => panic!("expected operator_forbidden"),
+        }
     }
 }

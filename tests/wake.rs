@@ -1630,3 +1630,197 @@ mod acceptance {
         drop(workspace);
     }
 }
+
+fn legacy_manifest_digest(files: &[(&str, u64, String)]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut first = true;
+    for (offset, (name, size, sha)) in files.iter().enumerate() {
+        for field in [
+            (offset + 1).to_string(),
+            (*name).to_owned(),
+            size.to_string(),
+            sha.clone(),
+        ] {
+            if !first {
+                hasher.update([0]);
+            }
+            hasher.update(field.as_bytes());
+            first = false;
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn legacy_message_sha(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn write_peer_message(share: &Path, id: &str, created_at: &str) {
+    let body = b"synthetic legacy wake body 5f054";
+    let dir = share.join("OWNER").join(id);
+    fs::create_dir_all(&dir).expect("message dir");
+    fs::write(dir.join("body.txt"), body).expect("body");
+    let message = json!({
+        "message_id": id,
+        "thread_id": id,
+        "parent_id": null,
+        "sender_role": "OWNER",
+        "recipient_role": "INFRA",
+        "kind": "question",
+        "subject": "synthetic legacy wake subject 5f054",
+        "requires_response": true,
+        "created_at": created_at,
+        "body_file": "body.txt",
+    })
+    .to_string();
+    fs::write(dir.join("message.json"), &message).expect("message");
+    let files = [
+        ("body.txt", body.len() as u64, legacy_message_sha(body)),
+        (
+            "message.json",
+            message.len() as u64,
+            legacy_message_sha(message.as_bytes()),
+        ),
+    ];
+    let manifest = json!({
+        "files": files
+            .iter()
+            .map(|(name, size, sha)| json!({"name": name, "size_bytes": size, "sha256": sha}))
+            .collect::<Vec<_>>(),
+        "manifest_digest": legacy_manifest_digest(&files),
+    })
+    .to_string();
+    fs::write(dir.join("manifest.json"), manifest).expect("manifest");
+}
+
+/// F-054: a live legacy ingest records delivery for the recipient binding and
+/// considers a wake, while a stopped channel ingests nothing and never notifies.
+#[test]
+fn a_live_legacy_ingest_records_delivery_and_a_stopped_channel_does_not() {
+    let home = agent::home();
+    fs::create_dir_all(&home).expect("state dir");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let share = home.join("legacy-share");
+    fs::create_dir_all(share.join("OWNER")).expect("owner");
+    fs::create_dir_all(share.join("INFRA")).expect("infra");
+    fs::write(
+        share.join("channel.json"),
+        json!({
+            "protocol_version": 1,
+            "channel_id": "11111111-1111-4111-8111-111111111111",
+            "roles": ["OWNER", "INFRA"],
+            "poll_interval_ms": 250,
+            "created_at": "2026-01-02T03:04:05.678Z",
+        })
+        .to_string(),
+    )
+    .expect("channel");
+
+    let guard = agent::start(&home);
+    agent::wait_ready(&home);
+    let created = agent::run(
+        &home,
+        &["channel", "create", "cleanroom", "--agent", "owner"],
+    );
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stdout)
+    );
+    let attached = agent::run(
+        &home,
+        &[
+            "legacy",
+            "attach",
+            "--share",
+            share.to_str().expect("share"),
+            "--role",
+            "INFRA",
+            "--channel",
+            "cleanroom",
+            "--map",
+            "OWNER=owner,INFRA=infra",
+            "--json",
+        ],
+    );
+    assert!(
+        attached.status.success(),
+        "{}",
+        String::from_utf8_lossy(&attached.stdout)
+    );
+    let workspace = home.join("ws");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let binding = agent::bind(&home, &workspace, "cleanroom", "infra");
+    let started = agent::run(&home, &["channel", "start", "cleanroom"]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stdout)
+    );
+
+    let first = Uuid::new_v4().to_string();
+    write_peer_message(&share, &first, "2026-01-02T03:04:05.678Z");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+        let received: Option<String> = connection
+            .query_row(
+                "SELECT received_at FROM wake_records
+                 WHERE binding_id = ?1 AND message_id = ?2",
+                rusqlite::params![&binding, &first],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        if received.is_some() {
+            let notified: Option<String> = connection
+                .query_row(
+                    "SELECT notified_at FROM wake_records
+                     WHERE binding_id = ?1 AND message_id = ?2",
+                    rusqlite::params![&binding, &first],
+                    |row| row.get(0),
+                )
+                .expect("notified");
+            assert!(
+                notified.is_some(),
+                "a running channel records the notification"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the live legacy ingest did not record delivery"
+        );
+        sleep(Duration::from_millis(25));
+    }
+
+    // A stopped channel ingests nothing and never notifies.
+    let stopped = agent::run(&home, &["channel", "stop", "cleanroom"]);
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stdout)
+    );
+    let second = Uuid::new_v4().to_string();
+    write_peer_message(&share, &second, "2026-01-02T03:04:06.678Z");
+    sleep(Duration::from_millis(750));
+    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let messages: i64 = connection
+        .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+        .expect("messages");
+    assert_eq!(messages, 1, "a stopped channel ingests nothing");
+    let wake: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM wake_records WHERE message_id = ?1",
+            rusqlite::params![&second],
+            |row| row.get(0),
+        )
+        .expect("wake count");
+    assert_eq!(wake, 0, "a stopped channel does not notify");
+
+    drop(guard);
+    let _ = fs::remove_dir_all(&home);
+}

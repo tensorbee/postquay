@@ -1171,3 +1171,336 @@ fn skills_exit_codes_match_the_documented_mapping() {
         Some("skill_unmanaged")
     );
 }
+
+#[test]
+fn help_lists_the_read_only_legacy_inventory_surface() {
+    let output = postquay(&["--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    assert!(help.contains("postquay legacy inventory --share PATH [--channel-id UUID] --json"));
+    assert!(help.contains("postquay legacy attach --share PATH --role OWNER|INFRA --channel NAME"));
+    assert!(help.contains("postquay legacy detach --channel NAME --json"));
+    assert!(help.contains("postquay legacy status [--channel NAME] --json"));
+    assert!(help.contains("postquay legacy import --share PATH --channel NAME"));
+    assert!(help.contains("postquay legacy cutover plan --channel NAME --json"));
+    assert!(help.contains("postquay legacy cutover freeze --channel NAME --json"));
+    assert!(help.contains("postquay legacy cutover import-delta --channel NAME --json"));
+    assert!(help.contains("postquay legacy cutover parity --channel NAME --json"));
+    assert!(help.contains("postquay legacy cutover activate --channel NAME"));
+    assert!(help.contains("[--accept-unresolved COUNT] --json"));
+    assert!(help.contains("unresolved_replies"));
+    assert!(
+        help.contains("postquay legacy cutover rollback-export --channel NAME --out DIR --json")
+    );
+    assert!(help.contains("postquay legacy cutover status --channel NAME --json"));
+    assert!(help.contains("legacy_parity_failed"));
+    assert!(help.contains("legacy_export_failed"));
+    assert!(help.contains("legacy_manifest_mismatch"));
+    assert!(help.contains("legacy_share_unavailable"));
+    assert!(help.contains("legacy_channel_invalid"));
+    assert!(help.contains("legacy_channel_mismatch"));
+    assert!(help.contains("unsupported_legacy"));
+}
+
+#[test]
+fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
+    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let share = dir.join("share");
+    std::fs::create_dir_all(&share).expect("share");
+
+    for (values, code) in [
+        (
+            &["legacy", "inventory", "--share", "share"][..],
+            "json_required",
+        ),
+        (&["legacy", "inventory", "--json"][..], "invalid_request"),
+        (&["legacy", "inventory", "--share"][..], "invalid_request"),
+        (
+            &["legacy", "inventory", "--channel-id"][..],
+            "invalid_request",
+        ),
+        (
+            &[
+                "legacy",
+                "inventory",
+                "--share",
+                "a",
+                "--share",
+                "b",
+                "--json",
+            ][..],
+            "unsupported_command",
+        ),
+        (
+            &["legacy", "inventory", "--share", "a", "--json", "--json"][..],
+            "unsupported_command",
+        ),
+        (
+            &["legacy", "inventory", "--share", "a", "--bogus", "--json"][..],
+            "unsupported_command",
+        ),
+        (
+            &["legacy", "inventory", "--share", "a", "extra", "--json"][..],
+            "unsupported_command",
+        ),
+        (
+            &[
+                "legacy",
+                "inventory",
+                "--share",
+                "a",
+                "--channel-id",
+                "not-a-uuid",
+                "--json",
+            ][..],
+            "invalid_request",
+        ),
+        (
+            &["legacy", "status", "--share", "a", "--json"][..],
+            "unsupported_command",
+        ),
+        (&["legacy"][..], "missing_command"),
+    ] {
+        let output = postquay_in(&dir, values);
+        assert_eq!(output.status.code(), Some(2), "{values:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some(code),
+            "{values:?}"
+        );
+    }
+
+    let output = postquay_in(
+        &dir,
+        &["legacy", "inventory", "--share", "absent", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("legacy_share_unavailable")
+    );
+}
+
+#[test]
+fn legacy_attach_detach_status_require_json_and_their_fields() {
+    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    for (values, code) in [
+        (
+            &[
+                "legacy",
+                "attach",
+                "--share",
+                "a",
+                "--role",
+                "OWNER",
+                "--channel",
+                "cleanroom",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+            ][..],
+            "json_required",
+        ),
+        (
+            &[
+                "legacy",
+                "attach",
+                "--share",
+                "a",
+                "--role",
+                "OWNER",
+                "--channel",
+                "cleanroom",
+                "--json",
+            ][..],
+            "invalid_request",
+        ),
+        (
+            &[
+                "legacy",
+                "attach",
+                "--share",
+                "a",
+                "--role",
+                "BAD",
+                "--channel",
+                "cleanroom",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--json",
+            ][..],
+            "legacy_channel_invalid",
+        ),
+        (&["legacy", "detach", "--json"][..], "invalid_request"),
+        (
+            &[
+                "legacy",
+                "detach",
+                "--share",
+                "a",
+                "--channel",
+                "c",
+                "--json",
+            ][..],
+            "unsupported_command",
+        ),
+        (
+            &["legacy", "status", "--share", "a", "--json"][..],
+            "unsupported_command",
+        ),
+    ] {
+        let output = postquay_in(&dir, values);
+        assert_eq!(output.status.code(), Some(2), "{values:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some(code),
+            "{values:?}"
+        );
+    }
+
+    // A valid status without a running service is the documented exit 4.
+    let output = postquay_in(&dir, &["legacy", "status", "--json"]);
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("service_unavailable")
+    );
+}
+
+#[test]
+fn legacy_import_requires_json_and_its_fields() {
+    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    for (values, code) in [
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--channel",
+                "migration",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+            ][..],
+            "json_required",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--channel",
+                "migration",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--json",
+            ][..],
+            "invalid_request",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--channel",
+                "migration",
+                "--json",
+            ][..],
+            "invalid_request",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--json",
+            ][..],
+            "invalid_request",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--role",
+                "OWNER",
+                "--channel",
+                "migration",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--json",
+            ][..],
+            "unsupported_command",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--channel",
+                "migration",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--dry-run",
+                "--dry-run",
+                "--json",
+            ][..],
+            "unsupported_command",
+        ),
+        (
+            &[
+                "legacy",
+                "import",
+                "--share",
+                "a",
+                "--channel",
+                "migration",
+                "--map",
+                "OWNER=owner,INFRA=infra",
+                "--bogus",
+                "--json",
+            ][..],
+            "unsupported_command",
+        ),
+    ] {
+        let output = postquay_in(&dir, values);
+        assert_eq!(output.status.code(), Some(2), "{values:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some(code),
+            "{values:?}"
+        );
+    }
+
+    // A valid import without a running service is the documented exit 4; the
+    // daemon performs the preflight and the role-map check.
+    let output = postquay_in(
+        &dir,
+        &[
+            "legacy",
+            "import",
+            "--share",
+            "a",
+            "--channel",
+            "migration",
+            "--map",
+            "OWNER=owner,INFRA=infra",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("service_unavailable")
+    );
+}

@@ -1,7 +1,7 @@
-//! Local journal schema 16 migration through the real `postquay service start`
+//! Local journal schema 19 migration through the real `postquay service start`
 //! binary. The detailed migration unit tests live in `src/journal.rs`; this
-//! test proves the checked-in schema-1 fixture upgrades in place to schema 16,
-//! stays at version 16 across restarts and creates no plaintext profile sidecar.
+//! test proves the checked-in schema-1 fixture upgrades in place to schema 19,
+//! stays at version 19 across restarts and creates no plaintext profile sidecar.
 
 use serde_json::Value;
 use std::fs;
@@ -124,7 +124,7 @@ fn profiles_empty(database: &Path) -> bool {
 }
 
 #[test]
-fn upgrades_the_schema_one_fixture_and_keeps_version_sixteen_across_restarts() {
+fn upgrades_the_schema_one_fixture_and_keeps_version_nineteen_across_restarts() {
     let home = home();
     let database = home.join("journal.sqlite");
     fs::copy(fixture(), &database).expect("copy fixture");
@@ -134,7 +134,7 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_sixteen_across_restarts() {
     wait_ready(&home);
     stop(&home, guard);
 
-    assert_eq!(version(&database), 16);
+    assert_eq!(version(&database), 19);
     assert!(profiles_empty(&database));
     {
         let connection = rusqlite::Connection::open(&database).expect("open database");
@@ -471,13 +471,237 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_sixteen_across_restarts() {
             record_sql.contains("coalesced INTEGER NOT NULL DEFAULT 0"),
             "schema 16 keeps the coalesced counter"
         );
+        for table in ["legacy_attachments", "legacy_ingest", "legacy_publish"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("schema 17 table");
+            assert!(exists, "{table} must exist after the schema 17 upgrade");
+        }
+        let publish_index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+                 AND name='legacy_publish_by_state')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema 17 index");
+        assert!(publish_index);
+        let attachment_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_attachments')
+                 WHERE name IN ('channel_id','share_root','role','role_map_json',
+                                'legacy_channel_id','protocol_version','poll_interval_ms',
+                                'state','freeze_reason','attached_at','last_scan_at',
+                                'last_publish_at','last_error','updated_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_attachments columns");
+        assert_eq!(attachment_columns, 14);
+        let ingest_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_ingest')
+                 WHERE name IN ('channel_id','legacy_message_id','message_id',
+                                'sender_role','manifest_digest','ingested_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_ingest columns");
+        assert_eq!(ingest_columns, 6);
+        let publish_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_publish')
+                 WHERE name IN ('channel_id','message_id','state','attempts',
+                                'last_error','created_at','updated_at','published_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_publish columns");
+        assert_eq!(publish_columns, 8);
+        let attachments_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='legacy_attachments'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_attachments sql");
+        assert!(
+            attachments_sql.contains("poll_interval_ms BETWEEN 250 AND 60000"),
+            "schema 17 bounds the poll interval"
+        );
+        assert!(
+            attachments_sql.contains("state IN ('idle','running','frozen','retired')"),
+            "schema 17 constrains the attachment state"
+        );
+        let publish_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='legacy_publish'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_publish sql");
+        assert!(
+            publish_sql.contains("state IN ('pending','published','failed','held')"),
+            "schema 17 constrains the publish state"
+        );
+        for table in ["legacy_import_batches", "legacy_import_messages"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("schema 18 table");
+            assert!(exists, "{table} must exist after the schema 18 upgrade");
+        }
+        let import_index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+                 AND name='legacy_import_messages_by_batch')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema 18 index");
+        assert!(import_index);
+        let batch_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_import_batches')
+                 WHERE name IN ('batch_id','channel_id','legacy_channel_id','share_root',
+                                'role_map_json','state','started_at','finished_at',
+                                'message_count','attachment_count','bytes',
+                                'unresolved_count','honoured_retirements','ordered_digest',
+                                'has_more','last_error')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_import_batches columns");
+        assert_eq!(batch_columns, 16);
+        let import_message_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_import_messages')
+                 WHERE name IN ('channel_id','legacy_message_id','message_id','thread_id',
+                                'parent_id','sender_role','recipient_role',
+                                'legacy_created_at','manifest_digest','manifest_json',
+                                'batch_id','imported_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_import_messages columns");
+        assert_eq!(import_message_columns, 12);
+        let batch_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table'
+                 AND name='legacy_import_batches'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_import_batches sql");
+        assert!(
+            batch_sql.contains("state IN ('running','complete','partial','abandoned')"),
+            "schema 18 constrains the batch state"
+        );
+        let import_message_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table'
+                 AND name='legacy_import_messages'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_import_messages sql");
+        assert!(
+            import_message_sql.contains("length(manifest_json) BETWEEN 2 AND 65536"),
+            "schema 18 bounds the stored manifest bytes"
+        );
+        assert!(
+            import_message_sql
+                .contains("REFERENCES legacy_import_batches(batch_id) ON DELETE RESTRICT"),
+            "schema 18 keeps a provenance row from losing its batch"
+        );
+    }
+
+    // Schema 19: the cutover state machine and its content-free quarantine.
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open database");
+        for table in ["legacy_cutovers", "legacy_quarantine"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("schema 19 table");
+            assert!(exists, "{table} must exist after the schema 19 upgrade");
+        }
+        let index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+                 AND name='legacy_cutover_one_open')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema 19 index");
+        assert!(index);
+        let cutover_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_cutovers')
+                 WHERE name IN ('cutover_id','channel_id','legacy_channel_id','share_root',
+                                'role','role_map_json','state','plan_at',
+                                'plan_message_count','plan_ordered_digest','freeze_at',
+                                'freeze_message_count','freeze_ordered_digest',
+                                'delta_batch_id','parity_at','parity_report_json',
+                                'activated_at','rolled_back_at','rollback_export_dir',
+                                'rollback_report_json','rollback_reason','updated_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_cutovers columns");
+        assert_eq!(cutover_columns, 22);
+        let quarantine_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_quarantine')
+                 WHERE name IN ('cutover_id','item_id','item_kind','reason',
+                                'detail_json','recorded_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_quarantine columns");
+        assert_eq!(quarantine_columns, 6);
+        let cutover_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='legacy_cutovers'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_cutovers sql");
+        assert!(
+            cutover_sql.contains(
+                "state IN ('planned','frozen','delta_imported','parity_ok','active','rolled_back')"
+            ),
+            "schema 19 constrains the cutover state"
+        );
+        assert!(
+            cutover_sql.contains("REFERENCES legacy_import_batches(batch_id) ON DELETE RESTRICT"),
+            "schema 19 keeps a delta batch referenced"
+        );
+        let index_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='legacy_cutover_one_open'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_cutover_one_open sql");
+        assert!(index_sql.contains("WHERE state <> 'rolled_back'"));
     }
 
     for _ in 0..2 {
         let guard = start(&home);
         wait_ready(&home);
         stop(&home, guard);
-        assert_eq!(version(&database), 16);
+        assert_eq!(version(&database), 19);
         assert!(profiles_empty(&database));
     }
 
@@ -511,7 +735,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     {
         let connection = rusqlite::Connection::open(&database).expect("open");
         connection
-            .execute_batch("PRAGMA user_version = 17;")
+            .execute_batch("PRAGMA user_version = 20;")
             .expect("version");
     }
     let output = run(&newer, &["service", "start"]);
@@ -522,7 +746,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     );
     assert_eq!(
         version(&database),
-        17,
+        20,
         "the refusal must not modify the database"
     );
     let _ = fs::remove_dir_all(&newer);
@@ -683,4 +907,26 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
         "an incomplete version 10 must be refused without migration"
     );
     let _ = fs::remove_dir_all(&incomplete_ten);
+
+    // Version 18 without the import batch table, provenance table or index.
+    let incomplete_eighteen = home();
+    let database = incomplete_eighteen.join("journal.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open");
+        connection
+            .execute_batch("PRAGMA user_version = 18;")
+            .expect("version");
+    }
+    let output = run(&incomplete_eighteen, &["service", "start"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("journal_error")
+    );
+    assert_eq!(
+        version(&database),
+        18,
+        "an incomplete version 18 must be refused without migration"
+    );
+    let _ = fs::remove_dir_all(&incomplete_eighteen);
 }

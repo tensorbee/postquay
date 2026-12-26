@@ -3149,6 +3149,11 @@ fn publish(
             )
             .map_err(|_| local_record_failed())?;
     }
+    // F-054: an attached legacy channel inserts its durable publish row inside
+    // this same transaction. With no attachment it is a no-op; an unmapped
+    // recipient is refused before the message commits, so the local and share
+    // views cannot diverge.
+    crate::legacy::adapter::enqueue_publication(&transaction, &context.channel_id, &message_id)?;
     transaction.commit().map_err(|_| journal_error())?;
 
     receipt_for_operation(connection, context, &message.operation_id)

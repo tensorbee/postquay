@@ -58,3 +58,7 @@ Generated from done stories and completion records.
 | F-050 | Install and update runtime skills | S09 | S | not measured | 2026-12-25 |
 | F-051 | Notifications and wake receipts | S09 | M | not measured | 2026-12-25 |
 | F-052 | Five-host compatibility pilot | S09 | M | not measured | 2026-12-25 |
+| F-053 | Read-only legacy inventory | S10 | S | not measured | 2026-12-25 |
+| F-054 | Legacy share adapter | S10 | M | not measured | 2026-12-25 |
+| F-055 | Idempotent history import | S10 | M | not measured | 2026-12-25 |
+| F-056 | Cutover and rollback rehearsal | S10 | M | not measured | 2026-12-26 |
