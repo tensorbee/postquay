@@ -877,6 +877,9 @@ fn launch_starts_in_the_pinned_root_and_identity_survives_cd() {
     cleanup(&home);
 }
 
+// Linux's memfd and macOS's unlinked shared-memory object are both seekable,
+// so one inherited handle can serve several CLI calls. The macOS native suite
+// also runs two commands and a send inside one approved session.
 #[test]
 fn same_inherited_handle_supports_repeated_cli_calls() {
     let home = home();

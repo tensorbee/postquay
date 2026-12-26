@@ -4154,7 +4154,7 @@ fn session_launch(
     program: String,
     args: Vec<String>,
 ) -> ExitCode {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return failure(ErrorBody::unsupported_platform());
     }
     let value = match service::session_launch(&binding, ttl_seconds) {
@@ -4205,7 +4205,7 @@ fn session_launch(
 }
 
 fn session_revoke(session_id: &str) -> ExitCode {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return failure(ErrorBody::unsupported_platform());
     }
     service_result(service::session_revoke(session_id))
@@ -4848,9 +4848,12 @@ Usage:
   postquay service pause        Pause local scheduling.
   postquay service resume       Resume local scheduling.
   postquay service install-at-login
-                                Install the opt-in Linux systemd user unit.
+                                Install opt-in login startup: a Linux systemd
+                                user unit or a macOS launchd plist. macOS prints
+                                the launchctl bootstrap and bootout commands and
+                                never changes the login session itself.
   postquay service uninstall-at-login
-                                Remove the owned Linux systemd user unit.
+                                Remove the owned Linux unit or macOS plist.
   postquay doctor [--json] [--bundle PATH] [--require-service]
                                 Client-install diagnostic: binary, install,
                                 state, read-only journal, service, profile and
@@ -5374,10 +5377,12 @@ capability is passed through a protected inherited handle, never argv,
 environment or logs. A session pins one binding, channel generation, agent,
 instance, allowed actions and expiry. Restart or revoke invalidates it; launch
 a new session to continue. Direct agent commands fail with session_required.
-Linux session handles are implemented; macOS and Windows session launch is
-deferred to F-065. The foreground service is available on Unix and Windows.
-Login installation is implemented for Linux systemd user units; macOS and
-Windows login integration is deferred to F-065. Context, send, reply and
+Linux session handles use a sealed memfd and macOS uses an unlinked, read-only
+shared-memory handle on file descriptor 3; Windows session launch remains
+unsupported_platform (S11-O1).
+The foreground service is available on Unix and Windows. Login installation is
+implemented for Linux systemd user units and macOS launchd plists; Windows login
+integration is deferred by S11-O1. Context, send, reply and
 receipt are implemented for local channels and for remote profile channels;
 inbox and thread read the local journal, including remote rows ingested by
 ordered catch-up. Messages are plaintext; a remote send stages an outbox row,

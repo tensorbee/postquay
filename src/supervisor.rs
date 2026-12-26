@@ -1,8 +1,10 @@
 //! Opt-in login registration for the local service.
 //!
 //! Linux uses a systemd user unit and an owned `default.target.wants` link.
-//! macOS and Windows return `Unsupported` until F-065. Registration never
-//! overwrites an unrelated unit and never calls the user manager.
+//! macOS writes an owned launchd plist and prints the `launchctl` commands for
+//! the operator; it never calls `launchctl` itself. Windows returns
+//! `Unsupported` (deferred by S11-O1). Registration never overwrites an
+//! unrelated unit or plist and never calls the user manager.
 
 use std::fmt;
 use std::io;
@@ -10,7 +12,7 @@ use std::path::PathBuf;
 
 #[derive(Debug)]
 pub enum SupervisorError {
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
     Unsupported,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Invalid(String),
@@ -49,12 +51,17 @@ pub struct Installation {
     pub unit_path: PathBuf,
     pub wants_path: PathBuf,
     pub changed: bool,
+    /// Operator commands to activate the registration. Empty on Linux, which
+    /// has no separate activation step.
+    pub activation_commands: Vec<String>,
 }
 
 pub struct Removal {
     pub unit_path: PathBuf,
     pub wants_path: PathBuf,
     pub changed: bool,
+    /// Operator commands to deactivate the registration. Empty on Linux.
+    pub deactivation_commands: Vec<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -63,7 +70,12 @@ pub fn install(state: &std::path::Path) -> Result<Installation, SupervisorError>
     linux::install_for(&exe, state)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn install(state: &std::path::Path) -> Result<Installation, SupervisorError> {
+    macos::install_for(state)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn install(_state: &std::path::Path) -> Result<Installation, SupervisorError> {
     Err(SupervisorError::Unsupported)
 }
@@ -73,7 +85,12 @@ pub fn uninstall() -> Result<Removal, SupervisorError> {
     linux::uninstall()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn uninstall() -> Result<Removal, SupervisorError> {
+    macos::uninstall()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn uninstall() -> Result<Removal, SupervisorError> {
     Err(SupervisorError::Unsupported)
 }
@@ -83,9 +100,311 @@ pub fn is_installed() -> Result<bool, SupervisorError> {
     linux::is_installed()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn is_installed() -> Result<bool, SupervisorError> {
+    macos::is_installed()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn is_installed() -> Result<bool, SupervisorError> {
     Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::{Installation, Removal, SupervisorError};
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    const LABEL: &str = "dev.postquay.service";
+    const PLIST_NAME: &str = "dev.postquay.service.plist";
+    const MARKER: &str =
+        "<!-- Managed by Postquay; remove with: postquay service uninstall-at-login -->";
+    const PLIST_MODE: u32 = 0o600;
+
+    pub fn install_for(state: &Path) -> Result<Installation, SupervisorError> {
+        let home = home()?;
+        let exe = std::env::current_exe().map_err(SupervisorError::Io)?;
+        install_at(&home, &exe, state)
+    }
+
+    pub fn uninstall() -> Result<Removal, SupervisorError> {
+        let home = home()?;
+        uninstall_at(&home)
+    }
+
+    pub fn is_installed() -> Result<bool, SupervisorError> {
+        let home = home()?;
+        is_installed_at(&home)
+    }
+
+    fn home() -> Result<PathBuf, SupervisorError> {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| SupervisorError::Invalid("HOME is not set".into()))?;
+        let path = PathBuf::from(home);
+        if !path.is_absolute() {
+            return Err(SupervisorError::Invalid(
+                "the user home directory must be absolute".into(),
+            ));
+        }
+        Ok(path)
+    }
+
+    fn plist_path(home: &Path) -> PathBuf {
+        home.join("Library").join("LaunchAgents").join(PLIST_NAME)
+    }
+
+    fn install_at(home: &Path, exe: &Path, state: &Path) -> Result<Installation, SupervisorError> {
+        let plist = plist_path(home);
+        let content = plist_content(exe, state)?;
+        let agents = plist
+            .parent()
+            .ok_or_else(|| SupervisorError::Invalid("plist path has no parent".into()))?;
+        ensure_dir(&home.join("Library"))?;
+        ensure_dir(agents)?;
+
+        let existing = read_regular_optional(&plist)?;
+        let changed = match &existing {
+            Some(current) if current == content.as_bytes() => false,
+            Some(current) => {
+                if !is_owned(current) {
+                    return Err(SupervisorError::Conflict(format!(
+                        "{} is not managed by Postquay",
+                        plist.display()
+                    )));
+                }
+                atomic_write(&plist, content.as_bytes(), PLIST_MODE)?;
+                true
+            }
+            None => {
+                atomic_write(&plist, content.as_bytes(), PLIST_MODE)?;
+                true
+            }
+        };
+
+        Ok(Installation {
+            unit_path: plist.clone(),
+            wants_path: plist.clone(),
+            changed,
+            activation_commands: vec![bootstrap_command(&plist)?, bootout_command(&plist)?],
+        })
+    }
+
+    fn uninstall_at(home: &Path) -> Result<Removal, SupervisorError> {
+        let plist = plist_path(home);
+        let existing = read_regular_optional(&plist)?;
+        if existing.as_ref().is_some_and(|content| !is_owned(content)) {
+            return Err(SupervisorError::Conflict(format!(
+                "{} is not managed by Postquay",
+                plist.display()
+            )));
+        }
+        let changed = match existing {
+            Some(_) => {
+                fs::remove_file(&plist)?;
+                true
+            }
+            None => false,
+        };
+        let deactivation_commands = if changed {
+            vec![bootout_command(&plist)?]
+        } else {
+            Vec::new()
+        };
+        Ok(Removal {
+            unit_path: plist.clone(),
+            wants_path: plist,
+            changed,
+            deactivation_commands,
+        })
+    }
+
+    fn is_installed_at(home: &Path) -> Result<bool, SupervisorError> {
+        let plist = plist_path(home);
+        let content = match read_regular_optional(&plist)? {
+            Some(content) => content,
+            None => return Ok(false),
+        };
+        if !is_owned(&content) {
+            return Ok(false);
+        }
+        let exe = std::env::current_exe().map_err(SupervisorError::Io)?;
+        let exe = exe
+            .to_str()
+            .ok_or_else(|| SupervisorError::Invalid("the executable path is not UTF-8".into()))?;
+        let text = String::from_utf8_lossy(&content);
+        let expected = format!("<string>{}</string>", xml_escape(exe));
+        Ok(text.contains(&expected)
+            && text.contains("<string>service</string>")
+            && text.contains("<string>run</string>"))
+    }
+
+    fn ensure_dir(path: &Path) -> Result<(), SupervisorError> {
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                if !metadata.is_dir() {
+                    return Err(SupervisorError::Conflict(format!(
+                        "{} is not a directory",
+                        path.display()
+                    )));
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(path)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn read_regular_optional(path: &Path) -> Result<Option<Vec<u8>>, SupervisorError> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(SupervisorError::Conflict(format!(
+                        "{} is not a regular file",
+                        path.display()
+                    )));
+                }
+                Ok(Some(fs::read(path)?))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<(), SupervisorError> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| SupervisorError::Invalid("plist path has no parent".into()))?;
+        let temp = parent.join(format!(".{PLIST_NAME}-{}.tmp", uuid::Uuid::new_v4()));
+        let mut created = false;
+        let result = (|| -> io::Result<()> {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true).mode(mode);
+            let mut file = options.open(&temp)?;
+            created = true;
+            file.write_all(data)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, path)?;
+            let directory = OpenOptions::new().read(true).open(parent)?;
+            directory.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() && created {
+            let _ = fs::remove_file(&temp);
+        }
+        result.map_err(SupervisorError::from)
+    }
+
+    fn is_owned(content: &[u8]) -> bool {
+        String::from_utf8_lossy(content).contains(MARKER)
+    }
+
+    fn plist_content(exe: &Path, state: &Path) -> Result<String, SupervisorError> {
+        if !state.is_absolute() {
+            return Err(SupervisorError::Invalid(
+                "the state directory must be absolute".into(),
+            ));
+        }
+        let exe = exe
+            .to_str()
+            .ok_or_else(|| SupervisorError::Invalid("the executable path is not UTF-8".into()))?;
+        let state = state
+            .to_str()
+            .ok_or_else(|| SupervisorError::Invalid("the state path is not UTF-8".into()))?;
+        if exe.contains('\n') || exe.contains('\r') {
+            return Err(SupervisorError::Invalid(
+                "the executable path contains a line break".into(),
+            ));
+        }
+        if state.contains('\n') || state.contains('\r') {
+            return Err(SupervisorError::Invalid(
+                "the state path contains a line break".into(),
+            ));
+        }
+        let exe = xml_escape(exe);
+        let state = xml_escape(state);
+        Ok(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             {MARKER}\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\">\n\
+             <dict>\n\
+             \t<key>Label</key>\n\
+             \t<string>{LABEL}</string>\n\
+             \t<key>ProgramArguments</key>\n\
+             \t<array>\n\
+             \t\t<string>{exe}</string>\n\
+             \t\t<string>service</string>\n\
+             \t\t<string>run</string>\n\
+             \t</array>\n\
+             \t<key>RunAtLoad</key>\n\
+             \t<true/>\n\
+             \t<key>KeepAlive</key>\n\
+             \t<false/>\n\
+             \t<key>EnvironmentVariables</key>\n\
+             \t<dict>\n\
+             \t\t<key>POSTQUAY_HOME</key>\n\
+             \t\t<string>{state}</string>\n\
+             \t</dict>\n\
+             </dict>\n\
+             </plist>\n"
+        ))
+    }
+
+    fn xml_escape(value: &str) -> String {
+        let mut out = String::new();
+        for ch in value.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn shell_quote(value: &str) -> String {
+        let mut out = String::from("'");
+        for ch in value.chars() {
+            if ch == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+        out
+    }
+
+    fn bootstrap_command(plist: &Path) -> Result<String, SupervisorError> {
+        let path = plist
+            .to_str()
+            .ok_or_else(|| SupervisorError::Invalid("the plist path is not UTF-8".into()))?;
+        Ok(format!(
+            "launchctl bootstrap gui/$(id -u) {}",
+            shell_quote(path)
+        ))
+    }
+
+    fn bootout_command(plist: &Path) -> Result<String, SupervisorError> {
+        let path = plist
+            .to_str()
+            .ok_or_else(|| SupervisorError::Invalid("the plist path is not UTF-8".into()))?;
+        Ok(format!(
+            "launchctl bootout gui/$(id -u) {}",
+            shell_quote(path)
+        ))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -178,6 +497,7 @@ mod linux {
             unit_path: paths.unit,
             wants_path: paths.wants,
             changed: unit_changed || link_changed,
+            activation_commands: Vec::new(),
         })
     }
 
@@ -218,6 +538,7 @@ mod linux {
             unit_path: paths.unit,
             wants_path: paths.wants,
             changed,
+            deactivation_commands: Vec::new(),
         })
     }
 

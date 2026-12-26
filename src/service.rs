@@ -1236,32 +1236,30 @@ pub fn resume() -> Result<Value, ServiceError> {
 pub fn install_at_login() -> Result<Value, ServiceError> {
     let state = state_dir()?;
     let installation = supervisor::install(&state)?;
-    Ok(Envelope::success(
-        domain::request_id(),
-        json!({"service": "local"}),
-        json!({
-            "installed_at_login": true,
-            "changed": installation.changed,
-            "unit_path": installation.unit_path.display().to_string(),
-            "wants_path": installation.wants_path.display().to_string(),
-        }),
-    )
-    .to_json())
+    let mut data = json!({
+        "installed_at_login": true,
+        "changed": installation.changed,
+        "unit_path": installation.unit_path.display().to_string(),
+        "wants_path": installation.wants_path.display().to_string(),
+    });
+    if !installation.activation_commands.is_empty() {
+        data["activation_commands"] = json!(installation.activation_commands);
+    }
+    Ok(Envelope::success(domain::request_id(), json!({"service": "local"}), data).to_json())
 }
 
 pub fn uninstall_at_login() -> Result<Value, ServiceError> {
     let removal = supervisor::uninstall()?;
-    Ok(Envelope::success(
-        domain::request_id(),
-        json!({"service": "local"}),
-        json!({
-            "installed_at_login": false,
-            "changed": removal.changed,
-            "unit_path": removal.unit_path.display().to_string(),
-            "wants_path": removal.wants_path.display().to_string(),
-        }),
-    )
-    .to_json())
+    let mut data = json!({
+        "installed_at_login": false,
+        "changed": removal.changed,
+        "unit_path": removal.unit_path.display().to_string(),
+        "wants_path": removal.wants_path.display().to_string(),
+    });
+    if !removal.deactivation_commands.is_empty() {
+        data["deactivation_commands"] = json!(removal.deactivation_commands);
+    }
+    Ok(Envelope::success(domain::request_id(), json!({"service": "local"}), data).to_json())
 }
 
 pub fn channel_create(name: &str, agent: &str) -> Result<Value, ServiceError> {
@@ -5716,7 +5714,7 @@ fn dispatch_async(
         },
         "session_launch" => {
             let result = (|| {
-                if !cfg!(target_os = "linux") {
+                if !cfg!(any(target_os = "linux", target_os = "macos")) {
                     return Err(ErrorBody::unsupported_platform());
                 }
                 reject_fields(
@@ -5782,7 +5780,7 @@ fn dispatch_async(
         }
         "session_revoke" => {
             let result = (|| {
-                if !cfg!(target_os = "linux") {
+                if !cfg!(any(target_os = "linux", target_os = "macos")) {
                     return Err(ErrorBody::unsupported_platform());
                 }
                 reject_fields(value, &["version", "request_id", "command", "session_id"])?;

@@ -222,6 +222,9 @@ synthetic bodies, subjects, launcher path and tokens it created, and asserts no
   therefore cancels the pending wake through the documented channel-stop path
   and records `channel_stopped`; the F-051 `grant_revoked` class remains covered
   by its unit path.
-- Native macOS and Windows host acceptance is deferred to F-065. The harness and
-  exit test are cross-checked with strict Clippy on both targets; the POSIX
-  driver is gated to Unix.
+- macOS host acceptance runs in the `macos-native` CI job (`macos-13` and
+  `macos-14`) and `tests/native_macos.rs`, with the desktop-only checks in
+  [the macOS runbook](native-macos.md); the CI result is `pending` until the
+  operator runs it (S11-O4). Windows host acceptance is deferred by S11-O1. The
+  harness and exit test are cross-checked with strict Clippy on both targets;
+  the POSIX driver is gated to Unix.
