@@ -5,6 +5,79 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
 
+/// Rendering options shared by the demo and the live view (F-058).
+///
+/// `plain` selects the ASCII glyph set for chrome (borders, arrows, dots and
+/// the brand mark) without changing any data, selection or confirmation
+/// semantics. User text keeps its Unicode content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderOptions {
+    pub color: bool,
+    pub plain: bool,
+}
+
+impl RenderOptions {
+    pub const fn colored(color: bool) -> Self {
+        Self {
+            color,
+            plain: false,
+        }
+    }
+
+    pub const fn plain() -> Self {
+        Self {
+            color: false,
+            plain: true,
+        }
+    }
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self::colored(true)
+    }
+}
+
+/// Replace the Unicode chrome glyphs with their ASCII equivalents in place.
+/// User text is never rewritten, so a Unicode channel name or message stays
+/// readable in plain mode.
+fn ascii_cells(f: &mut Frame) {
+    for cell in &mut f.buffer_mut().content {
+        let symbol = cell.symbol();
+        let mut chars = symbol.chars();
+        let Some(character) = chars.next() else {
+            continue;
+        };
+        if chars.next().is_some() {
+            continue;
+        }
+        let replacement = match character {
+            '\u{2500}'..='\u{257f}' => match character {
+                '\u{2502}' | '\u{2503}' => "|",
+                '\u{2500}' | '\u{2501}' => "-",
+                _ => "+",
+            },
+            '◈' | '●' => "*",
+            '↑' => "^",
+            '↓' => "v",
+            '←' => "<",
+            '→' => ">",
+            '↔' => "-",
+            '·' => ".",
+            '—' | '–' => "-",
+            '›' | '▸' => ">",
+            '▏' => "|",
+            '█' => "#",
+            '…' => ".",
+            '×' => "x",
+            '✓' => "+",
+            '✗' => "x",
+            _ => continue,
+        };
+        cell.set_symbol(replacement);
+    }
+}
+
 const BG: Color = Color::Rgb(11, 18, 31);
 const PANEL: Color = Color::Rgb(17, 29, 47);
 const BAR: Color = Color::Rgb(26, 43, 67);
@@ -29,12 +102,12 @@ fn card(title: String, color: Color) -> Block<'static> {
         .bg(PANEL)
 }
 
-pub fn draw(f: &mut Frame, app: &App, color: bool) {
+pub fn draw(f: &mut Frame, app: &App, options: RenderOptions) {
     let area = f.area();
     f.render_widget(Block::new().bg(BG).fg(TEXT), area);
-    if area.width < 64 || area.height < 20 {
+    if area.width < crate::tui::SUPPORTED_WIDTH || area.height < crate::tui::SUPPORTED_HEIGHT {
         f.render_widget(
-            Paragraph::new("Postquay  /  Resize to 64 × 20 or larger").wrap(Wrap { trim: true }),
+            Paragraph::new("Postquay  /  Resize to 64 x 20 or larger").wrap(Wrap { trim: true }),
             area,
         );
     } else {
@@ -53,8 +126,9 @@ pub fn draw(f: &mut Frame, app: &App, color: bool) {
         } else {
             ("Online", MINT)
         };
+        let brand = if options.plain { "(*)" } else { "◈" };
         let mut head = vec![
-            tag("  ◈  POSTQUAY    ", MINT),
+            tag(format!("  {brand}  POSTQUAY    "), MINT),
             tag("SANDBOX    ", SKY),
             tag(format!("● {net}"), tone),
         ];
@@ -103,8 +177,11 @@ pub fn draw(f: &mut Frame, app: &App, color: bool) {
             popup(f, app, dialog);
         }
     }
-    if !color {
+    if !options.color {
         reset_cells(f);
+    }
+    if options.plain {
+        ascii_cells(f);
     }
 }
 
@@ -116,16 +193,24 @@ fn reset_cells(f: &mut Frame) {
 }
 
 /// Draw the daemon-backed live operator view.
-pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
+pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOptions) {
     let area = f.area();
     f.render_widget(Block::new().bg(BG).fg(TEXT), area);
-    if area.width < crate::tui::MIN_WIDTH || area.height < crate::tui::MIN_HEIGHT {
+    if area.width < crate::tui::SUPPORTED_WIDTH || area.height < crate::tui::SUPPORTED_HEIGHT {
         let lines = vec![
             Line::from(tag("POSTQUAY", MINT)),
             compact_status(state),
             Line::from(
                 format!(
-                    "  Resize to {}×{}+",
+                    "  Resize to {}x{}+ for the full view",
+                    crate::tui::SUPPORTED_WIDTH,
+                    crate::tui::SUPPORTED_HEIGHT
+                )
+                .fg(MUTED),
+            ),
+            Line::from(
+                format!(
+                    "  Mutations stay blocked below {}x{}.",
                     crate::tui::MIN_WIDTH,
                     crate::tui::MIN_HEIGHT
                 )
@@ -134,8 +219,11 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
             Line::from("  Q Detach".fg(MUTED)),
         ];
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
-        if !color {
+        if !options.color {
             reset_cells(f);
+        }
+        if options.plain {
+            ascii_cells(f);
         }
         return;
     }
@@ -147,8 +235,9 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
         Constraint::Length(3),
     ])
     .areas(area);
+    let brand = if options.plain { "(*)" } else { "◈" };
     let head = vec![
-        tag("  ◈  POSTQUAY LIVE    ", MINT),
+        tag(format!("  {brand}  POSTQUAY LIVE    "), MINT),
         tag("LOCAL DAEMON", SKY),
         "    live operator view".fg(MUTED),
     ];
@@ -165,6 +254,15 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
                 .wrap(Wrap { trim: false }),
             body,
         );
+    } else if area.width < 86 || area.height < 24 {
+        // One pane at a time below 86 columns or 24 rows. The default pane is
+        // the detail so the selected channel's threads and messages stay
+        // readable; Tab switches to the channel list. Selection remains pinned
+        // by ID.
+        match state.pane {
+            crate::tui::Pane::List => live_sidebar(f, state, body),
+            crate::tui::Pane::Detail => live_detail(f, state, body),
+        }
     } else {
         let sidebar = body.width.clamp(20, 34);
         let [left, right] = Layout::horizontal([Constraint::Length(sidebar), Constraint::Fill(1)])
@@ -174,17 +272,23 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
         live_detail(f, state, right);
     }
 
+    let wide_keys = area.width >= 86 && area.height >= 24;
     let (navigation, actions) = if state.view != crate::tui::LiveView::Channels {
-        view_keys(state, area.width >= 100)
+        view_keys(state, wide_keys)
     } else if area.width >= 100 {
         (
-            "  ↑↓ Channel   ←→ Thread   PgUp/PgDn Messages   Home/End   I Roster   R Refresh   Q Detach",
-            "  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume   C H T J V L Y",
+            "  ↑↓ Channel  ←→ Thread  PgUp/PgDn  Home/End  I Roster  R Refresh  ? Help  , Settings  Q Detach",
+            "  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume   C H T J V L Y Z W",
+        )
+    } else if wide_keys {
+        (
+            "  ↑↓ Ch   ←→ Th   PgUp/PgDn   I Roster   R Refresh   ? Help   , Settings   Q Detach",
+            "  N New   B Bind   S Start   X Stop   P Pause   U Resume   C H T J V L Y Z W",
         )
     } else {
         (
-            "  ↑↓ Ch   ←→ Th   PgUp/PgDn Msgs   Home/End   I Roster   R Refresh   Q Detach",
-            "  N New   B Bind   S Start   X Stop   P Pause   U Resume   C H T J V L Y",
+            "  ^v Ch  <> Th  PgUp/Dn  Tab Pane  ? Help  , Settings  Q Detach",
+            "  N New  B Bind  S Start  X Stop  P Pause  U Resume",
         )
     };
     let mut controls = vec![
@@ -216,9 +320,74 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, color: bool) {
     if let Some(form) = &state.coord_form {
         draw_coord_form(f, form, area);
     }
-    if !color {
+    if state.show_help {
+        draw_help(f, state, area);
+    }
+    if !options.color {
         reset_cells(f);
     }
+    if options.plain {
+        ascii_cells(f);
+    }
+}
+
+/// The help overlay. It is text, never a bitmap, and lists only key names,
+/// word labels and confirmation phrases; no body, subject, name, path or token
+/// is ever rendered here.
+fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    f.render_widget(Clear, area);
+    let view_line = match state.view {
+        crate::tui::LiveView::Channels => {
+            "Channels: ^ v select   < > thread   Enter detail   Tab pane"
+        }
+        crate::tui::LiveView::Coordinator => {
+            "Coordinator: ^ v member   E request   X release   G grant"
+        }
+        crate::tui::LiveView::Handover => {
+            "Handover: ^ v proposal   A accept   D decline   C cancel"
+        }
+        crate::tui::LiveView::Transfer => "Transfer: Space select   T target   Enter preview",
+        crate::tui::LiveView::Join => "Join: Tab field   Enter preview   Esc cancel",
+        crate::tui::LiveView::Departure => "Departure: ^ v successor   Enter preview",
+        crate::tui::LiveView::Detach => "Detach: Enter confirm   Esc close",
+        crate::tui::LiveView::Lifecycle => "Lifecycle: A archive   O restore   P purge   R re-read",
+        crate::tui::LiveView::History => {
+            "History: L local   S server   F apply   T trim   C cancel"
+        }
+        crate::tui::LiveView::Wake => "Wake: D disable   R re-read   Esc close",
+        crate::tui::LiveView::Updates => {
+            "Updates: U check/update   B rollback   R re-read   Esc close"
+        }
+    };
+    let lines = vec![
+        Line::from(tag("POSTQUAY HELP · ? or Esc closes", MINT)),
+        Line::from("Global".fg(MUTED)),
+        Line::from(" ^ v channel   < > thread   PgUp/PgDn messages".fg(TEXT)),
+        Line::from(" Home/End   Tab pane   R re-read   Q detach".fg(TEXT)),
+        Line::from(" Ctrl-C restores the terminal and exits 0".fg(TEXT)),
+        Line::from("Keys".fg(MUTED)),
+        Line::from(" N new   B bind   S start   X stop   P pause   U resume".fg(TEXT)),
+        Line::from(" C H T J V L Y Z W open a view   I roster   , Settings".fg(TEXT)),
+        Line::from("View".fg(MUTED)),
+        Line::from(view_line.fg(TEXT)),
+        Line::from("Confirm".fg(MUTED)),
+        Line::from(" TRANSFER   JOIN   LEAVE   DETACH   DISABLE   UPDATE   ROLLBACK".fg(TEXT)),
+        Line::from(" ARCHIVE <name> <id8>   RESTORE <name> <id8>".fg(TEXT)),
+        Line::from(" PURGE <name> <id8>   TRIM <name> <id8> <count>".fg(TEXT)),
+        Line::from("Forms: Tab field   Enter submit   Esc cancel".fg(TEXT)),
+        Line::from(" ? inside a form is typed literally".fg(TEXT)),
+        Line::from("No body, subject, path or token is shown.".fg(MUTED)),
+    ];
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Plain)
+                .border_style(Style::new().fg(BAR))
+                .bg(BG),
+        ),
+        area,
+    );
 }
 
 fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -379,6 +548,10 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
             "  ↑↓ Binding   D Disable   R Re-read   Esc Close",
             "  Counts, states and failure classes only · no message content",
         ),
+        crate::tui::LiveView::Updates => (
+            "  U Check and update   B Rollback   R Re-read   Esc Close   Q Detach",
+            "  Operator-initiated only · no background check · typed phrases confirm",
+        ),
         crate::tui::LiveView::Channels => ("  ↑↓ Channel   ←→ Thread   R Refresh   Q Detach", ""),
     }
 }
@@ -394,6 +567,7 @@ fn live_view(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         crate::tui::LiveView::Lifecycle => view_lifecycle(f, state, area),
         crate::tui::LiveView::History => view_history(f, state, area),
         crate::tui::LiveView::Wake => view_wake(f, state, area),
+        crate::tui::LiveView::Updates => view_updates(f, state, area),
         crate::tui::LiveView::Channels => {}
     }
 }
@@ -1561,6 +1735,120 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
 /// The content-free wake activity view (F-051). It renders IDs, state words,
 /// counts, bounds and failure classes from the snapshot's bounded block and
 /// never a launcher path, a body, a subject or a label.
+fn view_updates(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(tag("SETTINGS · UPDATES", MINT)));
+    match &state.update_status {
+        Some(status) => {
+            if status.managed {
+                lines.push(Line::from(
+                    format!(
+                        "Installed release: {} (release_seq {})",
+                        status.current_release.as_deref().unwrap_or("unknown"),
+                        status.current_seq.unwrap_or(0)
+                    )
+                    .fg(TEXT),
+                ));
+                lines.push(Line::from(
+                    format!(
+                        "Previous release: {} · rollback {}",
+                        status.previous_release.as_deref().unwrap_or("none"),
+                        if status.rollback_available {
+                            "available"
+                        } else {
+                            "unavailable"
+                        }
+                    )
+                    .fg(TEXT),
+                ));
+            } else {
+                lines.push(Line::from(
+                    "Unmanaged source build · install with packaging/install.sh first".fg(GOLD),
+                ));
+            }
+            lines.push(Line::from(
+                format!(
+                    "Pending phase: {} · last outcome: {}",
+                    status.pending_phase.as_deref().unwrap_or("none"),
+                    status.last_outcome.as_deref().unwrap_or("none")
+                )
+                .fg(TEXT),
+            ));
+            lines.push(Line::from(
+                format!(
+                    "Queued {} · held {} · schema {}",
+                    status.queued,
+                    status.held,
+                    status.schema_version.unwrap_or(0)
+                )
+                .fg(MUTED),
+            ));
+        }
+        None => lines.push(Line::from("Reading local update state…".fg(MUTED))),
+    }
+    if let Some(check) = &state.update_check {
+        lines.push(Line::from(
+            format!(
+                "Available: {} for {} (release_seq {}) · {} · expires {}",
+                check.available_version,
+                check.target,
+                check.available_seq,
+                if check.current {
+                    "current"
+                } else if check.downgrade {
+                    "older release · needs --allow-downgrade"
+                } else if check.replay {
+                    "replayed sequence"
+                } else {
+                    "compatible"
+                },
+                check.expires_at
+            )
+            .fg(SKY),
+        ));
+        if !check.notes.is_empty() {
+            lines.push(Line::from(format!("Notes: {}", check.notes).fg(MUTED)));
+        }
+    } else if state.update_status.as_ref().is_some_and(|s| s.managed) {
+        lines.push(Line::from(
+            "Press U for an explicit check; no background check runs.".fg(MUTED),
+        ));
+    }
+    if let Some(preview) = &state.update_preview {
+        lines.push(Line::from(
+            format!(
+                "Rollback preview: {} -> {} · schema {} · queued {} · held {}",
+                preview.current_version,
+                preview.previous_version,
+                preview.schema_version,
+                preview.queued,
+                preview.held
+            )
+            .fg(SKY),
+        ));
+        if preview.newer_writes {
+            lines.push(Line::from(
+                "Newer journal writes exist · rollback is refused with recovery steps.".fg(ROSE),
+            ));
+        }
+    }
+    if let Some(error) = &state.update_error {
+        lines.push(Line::from(error.clone().fg(ROSE)));
+    }
+    if state.update_loading {
+        lines.push(Line::from("Working…".fg(GOLD)));
+    }
+    lines.push(Line::from(
+        "No release host is contacted unless you press U.".fg(MUTED),
+    ));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("Updates".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let channel = state.selected_channel();
@@ -1724,6 +2012,8 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
         crate::tui::CoordFormKind::HistoryTrimConfirm { .. } => "CONFIRM · TRIM",
         crate::tui::CoordFormKind::HistoryPolicy { .. } => "POLICY · RETENTION",
         crate::tui::CoordFormKind::WakeDisableConfirm { .. } => "CONFIRM · DISABLE",
+        crate::tui::CoordFormKind::UpdateConfirm => "CONFIRM · UPDATE",
+        crate::tui::CoordFormKind::RollbackConfirm => "CONFIRM · ROLLBACK",
     };
     let mut lines = Vec::new();
     match &form.kind {

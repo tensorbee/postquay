@@ -8,8 +8,10 @@
 //! disconnect, mutations are gated while state is uncertain, and the worker
 //! retries until the service returns.
 
-use crate::service;
+use crate::domain::{self, Envelope, ErrorBody};
+use crate::service::{self, ServiceError};
 use crate::snapshot::COORDINATION_STALE_AFTER;
+use crate::terminal;
 use crate::ui;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use serde_json::{Value, json};
@@ -23,8 +25,12 @@ use uuid::Uuid;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// The unchanged mutation gate (S11-R5): mutations are blocked below 60×16.
 pub const MIN_WIDTH: u16 = 60;
 pub const MIN_HEIGHT: u16 = 16;
+/// The smallest fully supported layout for rendering and help (S11-R5).
+pub const SUPPORTED_WIDTH: u16 = 64;
+pub const SUPPORTED_HEIGHT: u16 = 20;
 const MAX_FIELD: usize = 240;
 const MAX_BODY: usize = 2000;
 const MAX_FORM_FIELD: usize = 4096;
@@ -594,6 +600,16 @@ pub enum OperatorAction {
         profile: String,
         job_id: String,
     },
+    /// Read the local update state for Settings -> Updates (F-062).
+    UpdateStatus,
+    /// Run `self update --check` after an explicit operator request (F-062).
+    UpdateCheck,
+    /// Install the checked release after the typed UPDATE phrase (F-062).
+    UpdateApply,
+    /// Preview the previous release before the typed ROLLBACK phrase (F-062).
+    RollbackPreview,
+    /// Restore the previous verified release after the typed phrase (F-062).
+    RollbackApply,
     /// Detach one remote channel locally and persistently (F-039/F-043).
     Detach {
         channel: String,
@@ -658,6 +674,15 @@ impl From<String> for SnapshotError {
     }
 }
 
+/// The active pane on a one-pane layout below 86 columns. `Tab` switches it;
+/// selection stays pinned by immutable IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pane {
+    List,
+    #[default]
+    Detail,
+}
+
 /// The live coordination views (F-038). Each is a mode of the operator terminal
 /// and never an agent session: the daemon resolves the profile's own agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -676,6 +701,8 @@ pub enum LiveView {
     History,
     /// The content-free wake activity view opened with W (F-051).
     Wake,
+    /// Settings -> Updates opened with `,` (F-062).
+    Updates,
 }
 
 /// One bounded coordination read, parsed from the operator IPC response. IDs,
@@ -2009,6 +2036,10 @@ pub enum CoordFormKind {
     HistoryPolicy { server_channel: String },
     /// W: the typed DISABLE confirmation for one binding's host wake (F-051).
     WakeDisableConfirm { binding_id: String },
+    /// Settings -> Updates: the typed UPDATE confirmation (F-062).
+    UpdateConfirm,
+    /// Settings -> Updates: the typed ROLLBACK confirmation (F-062).
+    RollbackConfirm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2040,6 +2071,8 @@ impl CoordForm {
             CoordFormKind::HistoryTrimConfirm { phrase, .. } => Some(phrase.clone()),
             CoordFormKind::HistoryPolicy { .. } => None,
             CoordFormKind::WakeDisableConfirm { .. } => Some("DISABLE".to_owned()),
+            CoordFormKind::UpdateConfirm => Some("UPDATE".to_owned()),
+            CoordFormKind::RollbackConfirm => Some("ROLLBACK".to_owned()),
         }
     }
 
@@ -2721,6 +2754,10 @@ pub struct LiveState {
     pub too_small: bool,
     pub paused: bool,
     pub show_roster: bool,
+    /// The active pane on a one-pane layout below 86 columns (F-058).
+    pub pane: Pane,
+    /// The text-only key and phrase help overlay opened with `?` (F-058).
+    pub show_help: bool,
     /// The active live coordination view (F-038).
     pub view: LiveView,
     pub coord: Option<CoordinationView>,
@@ -2775,6 +2812,157 @@ pub struct LiveState {
     pub pending_transfer: Option<PendingTransfer>,
     /// A follow-up action to submit once the current one finishes.
     pub pending_action: Option<OperatorAction>,
+    /// Settings -> Updates local state, checked release and rollback preview.
+    pub update_status: Option<UpdateStatusView>,
+    pub update_check: Option<UpdateCheckView>,
+    pub update_preview: Option<RollbackPreviewView>,
+    pub update_error: Option<String>,
+    pub update_loading: bool,
+}
+
+/// The local update state shown by Settings -> Updates (F-062). It is a
+/// bounded, content-free view of `updates/state.json` and the journal counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateStatusView {
+    pub managed: bool,
+    pub current_release: Option<String>,
+    pub current_seq: Option<u64>,
+    pub previous_release: Option<String>,
+    pub pending_phase: Option<String>,
+    pub last_outcome: Option<String>,
+    pub rollback_available: bool,
+    pub queued: i64,
+    pub held: i64,
+    pub schema_version: Option<i64>,
+}
+
+impl UpdateStatusView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            managed: value
+                .get("managed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            current_release: value
+                .get("current_release")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 64)),
+            current_seq: value.get("current_release_seq").and_then(Value::as_u64),
+            previous_release: value
+                .get("previous_version")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 64)),
+            pending_phase: value
+                .get("pending_phase")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 32)),
+            last_outcome: value
+                .get("last_outcome")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 32)),
+            rollback_available: value
+                .get("rollback_available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            queued: value.get("queued").and_then(Value::as_i64).unwrap_or(0),
+            held: value.get("held").and_then(Value::as_i64).unwrap_or(0),
+            schema_version: value.get("schema_version").and_then(Value::as_i64),
+        })
+    }
+}
+
+/// The checked release shown only after an explicit `U` check (F-062).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheckView {
+    pub available_version: String,
+    pub available_seq: u64,
+    pub target: String,
+    pub current: bool,
+    pub downgrade: bool,
+    pub replay: bool,
+    pub expires_at: String,
+    pub notes: String,
+}
+
+impl UpdateCheckView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            available_version: value
+                .get("available_version")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 64))
+                .unwrap_or_default(),
+            available_seq: value
+                .get("available_release_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            target: value
+                .get("target")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 40))
+                .unwrap_or_default(),
+            current: value
+                .get("current")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            downgrade: value
+                .get("downgrade")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            replay: value
+                .get("replay")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            expires_at: value
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 32))
+                .unwrap_or_default(),
+            notes: value
+                .get("notes")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 200))
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// The rollback impact preview shown before the typed ROLLBACK phrase (F-062).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackPreviewView {
+    pub current_version: String,
+    pub previous_version: String,
+    pub schema_version: i64,
+    pub queued: i64,
+    pub held: i64,
+    pub newer_writes: bool,
+}
+
+impl RollbackPreviewView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            current_version: value
+                .get("current_version")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 64))
+                .unwrap_or_default(),
+            previous_version: value
+                .get("previous_version")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 64))
+                .unwrap_or_default(),
+            schema_version: value
+                .get("schema_version")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            queued: value.get("queued").and_then(Value::as_i64).unwrap_or(0),
+            held: value.get("held").and_then(Value::as_i64).unwrap_or(0),
+            newer_writes: value
+                .get("newer_writes")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
 }
 
 /// The exact items and target a transfer preview was run for.
@@ -3234,11 +3422,13 @@ impl LiveState {
                 self.clear_join();
                 if outcome.ok {
                     self.view = LiveView::Channels;
+                    self.show_help = false;
                 }
             }
             OperatorAction::Leave { .. } if outcome.ok => {
                 self.departure = None;
                 self.view = LiveView::Channels;
+                self.show_help = false;
                 if let Some(channel_id) = outcome.channel_id.clone() {
                     self.hidden_channels.insert(channel_id);
                 }
@@ -3523,8 +3713,114 @@ impl LiveState {
                     self.lifecycle_job_error = Some(outcome.message.clone());
                 }
             }
+            OperatorAction::UpdateStatus => {
+                self.update_loading = false;
+                if outcome.ok {
+                    match outcome.data.as_ref().and_then(UpdateStatusView::from_value) {
+                        Some(status) => {
+                            self.update_status = Some(status);
+                            self.update_error = None;
+                        }
+                        None => {
+                            self.update_status = None;
+                            self.update_error =
+                                Some("The update read returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.update_status = None;
+                    self.update_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::UpdateCheck => {
+                self.update_loading = false;
+                if outcome.ok {
+                    match outcome.data.as_ref().and_then(UpdateCheckView::from_value) {
+                        Some(check) => {
+                            self.update_check = Some(check.clone());
+                            self.update_error = None;
+                            if check.current {
+                                self.set_action_notice(
+                                    "This release is current; no update is needed.",
+                                    false,
+                                    false,
+                                );
+                            } else if check.replay {
+                                self.set_action_notice(
+                                    "The checked release repeats a recorded sequence.",
+                                    true,
+                                    false,
+                                );
+                            } else {
+                                self.open_update_confirm();
+                            }
+                        }
+                        None => {
+                            self.update_check = None;
+                            self.update_error =
+                                Some("The update check returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.update_check = None;
+                    self.update_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::UpdateApply => {
+                self.update_loading = false;
+                self.coord_form = None;
+                if outcome.ok {
+                    self.update_check = None;
+                    self.pending_action = Some(OperatorAction::UpdateStatus);
+                } else {
+                    self.update_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::RollbackPreview => {
+                self.update_loading = false;
+                if outcome.ok {
+                    match outcome
+                        .data
+                        .as_ref()
+                        .and_then(RollbackPreviewView::from_value)
+                    {
+                        Some(preview) => {
+                            self.update_preview = Some(preview.clone());
+                            self.update_error = None;
+                            if preview.newer_writes {
+                                self.set_action_notice(
+                                    "The journal has newer writes; rollback is refused.",
+                                    true,
+                                    false,
+                                );
+                            } else {
+                                self.open_rollback_confirm();
+                            }
+                        }
+                        None => {
+                            self.update_preview = None;
+                            self.update_error =
+                                Some("The rollback preview returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.update_preview = None;
+                    self.update_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::RollbackApply => {
+                self.update_loading = false;
+                self.coord_form = None;
+                if outcome.ok {
+                    self.update_preview = None;
+                    self.pending_action = Some(OperatorAction::UpdateStatus);
+                } else {
+                    self.update_error = Some(outcome.message.clone());
+                }
+            }
             OperatorAction::Detach { .. } if outcome.ok => {
                 self.view = LiveView::Channels;
+                self.show_help = false;
                 self.lifecycle = None;
                 self.lifecycle_preview = None;
                 self.lifecycle_job = None;
@@ -3753,6 +4049,7 @@ impl LiveState {
     }
 
     fn open_view(&mut self, view: LiveView) -> KeyAction {
+        self.show_help = false;
         match view {
             LiveView::Join => {
                 let Some(profile) = self
@@ -3890,6 +4187,18 @@ impl LiveState {
                     scope: "local".to_owned(),
                 })
             }
+            LiveView::Updates => {
+                self.view = LiveView::Updates;
+                self.update_status = None;
+                self.update_check = None;
+                self.update_preview = None;
+                self.update_error = None;
+                self.update_loading = true;
+                self.coord_form = None;
+                self.action_notice = None;
+                // An explicit local read only; no release host is contacted.
+                KeyAction::Submit(OperatorAction::UpdateStatus)
+            }
             _ => {
                 let Some((channel, profile)) = self.selected_remote() else {
                     self.set_action_notice(
@@ -3929,10 +4238,15 @@ impl LiveState {
     }
 
     fn handle_view_key(&mut self, code: KeyCode) -> KeyAction {
+        if code == KeyCode::Char('?') {
+            self.show_help = true;
+            return KeyAction::Continue;
+        }
         match code {
             KeyCode::Char('q') | KeyCode::Char('Q') => KeyAction::Quit,
             KeyCode::Esc => {
                 self.view = LiveView::Channels;
+                self.show_help = false;
                 self.coord_form = None;
                 self.preview = None;
                 self.departure = None;
@@ -3947,6 +4261,11 @@ impl LiveState {
                 self.history_policy_loading = false;
                 self.history_target = None;
                 self.clear_join();
+                self.update_status = None;
+                self.update_check = None;
+                self.update_preview = None;
+                self.update_error = None;
+                self.update_loading = false;
                 self.set_action_notice("Closed · no changes", false, false);
                 KeyAction::Continue
             }
@@ -3960,6 +4279,33 @@ impl LiveState {
                     self.selection += 1;
                 }
                 KeyAction::Continue
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') if self.view == LiveView::Updates => {
+                if self.update_loading {
+                    self.set_action_notice("An update read is still running.", true, false);
+                    return KeyAction::Continue;
+                }
+                self.update_loading = true;
+                self.update_error = None;
+                self.update_check = None;
+                KeyAction::Submit(OperatorAction::UpdateCheck)
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') if self.view == LiveView::Updates => {
+                if self.update_loading {
+                    self.set_action_notice("An update read is still running.", true, false);
+                    return KeyAction::Continue;
+                }
+                self.update_loading = true;
+                self.update_error = None;
+                self.update_preview = None;
+                KeyAction::Submit(OperatorAction::RollbackPreview)
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') if self.view == LiveView::Updates => {
+                self.update_loading = true;
+                self.update_error = None;
+                self.update_check = None;
+                self.update_preview = None;
+                KeyAction::Submit(OperatorAction::UpdateStatus)
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 if self.view == LiveView::Wake {
@@ -4119,6 +4465,7 @@ impl LiveState {
                 .selected_channel()
                 .and_then(|channel| channel.wake.as_ref())
                 .map_or(0, |block| block.bindings.len()),
+            LiveView::Updates => 0,
             _ => 0,
         }
     }
@@ -4179,6 +4526,7 @@ impl LiveState {
             LiveView::Lifecycle => self.open_lifecycle_confirm_from_preview(),
             LiveView::History => KeyAction::Continue,
             LiveView::Wake => KeyAction::Continue,
+            LiveView::Updates => KeyAction::Continue,
             LiveView::Join | LiveView::Channels => KeyAction::Continue,
         }
     }
@@ -4777,6 +5125,7 @@ impl LiveState {
             return KeyAction::Continue;
         }
         self.view = LiveView::Wake;
+        self.show_help = false;
         self.selection = 0;
         self.action_notice = None;
         if !available {
@@ -4885,7 +5234,43 @@ impl LiveState {
         }
     }
 
+    /// The channel a confirmation was opened for is pinned by immutable ID.
+    /// A refresh may reorder rows, rename a channel or remove it, but the form
+    /// still submits that ID; a renamed or vanished target is refused here
+    /// before any IPC command is sent, so a reordered list cannot retarget it.
+    fn pinned_channel_error(&self, channel_id: &str, channel_name: &str) -> Option<&'static str> {
+        if channel_id.is_empty() {
+            return Some("The selected channel changed · reopen the view.");
+        }
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Some("The snapshot is unavailable · refresh before confirming.");
+        };
+        match snapshot
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+        {
+            None => Some("The selected channel is no longer available · reopen the view."),
+            Some(channel)
+                if channel.name != channel_name
+                    && !self.coord.as_ref().is_some_and(|coord| {
+                        coord.channel_id == channel_id && coord.channel == channel_name
+                    }) =>
+            {
+                Some("Channel identity changed · reopen the view.")
+            }
+            Some(_) => None,
+        }
+    }
+
     fn submit_coord_form(&mut self, mut form: CoordForm) -> KeyAction {
+        if !form.channel_id.is_empty()
+            && let Some(reason) = self.pinned_channel_error(&form.channel_id, &form.channel_name)
+        {
+            form.error = reason.to_owned();
+            self.coord_form = Some(form);
+            return KeyAction::Continue;
+        }
         let phrase = form.phrase();
         if let Some(phrase) = phrase
             && form.fields.last().map(|field| field.value.trim()) != Some(phrase.as_str())
@@ -5182,6 +5567,46 @@ impl LiveState {
                     confirm: (!confirm.is_empty()).then_some(confirm),
                 })
             }
+            CoordFormKind::UpdateConfirm => {
+                if self.view != LiveView::Updates {
+                    form.error = "Open Settings -> Updates with `,` first.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                let Some(check) = self.update_check.as_ref() else {
+                    form.error = "The update check expired; press U again.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                };
+                if check.current {
+                    form.error = "This release is already current.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                self.coord_form = None;
+                self.update_loading = true;
+                KeyAction::Submit(OperatorAction::UpdateApply)
+            }
+            CoordFormKind::RollbackConfirm => {
+                if self.view != LiveView::Updates {
+                    form.error = "Open Settings -> Updates with `,` first.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                if self
+                    .update_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.newer_writes)
+                {
+                    form.error =
+                        "The journal has newer writes; rollback would lose them.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                self.coord_form = None;
+                self.update_loading = true;
+                KeyAction::Submit(OperatorAction::RollbackApply)
+            }
             CoordFormKind::WakeDisableConfirm { binding_id } => {
                 if let Some(reason) = self.mutation_block() {
                     form.error = reason.to_owned();
@@ -5230,6 +5655,38 @@ impl LiveState {
         }
     }
 
+    fn open_update_confirm(&mut self) {
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::UpdateConfirm,
+            fields: vec![CoordField {
+                label: "Type UPDATE",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: String::new(),
+            channel_name: String::new(),
+            profile: String::new(),
+            error: String::new(),
+        });
+    }
+
+    fn open_rollback_confirm(&mut self) {
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::RollbackConfirm,
+            fields: vec![CoordField {
+                label: "Type ROLLBACK",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: String::new(),
+            channel_name: String::new(),
+            profile: String::new(),
+            error: String::new(),
+        });
+    }
+
     pub fn handle_key(&mut self, code: KeyCode) -> KeyAction {
         if let Some(form) = self.form.take() {
             return self.handle_form_key(form, code);
@@ -5237,10 +5694,29 @@ impl LiveState {
         if let Some(form) = self.coord_form.take() {
             return self.handle_coord_form_key(form, code);
         }
+        // Global shortcuts stay suppressed while the help overlay is open, so
+        // `?` and `Esc` are the only keys that close it.
+        if self.show_help {
+            if matches!(code, KeyCode::Esc | KeyCode::Char('?')) {
+                self.show_help = false;
+            }
+            return KeyAction::Continue;
+        }
         if self.view != LiveView::Channels {
             return self.handle_view_key(code);
         }
         match code {
+            KeyCode::Char('?') => {
+                self.show_help = true;
+                KeyAction::Continue
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.pane = match self.pane {
+                    Pane::List => Pane::Detail,
+                    Pane::Detail => Pane::List,
+                };
+                KeyAction::Continue
+            }
             KeyCode::Up => {
                 self.move_channel(-1);
                 KeyAction::Continue
@@ -5294,6 +5770,7 @@ impl LiveState {
             KeyCode::Char('z') | KeyCode::Char('Z') => self.open_view(LiveView::History),
             KeyCode::Char('w') | KeyCode::Char('W') => self.open_wake_view(),
             KeyCode::Char('y') | KeyCode::Char('Y') => self.open_view(LiveView::Lifecycle),
+            KeyCode::Char(',') => self.open_view(LiveView::Updates),
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => KeyAction::Quit,
             KeyCode::Char('r') | KeyCode::Char('R') => KeyAction::Refresh,
             KeyCode::Char('i') | KeyCode::Char('I') => {
@@ -5580,6 +6057,23 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
                 false,
             )
         }
+        OperatorAction::UpdateStatus => {
+            update_result(crate::self_update::update_status().map(|report| report.to_json()))
+        }
+        OperatorAction::UpdateCheck => update_result(
+            crate::self_update::update_check(&crate::self_update::UpdateOptions::default())
+                .map(|report| report.to_json()),
+        ),
+        OperatorAction::UpdateApply => update_result(
+            crate::self_update::update(&crate::self_update::UpdateOptions::default())
+                .map(|report| report.to_json()),
+        ),
+        OperatorAction::RollbackPreview => {
+            update_result(crate::self_update::rollback_preview().map(|report| report.to_json()))
+        }
+        OperatorAction::RollbackApply => {
+            update_result(crate::self_update::rollback().map(|report| report.to_json()))
+        }
         OperatorAction::Detach { channel, profile } => {
             // The terminal detach never settles pending work implicitly; the
             // CLI exposes the explicit keep, discard and export flags.
@@ -5628,6 +6122,17 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
         Ok(value) => outcome_from_envelope(action, &value),
         Err(error) => outcome_from_error(error),
     }
+}
+
+/// Wrap an update result in the same versioned envelope the IPC commands use,
+/// so the terminal renders a refusal exactly like the CLI.
+fn update_result(result: Result<Value, ErrorBody>) -> Result<Value, ServiceError> {
+    Ok(match result {
+        Ok(data) => {
+            Envelope::success(domain::request_id(), json!({"service": "operator"}), data).to_json()
+        }
+        Err(error) => Envelope::failure(domain::request_id(), error).to_json(),
+    })
 }
 
 fn outcome_from_envelope(action: &OperatorAction, value: &Value) -> ActionOutcome {
@@ -5812,6 +6317,33 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
         OperatorAction::WakeDisable { .. } => {
             "Host wake disabled · pending wakes cancelled.".to_owned()
         }
+        OperatorAction::UpdateStatus => "Update state read.".to_owned(),
+        OperatorAction::UpdateCheck => {
+            let version = data_str(data, "available_version");
+            format!("Checked release {version} · type UPDATE to install.")
+        }
+        OperatorAction::UpdateApply => {
+            let outcome = data_str(data, "outcome");
+            if outcome == "current" {
+                "This release is current; no changes.".to_owned()
+            } else {
+                format!(
+                    "Updated to {} · service {} · queued {} · held {}.",
+                    data_str(data, "to_version"),
+                    data_str(data, "service_state"),
+                    data.and_then(|data| data.get("queued"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    data.and_then(|data| data.get("held"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                )
+            }
+        }
+        OperatorAction::RollbackPreview => "Rollback preview ready · type ROLLBACK.".to_owned(),
+        OperatorAction::RollbackApply => {
+            format!("Rolled back to {}.", data_str(data, "to_version"))
+        }
         OperatorAction::Detach { channel, .. } => {
             format!("Detached {channel} locally · no server call.")
         }
@@ -5851,54 +6383,74 @@ fn outcome_from_error(error: service::ServiceError) -> ActionOutcome {
     }
 }
 
-/// Run the live terminal until the operator detaches with Q.
-pub fn run(color: bool) -> std::io::Result<()> {
+/// Run the live terminal until the operator detaches with Q, presses Ctrl-C
+/// (exit 0) or an outside signal asks it to stop (SIGTERM 143, SIGHUP 129).
+pub fn run(
+    render: ui::RenderOptions,
+    alternate: bool,
+    inline_query: bool,
+) -> Result<terminal::RunOutcome, terminal::Error> {
     let mut state = LiveState::default();
     let worker = Worker::start();
     let actions = ActionWorker::start();
     worker.request();
-    let result = ratatui::run(|terminal| -> std::io::Result<()> {
-        loop {
-            let size = terminal.size()?;
-            state.too_small = size.width < MIN_WIDTH || size.height < MIN_HEIGHT;
-            while let Some((sequence, result)) = worker.try_result() {
-                match result {
-                    Ok(snapshot) => state.apply_reconciled(sequence, snapshot),
-                    Err(SnapshotError::Overflow(reason)) => state.overflow(reason),
-                    Err(error) => state.stale(error.message().to_owned()),
+    let result = terminal::run(
+        alternate,
+        inline_query,
+        |terminal| -> std::io::Result<terminal::RunOutcome> {
+            loop {
+                if let Some(signal) = terminal::take_signal() {
+                    return Ok(terminal::RunOutcome::Signal(signal));
                 }
-            }
-            if let Some((action, outcome)) = actions.try_result() {
-                state.action_pending = false;
-                state.apply_action(&action, outcome);
-                if state.action_uncertain {
-                    state.reconcile_required = true;
-                    state.reconcile_after = worker.current_sequence() + 1;
-                }
-                worker.request();
-                if let Some(next) = state.pending_action.take() {
-                    if actions.submit(next).is_err() {
-                        state.action_busy();
-                    } else {
-                        state.action_pending = true;
+                let size = terminal.size()?;
+                state.too_small = size.width < MIN_WIDTH || size.height < MIN_HEIGHT;
+                while let Some((sequence, result)) = worker.try_result() {
+                    match result {
+                        Ok(snapshot) => state.apply_reconciled(sequence, snapshot),
+                        Err(SnapshotError::Overflow(reason)) => state.overflow(reason),
+                        Err(error) => state.stale(error.message().to_owned()),
                     }
                 }
-            }
-            terminal.draw(|frame| ui::draw_live(frame, &state, color))?;
-            if event::poll(POLL_INTERVAL)? {
-                let event = event::read()?;
+                if let Some((action, outcome)) = actions.try_result() {
+                    state.action_pending = false;
+                    state.apply_action(&action, outcome);
+                    if state.action_uncertain {
+                        state.reconcile_required = true;
+                        state.reconcile_after = worker.current_sequence() + 1;
+                    }
+                    worker.request();
+                    if let Some(next) = state.pending_action.take() {
+                        if actions.submit(next).is_err() {
+                            state.action_busy();
+                        } else {
+                            state.action_pending = true;
+                        }
+                    }
+                }
+                terminal.draw(|frame| ui::draw_live(frame, &state, render))?;
+                match event::poll(POLL_INTERVAL) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+                let event = match event::read() {
+                    Ok(event) => event,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                };
                 if let Event::Key(key) = event {
                     if key.kind != KeyEventKind::Press {
                         continue;
                     }
                     if key.modifiers.contains(KeyModifiers::CONTROL) {
                         if key.code == KeyCode::Char('c') {
-                            return Ok(());
+                            return Ok(terminal::RunOutcome::Quit);
                         }
                         continue;
                     }
                     match state.handle_key(key.code) {
-                        KeyAction::Quit => return Ok(()),
+                        KeyAction::Quit => return Ok(terminal::RunOutcome::Quit),
                         KeyAction::Refresh => {
                             worker.request();
                         }
@@ -5919,8 +6471,8 @@ pub fn run(color: bool) -> std::io::Result<()> {
                     }
                 }
             }
-        }
-    });
+        },
+    );
     worker.stop();
     result
 }
@@ -6029,9 +6581,18 @@ mod tests {
     }
 
     fn render(state: &LiveState, width: u16, height: u16, color: bool) -> Buffer {
+        render_with(state, width, height, ui::RenderOptions::colored(color))
+    }
+
+    fn render_with(
+        state: &LiveState,
+        width: u16,
+        height: u16,
+        options: ui::RenderOptions,
+    ) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| ui::draw_live(frame, state, color))
+            .draw(|frame| ui::draw_live(frame, state, options))
             .unwrap();
         terminal.backend().buffer().clone()
     }
@@ -6488,7 +7049,7 @@ mod tests {
 
         state.scroll_messages(12);
         let screen = text(&render(&state, 80, 24, true));
-        assert!(screen.contains("message-body-03"), "{screen}");
+        assert!(screen.contains("message-body-04"), "{screen}");
         assert_eq!(state.message_scroll, 12);
 
         state.apply(snapshot(vec![channel]));
@@ -7061,7 +7622,10 @@ mod tests {
     #[test]
     fn a_server_policy_form_shows_the_exact_phrase_and_updates_an_existing_grant() {
         let mut state = LiveState::default();
-        state.apply(snapshot(vec![remote_channel(false)]));
+        let mut channel = remote_channel(false);
+        channel.id = "00000000-0000-4000-8000-0000000000c1".to_owned();
+        channel.name = "pilot".to_owned();
+        state.apply(snapshot(vec![channel]));
         state.view = LiveView::History;
         state.history_scope = "server".to_owned();
         state.history_target = Some((
@@ -8150,5 +8714,370 @@ mod tests {
         );
         assert_eq!(state.view, LiveView::Channels);
         assert!(state.hidden_channels.contains("c1"));
+    }
+
+    #[test]
+    fn help_overlay_is_text_only_and_suppresses_global_keys_in_forms() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel(
+            "c1",
+            "cleanroom",
+            vec![thread("t1", "one")],
+        )]));
+        assert_eq!(state.handle_key(KeyCode::Char('?')), KeyAction::Continue);
+        assert!(state.show_help);
+        // Q is a global shortcut; it stays suppressed while help is open.
+        assert_eq!(state.handle_key(KeyCode::Char('q')), KeyAction::Continue);
+        assert!(state.show_help);
+        let screen = text(&render(&state, 64, 20, true));
+        for needle in [
+            "POSTQUAY HELP",
+            "TRANSFER",
+            "LEAVE",
+            "DETACH",
+            "ARCHIVE <name> <id8>",
+            "TRIM <name> <id8> <count>",
+        ] {
+            assert!(
+                screen.contains(needle),
+                "help missing {needle:?}:\n{screen}"
+            );
+        }
+        assert!(
+            !screen.contains("synthetic body"),
+            "the help overlay rendered content:\n{screen}"
+        );
+        assert_eq!(state.handle_key(KeyCode::Esc), KeyAction::Continue);
+        assert!(!state.show_help);
+
+        // `?` inside a form is a typed character, never the help key.
+        assert_eq!(state.handle_key(KeyCode::Char('n')), KeyAction::Continue);
+        assert!(state.form.is_some());
+        assert_eq!(state.handle_key(KeyCode::Char('?')), KeyAction::Continue);
+        assert!(!state.show_help);
+        assert_eq!(state.form.as_ref().expect("form").first, "?");
+        assert_eq!(state.handle_key(KeyCode::Esc), KeyAction::Continue);
+        assert!(state.form.is_none());
+    }
+
+    #[test]
+    fn confirmation_pinned_across_refresh() {
+        let cleanroom = channel("c1", "cleanroom", vec![thread("t1", "one")]);
+        let other = channel("c2", "other", vec![]);
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![cleanroom.clone(), other.clone()]));
+
+        let form = || CoordForm {
+            kind: CoordFormKind::DetachConfirm,
+            fields: vec![CoordField {
+                label: "Type DETACH",
+                value: "DETACH".to_owned(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: "c1".to_owned(),
+            channel_name: "cleanroom".to_owned(),
+            profile: "ops".to_owned(),
+            error: String::new(),
+        };
+        state.coord_form = Some(form());
+
+        // A refresh reorders rows and renames the pinned channel. The form
+        // keeps its immutable ID, its typed phrase and its original name.
+        let mut renamed = cleanroom.clone();
+        renamed.name = "renamed".to_owned();
+        state.apply(snapshot(vec![other.clone(), renamed.clone()]));
+        let pinned = state.coord_form.as_ref().expect("form");
+        assert_eq!(pinned.channel_id, "c1");
+        assert_eq!(pinned.channel_name, "cleanroom");
+        assert_eq!(pinned.fields[0].value, "DETACH");
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .expect("form")
+                .error
+                .contains("identity changed"),
+            "a renamed target was not refused"
+        );
+
+        // A vanished target is refused before any IPC command is sent.
+        state.apply(snapshot(vec![other.clone()]));
+        state.coord_form = Some(form());
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .expect("form")
+                .error
+                .contains("no longer available"),
+            "a vanished target was not refused"
+        );
+
+        // The unchanged channel still submits its pinned immutable ID.
+        state.apply(snapshot(vec![cleanroom.clone()]));
+        state.coord_form = Some(form());
+        match state.handle_key(KeyCode::Enter) {
+            KeyAction::Submit(OperatorAction::Detach { channel, profile }) => {
+                assert_eq!(channel, "cleanroom");
+                assert_eq!(profile, "ops");
+            }
+            other => panic!("the pinned confirmation did not submit: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_server_named_confirmation_stays_pinned_to_the_local_id() {
+        let mut channel = remote_channel(false);
+        channel.name = "local-binding".to_owned();
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel]));
+        state.coord = CoordinationView::from_value(&coordination_value());
+        state.coord_form = Some(CoordForm {
+            kind: CoordFormKind::Grant,
+            fields: vec![CoordField {
+                label: "Target agent",
+                value: "00000000-0000-4000-8000-0000000000a1".to_owned(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: "c1".to_owned(),
+            channel_name: "remote".to_owned(),
+            profile: "ops".to_owned(),
+            error: String::new(),
+        });
+        match state.handle_key(KeyCode::Enter) {
+            KeyAction::Submit(OperatorAction::CoordinationGrant {
+                channel, profile, ..
+            }) => {
+                assert_eq!(channel, "remote");
+                assert_eq!(profile, "ops");
+            }
+            other => panic!("the server-named confirmation did not submit: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_mode_and_one_pane_layout_keep_widths_and_key_bars_distinct() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel(
+            "c1",
+            "東京e\u{301}",
+            vec![thread("t1", "one")],
+        )]));
+
+        let compact = text(&render_with(&state, 64, 20, ui::RenderOptions::plain()));
+        assert!(compact.contains("東"), "{compact}");
+        assert!(compact.contains("京"), "{compact}");
+        assert!(
+            compact.contains("(*)"),
+            "plain brand glyph missing:\n{compact}"
+        );
+        assert!(!compact.contains('◈'), "plain mode kept the brand glyph");
+        for glyph in ['┌', '┐', '└', '┘', '│', '─', '▸', '▏'] {
+            assert!(
+                !compact.contains(glyph),
+                "plain mode kept box glyph {glyph:?}"
+            );
+        }
+        let compact_bar = compact
+            .lines()
+            .find(|line| line.contains("Q Detach"))
+            .expect("compact action bar");
+        assert!(
+            compact_bar.starts_with("  "),
+            "wide characters shifted the compact action bar: {compact_bar:?}"
+        );
+        assert!(compact_bar.contains("Tab Pane"), "{compact_bar}");
+        assert!(
+            !compact.contains("^v Channel"),
+            "the compact bar was not compact:\n{compact}"
+        );
+
+        let narrow = text(&render_with(&state, 80, 24, ui::RenderOptions::plain()));
+        assert!(narrow.contains("Tab Pane"), "{narrow}");
+        assert!(
+            !narrow.contains("^v Channel"),
+            "the 80x24 bar was not compact:\n{narrow}"
+        );
+
+        let full = text(&render_with(&state, 100, 30, ui::RenderOptions::plain()));
+        assert!(full.contains("^v Channel"), "{full}");
+        assert!(full.contains("U Resume"), "{full}");
+        assert!(full.contains("Q Detach"), "{full}");
+    }
+
+    #[test]
+    fn settings_updates_reads_locally_and_never_starts_a_background_check() {
+        let mut state = LiveState::default();
+        let action = state.open_view(LiveView::Updates);
+        assert_eq!(state.view, LiveView::Updates);
+        assert!(
+            matches!(action, KeyAction::Submit(OperatorAction::UpdateStatus)),
+            "opening Settings -> Updates must only read local state"
+        );
+        assert!(state.update_check.is_none());
+        assert!(state.update_preview.is_none());
+        assert!(state.update_loading);
+
+        state.update_status = Some(UpdateStatusView {
+            managed: false,
+            current_release: None,
+            current_seq: None,
+            previous_release: None,
+            pending_phase: None,
+            last_outcome: None,
+            rollback_available: false,
+            queued: 0,
+            held: 0,
+            schema_version: Some(19),
+        });
+        state.update_loading = false;
+        let screen = text(&render(&state, 120, 30, true));
+        assert!(screen.contains("SETTINGS · UPDATES"), "{screen}");
+        assert!(screen.contains("Unmanaged source build"), "{screen}");
+        assert!(
+            screen.contains("No release host is contacted unless you press U."),
+            "{screen}"
+        );
+        assert!(screen.contains("schema 19"), "{screen}");
+    }
+
+    #[test]
+    fn updates_and_rollback_require_the_typed_phrase_and_a_fresh_check() {
+        let mut state = LiveState {
+            view: LiveView::Updates,
+            ..LiveState::default()
+        };
+
+        let mut form = CoordForm {
+            kind: CoordFormKind::UpdateConfirm,
+            fields: vec![CoordField {
+                label: "Type UPDATE",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: String::new(),
+            channel_name: String::new(),
+            profile: String::new(),
+            error: String::new(),
+        };
+        let action = state.submit_coord_form(form.clone());
+        assert!(matches!(action, KeyAction::Continue));
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .is_some_and(|form| form.error.contains("UPDATE")),
+            "a missing check must keep the form open"
+        );
+
+        state.update_check = Some(UpdateCheckView {
+            available_version: "0.1.1".into(),
+            available_seq: 2,
+            target: env!("POSTQUAY_TARGET").into(),
+            current: false,
+            downgrade: false,
+            replay: false,
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            notes: String::new(),
+        });
+        form.fields[0].value = "update".into();
+        let action = state.submit_coord_form(form.clone());
+        assert!(matches!(action, KeyAction::Continue));
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .is_some_and(|form| form.error.contains("exactly")),
+            "the phrase must match exactly"
+        );
+        form.fields[0].value = "UPDATE".into();
+        let action = state.submit_coord_form(form);
+        assert!(
+            matches!(action, KeyAction::Submit(OperatorAction::UpdateApply)),
+            "the typed phrase submits exactly one update"
+        );
+        assert!(state.coord_form.is_none());
+
+        state.update_preview = Some(RollbackPreviewView {
+            current_version: "0.1.1".into(),
+            previous_version: "0.1.0".into(),
+            schema_version: 19,
+            queued: 1,
+            held: 0,
+            newer_writes: true,
+        });
+        let rollback = CoordForm {
+            kind: CoordFormKind::RollbackConfirm,
+            fields: vec![CoordField {
+                label: "Type ROLLBACK",
+                value: "ROLLBACK".into(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: String::new(),
+            channel_name: String::new(),
+            profile: String::new(),
+            error: String::new(),
+        };
+        let action = state.submit_coord_form(rollback.clone());
+        assert!(matches!(action, KeyAction::Continue));
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .is_some_and(|form| form.error.contains("newer writes")),
+            "newer writes must block the rollback"
+        );
+
+        state.update_preview = Some(RollbackPreviewView {
+            newer_writes: false,
+            ..rollback_preview_value()
+        });
+        let action = state.submit_coord_form(rollback);
+        assert!(
+            matches!(action, KeyAction::Submit(OperatorAction::RollbackApply)),
+            "an unchanged journal allows one rollback"
+        );
+    }
+
+    fn rollback_preview_value() -> RollbackPreviewView {
+        RollbackPreviewView {
+            current_version: "0.1.1".into(),
+            previous_version: "0.1.0".into(),
+            schema_version: 19,
+            queued: 1,
+            held: 0,
+            newer_writes: false,
+        }
+    }
+
+    #[test]
+    fn an_unmanaged_settings_read_reports_the_install_requirement() {
+        let value = json!({
+            "managed": false,
+            "queued": 0,
+            "held": 0,
+            "schema_version": 19,
+        });
+        let status = UpdateStatusView::from_value(&value).expect("status");
+        assert!(!status.managed);
+        assert_eq!(status.schema_version, Some(19));
+        let check = UpdateCheckView::from_value(&json!({
+            "available_version": "0.1.1",
+            "available_release_seq": 2,
+            "target": env!("POSTQUAY_TARGET"),
+            "current": false,
+            "downgrade": false,
+            "replay": false,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "notes": "",
+        }))
+        .expect("check");
+        assert_eq!(check.available_seq, 2);
     }
 }

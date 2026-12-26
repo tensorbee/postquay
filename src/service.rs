@@ -62,6 +62,9 @@ pub enum ServiceError {
     /// worker. The worker may still finish the remote operation.
     ClientTimeout(String),
     Protocol(String),
+    /// An interrupted self-update could not be recovered before the daemon
+    /// opened the journal (F-062).
+    Update(ErrorBody),
 }
 
 impl fmt::Display for ServiceError {
@@ -90,6 +93,7 @@ impl fmt::Display for ServiceError {
                 "the local service did not answer {command} before the remote timeout"
             ),
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
+            Self::Update(error) => write!(formatter, "self-update error: {}", error.description),
         }
     }
 }
@@ -243,6 +247,11 @@ fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
         print_skipped(&state, lifecycle.preferences())?;
         return Ok(());
     }
+
+    // F-062: recover an interrupted self-update before the journal is opened or
+    // any queued work can run. A `replaced` journal is health-checked and
+    // committed here; a `staged` one resumes the replacement.
+    crate::self_update::recover_pending_before_start(&state).map_err(ServiceError::Update)?;
 
     let store: Arc<dyn CredentialStore> = Arc::new(KeyringStore);
     let auth_http: Arc<dyn AuthHttp> = Arc::new(UreqAuthHttp);
@@ -1236,32 +1245,30 @@ pub fn resume() -> Result<Value, ServiceError> {
 pub fn install_at_login() -> Result<Value, ServiceError> {
     let state = state_dir()?;
     let installation = supervisor::install(&state)?;
-    Ok(Envelope::success(
-        domain::request_id(),
-        json!({"service": "local"}),
-        json!({
-            "installed_at_login": true,
-            "changed": installation.changed,
-            "unit_path": installation.unit_path.display().to_string(),
-            "wants_path": installation.wants_path.display().to_string(),
-        }),
-    )
-    .to_json())
+    let mut data = json!({
+        "installed_at_login": true,
+        "changed": installation.changed,
+        "unit_path": installation.unit_path.display().to_string(),
+        "wants_path": installation.wants_path.display().to_string(),
+    });
+    if !installation.activation_commands.is_empty() {
+        data["activation_commands"] = json!(installation.activation_commands);
+    }
+    Ok(Envelope::success(domain::request_id(), json!({"service": "local"}), data).to_json())
 }
 
 pub fn uninstall_at_login() -> Result<Value, ServiceError> {
     let removal = supervisor::uninstall()?;
-    Ok(Envelope::success(
-        domain::request_id(),
-        json!({"service": "local"}),
-        json!({
-            "installed_at_login": false,
-            "changed": removal.changed,
-            "unit_path": removal.unit_path.display().to_string(),
-            "wants_path": removal.wants_path.display().to_string(),
-        }),
-    )
-    .to_json())
+    let mut data = json!({
+        "installed_at_login": false,
+        "changed": removal.changed,
+        "unit_path": removal.unit_path.display().to_string(),
+        "wants_path": removal.wants_path.display().to_string(),
+    });
+    if !removal.deactivation_commands.is_empty() {
+        data["deactivation_commands"] = json!(removal.deactivation_commands);
+    }
+    Ok(Envelope::success(domain::request_id(), json!({"service": "local"}), data).to_json())
 }
 
 pub fn channel_create(name: &str, agent: &str) -> Result<Value, ServiceError> {
@@ -3958,6 +3965,12 @@ impl PendingUpload {
             Ok(None) => {}
             Err(_) => return false,
         }
+        if !channel_running(journal.connection(), &self.channel_id) {
+            // A local stop ends the in-flight transfer without publishing. The
+            // outbox row and `upload_progress` stay durable, so `channel start`
+            // resumes from the server's offset (F-029/F-059).
+            return true;
+        }
         if !self.session_id.is_empty() && sessions.check(&self.session_id).is_err() {
             self.hold(journal, "profile_logged_out", false);
             return true;
@@ -4659,6 +4672,11 @@ fn resume_uploads(
             continue;
         }
         if !profile_sendable(journal.connection(), profiles, &operation.profile_id) {
+            continue;
+        }
+        if !channel_running(journal.connection(), &operation.channel_id) {
+            // A stopped channel keeps its deferred upload durable but paused;
+            // `channel start` resumes it from the recorded offset.
             continue;
         }
         let Ok(progress) = messages::upload_progress_rows(
@@ -5705,7 +5723,7 @@ fn dispatch_async(
         },
         "session_launch" => {
             let result = (|| {
-                if !cfg!(target_os = "linux") {
+                if !cfg!(any(target_os = "linux", target_os = "macos")) {
                     return Err(ErrorBody::unsupported_platform());
                 }
                 reject_fields(
@@ -5771,7 +5789,7 @@ fn dispatch_async(
         }
         "session_revoke" => {
             let result = (|| {
-                if !cfg!(target_os = "linux") {
+                if !cfg!(any(target_os = "linux", target_os = "macos")) {
                     return Err(ErrorBody::unsupported_platform());
                 }
                 reject_fields(value, &["version", "request_id", "command", "session_id"])?;
@@ -6688,6 +6706,12 @@ fn dispatch_async(
                         // retirement feed before its first replay (F-042/F-047).
                         sync_runtime.require_purge_check(channel_id);
                         sync_runtime.require_retirement_check(channel_id);
+                        // A deferred upload whose manifest completed while the
+                        // channel was stopped is published by reconciliation,
+                        // not by `resume_uploads`; schedule that pass again.
+                        if let Some(profile_id) = data.get("profile_id").and_then(Value::as_str) {
+                            sync_runtime.reconcile_due.insert(profile_id.to_owned());
+                        }
                         if let Some(deferred) =
                             session_background(journal, profiles, workers, channel_id, true)
                         {
@@ -17063,6 +17087,20 @@ fn profile_sendable(
     status == profiles::CONNECTED || (status == profiles::OFFLINE && last_error.is_none())
 }
 
+/// Whether a channel is locally running. A deferred upload only drives a
+/// running channel; stopping it leaves the outbox row and durable progress for
+/// a later `channel start`, so a stopped channel never publishes in flight.
+fn channel_running(connection: &rusqlite::Connection, channel_id: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT desired_state = 'running' AND observed_state = 'running'
+             FROM channels WHERE channel_id = ?1",
+            [channel_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+}
+
 /// The retryable refusal for a send without consent while the profile is not
 /// connected. It names the explicit per-send flag.
 fn send_unavailable_without_consent() -> ErrorBody {
@@ -18450,7 +18488,14 @@ fn prepare_queue_entries(
                 prepared_entry.replay = None;
                 prepared.push(prepared_entry);
             }
-            Ok(None) => prepared.push(queue_request(journal.connection(), entry)),
+            Ok(None) => {
+                if !channel_running(journal.connection(), &entry.channel_id) {
+                    // A stopped channel never publishes queued work through a
+                    // reconciliation pass; `channel start` schedules it again.
+                    continue;
+                }
+                prepared.push(queue_request(journal.connection(), entry));
+            }
             Err(_) => continue,
         }
     }
@@ -20139,7 +20184,7 @@ mod tests {
                 "INSERT INTO channels
                  (channel_id, generation, name, desired_state, observed_state,
                   policy_revision, profile_id, remote_channel_id, created_at, updated_at)
-                 VALUES (?1, 1, 'cleanroom', 'running', 'connected', 0, ?2, ?3,
+                 VALUES (?1, 1, 'cleanroom', 'running', 'running', 0, ?2, ?3,
                          strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                          strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
                 rusqlite::params![&channel_id, &profile_id, &remote_channel_id],

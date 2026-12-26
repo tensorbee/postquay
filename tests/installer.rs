@@ -1,0 +1,1306 @@
+//! F-061 POSIX installer: file:// mirror install, verification refusal, reruns,
+//! PATH handling and uninstall.
+//!
+//! Every key, mirror, archive and temporary home lives in a temporary
+//! directory. `ssh-keygen` generates a disposable Ed25519 key; no network is
+//! contacted and no production key is used or committed.
+
+#![cfg(unix)]
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use uuid::Uuid;
+
+fn target() -> &'static str {
+    env!("POSTQUAY_TARGET")
+}
+
+fn temp_home() -> TempHome {
+    TempHome::new()
+}
+
+/// Removes the disposable home, mirror and key on success and failure.
+struct TempHome {
+    path: PathBuf,
+}
+
+impl TempHome {
+    fn new() -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path =
+            std::env::temp_dir().join(format!("pq-installer-{}-{}", std::process::id(), &id[..8]));
+        fs::create_dir_all(&path).expect("temp home");
+        Self { path }
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn install_script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/install.sh")
+}
+
+fn base_command(home: &Path) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .arg(install_script())
+        .env("HOME", home)
+        .env_remove("POSTQUAY_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn run_install(home: &Path, args: &[&str]) -> Output {
+    let mut command = base_command(home);
+    command.args(args);
+    command.output().expect("run packaging/install.sh")
+}
+
+fn run_install_with_path(home: &Path, args: &[&str], shim: &Path) -> Output {
+    let mut command = base_command(home);
+    let path = std::env::var("PATH").unwrap_or_default();
+    command
+        .env("PATH", format!("{}:{}", shim.display(), path))
+        .args(args);
+    command
+        .output()
+        .expect("run packaging/install.sh with a shim")
+}
+
+fn run_install_with_env(home: &Path, args: &[&str], key: &str, value: &str) -> Output {
+    let mut command = base_command(home);
+    command.env(key, value).args(args);
+    command
+        .output()
+        .expect("run packaging/install.sh with an environment")
+}
+
+fn keypair(directory: &Path) -> (PathBuf, PathBuf) {
+    let private = directory.join(format!("key-{}", Uuid::new_v4()));
+    let status = Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-C", "postquay-test", "-f"])
+        .arg(&private)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .status()
+        .expect("run ssh-keygen");
+    assert!(status.success(), "ssh-keygen must create a disposable key");
+    let public = PathBuf::from(format!("{}.pub", private.display()));
+    assert!(public.is_file());
+    (private, public)
+}
+
+fn build_release(
+    out: &Path,
+    release_target: &str,
+    version: &str,
+    release_seq: u64,
+    binary: &Path,
+    key: &Path,
+    expires_at: &str,
+) -> Value {
+    build_release_with_key_id(
+        out,
+        release_target,
+        version,
+        release_seq,
+        binary,
+        key,
+        "test-key",
+        expires_at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_release_with_key_id(
+    out: &Path,
+    release_target: &str,
+    version: &str,
+    release_seq: u64,
+    binary: &Path,
+    key: &Path,
+    key_id: &str,
+    expires_at: &str,
+) -> Value {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release.py");
+    let status = Command::new("python3")
+        .arg(&script)
+        .args([
+            "build",
+            "--target",
+            release_target,
+            "--version",
+            version,
+            "--out",
+        ])
+        .arg(out)
+        .args(["--binary"])
+        .arg(binary)
+        .args(["--signing-key"])
+        .arg(key)
+        .args([
+            "--key-id",
+            key_id,
+            "--source-date-epoch",
+            "0",
+            "--release-seq",
+            &release_seq.to_string(),
+            "--expires-at",
+            expires_at,
+            "--local-schema-min",
+            "1",
+            "--local-schema-max",
+            "19",
+            "--protocol-major",
+            "1",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run scripts/release.py");
+    assert!(
+        status.status.success(),
+        "release script must build the fixture: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let manifest_path = out
+        .join(release_target)
+        .join("stable")
+        .join("manifest.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
+        .expect("parse manifest");
+    manifest
+}
+
+fn fake_binary(directory: &Path, marker: &Path) -> PathBuf {
+    let path = directory.join(format!("fake-postquay-{}", Uuid::new_v4()));
+    let script = format!(
+        "#!/bin/sh\ncase \"${{1:-}}\" in\n  --version) printf 'postquay 0.1.0\\n' ;;\n  doctor) printf 'status: ok\\n'; exit 0 ;;\n  uninstall) printf 'x' > \"{}\"; exit 0 ;;\n  *) exit 0 ;;\nesac\n",
+        marker.display()
+    );
+    fs::write(&path, script).expect("write fake binary");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake binary");
+    path
+}
+
+fn marker_binary(directory: &Path, marker: &Path) -> PathBuf {
+    let path = directory.join(format!("marker-postquay-{}", Uuid::new_v4()));
+    let script = format!("#!/bin/sh\nprintf x > \"{}\"\nexit 0\n", marker.display());
+    fs::write(&path, script).expect("write marker binary");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod marker binary");
+    path
+}
+
+fn assert_error(output: &Output, code: &str, exit: i32) {
+    assert_eq!(output.status.code(), Some(exit), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(code),
+        "expected {code} in stderr: {stderr:?}"
+    );
+}
+
+fn install_root(home: &Path) -> PathBuf {
+    home.join(".local/share/postquay")
+}
+
+fn bin_dir(home: &Path) -> PathBuf {
+    home.join(".local/bin")
+}
+
+fn state_dir(home: &Path) -> PathBuf {
+    home.join(".local/state/postquay")
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).expect("read JSON")).expect("parse JSON")
+}
+
+fn sha256_file(path: &Path) -> String {
+    let bytes = fs::read(path).expect("read file");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("create copy destination");
+    for entry in fs::read_dir(from).expect("read source directory") {
+        let entry = entry.expect("directory entry");
+        let path = entry.path();
+        if path.is_file() {
+            fs::copy(&path, to.join(path.file_name().expect("file name"))).expect("copy file");
+        }
+    }
+}
+
+fn mirror_args(base: &Path, trust_key: &Path) -> Vec<String> {
+    vec![
+        "--base-url".to_owned(),
+        format!("file://{}", base.display()),
+        "--trust-key".to_owned(),
+        trust_key.display().to_string(),
+    ]
+}
+
+fn run_install_args(home: &Path, args: &[String]) -> Output {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_install(home, &refs)
+}
+
+#[test]
+fn clean_install_reports_version_and_doctor() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.extend(["--yes".to_owned(), "--path".to_owned()]);
+    let output = run_install_args(&directory, &args);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Postquay 0.1.1 installed."), "{stdout}");
+    assert!(stdout.contains("postquay 0.1.0"), "{stdout}");
+    assert!(stdout.contains("status: ok"), "{stdout}");
+
+    let root = install_root(&directory);
+    let record = read_json(&root.join("install.json"));
+    assert_eq!(record["format_version"].as_u64(), Some(1));
+    assert_eq!(record["version"].as_str(), Some("0.1.0"));
+    assert_eq!(record["release_version"].as_str(), Some("0.1.1"));
+    assert_eq!(record["release_seq"].as_u64(), Some(2));
+    assert_eq!(record["target"].as_str(), Some(target()));
+    assert_eq!(record["channel"].as_str(), Some("stable"));
+    assert_eq!(
+        record["install_root"].as_str(),
+        Some(root.to_str().expect("root path"))
+    );
+    assert_eq!(
+        record["bin_dir"].as_str(),
+        Some(bin_dir(&directory).to_str().expect("bin path"))
+    );
+    assert_eq!(record["path_edit"]["added"].as_bool(), Some(true));
+    let owned = record["owned_files"].as_array().expect("owned files");
+    assert!(
+        owned.iter().any(|entry| entry["path"]
+            .as_str()
+            .is_some_and(|path| path == "releases/0.1.1/postquay")),
+        "{owned:?}"
+    );
+    assert!(
+        owned.iter().any(|entry| entry["path"]
+            .as_str()
+            .is_some_and(|path| path == "trust/keys.json")),
+        "{owned:?}"
+    );
+    assert!(root.join("trust/keys.json").is_file());
+    assert_eq!(
+        fs::read_link(root.join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.1")
+    );
+    assert!(bin_dir(&directory).join("postquay").is_symlink());
+
+    let installed = root.join("current/postquay");
+    let version = Command::new(&installed)
+        .arg("--version")
+        .output()
+        .expect("run installed --version");
+    assert_eq!(version.status.code(), Some(0), "{version:?}");
+    assert_eq!(String::from_utf8_lossy(&version.stdout), "postquay 0.1.0\n");
+    let doctor = Command::new(&installed)
+        .arg("doctor")
+        .output()
+        .expect("run installed doctor");
+    assert_eq!(doctor.status.code(), Some(0), "{doctor:?}");
+
+    assert!(
+        !state_dir(&directory).exists(),
+        "the installer must not create the state directory"
+    );
+    assert!(
+        !directory
+            .join(".config/systemd/user/postquay.service")
+            .exists()
+    );
+    assert!(
+        !directory
+            .join("Library/LaunchAgents/dev.postquay.service.plist")
+            .exists()
+    );
+    assert!(!directory.join(".postquay/skills.json").exists());
+    assert!(!directory.join(".config/postquay/server.toml").exists());
+    let profile = fs::read_to_string(directory.join(".profile")).expect("profile");
+    assert!(profile.contains("# >>> postquay installer >>>"));
+    assert!(profile.contains("# <<< postquay installer <<<"));
+}
+
+#[test]
+fn rerun_same_version_is_unchanged() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    let first = run_install_args(&directory, &args);
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let record_path = install_root(&directory).join("install.json");
+    let before = fs::read(&record_path).expect("read record");
+    let second = run_install_args(&directory, &args);
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(stdout.contains("unchanged"), "{stdout}");
+    let after = fs::read(&record_path).expect("read record");
+    assert_eq!(
+        before, after,
+        "a same-version rerun must not rewrite install.json"
+    );
+}
+
+#[test]
+fn pinned_install_switches_release_and_preserves_path() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.extend(["--yes".to_owned(), "--path".to_owned()]);
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    let mut pinned = mirror_args(&mirror, &public);
+    pinned.extend([
+        "--version".to_owned(),
+        "0.1.0".to_owned(),
+        "--allow-downgrade".to_owned(),
+        "--yes".to_owned(),
+    ]);
+    let output = run_install_args(&directory, &pinned);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let root = install_root(&directory);
+    assert_eq!(
+        fs::read_link(root.join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.0")
+    );
+    let record = read_json(&root.join("install.json"));
+    assert_eq!(record["release_version"].as_str(), Some("0.1.0"));
+    assert_eq!(record["previous_release"].as_str(), Some("0.1.1"));
+    assert_eq!(record["path_edit"]["added"].as_bool(), Some(true));
+    let profile = fs::read_to_string(directory.join(".profile")).expect("profile");
+    assert!(profile.contains("# >>> postquay installer >>>"));
+    let owned = record["owned_files"].as_array().expect("owned files");
+    assert!(
+        owned.iter().any(|entry| entry["path"]
+            .as_str()
+            .is_some_and(|path| path == "releases/0.1.0/postquay")),
+        "{owned:?}"
+    );
+    assert!(
+        owned.iter().any(|entry| entry["path"]
+            .as_str()
+            .is_some_and(|path| path == "releases/0.1.1/postquay")),
+        "{owned:?}"
+    );
+}
+
+#[test]
+fn same_version_repair_recreates_current_and_bin_links() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    let root = install_root(&directory);
+    fs::remove_file(root.join("current")).expect("remove current link");
+    fs::remove_file(bin_dir(&directory).join("postquay")).expect("remove bin link");
+    let output = run_install_args(&directory, &args);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        fs::read_link(root.join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.1")
+    );
+    assert!(bin_dir(&directory).join("postquay").is_symlink());
+    let record = read_json(&root.join("install.json"));
+    assert_eq!(record["release_version"].as_str(), Some("0.1.1"));
+}
+
+#[test]
+fn same_version_path_repair_preserves_record_identity() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut stable = mirror_args(&mirror, &public);
+    stable.extend(["--yes".to_owned(), "--path".to_owned()]);
+    assert_eq!(run_install_args(&directory, &stable).status.code(), Some(0));
+    let mut pinned = mirror_args(&mirror, &public);
+    pinned.extend([
+        "--version".to_owned(),
+        "0.1.0".to_owned(),
+        "--allow-downgrade".to_owned(),
+        "--yes".to_owned(),
+    ]);
+    assert_eq!(run_install_args(&directory, &pinned).status.code(), Some(0));
+    let record_path = install_root(&directory).join("install.json");
+    let before = read_json(&record_path);
+    assert_eq!(before["previous_release"].as_str(), Some("0.1.1"));
+    let install_id = before["install_id"]
+        .as_str()
+        .expect("install id")
+        .to_owned();
+    let created = before["created_at"]
+        .as_str()
+        .expect("created at")
+        .to_owned();
+    // Simulate a user removing the marked block, then repair it with the same
+    // pinned version. The record rewrite must keep the install identity and the
+    // previous release rather than minting a new install.
+    fs::write(directory.join(".profile"), b"# user profile\n").expect("profile");
+    let mut repair = mirror_args(&mirror, &public);
+    repair.extend([
+        "--version".to_owned(),
+        "0.1.0".to_owned(),
+        "--yes".to_owned(),
+        "--path".to_owned(),
+    ]);
+    let output = run_install_args(&directory, &repair);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let after = read_json(&record_path);
+    assert_eq!(after["install_id"].as_str(), Some(install_id.as_str()));
+    assert_eq!(after["created_at"].as_str(), Some(created.as_str()));
+    assert_eq!(after["previous_release"].as_str(), Some("0.1.1"));
+    assert_eq!(after["path_edit"]["added"].as_bool(), Some(true));
+    let profile = fs::read_to_string(directory.join(".profile")).expect("profile");
+    assert!(profile.contains("# >>> postquay installer >>>"));
+    assert!(profile.contains("# user profile"));
+}
+
+#[test]
+fn noninteractive_without_yes_is_refused() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let args = mirror_args(&mirror, &public);
+    let output = run_install_args(&directory, &args);
+    assert_error(&output, "confirmation_required", 2);
+    assert!(!install_root(&directory).exists());
+}
+
+#[test]
+fn tampered_archive_is_refused_before_execution() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("executed");
+    let fake = fake_binary(&directory, &directory.join("uninstall-called"));
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    // Build an archive whose payload would create a marker if it ran, then put
+    // it in the mirror without changing the signed manifest.
+    let tamper_out = directory.join("tamper");
+    let marker_bin = marker_binary(&directory, &marker);
+    build_release(
+        &tamper_out,
+        target(),
+        "0.1.1",
+        2,
+        &marker_bin,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let archive_name = format!("postquay-0.1.1-{}.tar.gz", target());
+    fs::copy(
+        tamper_out.join(target()).join("stable").join(&archive_name),
+        mirror.join(target()).join("stable").join(&archive_name),
+    )
+    .expect("replace archive with tampered bytes");
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    let output = run_install_args(&directory, &args);
+    assert_error(&output, "release_unverified", 8);
+    assert!(!marker.exists(), "the tampered binary must never run");
+    assert!(!install_root(&directory).exists());
+}
+
+#[test]
+fn expired_manifest_is_refused() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2000-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    let output = run_install_args(&directory, &args);
+    assert_error(&output, "release_expired", 8);
+    assert!(!install_root(&directory).exists());
+}
+
+#[test]
+fn wrong_target_manifest_is_refused() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    let wrong = if target().contains("linux") {
+        if target().starts_with("x86_64") {
+            "aarch64-unknown-linux-gnu"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        }
+    } else if target().starts_with("x86_64") {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-apple-darwin"
+    };
+    build_release(
+        &mirror,
+        wrong,
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    copy_dir(
+        &mirror.join(wrong).join("stable"),
+        &mirror.join(target()).join("stable"),
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    let output = run_install_args(&directory, &args);
+    assert_error(&output, "unsupported_target", 2);
+    assert!(!install_root(&directory).exists());
+}
+
+fn write_shim(directory: &Path, name: &str, body: &str) {
+    fs::create_dir_all(directory).expect("shim directory");
+    let path = directory.join(name);
+    fs::write(&path, body).expect("write shim");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod shim");
+}
+
+#[test]
+fn unsupported_targets_are_refused_before_writing() {
+    let cases = [
+        (
+            "mingw",
+            "#!/bin/sh\ncase \"$1\" in -s) echo MINGW64_NT-10.0 ;; -m) echo x86_64 ;; *) echo MINGW64_NT-10.0 ;; esac\n",
+            None,
+        ),
+        (
+            "msys",
+            "#!/bin/sh\ncase \"$1\" in -s) echo MSYS_NT-10.0 ;; -m) echo x86_64 ;; *) echo MSYS_NT-10.0 ;; esac\n",
+            None,
+        ),
+        (
+            "cygwin",
+            "#!/bin/sh\ncase \"$1\" in -s) echo CYGWIN_NT-10.0 ;; -m) echo x86_64 ;; *) echo CYGWIN_NT-10.0 ;; esac\n",
+            None,
+        ),
+        (
+            "badarch",
+            "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo sparc64 ;; *) echo Linux ;; esac\n",
+            None,
+        ),
+        (
+            "oldglibc",
+            "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; *) echo Linux ;; esac\n",
+            Some(("ldd", "#!/bin/sh\necho 'ldd (GNU libc) 2.17'\n")),
+        ),
+        (
+            "oldmac",
+            "#!/bin/sh\ncase \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; *) echo Darwin ;; esac\n",
+            Some(("sw_vers", "#!/bin/sh\necho 11.7.10\n")),
+        ),
+    ];
+    for (name, uname, extra) in cases {
+        let directory = temp_home();
+        let shim = directory.join("shim");
+        write_shim(&shim, "uname", uname);
+        if let Some((tool, body)) = extra {
+            write_shim(&shim, tool, body);
+        }
+        let output = run_install_with_path(
+            &directory,
+            &["--base-url", "file:///nonexistent", "--yes"],
+            &shim,
+        );
+        assert_error(&output, "unsupported_target", 2);
+        assert!(
+            !install_root(&directory).exists(),
+            "{name} must write nothing"
+        );
+    }
+
+    let directory = temp_home();
+    let output = run_install_with_env(
+        &directory,
+        &["--base-url", "file:///nonexistent", "--yes"],
+        "OS",
+        "Windows_NT",
+    );
+    assert_error(&output, "unsupported_target", 2);
+    assert!(!install_root(&directory).exists());
+}
+
+#[test]
+fn rerun_preserves_state_data() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    let state = state_dir(&directory);
+    fs::create_dir_all(state.join("spool")).expect("state spool");
+    fs::write(state.join("journal.sqlite"), b"synthetic journal").expect("journal");
+    fs::write(state.join("spool/file.bin"), b"synthetic spool").expect("spool file");
+    let journal_before = fs::read(state.join("journal.sqlite")).expect("journal");
+    let spool_before = fs::read(state.join("spool/file.bin")).expect("spool");
+    let mut pinned = mirror_args(&mirror, &public);
+    pinned.extend([
+        "--version".to_owned(),
+        "0.1.0".to_owned(),
+        "--allow-downgrade".to_owned(),
+        "--yes".to_owned(),
+    ]);
+    let output = run_install_args(&directory, &pinned);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        fs::read(state.join("journal.sqlite")).expect("journal"),
+        journal_before
+    );
+    assert_eq!(
+        fs::read(state.join("spool/file.bin")).expect("spool"),
+        spool_before
+    );
+    let record = read_json(&install_root(&directory).join("install.json"));
+    assert_eq!(record["release_version"].as_str(), Some("0.1.0"));
+    assert_eq!(record["previous_release"].as_str(), Some("0.1.1"));
+}
+
+#[test]
+fn uninstall_delegates_and_preserves_data() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.extend(["--yes".to_owned(), "--path".to_owned()]);
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    let state = state_dir(&directory);
+    fs::create_dir_all(&state).expect("state");
+    fs::write(state.join("journal.sqlite"), b"synthetic journal").expect("journal");
+    let output = run_install(&directory, &["--uninstall", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(marker.exists(), "the installer must delegate to the binary");
+    assert!(!install_root(&directory).exists());
+    assert!(!bin_dir(&directory).join("postquay").exists());
+    assert!(state.join("journal.sqlite").exists());
+    let profile = fs::read_to_string(directory.join(".profile")).expect("profile");
+    assert!(!profile.contains("# >>> postquay installer >>>"));
+    assert!(
+        !directory
+            .join(".config/systemd/user/postquay.service")
+            .exists()
+    );
+    assert!(
+        !directory
+            .join("Library/LaunchAgents/dev.postquay.service.plist")
+            .exists()
+    );
+    assert!(!directory.join(".postquay/skills.json").exists());
+}
+
+#[test]
+fn fallback_uninstall_removes_only_owned_files_when_binary_is_missing() {
+    let directory = temp_home();
+    let root = directory.join("custom-root");
+    let bin = directory.join("custom-bin");
+    let release = root.join("releases/0.1.0");
+    fs::create_dir_all(&release).expect("release dir");
+    fs::create_dir_all(root.join("trust")).expect("trust dir");
+    fs::create_dir_all(&bin).expect("bin dir");
+    let binary = release.join("postquay");
+    fs::write(&binary, b"#!/bin/sh\nexit 0\n").expect("binary");
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).expect("chmod binary");
+    let trust = root.join("trust/keys.json");
+    fs::write(&trust, b"{\"format_version\":1,\"keys\":[]}").expect("trust");
+    let binary_sha = sha256_file(&binary);
+    let trust_sha = sha256_file(&trust);
+    std::os::unix::fs::symlink("releases/0.1.0", root.join("current")).expect("current link");
+    std::os::unix::fs::symlink(root.join("current/postquay"), bin.join("postquay"))
+        .expect("bin link");
+    let profile = directory.join(".profile");
+    fs::write(
+        &profile,
+        format!(
+            "# >>> postquay installer >>>\nexport PATH=\"{}:$PATH\"\n# <<< postquay installer <<<\n",
+            bin.display()
+        ),
+    )
+    .expect("profile");
+    let state = state_dir(&directory);
+    fs::create_dir_all(&state).expect("state");
+    fs::write(state.join("journal.sqlite"), b"synthetic journal").expect("journal");
+    // A login unit owned by this install must be removed by the fallback too.
+    let login_unit = if cfg!(target_os = "macos") {
+        directory.join("Library/LaunchAgents/dev.postquay.service.plist")
+    } else {
+        directory.join(".config/systemd/user/postquay.service")
+    };
+    fs::create_dir_all(login_unit.parent().expect("unit parent")).expect("unit dir");
+    let login_content = if cfg!(target_os = "macos") {
+        format!(
+            "<!-- Managed by Postquay; remove with: postquay service uninstall-at-login -->\n<plist><dict><key>ProgramArguments</key><array><string>{}/current/postquay</string><string>service</string><string>run</string></array></dict></plist>\n",
+            root.display()
+        )
+    } else {
+        format!(
+            "# Managed by Postquay; remove with: postquay service uninstall-at-login\n[Service]\nExecStart=\"{}/current/postquay\" service run\n",
+            root.display()
+        )
+    };
+    fs::write(&login_unit, login_content).expect("login unit");
+    let record = format!(
+        "{{\"format_version\":1,\"version\":\"0.1.0\",\"release_version\":\"0.1.0\",\"release_seq\":1,\"target\":\"{}\",\"channel\":\"stable\",\"install_id\":\"test\",\"install_root\":\"{}\",\"bin_dir\":\"{}\",\"releases_dir\":\"{}\",\"current\":\"{}\",\"previous_release\":null,\"trust_store\":{{\"path\":\"{}\",\"expires_at\":\"2099-01-01T00:00:00Z\"}},\"path_edit\":{{\"file\":\"{}\",\"marker\":\"postquay-installer\",\"added\":true}},\"owned_files\":[{{\"path\":\"releases/0.1.0/postquay\",\"sha256\":\"{}\"}},{{\"path\":\"trust/keys.json\",\"sha256\":\"{}\"}}],\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}",
+        target(),
+        root.display(),
+        bin.display(),
+        root.join("releases").display(),
+        root.join("current").display(),
+        trust.display(),
+        profile.display(),
+        binary_sha,
+        trust_sha
+    );
+    fs::write(root.join("install.json"), record).expect("install record");
+    // Simulate a missing installed binary so the installer uses its
+    // manifest-based fallback instead of delegating.
+    fs::remove_file(&binary).expect("remove binary");
+    let output = run_install(
+        &directory,
+        &[
+            "--dir",
+            root.to_str().expect("root path"),
+            "--uninstall",
+            "--yes",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!root.exists());
+    assert!(!bin.join("postquay").exists());
+    assert!(state.join("journal.sqlite").exists());
+    assert!(
+        !login_unit.exists(),
+        "the fallback must remove an owned login unit for this install"
+    );
+    let profile = fs::read_to_string(&profile).expect("profile");
+    assert!(!profile.contains("# >>> postquay installer >>>"));
+}
+
+#[test]
+fn rerun_merges_the_trust_store_and_never_unrevokes() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    let trust_path = install_root(&directory).join("trust/keys.json");
+    let mut trust = read_json(&trust_path);
+    trust["rotation_seq"] = Value::from(7);
+    trust["revoked"] = serde_json::json!(["old-key"]);
+    fs::write(&trust_path, serde_json::to_vec(&trust).unwrap()).expect("write trust store");
+
+    build_release(
+        &mirror,
+        target(),
+        "0.1.2",
+        3,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let output = run_install_args(&directory, &args);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let merged = read_json(&trust_path);
+    assert_eq!(
+        merged["rotation_seq"].as_u64(),
+        Some(7),
+        "a rerun must keep the applied rotation sequence"
+    );
+    assert_eq!(
+        merged["revoked"],
+        serde_json::json!(["old-key"]),
+        "a rerun must never un-revoke a key"
+    );
+    assert!(
+        merged["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .any(|key| key["key_id"].as_str() == Some("test-key")),
+        "{merged}"
+    );
+    let record = read_json(&install_root(&directory).join("install.json"));
+    assert_eq!(record["release_version"].as_str(), Some("0.1.2"));
+}
+
+#[test]
+fn a_revoked_trust_key_is_refused_on_rerun() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    let trust_path = install_root(&directory).join("trust/keys.json");
+    let mut trust = read_json(&trust_path);
+    trust["revoked"] = serde_json::json!(["test-key"]);
+    fs::write(&trust_path, serde_json::to_vec(&trust).unwrap()).expect("write trust store");
+    let before = fs::read(&trust_path).expect("trust store");
+
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let output = run_install_args(&directory, &args);
+    assert_error(&output, "release_unverified", 8);
+    assert_eq!(
+        fs::read(&trust_path).expect("trust store"),
+        before,
+        "a refused rerun must not rewrite the trust store"
+    );
+    assert_eq!(
+        fs::read_link(install_root(&directory).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.0")
+    );
+}
+
+#[test]
+fn an_unknown_supplied_key_requires_replace_trust() {
+    let directory = temp_home();
+    let (old_key, old_public) = keypair(&directory);
+    let (new_key, new_public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &old_key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &old_public);
+    args.push("--yes".to_owned());
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    build_release_with_key_id(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &new_key,
+        "new-key",
+        "2099-01-01T00:00:00Z",
+    );
+    let mut supplied = mirror_args(&mirror, &new_public);
+    supplied.push("--yes".to_owned());
+    let refused = run_install_args(&directory, &supplied);
+    assert_error(&refused, "release_unverified", 8);
+    assert_eq!(
+        fs::read_link(install_root(&directory).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.0")
+    );
+
+    let mut replace = mirror_args(&mirror, &new_public);
+    replace.extend(["--yes".to_owned(), "--replace-trust".to_owned()]);
+    let output = run_install_args(&directory, &replace);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("replacing the pinned trust store"),
+        "{stdout}"
+    );
+    let trust = read_json(&install_root(&directory).join("trust/keys.json"));
+    assert_eq!(trust["rotation_seq"].as_u64(), Some(0));
+    assert_eq!(trust["revoked"], serde_json::json!([]));
+    let keys = trust["keys"].as_array().expect("keys");
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["key_id"].as_str(), Some("new-key"));
+    let record = read_json(&install_root(&directory).join("install.json"));
+    assert_eq!(record["release_version"].as_str(), Some("0.1.1"));
+}
+
+#[test]
+fn a_lower_release_seq_needs_allow_downgrade_and_a_replay_is_refused() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    let mut pinned = mirror_args(&mirror, &public);
+    pinned.extend([
+        "--version".to_owned(),
+        "0.1.0".to_owned(),
+        "--yes".to_owned(),
+    ]);
+    let refused = run_install_args(&directory, &pinned);
+    assert_error(&refused, "downgrade_refused", 2);
+    assert_eq!(
+        fs::read_link(install_root(&directory).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.1")
+    );
+    let mut downgrade = mirror_args(&mirror, &public);
+    downgrade.extend([
+        "--version".to_owned(),
+        "0.1.0".to_owned(),
+        "--allow-downgrade".to_owned(),
+        "--yes".to_owned(),
+    ]);
+    let output = run_install_args(&directory, &downgrade);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let record = read_json(&install_root(&directory).join("install.json"));
+    assert_eq!(record["release_version"].as_str(), Some("0.1.0"));
+    assert_eq!(record["previous_release"].as_str(), Some("0.1.1"));
+
+    // An equal release_seq with a different version is a replay.
+    build_release(
+        &mirror,
+        target(),
+        "0.1.9",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let replay = run_install_args(&directory, &args);
+    assert_error(&replay, "release_replay", 6);
+    assert_eq!(
+        fs::read_link(install_root(&directory).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.0")
+    );
+}
+
+#[test]
+fn install_conflict_and_corrupt_record_are_refused() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    let root = install_root(&directory);
+    fs::create_dir_all(&root).expect("install root");
+    let unmanaged = root.join("foo");
+    fs::write(&unmanaged, b"keep").expect("unmanaged file");
+    let output = run_install_args(&directory, &args);
+    assert_error(&output, "install_conflict", 6);
+    assert_eq!(fs::read(&unmanaged).expect("unmanaged"), b"keep");
+    assert!(!root.join("install.json").exists());
+
+    fs::write(root.join("install.json"), b"not json").expect("corrupt record");
+    let output = run_install_args(&directory, &args);
+    assert_error(&output, "install_conflict", 6);
+    assert_eq!(
+        fs::read(root.join("install.json")).expect("corrupt record"),
+        b"not json"
+    );
+    let output = run_install(&directory, &["--uninstall", "--yes"]);
+    assert_error(&output, "uninstall_conflict", 6);
+    assert_eq!(
+        fs::read(root.join("install.json")).expect("corrupt record"),
+        b"not json"
+    );
+}
+
+#[test]
+fn dry_run_version_unavailable_and_plain_http_write_nothing() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut dry = mirror_args(&mirror, &public);
+    dry.extend(["--dry-run".to_owned(), "--yes".to_owned()]);
+    let output = run_install_args(&directory, &dry);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!install_root(&directory).exists());
+    assert!(!bin_dir(&directory).exists());
+
+    let mut missing = mirror_args(&mirror, &public);
+    missing.extend([
+        "--version".to_owned(),
+        "9.9.9".to_owned(),
+        "--yes".to_owned(),
+    ]);
+    let output = run_install_args(&directory, &missing);
+    assert_error(&output, "version_unavailable", 3);
+    assert!(!install_root(&directory).exists());
+
+    let output = run_install(&directory, &["--base-url", "http://127.0.0.1:9", "--yes"]);
+    assert_error(&output, "invalid_request", 2);
+    assert!(!install_root(&directory).exists());
+    let output = run_install(&directory, &["--base-url", "ftp://127.0.0.1:9", "--yes"]);
+    assert_error(&output, "invalid_request", 2);
+    assert!(!install_root(&directory).exists());
+}

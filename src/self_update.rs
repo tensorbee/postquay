@@ -1,0 +1,3503 @@
+//! Managed install record, release layout, version source, journal snapshot and
+//! uninstall ownership for F-057.
+//!
+//! The install tree contains binaries and release metadata only; user data stays
+//! in `service::state_dir()`. No private key or credential is stored here. The
+//! installer (F-061) writes `install.json`; this module reads it for `--version`,
+//! verifies recorded ownership before `uninstall`, and takes the operator-visible
+//! migration snapshot used by F-062.
+
+use crate::domain::ErrorBody;
+use crate::journal;
+use crate::release;
+use crate::service;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
+use uuid::Uuid;
+
+/// The managed install record written by the client installer (F-061).
+pub const INSTALL_RECORD: &str = "install.json";
+/// Content-free self-update state (S11-R2 keeps update state in files).
+pub const UPDATE_STATE: &str = "updates/state.json";
+pub const SNAPSHOT_DIR: &str = "snapshots";
+pub const SNAPSHOT_INDEX: &str = "index.json";
+const SNAPSHOT_LOCK: &str = ".index.lock";
+
+#[cfg(windows)]
+const BIN_NAME: &str = "postquay.exe";
+#[cfg(not(windows))]
+const BIN_NAME: &str = "postquay";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedFile {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathEdit {
+    pub file: PathBuf,
+    pub marker: String,
+    pub added: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallRecord {
+    pub format_version: u64,
+    pub version: String,
+    pub release_version: String,
+    pub release_seq: u64,
+    pub target: String,
+    pub channel: String,
+    pub install_id: String,
+    /// The release base URL recorded by the installer (F-062). Only `https://`
+    /// and `file://` are accepted; plain `http://` is never used.
+    pub base_url: Option<String>,
+    /// `package` refuses `self update`; an unmanaged source build has none.
+    pub managed_by: Option<String>,
+    pub install_root: PathBuf,
+    pub bin_dir: Option<PathBuf>,
+    pub releases_dir: Option<PathBuf>,
+    pub current: Option<PathBuf>,
+    pub previous_release: Option<String>,
+    pub trust_store: Option<PathBuf>,
+    pub trust_expires_at: Option<String>,
+    pub path_edit: Option<PathEdit>,
+    pub owned_files: Vec<OwnedFile>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotReport {
+    pub snapshot_id: String,
+    pub schema_version: i64,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub created_at: String,
+}
+
+impl SnapshotReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "snapshot_id": self.snapshot_id,
+            "schema_version": self.schema_version,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "created_at": self.created_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UninstallReport {
+    pub removed_files: usize,
+    pub removed_bin_link: bool,
+    pub removed_path_block: bool,
+    pub data_purged: bool,
+    pub state_present: bool,
+    /// A running daemon owned by this install was stopped first (finding 4).
+    pub stopped_service: bool,
+    /// The owned systemd unit or launchd plist pointing at this install was
+    /// removed (finding 4).
+    pub login_unit_removed: bool,
+}
+
+impl UninstallReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "removed_files": self.removed_files,
+            "removed_bin_link": self.removed_bin_link,
+            "removed_path_block": self.removed_path_block,
+            "data_purged": self.data_purged,
+            "state_present": self.state_present,
+            "stopped_service": self.stopped_service,
+            "login_unit_removed": self.login_unit_removed,
+        })
+    }
+}
+
+/// The managed install root containing the running executable, if its path is
+/// `releases/<version>/postquay` or `current/postquay` with an `install.json`.
+pub fn managed_install_root() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    install_root_for_exe(&exe)
+}
+
+pub fn install_root_for_exe(exe: &Path) -> Option<PathBuf> {
+    if exe.file_name().and_then(|name| name.to_str()) != Some(BIN_NAME) {
+        return None;
+    }
+    let parent = exe.parent()?;
+    if parent
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        == Some("releases")
+    {
+        let root = parent.parent()?.parent()?;
+        if root.join(INSTALL_RECORD).is_file() {
+            return Some(root.to_path_buf());
+        }
+    }
+    if parent.file_name().and_then(|name| name.to_str()) == Some("current") {
+        let root = parent.parent()?;
+        if root.join(INSTALL_RECORD).is_file() {
+            return Some(root.to_path_buf());
+        }
+    }
+    None
+}
+
+/// The truthful version surface (S11-R4): the compiled version is the binary
+/// version; the managed record only adds the release label, sequence and target.
+pub fn version_json() -> Result<Value, ErrorBody> {
+    let compiled = env!("CARGO_PKG_VERSION");
+    match managed_install_root() {
+        Some(root) => {
+            let record = read_install_record(&root)?;
+            Ok(json!({
+                "version": compiled,
+                "release_version": record.release_version,
+                "release_seq": record.release_seq,
+                "target": record.target,
+                "managed": true,
+            }))
+        }
+        None => Ok(json!({
+            "version": compiled,
+            "release_version": Value::Null,
+            "release_seq": Value::Null,
+            "target": env!("POSTQUAY_TARGET"),
+            "managed": false,
+        })),
+    }
+}
+
+pub fn read_install_record(root: &Path) -> Result<InstallRecord, ErrorBody> {
+    let path = root.join(INSTALL_RECORD);
+    let metadata = fs::symlink_metadata(&path).map_err(|_| invalid_record())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(invalid_record());
+    }
+    let bytes = fs::read(&path).map_err(|_| invalid_record())?;
+    parse_install_record(&bytes, root)
+}
+
+pub fn parse_install_record(bytes: &[u8], root: &Path) -> Result<InstallRecord, ErrorBody> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| invalid_record())?;
+    let object = value.as_object().ok_or_else(invalid_record)?;
+    let format_version = object
+        .get("format_version")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid_record)?;
+    if format_version != 1 {
+        return Err(invalid_record());
+    }
+    let string = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let install_root = string("install_root").ok_or_else(invalid_record)?;
+    let install_root = PathBuf::from(install_root);
+    if !install_root.is_absolute() || !same_path(&install_root, root) {
+        return Err(invalid_record());
+    }
+    let version = string("version")
+        .filter(|value| release::version_word(value))
+        .ok_or_else(invalid_record)?;
+    let release_version = string("release_version")
+        .filter(|value| release::version_word(value))
+        .ok_or_else(invalid_record)?;
+    let release_seq = object
+        .get("release_seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid_record)?;
+    let target = string("target")
+        .filter(|value| release::target_word(value))
+        .ok_or_else(invalid_record)?;
+    let channel = string("channel").ok_or_else(invalid_record)?;
+    if channel.len() > 16
+        || !channel
+            .chars()
+            .all(|character| character.is_ascii_lowercase())
+    {
+        return Err(invalid_record());
+    }
+    let install_id = string("install_id").ok_or_else(invalid_record)?;
+    if install_id.len() > 64
+        || !install_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(invalid_record());
+    }
+    let base_url = match object.get("base_url") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let value = value.as_str().ok_or_else(invalid_record)?;
+            if !valid_base_url(value) {
+                return Err(invalid_record());
+            }
+            Some(value.to_owned())
+        }
+    };
+    let managed_by = match object.get("managed_by") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let value = value.as_str().ok_or_else(invalid_record)?;
+            if value != "package" {
+                return Err(invalid_record());
+            }
+            Some(value.to_owned())
+        }
+    };
+
+    let mut owned_files = Vec::new();
+    if let Some(entries) = object.get("owned_files").and_then(Value::as_array) {
+        for entry in entries {
+            let entry = entry.as_object().ok_or_else(invalid_record)?;
+            let path = entry
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(safe_owned_path)
+                .ok_or_else(invalid_record)?;
+            let sha256 = entry
+                .get("sha256")
+                .and_then(Value::as_str)
+                .filter(|value| release::sha256_word(value))
+                .ok_or_else(invalid_record)?;
+            owned_files.push(OwnedFile {
+                path,
+                sha256: sha256.to_owned(),
+            });
+        }
+    }
+    for (index, entry) in owned_files.iter().enumerate() {
+        if entry.path == Path::new(INSTALL_RECORD)
+            || owned_files[..index]
+                .iter()
+                .any(|earlier| earlier.path == entry.path)
+        {
+            return Err(invalid_record());
+        }
+    }
+
+    let path_of = |key: &str| {
+        string(key).map(PathBuf::from).filter(|path| {
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir))
+        })
+    };
+    let releases_dir = path_of("releases_dir");
+    let current = path_of("current");
+    for path in [&releases_dir, &current].into_iter().flatten() {
+        if !path.starts_with(root) {
+            return Err(invalid_record());
+        }
+    }
+    let bin_dir = path_of("bin_dir");
+    let previous_release = string("previous_release").filter(|value| release::version_word(value));
+
+    let trust = object.get("trust_store");
+    let (trust_store, trust_expires_at) = match trust {
+        Some(Value::Object(entry)) => {
+            let path = entry
+                .get("path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .filter(|path| {
+                    path.is_absolute()
+                        && path.starts_with(root)
+                        && !path
+                            .components()
+                            .any(|component| matches!(component, Component::ParentDir))
+                })
+                .ok_or_else(invalid_record)?;
+            let expires_at = entry
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .filter(|value| release::parse_rfc3339(value).is_some())
+                .map(str::to_owned);
+            (Some(path), expires_at)
+        }
+        Some(Value::String(path)) => {
+            let path = PathBuf::from(path);
+            if !path.is_absolute()
+                || !path.starts_with(root)
+                || path
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir))
+            {
+                return Err(invalid_record());
+            }
+            (Some(path), None)
+        }
+        None | Some(Value::Null) => (None, None),
+        _ => return Err(invalid_record()),
+    };
+
+    let path_edit = match object.get("path_edit") {
+        Some(Value::Object(edit)) => {
+            let file = edit
+                .get("file")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .filter(|path| {
+                    path.is_absolute()
+                        && !path
+                            .components()
+                            .any(|component| matches!(component, Component::ParentDir))
+                })
+                .ok_or_else(invalid_record)?;
+            let marker = edit
+                .get("marker")
+                .and_then(Value::as_str)
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= 64
+                        && value.chars().all(|character| {
+                            character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                        })
+                })
+                .ok_or_else(invalid_record)?;
+            let added = edit
+                .get("added")
+                .and_then(Value::as_bool)
+                .ok_or_else(invalid_record)?;
+            Some(PathEdit {
+                file,
+                marker: marker.to_owned(),
+                added,
+            })
+        }
+        None | Some(Value::Null) => None,
+        _ => return Err(invalid_record()),
+    };
+
+    Ok(InstallRecord {
+        format_version,
+        version,
+        release_version,
+        release_seq,
+        target,
+        channel,
+        install_id,
+        base_url,
+        managed_by,
+        install_root,
+        bin_dir,
+        releases_dir,
+        current,
+        previous_release,
+        trust_store,
+        trust_expires_at,
+        path_edit,
+        owned_files,
+        created_at: string("created_at"),
+        updated_at: string("updated_at"),
+    })
+}
+
+fn invalid_record() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_request",
+        false,
+        "The managed install record is missing or invalid.",
+    )
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn safe_owned_path(value: &str) -> Option<PathBuf> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut components = path.components();
+    let first = components.next()?;
+    if !matches!(first, Component::Normal(_)) {
+        return None;
+    }
+    if components.any(|component| !matches!(component, Component::Normal(_))) {
+        return None;
+    }
+    let first = first.as_os_str().to_str()?;
+    if !matches!(first, "releases" | "trust" | "updates") {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+fn not_found() -> ErrorBody {
+    ErrorBody::new("not_found", false, "The local journal is missing.")
+}
+
+fn write_failed() -> ErrorBody {
+    ErrorBody::write_failed()
+}
+
+/// Take one consistent SQLite online backup of the local journal. It never
+/// migrates or writes a journal row; the source is opened read-only.
+pub fn snapshot(out: Option<&Path>) -> Result<SnapshotReport, ErrorBody> {
+    let state = service::state_dir().map_err(|_| invalid_record())?;
+    let journal_path = state.join(crate::ipc::JOURNAL_FILE);
+    if !journal_path.is_file() {
+        return Err(not_found());
+    }
+    let diagnosis = match journal::diagnose(&journal_path) {
+        Ok(diagnosis) => diagnosis,
+        Err(journal::JournalError::UnsupportedSchema { .. }) => {
+            return Err(ErrorBody::schema_newer());
+        }
+        Err(_) => return Err(invalid_record()),
+    };
+    if !diagnosis.complete {
+        return Err(invalid_record());
+    }
+    let schema_version = diagnosis.version;
+    let directory = out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| state.join(SNAPSHOT_DIR));
+    prepare_directory(&directory)?;
+
+    let source_size = fs::metadata(&journal_path).map_err(|_| not_found())?.len();
+    if let Some(headroom) = crate::server::uploads::headroom(&directory)
+        && headroom.available < source_size.saturating_add(1024 * 1024)
+    {
+        return Err(ErrorBody::new(
+            "insufficient_storage",
+            true,
+            "The snapshot destination does not have enough free space.",
+        ));
+    }
+
+    let snapshot_id = Uuid::new_v4().to_string();
+    let created_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    let stamp = created_at.replace(['-', ':'], "");
+    let file_name = format!("journal-{schema_version}-{stamp}-{snapshot_id}.sqlite");
+    let final_path = directory.join(&file_name);
+    let temp_path = directory.join(format!(".{file_name}.tmp"));
+    if final_path.exists() || temp_path.exists() {
+        return Err(write_failed());
+    }
+
+    copy_journal(&journal_path, &temp_path)?;
+    let result = (|| -> Result<SnapshotReport, ErrorBody> {
+        set_mode(&temp_path, 0o600)?;
+        let sha256 = release::sha256_file(&temp_path)?;
+        let size_bytes = fs::metadata(&temp_path).map_err(|_| write_failed())?.len();
+        fs::rename(&temp_path, &final_path).map_err(|_| write_failed())?;
+        let entry = json!({
+            "snapshot_id": snapshot_id,
+            "schema_version": schema_version,
+            "size_bytes": size_bytes,
+            "sha256": sha256,
+            "created_at": created_at,
+        });
+        let _index_lock = acquire_index_lock(&directory)?;
+        append_index(&directory, &entry)?;
+        Ok(SnapshotReport {
+            snapshot_id,
+            schema_version,
+            size_bytes,
+            sha256,
+            created_at,
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_file(&final_path);
+    }
+    result
+}
+
+fn prepare_directory(directory: &Path) -> Result<(), ErrorBody> {
+    if let Ok(metadata) = fs::symlink_metadata(directory)
+        && (metadata.file_type().is_symlink() || !metadata.is_dir())
+    {
+        return Err(invalid_record());
+    }
+    fs::create_dir_all(directory).map_err(|_| write_failed())?;
+    set_mode(directory, 0o700)
+}
+
+fn copy_journal(source_path: &Path, destination_path: &Path) -> Result<(), ErrorBody> {
+    let source = Connection::open_with_flags(
+        source_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| not_found())?;
+    let _ = source.busy_timeout(Duration::from_secs(5));
+    let _ = source.pragma_update(None, "query_only", true);
+    let mut destination = Connection::open(destination_path).map_err(|_| write_failed())?;
+    destination
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|_| write_failed())?;
+    {
+        let backup = rusqlite::backup::Backup::new(&source, &mut destination)
+            .map_err(|_| invalid_record())?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match backup.step(256) {
+                Ok(rusqlite::backup::StepResult::Done) => break,
+                Ok(rusqlite::backup::StepResult::More) => {}
+                Ok(rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked) => {
+                    if Instant::now() >= deadline {
+                        return Err(ErrorBody::new(
+                            "service_busy",
+                            true,
+                            "The local service is holding the journal; retry the snapshot.",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(_) | Err(_) => return Err(invalid_record()),
+            }
+        }
+    }
+    let _ = destination.execute_batch("PRAGMA journal_mode = DELETE");
+    drop(destination);
+    drop(source);
+    remove_sidecars(destination_path);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(destination_path)
+        .map_err(|_| write_failed())?;
+    file.sync_all().map_err(|_| write_failed())?;
+    Ok(())
+}
+
+fn remove_sidecars(path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
+struct IndexLock {
+    path: PathBuf,
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Serialise index appends between concurrent `self snapshot` invocations. A
+/// lock older than a minute is treated as stale and reclaimed once.
+fn acquire_index_lock(directory: &Path) -> Result<IndexLock, ErrorBody> {
+    let path = directory.join(SNAPSHOT_LOCK);
+    for _ in 0..2 {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.sync_all();
+                return Ok(IndexLock { path });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let stale = fs::metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|age| age > Duration::from_secs(60));
+                if stale {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                return Err(ErrorBody::new(
+                    "service_busy",
+                    true,
+                    "Another snapshot is updating the index; retry the snapshot.",
+                ));
+            }
+            Err(_) => return Err(write_failed()),
+        }
+    }
+    Err(ErrorBody::new(
+        "service_busy",
+        true,
+        "Another snapshot is updating the index; retry the snapshot.",
+    ))
+}
+
+fn append_index(directory: &Path, entry: &Value) -> Result<(), ErrorBody> {
+    let path = directory.join(SNAPSHOT_INDEX);
+    let value = if path.exists() {
+        let metadata = fs::symlink_metadata(&path).map_err(|_| write_failed())?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(write_failed());
+        }
+        let bytes = fs::read(&path).map_err(|_| write_failed())?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| write_failed())?;
+        let object = value.as_object().ok_or_else(write_failed)?;
+        if object.get("format_version").and_then(Value::as_u64) != Some(1) {
+            return Err(write_failed());
+        }
+        let mut snapshots = object
+            .get("snapshots")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(write_failed)?;
+        snapshots.push(entry.clone());
+        json!({"format_version": 1, "snapshots": snapshots})
+    } else {
+        json!({"format_version": 1, "snapshots": [entry.clone()]})
+    };
+    let bytes = serde_json::to_vec(&value).map_err(|_| write_failed())?;
+    write_atomic(&path, &bytes, 0o600)
+}
+
+/// Remove only the paths recorded as owned by `install.json`. A digest mismatch
+/// or an unmanaged executable refuses with `uninstall_conflict` before any
+/// removal. `--purge-data` additionally erases the state directory after the
+/// exact `DELETE` phrase or `--yes`.
+pub fn uninstall(yes: bool, purge_data: bool) -> Result<UninstallReport, ErrorBody> {
+    let root = managed_install_root().ok_or_else(ErrorBody::uninstall_conflict)?;
+    let record = read_install_record(&root).map_err(|_| ErrorBody::uninstall_conflict())?;
+    if !same_path(&record.install_root, &root) {
+        return Err(ErrorBody::uninstall_conflict());
+    }
+
+    let mut owned = Vec::with_capacity(record.owned_files.len());
+    for entry in &record.owned_files {
+        let path = root.join(&entry.path);
+        let metadata = fs::symlink_metadata(&path).map_err(|_| ErrorBody::uninstall_conflict())?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(ErrorBody::uninstall_conflict());
+        }
+        if release::sha256_file(&path).map_err(|_| ErrorBody::uninstall_conflict())? != entry.sha256
+        {
+            return Err(ErrorBody::uninstall_conflict());
+        }
+        owned.push(path);
+    }
+
+    let current = record
+        .current
+        .clone()
+        .unwrap_or_else(|| root.join("current"));
+    let current_link = symlink_under(&current, &root)?;
+    let bin_dir = record
+        .bin_dir
+        .clone()
+        .ok_or_else(ErrorBody::uninstall_conflict)?;
+    let bin_link = bin_dir.join(BIN_NAME);
+    let bin_removal = symlink_under(&bin_link, &root)?;
+    let path_edit = record.path_edit.clone().filter(|edit| edit.added);
+    if let Some(edit) = &path_edit {
+        match fs::symlink_metadata(&edit.file) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(ErrorBody::uninstall_conflict());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ErrorBody::uninstall_conflict()),
+        }
+    }
+
+    let state = if purge_data {
+        let state = service::state_dir().map_err(|_| invalid_record())?;
+        if same_path(&state, &root) || state.starts_with(&root) || root.starts_with(&state) {
+            return Err(ErrorBody::uninstall_conflict());
+        }
+        Some(state)
+    } else {
+        None
+    };
+    if state.is_some() && !yes {
+        if !io::stdin().is_terminal() {
+            return Err(ErrorBody::confirmation_required());
+        }
+        if !typed_confirmation("Type DELETE to erase local data: ", "DELETE") {
+            return Err(ErrorBody::confirmation_required());
+        }
+    }
+
+    // A running daemon and the owned login unit are stopped/removed before the
+    // binary is deleted, so uninstall cannot leave a process running from a
+    // deleted executable or a login unit pointing at a missing path (finding 4).
+    let mut stopped_service = false;
+    // An unreachable service cannot be running from this install: a daemon
+    // refuses an insecure state directory, and a stopped service reports a
+    // stopped state. A reachable running daemon is stopped before deletion.
+    if let Ok(value) = service::state()
+        && value["data"]["state"].as_str() == Some("running")
+    {
+        service::stop().map_err(|_| ErrorBody::uninstall_conflict())?;
+        stopped_service = true;
+    }
+    let login_unit_removed = crate::supervisor::uninstall_for_install(&root)
+        .map_err(|_| ErrorBody::uninstall_conflict())?
+        .is_some();
+
+    // Remove the reversible pieces first so a failed profile write leaves every
+    // owned file and `install.json` intact for a retry.
+    let removed_path_block = match path_edit {
+        Some(edit) => remove_path_block(&edit)?,
+        None => false,
+    };
+    if let Some(link) = current_link {
+        fs::remove_file(&link).map_err(|_| ErrorBody::uninstall_conflict())?;
+    }
+    let removed_bin_link = match bin_removal {
+        Some(link) => {
+            fs::remove_file(&link).map_err(|_| ErrorBody::uninstall_conflict())?;
+            true
+        }
+        None => false,
+    };
+    let mut removed_files = 0;
+    for path in owned {
+        fs::remove_file(&path).map_err(|_| ErrorBody::uninstall_conflict())?;
+        removed_files += 1;
+    }
+    remove_empty_directories(&root);
+    fs::remove_file(root.join(INSTALL_RECORD)).map_err(|_| ErrorBody::uninstall_conflict())?;
+    remove_empty_directories(&root);
+
+    let mut data_purged = false;
+    let mut state_present = false;
+    if let Some(state) = state
+        && state.exists()
+    {
+        state_present = true;
+        fs::remove_dir_all(&state).map_err(|_| ErrorBody::uninstall_conflict())?;
+        data_purged = true;
+    }
+
+    Ok(UninstallReport {
+        removed_files,
+        removed_bin_link,
+        removed_path_block,
+        data_purged,
+        state_present,
+        stopped_service,
+        login_unit_removed,
+    })
+}
+
+fn symlink_under(path: &Path, root: &Path) -> Result<Option<PathBuf>, ErrorBody> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_symlink() {
+                return Err(ErrorBody::uninstall_conflict());
+            }
+            let target = fs::read_link(path).map_err(|_| ErrorBody::uninstall_conflict())?;
+            let target = if target.is_absolute() {
+                target
+            } else {
+                path.parent().unwrap_or(root).join(target)
+            };
+            if target
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                return Err(ErrorBody::uninstall_conflict());
+            }
+            if !target.starts_with(root) {
+                return Err(ErrorBody::uninstall_conflict());
+            }
+            Ok(Some(path.to_path_buf()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(ErrorBody::uninstall_conflict()),
+    }
+}
+
+fn remove_path_block(edit: &PathEdit) -> Result<bool, ErrorBody> {
+    let metadata = match fs::symlink_metadata(&edit.file) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(ErrorBody::uninstall_conflict()),
+    };
+    let mode = file_mode(&metadata);
+    let bytes = fs::read(&edit.file).map_err(|_| ErrorBody::uninstall_conflict())?;
+    let text = String::from_utf8(bytes).map_err(|_| ErrorBody::uninstall_conflict())?;
+    let start_marker = format!("# >>> {} >>>", edit.marker);
+    let end_marker = format!("# <<< {} <<<", edit.marker);
+    let mut lines: Vec<&str> = text.lines().collect();
+    let Some(start) = lines.iter().position(|line| line.trim() == start_marker) else {
+        return Ok(false);
+    };
+    let Some(offset) = lines[start..]
+        .iter()
+        .position(|line| line.trim() == end_marker)
+    else {
+        return Ok(false);
+    };
+    lines.drain(start..=start + offset);
+    let mut updated = lines.join("\n");
+    if text.ends_with('\n') {
+        updated.push('\n');
+    }
+    write_atomic(&edit.file, updated.as_bytes(), mode)?;
+    Ok(true)
+}
+
+fn remove_empty_directories(root: &Path) {
+    let releases = root.join("releases");
+    if let Ok(entries) = fs::read_dir(&releases) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                let _ = fs::remove_dir(entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(&releases);
+    for name in ["trust", "updates"] {
+        let _ = fs::remove_dir(root.join(name));
+    }
+    let _ = fs::remove_dir(root);
+}
+
+fn typed_confirmation(prompt: &str, expected: &str) -> bool {
+    eprint!("{prompt}");
+    if io::stderr().flush().is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).is_ok() && line.trim() == expected
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ErrorBody> {
+    let parent = path.parent().ok_or_else(write_failed)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let temp = parent.join(format!(".{name}.tmp-{}", Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|_| write_failed())?;
+    file.write_all(bytes).map_err(|_| write_failed())?;
+    file.sync_all().map_err(|_| write_failed())?;
+    drop(file);
+    set_mode(&temp, mode)?;
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&temp, path).map_err(|_| {
+        let _ = fs::remove_file(&temp);
+        write_failed()
+    })
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> Result<(), ErrorBody> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|_| write_failed())
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> Result<(), ErrorBody> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_mode(metadata: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o777
+}
+
+#[cfg(not(unix))]
+fn file_mode(_metadata: &fs::Metadata) -> u32 {
+    0
+}
+// ---------------------------------------------------------------------------
+// F-062 verified client self-update, restart journal and rollback.
+//
+// Update state is files beside the install (`updates/update.lock`,
+// `updates/state.json`, `updates/pending.json`) and in the state directory
+// (`snapshots/`, `updates/health.json`). No local migration is added (S11-R2):
+// the journal stays at 19 and every write here is a temp-file-plus-rename.
+// ---------------------------------------------------------------------------
+
+pub const UPDATE_DIR: &str = "updates";
+pub const UPDATE_LOCK: &str = "updates/update.lock";
+pub const UPDATE_PENDING: &str = "updates/pending.json";
+pub const UPDATE_HEALTH: &str = "updates/health.json";
+pub const DEFAULT_BASE_URL: &str = "https://get.postquay.dev";
+const UPDATE_FORMAT_VERSION: u64 = 1;
+const STAGING_PREFIX: &str = "staging-";
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
+const MAX_ROTATION_BYTES: usize = 64 * 1024;
+
+/// A rotation file and its detached signature, when a release carries one.
+type RotationFiles = Option<(Vec<u8>, Vec<u8>)>;
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
+const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Every phase of the restart journal. Terminal phases are `committed`,
+/// `failed` and `rolled_back`; everything else is resumed or discarded.
+pub const PHASE_REQUESTED: &str = "requested";
+pub const PHASE_LOCKED: &str = "locked";
+pub const PHASE_STAGED: &str = "staged";
+pub const PHASE_VERIFIED: &str = "verified";
+pub const PHASE_SNAPSHOT_TAKEN: &str = "snapshot_taken";
+pub const PHASE_REPLACED: &str = "replaced";
+pub const PHASE_SERVICE_STARTED: &str = "service_started";
+pub const PHASE_HEALTH_CHECKED: &str = "health_checked";
+pub const PHASE_COMMITTED: &str = "committed";
+pub const PHASE_ROLLED_BACK: &str = "rolled_back";
+pub const PHASE_FAILED: &str = "failed";
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateOptions {
+    pub version: Option<String>,
+    pub allow_downgrade: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckReport {
+    pub current_version: String,
+    pub current_release: String,
+    pub current_seq: u64,
+    pub available_version: String,
+    pub available_seq: u64,
+    pub target: String,
+    pub compatible: bool,
+    pub current: bool,
+    pub downgrade: bool,
+    pub replay: bool,
+    pub expires_at: String,
+    pub notes: String,
+}
+
+impl CheckReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "command": "update_check",
+            "current_version": self.current_version,
+            "current_release": self.current_release,
+            "current_release_seq": self.current_seq,
+            "available_version": self.available_version,
+            "available_release_seq": self.available_seq,
+            "target": self.target,
+            "compatible": self.compatible,
+            "current": self.current,
+            "downgrade": self.downgrade,
+            "replay": self.replay,
+            "expires_at": self.expires_at,
+            "notes": self.notes,
+            "installed": false,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateReport {
+    pub outcome: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub release_seq: u64,
+    pub current_version: String,
+    pub snapshot_id: Option<String>,
+    pub service_state: String,
+    pub paused: bool,
+    pub queued: i64,
+    pub held: i64,
+    pub recovered: Option<String>,
+}
+
+impl UpdateReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "command": "update",
+            "outcome": self.outcome,
+            "from_version": self.from_version,
+            "to_version": self.to_version,
+            "release_seq": self.release_seq,
+            "current_version": self.current_version,
+            "snapshot_id": self.snapshot_id,
+            "service_state": self.service_state,
+            "paused": self.paused,
+            "queued": self.queued,
+            "held": self.held,
+            "recovered": self.recovered,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackReport {
+    pub outcome: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub release_seq: u64,
+    pub schema_version: i64,
+    pub queued: i64,
+    pub held: i64,
+    pub newer_writes: bool,
+    pub snapshot_restored: bool,
+    pub service_state: String,
+}
+
+impl RollbackReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "command": "rollback",
+            "outcome": self.outcome,
+            "from_version": self.from_version,
+            "to_version": self.to_version,
+            "release_seq": self.release_seq,
+            "schema_version": self.schema_version,
+            "queued": self.queued,
+            "held": self.held,
+            "newer_writes": self.newer_writes,
+            "snapshot_restored": self.snapshot_restored,
+            "service_state": self.service_state,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusReport {
+    pub managed: bool,
+    pub current_version: Option<String>,
+    pub current_release: Option<String>,
+    pub current_seq: Option<u64>,
+    pub previous_version: Option<String>,
+    pub pending_phase: Option<String>,
+    pub last_outcome: Option<String>,
+    pub rollback_available: bool,
+    pub queued: i64,
+    pub held: i64,
+    pub schema_version: Option<i64>,
+    /// The rotation sequence persisted in the pinned trust store (S11-R12).
+    pub trust_rotation_seq: Option<u64>,
+}
+
+impl StatusReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "command": "update_status",
+            "managed": self.managed,
+            "current_version": self.current_version,
+            "current_release": self.current_release,
+            "current_release_seq": self.current_seq,
+            "previous_version": self.previous_version,
+            "pending_phase": self.pending_phase,
+            "last_outcome": self.last_outcome,
+            "rollback_available": self.rollback_available,
+            "queued": self.queued,
+            "held": self.held,
+            "schema_version": self.schema_version,
+            "trust_rotation_seq": self.trust_rotation_seq,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UpdateState {
+    last_release_seq: u64,
+    current_version: String,
+    current_seq: u64,
+    current_schema_min: i64,
+    current_schema_max: i64,
+    current_protocol_major: u64,
+    previous_version: Option<String>,
+    previous_seq: u64,
+    previous_schema_min: i64,
+    previous_schema_max: i64,
+    previous_protocol_major: u64,
+    previous_archive_sha256: Option<String>,
+    trust_rotation_seq: u64,
+    snapshot_id: Option<String>,
+    journal_fingerprint: Option<String>,
+    last_service_state: String,
+    last_outcome: String,
+}
+
+impl UpdateState {
+    fn from_record(record: &InstallRecord) -> Self {
+        Self {
+            last_release_seq: record.release_seq,
+            current_version: record.release_version.clone(),
+            current_seq: record.release_seq,
+            current_schema_min: 1,
+            current_schema_max: journal::SCHEMA_VERSION,
+            current_protocol_major: crate::domain::PROTOCOL_VERSION,
+            previous_version: record.previous_release.clone(),
+            previous_seq: 0,
+            previous_schema_min: 1,
+            previous_schema_max: journal::SCHEMA_VERSION,
+            previous_protocol_major: crate::domain::PROTOCOL_VERSION,
+            previous_archive_sha256: None,
+            trust_rotation_seq: 0,
+            snapshot_id: None,
+            journal_fingerprint: None,
+            last_service_state: "unknown".to_owned(),
+            last_outcome: "installed".to_owned(),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "format_version": UPDATE_FORMAT_VERSION,
+            "last_release_seq": self.last_release_seq,
+            "current_version": self.current_version,
+            "current_release_seq": self.current_seq,
+            "current_schema_min": self.current_schema_min,
+            "current_schema_max": self.current_schema_max,
+            "current_protocol_major": self.current_protocol_major,
+            "previous_version": self.previous_version,
+            "previous_release_seq": self.previous_seq,
+            "previous_schema_min": self.previous_schema_min,
+            "previous_schema_max": self.previous_schema_max,
+            "previous_protocol_major": self.previous_protocol_major,
+            "previous_archive_sha256": self.previous_archive_sha256,
+            "trust_rotation_seq": self.trust_rotation_seq,
+            "snapshot_id": self.snapshot_id,
+            "journal_fingerprint": self.journal_fingerprint,
+            "last_service_state": self.last_service_state,
+            "last_outcome": self.last_outcome,
+        })
+    }
+
+    fn from_json(value: &Value, record: &InstallRecord) -> Result<Self, ErrorBody> {
+        let mut state = Self::from_record(record);
+        let object = value.as_object().ok_or_else(invalid_record)?;
+        if object.get("format_version").and_then(Value::as_u64) != Some(UPDATE_FORMAT_VERSION) {
+            return Err(invalid_record());
+        }
+        let u64_field = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_u64)
+                .ok_or_else(invalid_record)
+        };
+        let i64_field = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_i64)
+                .ok_or_else(invalid_record)
+        };
+        let string_field = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        state.last_release_seq = u64_field("last_release_seq")?;
+        state.current_version = string_field("current_version").ok_or_else(invalid_record)?;
+        state.current_seq = u64_field("current_release_seq")?;
+        state.current_schema_min = i64_field("current_schema_min")?;
+        state.current_schema_max = i64_field("current_schema_max")?;
+        state.current_protocol_major = u64_field("current_protocol_major")?;
+        state.previous_version = string_field("previous_version");
+        state.previous_seq = u64_field("previous_release_seq")?;
+        state.previous_schema_min = i64_field("previous_schema_min")?;
+        state.previous_schema_max = i64_field("previous_schema_max")?;
+        state.previous_protocol_major = u64_field("previous_protocol_major")?;
+        state.previous_archive_sha256 = string_field("previous_archive_sha256");
+        state.trust_rotation_seq = u64_field("trust_rotation_seq")?;
+        state.snapshot_id = string_field("snapshot_id");
+        state.journal_fingerprint = string_field("journal_fingerprint");
+        state.last_service_state = string_field("last_service_state").ok_or_else(invalid_record)?;
+        state.last_outcome = string_field("last_outcome").ok_or_else(invalid_record)?;
+        Ok(state)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChannelSwitch {
+    channel_id: String,
+    desired: String,
+    observed: String,
+    generation: i64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingUpdate {
+    phase: String,
+    from_version: String,
+    to_version: String,
+    target: String,
+    archive_sha256: String,
+    archive_size: u64,
+    local_schema_min: i64,
+    local_schema_max: i64,
+    protocol_major: u64,
+    snapshot_id: Option<String>,
+    prior_service_state: String,
+    prior_channel_states: Vec<ChannelSwitch>,
+    staging: Option<String>,
+    /// The rotation sequence actually written to the pinned trust store by this
+    /// update. It is persisted so a resumed update can commit the applied value
+    /// instead of the pre-update state (S11-R12).
+    trust_rotation_seq: Option<u64>,
+    started_at: String,
+    updated_at: String,
+}
+
+impl PendingUpdate {
+    fn to_json(&self) -> Value {
+        let channels: Vec<Value> = self
+            .prior_channel_states
+            .iter()
+            .map(|channel| {
+                json!({
+                    "channel_id": channel.channel_id,
+                    "desired": channel.desired,
+                    "observed": channel.observed,
+                    "generation": channel.generation,
+                })
+            })
+            .collect();
+        json!({
+            "format_version": UPDATE_FORMAT_VERSION,
+            "phase": self.phase,
+            "from_version": self.from_version,
+            "to_version": self.to_version,
+            "target": self.target,
+            "archive_sha256": self.archive_sha256,
+            "archive_size": self.archive_size,
+            "local_schema_min": self.local_schema_min,
+            "local_schema_max": self.local_schema_max,
+            "protocol_major": self.protocol_major,
+            "snapshot_id": self.snapshot_id,
+            "prior_service_state": self.prior_service_state,
+            "prior_channel_states": channels,
+            "staging": self.staging,
+            "trust_rotation_seq": self.trust_rotation_seq,
+            "started_at": self.started_at,
+            "updated_at": self.updated_at,
+        })
+    }
+
+    fn from_json(value: &Value) -> Result<Self, ErrorBody> {
+        let object = value.as_object().ok_or_else(invalid_record)?;
+        if object.get("format_version").and_then(Value::as_u64) != Some(UPDATE_FORMAT_VERSION) {
+            return Err(invalid_record());
+        }
+        let string = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(invalid_record)
+        };
+        let number = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_u64)
+                .ok_or_else(invalid_record)
+        };
+        let phase = string("phase")?;
+        if !matches!(
+            phase.as_str(),
+            PHASE_REQUESTED
+                | PHASE_LOCKED
+                | PHASE_STAGED
+                | PHASE_VERIFIED
+                | PHASE_SNAPSHOT_TAKEN
+                | PHASE_REPLACED
+                | PHASE_SERVICE_STARTED
+                | PHASE_HEALTH_CHECKED
+                | PHASE_COMMITTED
+                | PHASE_ROLLED_BACK
+                | PHASE_FAILED
+        ) {
+            return Err(invalid_record());
+        }
+        let mut channels = Vec::new();
+        for entry in object
+            .get("prior_channel_states")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let entry = entry.as_object().ok_or_else(invalid_record)?;
+            channels.push(ChannelSwitch {
+                channel_id: entry
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid_record)?
+                    .to_owned(),
+                desired: entry
+                    .get("desired")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid_record)?
+                    .to_owned(),
+                observed: entry
+                    .get("observed")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid_record)?
+                    .to_owned(),
+                generation: entry
+                    .get("generation")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(invalid_record)?,
+            });
+        }
+        Ok(Self {
+            phase,
+            from_version: string("from_version")?,
+            to_version: string("to_version")?,
+            target: string("target")?,
+            archive_sha256: string("archive_sha256")?,
+            archive_size: number("archive_size")?,
+            local_schema_min: object
+                .get("local_schema_min")
+                .and_then(Value::as_i64)
+                .ok_or_else(invalid_record)?,
+            local_schema_max: object
+                .get("local_schema_max")
+                .and_then(Value::as_i64)
+                .ok_or_else(invalid_record)?,
+            protocol_major: number("protocol_major")?,
+            snapshot_id: object
+                .get("snapshot_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            prior_service_state: string("prior_service_state")?,
+            prior_channel_states: channels,
+            staging: object
+                .get("staging")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            trust_rotation_seq: object.get("trust_rotation_seq").and_then(Value::as_u64),
+            started_at: string("started_at")?,
+            updated_at: string("updated_at")?,
+        })
+    }
+}
+
+fn update_unmanaged() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_request",
+        false,
+        "This executable is not a managed install; run packaging/install.sh first.",
+    )
+}
+
+fn download_failed() -> ErrorBody {
+    ErrorBody::new(
+        "download_failed",
+        true,
+        "The release metadata or archive could not be fetched.",
+    )
+}
+
+fn staging_failed() -> ErrorBody {
+    ErrorBody::new(
+        "write_failed",
+        false,
+        "The update could not be staged on the destination filesystem.",
+    )
+}
+
+/// Only `https://` and `file://` base URLs are accepted; plain `http://` is
+/// never fetched (S11-R7).
+pub fn valid_base_url(value: &str) -> bool {
+    (value.starts_with("https://") && value.len() > "https://".len())
+        || (value.starts_with("file://") && value.len() > "file://".len())
+}
+
+fn base_url(record: &InstallRecord) -> Result<String, ErrorBody> {
+    let url = record
+        .base_url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+    if !valid_base_url(&url) {
+        return Err(invalid_record());
+    }
+    Ok(url)
+}
+
+fn fetch_bytes(base: &str, relative: &str, max: usize) -> Result<Vec<u8>, ErrorBody> {
+    if let Some(path) = base.strip_prefix("file://") {
+        let path = Path::new(path).join(relative);
+        let metadata = fs::metadata(&path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                ErrorBody::new("not_found", false, "The requested release file is missing.")
+            } else {
+                download_failed()
+            }
+        })?;
+        if metadata.len() > max as u64 {
+            return Err(ErrorBody::release_unverified());
+        }
+        return fs::read(&path).map_err(|_| download_failed());
+    }
+    let url = format!("{}/{}", base.trim_end_matches('/'), relative);
+    let response = ureq::get(&url)
+        .timeout(Duration::from_secs(15))
+        .call()
+        .map_err(|error| match error {
+            ureq::Error::Status(404, _) => {
+                ErrorBody::new("not_found", false, "The requested release file is missing.")
+            }
+            _ => download_failed(),
+        })?;
+    let mut reader = response.into_reader().take(max as u64 + 1);
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|_| download_failed())?;
+    if bytes.len() > max {
+        return Err(ErrorBody::release_unverified());
+    }
+    Ok(bytes)
+}
+
+fn release_dir(version: Option<&str>) -> Result<String, ErrorBody> {
+    let target = env!("POSTQUAY_TARGET");
+    match version {
+        Some(version) => {
+            if !release::version_word(version) {
+                return Err(ErrorBody::invalid_request());
+            }
+            Ok(format!("{target}/releases/{version}"))
+        }
+        None => Ok(format!("{target}/stable")),
+    }
+}
+
+fn fetch_metadata(
+    base: &str,
+    version: Option<&str>,
+) -> Result<(Vec<u8>, Vec<u8>, String), ErrorBody> {
+    let dir = release_dir(version)?;
+    let manifest = match fetch_bytes(base, &format!("{dir}/manifest.json"), MAX_MANIFEST_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if version.is_some() && error.code == "not_found" => {
+            return Err(ErrorBody::version_unavailable());
+        }
+        Err(error) => return Err(error),
+    };
+    let signature = fetch_bytes(
+        base,
+        &format!("{dir}/manifest.json.sig"),
+        MAX_SIGNATURE_BYTES,
+    )?;
+    Ok((manifest, signature, dir))
+}
+
+fn parse_manifest_bytes(bytes: &[u8]) -> Result<release::Manifest, ErrorBody> {
+    release::parse_manifest(bytes)
+}
+
+/// Fetch the optional signed rotation beside a release directory. A missing
+/// rotation is `None`; a rotation without its signature is a download failure.
+fn fetch_rotation(base: &str, dir: &str) -> Result<RotationFiles, ErrorBody> {
+    let rotation = match fetch_bytes(base, &format!("{dir}/rotation.json"), MAX_ROTATION_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if error.code == "not_found" => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let signature = fetch_bytes(
+        base,
+        &format!("{dir}/rotation.json.sig"),
+        MAX_SIGNATURE_BYTES,
+    )?;
+    Ok(Some((rotation, signature)))
+}
+
+/// `self update --check`: verify the signed metadata and report it. It takes no
+/// lock and writes nothing; the archive is never downloaded.
+pub fn update_check(options: &UpdateOptions) -> Result<CheckReport, ErrorBody> {
+    let root = managed_install_root().ok_or_else(update_unmanaged)?;
+    let record = read_install_record(&root)?;
+    let base = base_url(&record)?;
+    let (manifest_bytes, signature_bytes, dir) = fetch_metadata(&base, options.version.as_deref())?;
+    let manifest = parse_manifest_bytes(&manifest_bytes)?;
+    let trust = root.join("trust/keys.json");
+    let rotation = fetch_rotation(&base, &dir)?;
+    release::verify_metadata_bytes_with_rotation(
+        &manifest_bytes,
+        &signature_bytes,
+        &trust,
+        Some(&root),
+        true,
+        rotation
+            .as_ref()
+            .map(|(rotation, signature)| (rotation.as_slice(), signature.as_slice())),
+    )?;
+    let state = read_update_state(&root, &record)?;
+    let current =
+        record.release_version == manifest.version && record.release_seq == manifest.release_seq;
+    Ok(CheckReport {
+        current_version: env!("CARGO_PKG_VERSION").to_owned(),
+        current_release: record.release_version.clone(),
+        current_seq: record.release_seq,
+        available_version: manifest.version.clone(),
+        available_seq: manifest.release_seq,
+        target: manifest.target.clone(),
+        compatible: true,
+        current,
+        downgrade: manifest.release_seq < state.last_release_seq,
+        replay: manifest.release_seq <= state.last_release_seq && !current,
+        expires_at: manifest.expires_at.clone(),
+        notes: manifest.notes.clone(),
+    })
+}
+
+/// `self update`: install the stable (or pinned) release. The caller has already
+/// obtained the operator's confirmation. Returns a no-op report when current.
+pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
+    let root = managed_install_root().ok_or_else(update_unmanaged)?;
+    let record = read_install_record(&root)?;
+    if record.managed_by.as_deref() == Some("package") {
+        return Err(ErrorBody::package_managed().with_details(json!({
+            "upgrade": "use the package manager's upgrade command",
+        })));
+    }
+    let state_dir = service::state_dir().map_err(|_| invalid_record())?;
+    let base = base_url(&record)?;
+    let lock = acquire_update_lock(&root)?;
+    let recovered = recover_pending_locked(&root, &state_dir, true)?;
+
+    // Recovery may have committed the interrupted release, so the record and
+    // state must be read again before the replay and current checks (S11-R12).
+    let record = read_install_record(&root)?;
+    let (manifest_bytes, signature_bytes, dir) = fetch_metadata(&base, options.version.as_deref())?;
+    let manifest = parse_manifest_bytes(&manifest_bytes)?;
+    let state = read_update_state(&root, &record)?;
+
+    if manifest.release_seq < state.last_release_seq && !options.allow_downgrade {
+        return Err(ErrorBody::downgrade_refused());
+    }
+    if manifest.release_seq == state.last_release_seq && record.release_version != manifest.version
+    {
+        return Err(ErrorBody::release_replay());
+    }
+    if record.release_version == manifest.version && record.release_seq == manifest.release_seq {
+        let (queued, held) = journal_counts(&state_dir)?;
+        return Ok(UpdateReport {
+            outcome: "current".to_owned(),
+            from_version: record.release_version.clone(),
+            to_version: manifest.version.clone(),
+            release_seq: manifest.release_seq,
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            snapshot_id: None,
+            service_state: "unchanged".to_owned(),
+            paused: false,
+            queued,
+            held,
+            recovered,
+        });
+    }
+
+    let trust = root.join("trust/keys.json");
+    let rotation = fetch_rotation(&base, &dir)?;
+    release::verify_metadata_bytes_with_rotation(
+        &manifest_bytes,
+        &signature_bytes,
+        &trust,
+        Some(&root),
+        options.allow_downgrade,
+        rotation
+            .as_ref()
+            .map(|(rotation, signature)| (rotation.as_slice(), signature.as_slice())),
+    )?;
+    check_free_space(&root, &state_dir, manifest.size_bytes)?;
+
+    let staging_name = format!("{STAGING_PREFIX}{}", Uuid::new_v4());
+    let staging = root.join(UPDATE_DIR).join(&staging_name);
+    let now = crate::server::events::rfc3339_utc(SystemTime::now());
+    let mut pending = PendingUpdate {
+        phase: PHASE_REQUESTED.to_owned(),
+        from_version: record.release_version.clone(),
+        to_version: manifest.version.clone(),
+        target: manifest.target.clone(),
+        archive_sha256: manifest.sha256.clone(),
+        archive_size: manifest.size_bytes,
+        local_schema_min: manifest.local_schema_min,
+        local_schema_max: manifest.local_schema_max,
+        protocol_major: manifest.protocol_major,
+        snapshot_id: None,
+        prior_service_state: "unknown".to_owned(),
+        prior_channel_states: channel_switches(&state_dir)?,
+        staging: Some(staging_name.clone()),
+        trust_rotation_seq: None,
+        started_at: now.clone(),
+        updated_at: now,
+    };
+    write_pending(&root, &pending)?;
+
+    let result = run_update(
+        &root,
+        &state_dir,
+        &record,
+        &state,
+        &manifest,
+        &manifest_bytes,
+        &signature_bytes,
+        &dir,
+        &base,
+        &staging,
+        &mut pending,
+        true,
+        false,
+    );
+    if result.is_err() {
+        let _ = cleanup_staging(&root);
+        pending.phase = PHASE_FAILED.to_owned();
+        pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+        let _ = write_pending(&root, &pending);
+    }
+    drop(lock);
+    result.map(|mut report| {
+        report.recovered = recovered;
+        report
+    })
+}
+
+/// The restart-journal recovery used by `self update` and `service start`.
+/// Returns a content-free description of what was recovered, if anything.
+pub fn recover_pending_before_start(state: &Path) -> Result<Option<String>, ErrorBody> {
+    let Some(root) = managed_install_root() else {
+        return Ok(None);
+    };
+    let lock = match acquire_update_lock(&root) {
+        Ok(lock) => lock,
+        // An active updater owns the restart journal and will commit or roll
+        // back itself. The daemon it starts must not fight that lock.
+        Err(error) if error.code == "update_in_progress" => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let recovered = recover_pending_locked(&root, state, false)?;
+    drop(lock);
+    Ok(recovered)
+}
+
+fn recover_pending_locked(
+    root: &Path,
+    state_dir: &Path,
+    spawn_service: bool,
+) -> Result<Option<String>, ErrorBody> {
+    let Some(mut pending) = read_pending(root)? else {
+        // No journal references a staging directory, so every staging tree is
+        // stale (S11-R12).
+        cleanup_staging(root)?;
+        return Ok(None);
+    };
+    match pending.phase.as_str() {
+        PHASE_COMMITTED | PHASE_FAILED | PHASE_ROLLED_BACK => {
+            cleanup_staging(root)?;
+            Ok(Some(format!("previous update phase {}", pending.phase)))
+        }
+        PHASE_REQUESTED | PHASE_LOCKED => {
+            // Nothing was staged yet; discard the journal and any staging left
+            // behind before the first verified phase.
+            let _ = fs::remove_file(root.join(UPDATE_PENDING));
+            cleanup_staging(root)?;
+            Ok(Some(
+                "discarded an update interrupted before staging".to_owned(),
+            ))
+        }
+        PHASE_STAGED | PHASE_VERIFIED | PHASE_SNAPSHOT_TAKEN => {
+            let record = read_install_record(root)?;
+            let state = read_update_state(root, &record)?;
+            let staging_name = pending.staging.clone().ok_or_else(staging_failed)?;
+            let staging = root.join(UPDATE_DIR).join(&staging_name);
+            let manifest_path = staging.join("manifest.json");
+            let signature_path = staging.join("manifest.json.sig");
+            let manifest_bytes = fs::read(&manifest_path).map_err(|_| staging_failed())?;
+            let signature_bytes = fs::read(&signature_path).map_err(|_| staging_failed())?;
+            let manifest = parse_manifest_bytes(&manifest_bytes)?;
+            let result = run_update(
+                root,
+                state_dir,
+                &record,
+                &state,
+                &manifest,
+                &manifest_bytes,
+                &signature_bytes,
+                "",
+                "",
+                &staging,
+                &mut pending,
+                spawn_service,
+                true,
+            );
+            match result {
+                Ok(report) => Ok(Some(format!(
+                    "resumed an interrupted update to {}",
+                    report.to_version
+                ))),
+                Err(error) => {
+                    fail_pending(root, &mut pending);
+                    Err(error)
+                }
+            }
+        }
+        PHASE_REPLACED | PHASE_SERVICE_STARTED | PHASE_HEALTH_CHECKED => {
+            let record = read_install_record(root)?;
+            let state = read_update_state(root, &record)?;
+            let staging_name = pending.staging.clone().ok_or_else(staging_failed)?;
+            let staging = root.join(UPDATE_DIR).join(&staging_name);
+            let manifest_bytes =
+                fs::read(staging.join("manifest.json")).map_err(|_| staging_failed())?;
+            let manifest = parse_manifest_bytes(&manifest_bytes)?;
+            let result = resume_replaced_update(
+                root,
+                state_dir,
+                &record,
+                &state,
+                &manifest,
+                &staging,
+                &mut pending,
+                spawn_service,
+            );
+            match result {
+                Ok(report) => Ok(Some(format!(
+                    "completed an interrupted update to {}",
+                    report.to_version
+                ))),
+                Err(error) => {
+                    fail_pending(root, &mut pending);
+                    Err(error)
+                }
+            }
+        }
+        _ => Err(invalid_record()),
+    }
+}
+
+/// Every recovery path that cannot finish marks the journal terminal and
+/// removes the referenced staging tree, so a later command never fails on a
+/// stale journal (S11-R12).
+fn fail_pending(root: &Path, pending: &mut PendingUpdate) {
+    pending.phase = PHASE_FAILED.to_owned();
+    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    let _ = write_pending(root, pending);
+    let _ = cleanup_staging(root);
+}
+
+/// Resume a `replaced` or later phase from the staged metadata and archive. The
+/// binary is already active; re-verify the staged bytes, apply a rotation that
+/// was not yet written, then finish the health check and commit or roll back.
+#[allow(clippy::too_many_arguments)]
+fn resume_replaced_update(
+    root: &Path,
+    state_dir: &Path,
+    record: &InstallRecord,
+    state: &UpdateState,
+    manifest: &release::Manifest,
+    staging: &Path,
+    pending: &mut PendingUpdate,
+    spawn_service: bool,
+) -> Result<UpdateReport, ErrorBody> {
+    let manifest_path = staging.join("manifest.json");
+    let signature_path = staging.join("manifest.json.sig");
+    let archive_name = format!("postquay-{}-{}.tar.gz", manifest.version, manifest.target);
+    let archive_path = staging.join(&archive_name);
+    let rotation = rotation_from_staging(staging)?;
+    let mut verify = release::VerifyOptions {
+        manifest: manifest_path,
+        signature: signature_path,
+        archive: archive_path,
+        trust_store: Some(root.join("trust/keys.json")),
+        install_root: Some(root.to_path_buf()),
+        allow_downgrade: true,
+        ..release::VerifyOptions::default()
+    };
+    if let Some((rotation_bytes, _)) = &rotation {
+        let store_bytes = fs::read(root.join("trust/keys.json")).map_err(|_| invalid_record())?;
+        let store = release::parse_trust_store(&store_bytes)?;
+        let parsed = release::parse_rotation(rotation_bytes)?;
+        if parsed.rotation_seq > store.rotation_seq {
+            verify.rotation = Some(staging.join("rotation.json"));
+            verify.rotation_signature = Some(staging.join("rotation.json.sig"));
+        }
+    }
+    release::verify_release(&verify)?;
+
+    let sequence = apply_rotation(root, &rotation, state)?;
+    pending.trust_rotation_seq = Some(sequence);
+    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    write_pending(root, pending)?;
+
+    finish_replacement(
+        root,
+        state_dir,
+        record,
+        state,
+        manifest,
+        &[],
+        &[],
+        staging,
+        pending,
+        spawn_service,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_update(
+    root: &Path,
+    state_dir: &Path,
+    record: &InstallRecord,
+    state: &UpdateState,
+    manifest: &release::Manifest,
+    manifest_bytes: &[u8],
+    signature_bytes: &[u8],
+    remote_dir: &str,
+    base: &str,
+    staging: &Path,
+    pending: &mut PendingUpdate,
+    spawn_service: bool,
+    resume: bool,
+) -> Result<UpdateReport, ErrorBody> {
+    prepare_directory(&root.join(UPDATE_DIR))?;
+    if resume {
+        match fs::symlink_metadata(staging) {
+            Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {}
+            _ => return Err(staging_failed()),
+        }
+    } else {
+        if let Ok(metadata) = fs::symlink_metadata(staging)
+            && (metadata.file_type().is_symlink() || !metadata.is_dir())
+        {
+            return Err(staging_failed());
+        }
+        fs::create_dir_all(staging).map_err(|_| staging_failed())?;
+        set_mode(staging, 0o700)?;
+        write_atomic(&staging.join("manifest.json"), manifest_bytes, 0o600)?;
+        write_atomic(&staging.join("manifest.json.sig"), signature_bytes, 0o600)?;
+    }
+
+    // Optional signed key rotation beside the manifest. It is applied to the
+    // pinned store only after the release metadata verifies. A resume reads the
+    // already-fetched files and never downloads again (S11-R12).
+    let rotation_path = staging.join("rotation.json");
+    let rotation_signature_path = staging.join("rotation.json.sig");
+    let rotation = if resume {
+        rotation_from_staging(staging)?
+    } else {
+        match fetch_bytes(
+            base,
+            &format!("{remote_dir}/rotation.json"),
+            MAX_ROTATION_BYTES,
+        ) {
+            Ok(bytes) => {
+                let signature = fetch_bytes(
+                    base,
+                    &format!("{remote_dir}/rotation.json.sig"),
+                    MAX_SIGNATURE_BYTES,
+                )?;
+                write_atomic(&rotation_path, &bytes, 0o600)?;
+                write_atomic(&rotation_signature_path, &signature, 0o600)?;
+                Some((bytes, signature))
+            }
+            Err(error) if error.code == "not_found" => None,
+            Err(error) => return Err(error),
+        }
+    };
+
+    let archive_name = format!("postquay-{}-{}.tar.gz", manifest.version, manifest.target);
+    let archive_path = staging.join(&archive_name);
+    if !resume {
+        let archive_bytes = fetch_archive(
+            base,
+            &format!("{remote_dir}/{archive_name}"),
+            &archive_path,
+            manifest,
+        )?;
+        if archive_bytes != manifest.size_bytes {
+            return Err(ErrorBody::release_unverified());
+        }
+    }
+
+    // Re-verify the staged bytes from disk in both paths: signature, size and
+    // SHA-256 are checked again before anything is extracted or activated.
+    let mut verify = release::VerifyOptions {
+        manifest: staging.join("manifest.json"),
+        signature: staging.join("manifest.json.sig"),
+        archive: archive_path.clone(),
+        trust_store: Some(root.join("trust/keys.json")),
+        install_root: Some(root.to_path_buf()),
+        allow_downgrade: true,
+        ..release::VerifyOptions::default()
+    };
+    if rotation.is_some() {
+        verify.rotation = Some(rotation_path.clone());
+        verify.rotation_signature = Some(rotation_signature_path.clone());
+    }
+    release::verify_release(&verify)?;
+
+    pending.phase = PHASE_STAGED.to_owned();
+    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    write_pending(root, pending)?;
+
+    let extract_dir = staging.join("extract");
+    prepare_directory(&extract_dir)?;
+    let binary = extract_binary(&archive_path, &extract_dir, manifest)?;
+    pending.phase = PHASE_VERIFIED.to_owned();
+    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    write_pending(root, pending)?;
+
+    // Snapshot before a release that needs a newer local schema. With the
+    // file-based design no migration runs, but the snapshot is still the
+    // compatible rollback state if a future release migrates.
+    let schema = journal_schema(state_dir)?;
+    if manifest.local_schema_min > schema {
+        let report = snapshot(None)?;
+        pending.snapshot_id = Some(report.snapshot_id.clone());
+        pending.phase = PHASE_SNAPSHOT_TAKEN.to_owned();
+        pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+        write_pending(root, pending)?;
+    }
+
+    // Record the prior daemon and channel state, then stop the daemon so the
+    // executable is not in use. A running daemon is paused first so the queue
+    // is not released before the health check passes.
+    let prior = service_state();
+    pending.prior_service_state = prior.clone();
+    pending.prior_channel_states = channel_switches(state_dir)?;
+    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    write_pending(root, pending)?;
+
+    let mut paused_for_health = false;
+    if prior == "running" {
+        let _ = service::pause();
+        paused_for_health = true;
+    }
+    if spawn_service && (prior == "running" || prior == "paused") {
+        stop_service_and_wait();
+    }
+
+    if let Err(error) = activate_release(root, &manifest.version, &binary) {
+        let _ = restore_current(root, &pending.from_version);
+        let _ = restart_prior_service(&prior, paused_for_health || prior == "paused", false);
+        return Err(error);
+    }
+    pending.phase = PHASE_REPLACED.to_owned();
+    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    write_pending(root, pending)?;
+
+    match apply_rotation(root, &rotation, state) {
+        Ok(sequence) => {
+            pending.trust_rotation_seq = Some(sequence);
+            pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+            write_pending(root, pending)?;
+        }
+        Err(error) => {
+            // The rotation is independent of the release; report it but keep
+            // the previous release active.
+            restore_current(root, &pending.from_version)?;
+            let _ = restart_prior_service(&prior, paused_for_health || prior == "paused", false);
+            return Err(error);
+        }
+    }
+
+    finish_replacement(
+        root,
+        state_dir,
+        record,
+        state,
+        manifest,
+        manifest_bytes,
+        signature_bytes,
+        staging,
+        pending,
+        spawn_service && (prior == "running" || prior == "paused"),
+    )
+    .map(|mut report| {
+        report.paused = prior == "paused";
+        report.service_state = prior;
+        report
+    })
+}
+
+/// Read a rotation that was already fetched into the staging directory. Both
+/// files must exist together; a half-written rotation is a staging failure.
+fn rotation_from_staging(staging: &Path) -> Result<RotationFiles, ErrorBody> {
+    let rotation_path = staging.join("rotation.json");
+    let signature_path = staging.join("rotation.json.sig");
+    let rotation = match fs::symlink_metadata(&rotation_path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {
+            Some(fs::read(&rotation_path).map_err(|_| staging_failed())?)
+        }
+        Ok(_) => return Err(staging_failed()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(staging_failed()),
+    };
+    let Some(rotation) = rotation else {
+        return Ok(None);
+    };
+    let signature = fs::read(&signature_path).map_err(|_| staging_failed())?;
+    Ok(Some((rotation, signature)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_replacement(
+    root: &Path,
+    state_dir: &Path,
+    record: &InstallRecord,
+    state: &UpdateState,
+    manifest: &release::Manifest,
+    _manifest_bytes: &[u8],
+    _signature_bytes: &[u8],
+    staging: &Path,
+    pending: &mut PendingUpdate,
+    spawn_service: bool,
+) -> Result<UpdateReport, ErrorBody> {
+    let binary = root.join("current").join(BIN_NAME);
+    let prior = pending.prior_service_state.clone();
+
+    let health = (|| -> Result<(), ErrorBody> {
+        run_version(&binary)?;
+        check_schema(state_dir, manifest)?;
+        if spawn_service && (prior == "running" || prior == "paused") {
+            spawn_daemon(&binary)?;
+            pending.phase = PHASE_SERVICE_STARTED.to_owned();
+            pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+            write_pending(root, pending)?;
+            wait_service_running()?;
+        }
+        doctor_check(&binary, manifest)?;
+        Ok(())
+    })();
+
+    if let Err(error) = health {
+        // In `service start` recovery no daemon is running, and the state lock
+        // is already held by this process, so never send a stop request there.
+        if spawn_service {
+            stop_service_and_wait();
+        }
+        let _ = restore_current(root, &pending.from_version);
+        let schema_now = journal_schema(state_dir).unwrap_or(journal::SCHEMA_VERSION);
+        if schema_now > manifest.local_schema_max
+            && let Some(snapshot_id) = pending.snapshot_id.as_deref()
+            && let Err(restore_error) = restore_snapshot(state_dir, snapshot_id)
+        {
+            return Err(restore_error);
+        }
+        let _ = restart_prior_service(&prior, prior == "paused", false);
+        let mut failed = error.clone();
+        failed.description = format!(
+            "{} The previous release {} remains active. Recovery steps: run `postquay self update` again after fixing the release, or `postquay self rollback` if the previous release is still active.",
+            error.description, pending.from_version
+        );
+        let _ = write_health(state_dir, manifest, "failed", Some(&error));
+        pending.phase = PHASE_FAILED.to_owned();
+        pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+        let _ = write_pending(root, pending);
+        let _ = cleanup_staging(root);
+        return Err(failed);
+    }
+
+    pending.phase = PHASE_HEALTH_CHECKED.to_owned();
+    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    write_pending(root, pending)?;
+    let _ = write_health(state_dir, manifest, "ok", None);
+
+    if spawn_service && prior == "running" {
+        let _ = service::resume();
+    }
+
+    let fingerprint = journal_fingerprint(state_dir).unwrap_or_default();
+    let compiled =
+        run_version_output(&binary).unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
+    let mut next = UpdateState {
+        last_release_seq: state.last_release_seq.max(manifest.release_seq),
+        current_version: manifest.version.clone(),
+        current_seq: manifest.release_seq,
+        current_schema_min: manifest.local_schema_min,
+        current_schema_max: manifest.local_schema_max,
+        current_protocol_major: manifest.protocol_major,
+        previous_version: Some(record.release_version.clone()),
+        previous_seq: record.release_seq,
+        previous_schema_min: state.current_schema_min,
+        previous_schema_max: state.current_schema_max,
+        previous_protocol_major: state.current_protocol_major,
+        previous_archive_sha256: owned_digest(
+            record,
+            &format!("releases/{}/{}", record.release_version, BIN_NAME),
+        ),
+        trust_rotation_seq: pending
+            .trust_rotation_seq
+            .unwrap_or(state.trust_rotation_seq),
+        snapshot_id: pending.snapshot_id.clone(),
+        journal_fingerprint: Some(fingerprint),
+        last_service_state: prior.clone(),
+        last_outcome: "committed".to_owned(),
+    };
+    if next.previous_version.as_deref() == Some(manifest.version.as_str()) {
+        next.previous_version = state.previous_version.clone();
+        next.previous_seq = state.previous_seq;
+    }
+    write_update_state(root, &next)?;
+    update_install_record(
+        root,
+        &record.release_version,
+        &manifest.version,
+        manifest.release_seq,
+        &compiled,
+        &format!("releases/{}/{}", manifest.version, BIN_NAME),
+        true,
+    )?;
+    pending.phase = PHASE_COMMITTED.to_owned();
+    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    write_pending(root, pending)?;
+    let _ = cleanup_staging(root);
+    let _ = fs::remove_dir(staging);
+    let (queued, held) = journal_counts(state_dir)?;
+    Ok(UpdateReport {
+        outcome: "updated".to_owned(),
+        from_version: record.release_version.clone(),
+        to_version: manifest.version.clone(),
+        release_seq: manifest.release_seq,
+        current_version: compiled,
+        snapshot_id: pending.snapshot_id.clone(),
+        service_state: prior,
+        paused: false,
+        queued,
+        held,
+        recovered: None,
+    })
+}
+
+/// The rollback impact preview. It performs the same availability and
+/// fingerprint checks as `rollback` and writes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackPreview {
+    pub current_version: String,
+    pub previous_version: String,
+    pub schema_version: i64,
+    pub queued: i64,
+    pub held: i64,
+    pub newer_writes: bool,
+}
+
+impl RollbackPreview {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "command": "rollback_preview",
+            "current_version": self.current_version,
+            "previous_version": self.previous_version,
+            "schema_version": self.schema_version,
+            "queued": self.queued,
+            "held": self.held,
+            "newer_writes": self.newer_writes,
+            "confirmation": "ROLLBACK",
+        })
+    }
+}
+
+pub fn rollback_preview() -> Result<RollbackPreview, ErrorBody> {
+    let root = managed_install_root().ok_or_else(update_unmanaged)?;
+    let record = read_install_record(&root)?;
+    let state_dir = service::state_dir().map_err(|_| invalid_record())?;
+    let state = read_update_state(&root, &record)?;
+    let previous = state
+        .previous_version
+        .clone()
+        .or_else(|| record.previous_release.clone())
+        .ok_or_else(ErrorBody::rollback_unavailable)?;
+    let previous_binary = root.join("releases").join(&previous).join(BIN_NAME);
+    let metadata =
+        fs::symlink_metadata(&previous_binary).map_err(|_| ErrorBody::rollback_unavailable())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(ErrorBody::rollback_unavailable());
+    }
+    let expected = owned_digest(&record, &format!("releases/{previous}/{BIN_NAME}"))
+        .ok_or_else(ErrorBody::rollback_unavailable)?;
+    if release::sha256_file(&previous_binary).map_err(|_| ErrorBody::rollback_unavailable())?
+        != expected
+    {
+        return Err(ErrorBody::rollback_unavailable());
+    }
+    let schema = journal_schema(&state_dir)?;
+    let (queued, held) = journal_counts(&state_dir)?;
+    let fingerprint = journal_fingerprint(&state_dir).unwrap_or_default();
+    let newer_writes = state
+        .journal_fingerprint
+        .as_deref()
+        .is_some_and(|recorded| recorded != fingerprint);
+    Ok(RollbackPreview {
+        current_version: state.current_version,
+        previous_version: previous,
+        schema_version: schema,
+        queued,
+        held,
+        newer_writes,
+    })
+}
+
+/// `self rollback`: preview and restore the previous verified release. It never
+/// lowers `last_release_seq` and refuses when the journal fingerprint shows
+/// newer writes.
+pub fn rollback() -> Result<RollbackReport, ErrorBody> {
+    let root = managed_install_root().ok_or_else(update_unmanaged)?;
+    let record = read_install_record(&root)?;
+    if record.managed_by.as_deref() == Some("package") {
+        return Err(ErrorBody::package_managed());
+    }
+    let state_dir = service::state_dir().map_err(|_| invalid_record())?;
+    let lock = acquire_update_lock(&root)?;
+    let _recovered = recover_pending_locked(&root, &state_dir, true)?;
+    let state = read_update_state(&root, &record)?;
+    let previous = state
+        .previous_version
+        .clone()
+        .or_else(|| record.previous_release.clone())
+        .ok_or_else(ErrorBody::rollback_unavailable)?;
+    if previous == state.current_version {
+        return Err(ErrorBody::rollback_unavailable());
+    }
+    let previous_binary = root.join("releases").join(&previous).join(BIN_NAME);
+    let metadata =
+        fs::symlink_metadata(&previous_binary).map_err(|_| ErrorBody::rollback_unavailable())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(ErrorBody::rollback_unavailable());
+    }
+    let expected = owned_digest(&record, &format!("releases/{previous}/{BIN_NAME}"))
+        .ok_or_else(ErrorBody::rollback_unavailable)?;
+    if release::sha256_file(&previous_binary).map_err(|_| ErrorBody::rollback_unavailable())?
+        != expected
+    {
+        return Err(ErrorBody::rollback_unavailable());
+    }
+
+    let schema = journal_schema(&state_dir)?;
+    let (queued, held) = journal_counts(&state_dir)?;
+    let fingerprint = journal_fingerprint(&state_dir).unwrap_or_default();
+    let newer_writes = state
+        .journal_fingerprint
+        .as_deref()
+        .is_some_and(|recorded| recorded != fingerprint);
+    if newer_writes {
+        return Err(ErrorBody::rollback_would_lose_writes().with_details(json!({
+            "current_release": state.current_version,
+            "previous_release": previous,
+            "queued": queued,
+            "held": held,
+            "recovery": [
+                "keep the current release",
+                "or restore the pre-update snapshot explicitly and accept the data loss"
+            ],
+        })));
+    }
+
+    let prior = service_state();
+    let prior_state = if prior == "unknown" {
+        state.last_service_state.clone()
+    } else {
+        prior
+    };
+    let mut snapshot_restored = false;
+    if schema > state.previous_schema_max || schema < state.previous_schema_min {
+        let snapshot_id = state
+            .snapshot_id
+            .as_deref()
+            .ok_or_else(ErrorBody::rollback_unavailable)?;
+        if prior_state == "running" {
+            let _ = service::pause();
+        }
+        if prior_state == "running" || prior_state == "paused" {
+            stop_service_and_wait();
+        }
+        restore_snapshot(&state_dir, snapshot_id)?;
+        snapshot_restored = true;
+    } else {
+        if prior_state == "running" {
+            let _ = service::pause();
+        }
+        if prior_state == "running" || prior_state == "paused" {
+            stop_service_and_wait();
+        }
+    }
+
+    if let Err(error) = activate_release(&root, &previous, &previous_binary) {
+        let _ = restart_prior_service(&prior_state, prior_state == "paused", false);
+        return Err(ErrorBody::rollback_failed().with_details(json!({
+            "reason": error.description,
+            "previous_release": previous,
+        })));
+    }
+
+    let health = (|| -> Result<(), ErrorBody> {
+        run_version(&root.join("current").join(BIN_NAME))?;
+        check_schema_bounds(
+            &state_dir,
+            state.previous_schema_min,
+            state.previous_schema_max,
+        )?;
+        if prior_state == "running" || prior_state == "paused" {
+            spawn_daemon(&root.join("current").join(BIN_NAME))?;
+            wait_service_running()?;
+        }
+        doctor_check_bounds(
+            &root.join("current").join(BIN_NAME),
+            state.previous_schema_min,
+            state.previous_schema_max,
+        )?;
+        Ok(())
+    })();
+    if let Err(error) = health {
+        // Best effort: keep the current release active again.
+        stop_service_and_wait();
+        let _ = activate_release(
+            &root,
+            &state.current_version,
+            &root
+                .join("releases")
+                .join(&state.current_version)
+                .join(BIN_NAME),
+        );
+        let _ = restart_prior_service(&prior_state, prior_state == "paused", false);
+        return Err(ErrorBody::rollback_failed().with_details(json!({
+            "reason": error.description,
+            "previous_release": previous,
+            "restored_current": state.current_version,
+        })));
+    }
+    if prior_state == "running" {
+        let _ = service::resume();
+    }
+
+    let mut next = state.clone();
+    next.previous_version = Some(state.current_version.clone());
+    next.previous_seq = state.current_seq;
+    next.previous_schema_min = state.current_schema_min;
+    next.previous_schema_max = state.current_schema_max;
+    next.previous_protocol_major = state.current_protocol_major;
+    next.previous_archive_sha256 = owned_digest(
+        &record,
+        &format!("releases/{}/{BIN_NAME}", state.current_version),
+    );
+    next.current_version = previous.clone();
+    next.current_seq = state.previous_seq;
+    next.current_schema_min = state.previous_schema_min;
+    next.current_schema_max = state.previous_schema_max;
+    next.current_protocol_major = state.previous_protocol_major;
+    // Rollback never lowers the replay floor.
+    next.last_release_seq = state.last_release_seq;
+    next.journal_fingerprint = Some(journal_fingerprint(&state_dir).unwrap_or_default());
+    next.last_service_state = prior_state.clone();
+    next.last_outcome = "rolled_back".to_owned();
+    write_update_state(&root, &next)?;
+    update_install_record(
+        &root,
+        &state.current_version,
+        &previous,
+        state.previous_seq,
+        &run_version_output(&root.join("current").join(BIN_NAME))
+            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned()),
+        &format!("releases/{previous}/{BIN_NAME}"),
+        false,
+    )?;
+    let mut pending = read_pending(&root)?.unwrap_or(PendingUpdate {
+        phase: PHASE_REQUESTED.to_owned(),
+        from_version: state.current_version.clone(),
+        to_version: previous.clone(),
+        target: record.target.clone(),
+        archive_sha256: String::new(),
+        archive_size: 0,
+        local_schema_min: state.previous_schema_min,
+        local_schema_max: state.previous_schema_max,
+        protocol_major: state.previous_protocol_major,
+        snapshot_id: state.snapshot_id.clone(),
+        prior_service_state: prior_state.clone(),
+        prior_channel_states: Vec::new(),
+        staging: None,
+        trust_rotation_seq: Some(state.trust_rotation_seq),
+        started_at: crate::server::events::rfc3339_utc(SystemTime::now()),
+        updated_at: crate::server::events::rfc3339_utc(SystemTime::now()),
+    });
+    pending.phase = PHASE_ROLLED_BACK.to_owned();
+    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    write_pending(&root, &pending)?;
+    let _ = cleanup_staging(&root);
+    drop(lock);
+    Ok(RollbackReport {
+        outcome: "rolled_back".to_owned(),
+        from_version: state.current_version,
+        to_version: previous,
+        release_seq: state.previous_seq,
+        schema_version: journal_schema(&state_dir)?,
+        queued,
+        held,
+        newer_writes: false,
+        snapshot_restored,
+        service_state: prior_state,
+    })
+}
+
+/// The local-only status shown by the TUI Settings → Updates screen. It never
+/// contacts a release host.
+pub fn update_status() -> Result<StatusReport, ErrorBody> {
+    let state_dir = service::state_dir().map_err(|_| invalid_record())?;
+    let Some(root) = managed_install_root() else {
+        let (queued, held) = journal_counts(&state_dir)?;
+        return Ok(StatusReport {
+            managed: false,
+            current_version: None,
+            current_release: None,
+            current_seq: None,
+            previous_version: None,
+            pending_phase: None,
+            last_outcome: None,
+            rollback_available: false,
+            queued,
+            held,
+            schema_version: journal_schema(&state_dir).ok(),
+            trust_rotation_seq: None,
+        });
+    };
+    let record = read_install_record(&root)?;
+    let state = read_update_state(&root, &record)?;
+    let pending = read_pending(&root)?;
+    let previous = state
+        .previous_version
+        .clone()
+        .or_else(|| record.previous_release.clone());
+    let previous_verified = previous.as_deref().is_some_and(|previous| {
+        let path = root.join("releases").join(previous).join(BIN_NAME);
+        path.is_file()
+            && owned_digest(&record, &format!("releases/{previous}/{BIN_NAME}")).is_some_and(
+                |digest| release::sha256_file(&path).is_ok_and(|actual| actual == digest),
+            )
+    });
+    let (queued, held) = journal_counts(&state_dir)?;
+    Ok(StatusReport {
+        managed: true,
+        current_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        current_release: Some(record.release_version.clone()),
+        current_seq: Some(record.release_seq),
+        previous_version: previous,
+        pending_phase: pending.as_ref().map(|pending| pending.phase.clone()),
+        last_outcome: Some(state.last_outcome.clone()),
+        rollback_available: previous_verified,
+        queued,
+        held,
+        schema_version: journal_schema(&state_dir).ok(),
+        trust_rotation_seq: Some(state.trust_rotation_seq),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: lock, staging, replacement, health, fingerprint, counts.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct UpdateLock {
+    _file: fs::File,
+}
+
+fn acquire_update_lock(root: &Path) -> Result<UpdateLock, ErrorBody> {
+    let dir = root.join(UPDATE_DIR);
+    prepare_directory(&dir)?;
+    let path = root.join(UPDATE_LOCK);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|_| write_failed())?;
+    set_mode(&path, 0o600)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(ErrorBody::update_in_progress());
+        }
+        Err(std::fs::TryLockError::Error(_)) => return Err(write_failed()),
+    }
+    // A crashed updater leaves its staging directory behind, but the lock must
+    // not delete a directory named by a non-terminal pending journal: recovery
+    // reads those staged files (S11-R12). Stale-staging cleanup runs only after
+    // recovery has finished.
+    Ok(UpdateLock { _file: file })
+}
+
+fn read_pending(root: &Path) -> Result<Option<PendingUpdate>, ErrorBody> {
+    let path = root.join(UPDATE_PENDING);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(invalid_record());
+            }
+            let bytes = fs::read(&path).map_err(|_| invalid_record())?;
+            let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_record())?;
+            Ok(Some(PendingUpdate::from_json(&value)?))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(invalid_record()),
+    }
+}
+
+fn write_pending(root: &Path, pending: &PendingUpdate) -> Result<(), ErrorBody> {
+    let bytes = serde_json::to_vec(&pending.to_json()).map_err(|_| write_failed())?;
+    write_atomic(&root.join(UPDATE_PENDING), &bytes, 0o600)
+}
+
+fn cleanup_staging(root: &Path) -> Result<(), ErrorBody> {
+    let dir = root.join(UPDATE_DIR);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(STAGING_PREFIX)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_update_state(root: &Path, record: &InstallRecord) -> Result<UpdateState, ErrorBody> {
+    let path = root.join(UPDATE_STATE);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(invalid_record());
+            }
+            let bytes = fs::read(&path).map_err(|_| invalid_record())?;
+            let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_record())?;
+            UpdateState::from_json(&value, record)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(UpdateState::from_record(record))
+        }
+        Err(_) => Err(invalid_record()),
+    }
+}
+
+fn write_update_state(root: &Path, state: &UpdateState) -> Result<(), ErrorBody> {
+    let bytes = serde_json::to_vec(&state.to_json()).map_err(|_| write_failed())?;
+    write_atomic(&root.join(UPDATE_STATE), &bytes, 0o600)
+}
+
+/// Free space = archive + extracted estimate + snapshot + 64 MiB headroom. The
+/// extracted estimate is the archive size, a conservative bound for the single
+/// executable inside it.
+pub fn required_space(archive: u64, extracted: u64, snapshot: u64) -> u64 {
+    archive
+        .saturating_add(extracted)
+        .saturating_add(snapshot)
+        .saturating_add(HEADROOM_BYTES)
+}
+
+/// The pure free-space decision, so a fake filesystem can exercise it without
+/// touching the real one.
+pub fn free_space_allows(available: u64, required: u64) -> bool {
+    available >= required
+}
+
+fn check_free_space(root: &Path, state_dir: &Path, archive: u64) -> Result<(), ErrorBody> {
+    let snapshot = fs::metadata(state_dir.join(crate::ipc::JOURNAL_FILE))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let required = required_space(archive, archive, snapshot);
+    if let Some(headroom) = crate::server::uploads::headroom(root)
+        && !free_space_allows(headroom.available, required)
+    {
+        return Err(ErrorBody::insufficient_storage().with_details(json!({
+            "required_bytes": required,
+            "available_bytes": headroom.available,
+        })));
+    }
+    Ok(())
+}
+
+fn fetch_archive(
+    base: &str,
+    relative: &str,
+    destination: &Path,
+    manifest: &release::Manifest,
+) -> Result<u64, ErrorBody> {
+    if manifest.size_bytes > MAX_ARCHIVE_BYTES {
+        return Err(ErrorBody::release_unverified());
+    }
+    if let Some(path) = base.strip_prefix("file://") {
+        let source = Path::new(path).join(relative);
+        let metadata = fs::metadata(&source).map_err(|_| download_failed())?;
+        if metadata.len() != manifest.size_bytes {
+            return Err(ErrorBody::release_unverified());
+        }
+        let mut input = fs::File::open(&source).map_err(|_| download_failed())?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)
+            .map_err(|_| staging_failed())?;
+        let copied = io::copy(&mut input, &mut output).map_err(|_| staging_failed())?;
+        output.sync_all().map_err(|_| staging_failed())?;
+        set_mode(destination, 0o600)?;
+        return Ok(copied);
+    }
+    let url = format!("{}/{}", base.trim_end_matches('/'), relative);
+    let response = ureq::get(&url)
+        .timeout(Duration::from_secs(60))
+        .call()
+        .map_err(|_| download_failed())?;
+    let reader = response.into_reader();
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|_| staging_failed())?;
+    let copied = io::copy(&mut reader.take(manifest.size_bytes + 1), &mut output)
+        .map_err(|_| download_failed())?;
+    output.sync_all().map_err(|_| staging_failed())?;
+    set_mode(destination, 0o600)?;
+    if copied != manifest.size_bytes {
+        return Err(ErrorBody::release_unverified());
+    }
+    Ok(copied)
+}
+
+fn extract_binary(
+    archive_path: &Path,
+    extract_dir: &Path,
+    manifest: &release::Manifest,
+) -> Result<PathBuf, ErrorBody> {
+    let file = fs::File::open(archive_path).map_err(|_| staging_failed())?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    archive
+        .unpack(extract_dir)
+        .map_err(|_| ErrorBody::release_unverified())?;
+    let expected = extract_dir
+        .join(format!("postquay-{}-{}", manifest.version, manifest.target))
+        .join(BIN_NAME);
+    let metadata = fs::symlink_metadata(&expected).map_err(|_| ErrorBody::release_unverified())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(ErrorBody::release_unverified());
+    }
+    Ok(expected)
+}
+
+#[cfg(unix)]
+fn activate_release(root: &Path, version: &str, source: &Path) -> Result<(), ErrorBody> {
+    use std::os::unix::fs::symlink;
+    let releases = root.join("releases");
+    prepare_directory(&releases)?;
+    let directory = releases.join(version);
+    prepare_directory(&directory)?;
+    let temp = directory.join(format!(".{BIN_NAME}.tmp-{}", Uuid::new_v4()));
+    fs::copy(source, &temp).map_err(|_| staging_failed())?;
+    set_mode(&temp, 0o755)?;
+    let file = fs::File::open(&temp).map_err(|_| staging_failed())?;
+    file.sync_all().map_err(|_| staging_failed())?;
+    drop(file);
+    fs::rename(&temp, directory.join(BIN_NAME)).map_err(|_| staging_failed())?;
+    sync_directory(&directory)?;
+
+    let current = root.join("current");
+    if let Ok(metadata) = fs::symlink_metadata(&current)
+        && !metadata.file_type().is_symlink()
+    {
+        return Err(ErrorBody::install_conflict());
+    }
+    let temp_link = root.join(format!(".current.tmp-{}", Uuid::new_v4()));
+    symlink(format!("releases/{version}"), &temp_link).map_err(|_| staging_failed())?;
+    fs::rename(&temp_link, &current).map_err(|_| staging_failed())?;
+    sync_directory(root)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn activate_release(_root: &Path, _version: &str, _source: &Path) -> Result<(), ErrorBody> {
+    // Windows native self-update is deferred by S11-O1. The path is compiled
+    // but refused rather than claiming an unverified replacement.
+    Err(ErrorBody::unsupported_platform())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn activate_release(_root: &Path, _version: &str, _source: &Path) -> Result<(), ErrorBody> {
+    Err(ErrorBody::unsupported_platform())
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<(), ErrorBody> {
+    let directory = fs::File::open(path).map_err(|_| write_failed())?;
+    directory.sync_all().map_err(|_| write_failed())
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> Result<(), ErrorBody> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restore_current(root: &Path, version: &str) -> Result<(), ErrorBody> {
+    use std::os::unix::fs::symlink;
+    let current = root.join("current");
+    let temp_link = root.join(format!(".current.tmp-{}", Uuid::new_v4()));
+    symlink(format!("releases/{version}"), &temp_link).map_err(|_| write_failed())?;
+    fs::rename(&temp_link, &current).map_err(|_| write_failed())?;
+    sync_directory(root)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restore_current(_root: &Path, _version: &str) -> Result<(), ErrorBody> {
+    Err(ErrorBody::unsupported_platform())
+}
+
+fn service_state() -> String {
+    match service::state() {
+        Ok(value) => {
+            let data = &value["data"];
+            let state = data
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("stopped");
+            let paused = data.get("paused").and_then(Value::as_bool).unwrap_or(false);
+            let manual_stop = data
+                .get("manual_stop")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if manual_stop {
+                "manual_stop".to_owned()
+            } else if state == "running" && paused {
+                "paused".to_owned()
+            } else if state == "running" {
+                "running".to_owned()
+            } else {
+                "stopped".to_owned()
+            }
+        }
+        Err(_) => "stopped".to_owned(),
+    }
+}
+
+fn stop_service_and_wait() {
+    let _ = service::stop();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match service::status() {
+            Err(_) => return,
+            Ok(value) if value["data"]["state"].as_str() != Some("running") => return,
+            Ok(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn restart_prior_service(prior: &str, paused: bool, spawn: bool) -> Result<(), ErrorBody> {
+    if !spawn || !(prior == "running" || prior == "paused") {
+        return Ok(());
+    }
+    let root = managed_install_root().ok_or_else(update_unmanaged)?;
+    spawn_daemon(&root.join("current").join(BIN_NAME))?;
+    wait_service_running()?;
+    if prior == "running" && !paused {
+        let _ = service::resume();
+    }
+    Ok(())
+}
+
+fn spawn_daemon(binary: &Path) -> Result<(), ErrorBody> {
+    Command::new(binary)
+        .args(["service", "start"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| ErrorBody::update_health_failed())
+}
+
+fn wait_service_running() -> Result<(), ErrorBody> {
+    let deadline = Instant::now() + SERVICE_TIMEOUT;
+    loop {
+        if let Ok(value) = service::status()
+            && value["data"]["state"].as_str() == Some("running")
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(ErrorBody::update_health_failed().with_details(json!({
+                "check": "service_handshake",
+            })));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn run_version(binary: &Path) -> Result<(), ErrorBody> {
+    let _ = run_version_output(binary)?;
+    Ok(())
+}
+
+fn run_version_output(binary: &Path) -> Result<String, ErrorBody> {
+    let output = run_bounded(binary, &["--version"], HEALTH_TIMEOUT)?;
+    if !output.status.success() {
+        return Err(ErrorBody::update_health_failed().with_details(json!({
+            "check": "version",
+        })));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let Some(version) = text.strip_prefix("postquay ") else {
+        return Err(ErrorBody::update_health_failed().with_details(json!({
+            "check": "version",
+        })));
+    };
+    if version.is_empty() || !release::version_word(version) {
+        return Err(ErrorBody::update_health_failed().with_details(json!({
+            "check": "version",
+        })));
+    }
+    Ok(version.to_owned())
+}
+
+fn doctor_check(binary: &Path, manifest: &release::Manifest) -> Result<(), ErrorBody> {
+    doctor_check_bounds(binary, manifest.local_schema_min, manifest.local_schema_max)
+}
+
+fn doctor_check_bounds(binary: &Path, schema_min: i64, schema_max: i64) -> Result<(), ErrorBody> {
+    let output = run_bounded(binary, &["doctor", "--json"], Duration::from_secs(15))?;
+    if !output.status.success() {
+        return Err(ErrorBody::update_health_failed().with_details(json!({
+            "check": "doctor",
+        })));
+    }
+    let value: Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| ErrorBody::update_health_failed())?;
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(ErrorBody::update_health_failed().with_details(json!({
+            "check": "doctor",
+        })));
+    }
+    if let Some(protocol) = value.get("protocol_major").and_then(Value::as_u64)
+        && protocol != crate::domain::PROTOCOL_VERSION
+    {
+        return Err(ErrorBody::update_health_failed().with_details(json!({
+            "check": "protocol_major",
+            "found": protocol,
+        })));
+    }
+    if let Some(schema) = value.get("schema_version").and_then(Value::as_i64)
+        && (schema < schema_min || schema > schema_max)
+    {
+        return Err(ErrorBody::update_health_failed().with_details(json!({
+            "check": "schema",
+            "found": schema,
+        })));
+    }
+    if value
+        .get("checks")
+        .and_then(Value::as_array)
+        .is_some_and(|checks| {
+            checks
+                .iter()
+                .any(|check| check.get("status").and_then(Value::as_str) == Some("fail"))
+        })
+    {
+        return Err(ErrorBody::update_health_failed().with_details(json!({
+            "check": "doctor",
+        })));
+    }
+    Ok(())
+}
+
+fn run_bounded(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, ErrorBody> {
+    let mut child = Command::new(binary)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| ErrorBody::update_health_failed())?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ErrorBody::update_health_failed());
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ErrorBody::update_health_failed().with_details(json!({
+                "check": "timeout",
+            })));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child
+        .wait_with_output()
+        .map_err(|_| ErrorBody::update_health_failed())
+}
+
+fn check_schema(state_dir: &Path, manifest: &release::Manifest) -> Result<(), ErrorBody> {
+    check_schema_bounds(
+        state_dir,
+        manifest.local_schema_min,
+        manifest.local_schema_max,
+    )
+}
+
+fn check_schema_bounds(state_dir: &Path, min: i64, max: i64) -> Result<(), ErrorBody> {
+    let path = state_dir.join(crate::ipc::JOURNAL_FILE);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let schema = journal_schema(state_dir)?;
+    if schema < min || schema > max {
+        return Err(ErrorBody::update_health_failed().with_details(json!({
+            "check": "schema",
+            "found": schema,
+            "local_schema_min": min,
+            "local_schema_max": max,
+        })));
+    }
+    Ok(())
+}
+
+fn journal_schema(state_dir: &Path) -> Result<i64, ErrorBody> {
+    let path = state_dir.join(crate::ipc::JOURNAL_FILE);
+    if !path.is_file() {
+        return Ok(journal::SCHEMA_VERSION);
+    }
+    match journal::diagnose(&path) {
+        Ok(diagnosis) if diagnosis.complete => Ok(diagnosis.version),
+        Ok(_) => Err(invalid_record()),
+        Err(journal::JournalError::UnsupportedSchema { found, .. }) => Ok(found),
+        Err(_) => Err(invalid_record()),
+    }
+}
+
+fn channel_switches(state_dir: &Path) -> Result<Vec<ChannelSwitch>, ErrorBody> {
+    let path = state_dir.join(crate::ipc::JOURNAL_FILE);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let connection = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| invalid_record())?;
+    let _ = connection.busy_timeout(Duration::from_secs(5));
+    let mut statement = connection
+        .prepare(
+            "SELECT channel_id, desired_state, observed_state, generation FROM channels ORDER BY channel_id",
+        )
+        .map_err(|_| invalid_record())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(ChannelSwitch {
+                channel_id: row.get(0)?,
+                desired: row.get(1)?,
+                observed: row.get(2)?,
+                generation: row.get(3)?,
+            })
+        })
+        .map_err(|_| invalid_record())?;
+    let mut switches = Vec::new();
+    for row in rows {
+        switches.push(row.map_err(|_| invalid_record())?);
+    }
+    Ok(switches)
+}
+
+fn journal_counts(state_dir: &Path) -> Result<(i64, i64), ErrorBody> {
+    let path = state_dir.join(crate::ipc::JOURNAL_FILE);
+    if !path.is_file() {
+        return Ok((0, 0));
+    }
+    let connection = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| invalid_record())?;
+    let _ = connection.busy_timeout(Duration::from_secs(5));
+    let queued = connection
+        .query_row(
+            "SELECT COUNT(*) FROM outbox WHERE state IN ('queued','uncertain')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let held = connection
+        .query_row("SELECT COUNT(*) FROM held_drafts", [], |row| row.get(0))
+        .unwrap_or(0);
+    Ok((queued, held))
+}
+
+/// A content-free SHA-256 over every table's `count(*)`, `max(rowid)` and
+/// `max(updated_at)` where the column exists, plus `user_version`. It covers
+/// every table so an in-place update cannot be missed and never reads content.
+pub fn journal_fingerprint(state_dir: &Path) -> Result<String, ErrorBody> {
+    let path = state_dir.join(crate::ipc::JOURNAL_FILE);
+    let mut hasher = Sha256::new();
+    if !path.is_file() {
+        hasher.update(b"no-journal");
+        return Ok(format!("{:x}", hasher.finalize()));
+    }
+    let connection = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| invalid_record())?;
+    let _ = connection.busy_timeout(Duration::from_secs(5));
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap_or(0);
+    hasher.update(format!("user_version={version};").as_bytes());
+    let mut tables = connection
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .map_err(|_| invalid_record())?
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| invalid_record())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid_record())?;
+    tables.sort();
+    for table in tables {
+        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+        let count: i64 = connection
+            .query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(0);
+        let max_rowid: i64 = connection
+            .query_row(
+                &format!("SELECT COALESCE(MAX(rowid), 0) FROM {quoted}"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let has_updated: bool = connection
+            .prepare(&format!("PRAGMA table_info({quoted})"))
+            .map_err(|_| invalid_record())?
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|_| invalid_record())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid_record())?
+            .iter()
+            .any(|column| column == "updated_at");
+        let max_updated: String = if has_updated {
+            connection
+                .query_row(
+                    &format!("SELECT COALESCE(MAX(updated_at), '') FROM {quoted}"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        hasher.update(
+            format!("{table}:count={count};rowid={max_rowid};updated={max_updated};").as_bytes(),
+        );
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn write_health(
+    state_dir: &Path,
+    manifest: &release::Manifest,
+    status: &str,
+    error: Option<&ErrorBody>,
+) -> Result<(), ErrorBody> {
+    let directory = state_dir.join(UPDATE_DIR);
+    prepare_directory(&directory)?;
+    let check = error
+        .and_then(|error| error.details.as_ref())
+        .and_then(|details| details.get("check"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let value = json!({
+        "format_version": UPDATE_FORMAT_VERSION,
+        "release_version": manifest.version,
+        "release_seq": manifest.release_seq,
+        "status": status,
+        "check": check,
+        "schema_version": journal::SCHEMA_VERSION,
+        "protocol_major": crate::domain::PROTOCOL_VERSION,
+        "checked_at": crate::server::events::rfc3339_utc(SystemTime::now()),
+    });
+    let bytes = serde_json::to_vec(&value).map_err(|_| write_failed())?;
+    write_atomic(&state_dir.join(UPDATE_HEALTH), &bytes, 0o600)
+}
+
+fn owned_digest(record: &InstallRecord, relative: &str) -> Option<String> {
+    record
+        .owned_files
+        .iter()
+        .find(|entry| entry.path == Path::new(relative))
+        .map(|entry| entry.sha256.clone())
+}
+
+/// Update `install.json` atomically. The release binary digest is added to
+/// `owned_files` so `uninstall` still verifies every file it removes.
+#[allow(clippy::too_many_arguments)]
+fn update_install_record(
+    root: &Path,
+    previous_release: &str,
+    release_version: &str,
+    release_seq: u64,
+    compiled_version: &str,
+    relative_binary: &str,
+    add_binary: bool,
+) -> Result<(), ErrorBody> {
+    let path = root.join(INSTALL_RECORD);
+    let bytes = fs::read(&path).map_err(|_| invalid_record())?;
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_record())?;
+    let object = value.as_object_mut().ok_or_else(invalid_record)?;
+    object.insert("version".into(), json!(compiled_version));
+    object.insert("release_version".into(), json!(release_version));
+    object.insert("release_seq".into(), json!(release_seq));
+    object.insert("previous_release".into(), json!(previous_release));
+    object.insert(
+        "updated_at".into(),
+        json!(crate::server::events::rfc3339_utc(SystemTime::now())),
+    );
+    if add_binary {
+        let binary = root.join(relative_binary);
+        let digest = release::sha256_file(&binary).map_err(|_| staging_failed())?;
+        set_owned(object, relative_binary, &digest);
+    }
+    let trust_relative = "trust/keys.json";
+    let trust = root.join(trust_relative);
+    if trust.is_file() {
+        let digest = release::sha256_file(&trust).map_err(|_| staging_failed())?;
+        set_owned(object, trust_relative, &digest);
+    }
+    let bytes = serde_json::to_vec(&value).map_err(|_| write_failed())?;
+    write_atomic(&path, &bytes, 0o600)
+}
+
+fn set_owned(object: &mut serde_json::Map<String, Value>, relative: &str, digest: &str) {
+    let entry = json!({"path": relative, "sha256": digest});
+    match object.get_mut("owned_files").and_then(Value::as_array_mut) {
+        Some(entries) => {
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|existing| existing.get("path").and_then(Value::as_str) == Some(relative))
+            {
+                *existing = entry;
+            } else {
+                entries.push(entry);
+            }
+        }
+        None => {
+            object.insert("owned_files".into(), json!([entry]));
+        }
+    }
+}
+
+/// Persist an applied signed key rotation and return the rotation sequence that
+/// is now in the trust store. The install record is updated in the commit step
+/// (`finish_replacement`) so a crash between rotation and commit cannot leave a
+/// stale release record; the recovery path finishes the commit (S11-R12).
+fn apply_rotation(
+    root: &Path,
+    rotation: &RotationFiles,
+    state: &UpdateState,
+) -> Result<u64, ErrorBody> {
+    let Some((rotation_bytes, signature_bytes)) = rotation else {
+        return Ok(state.trust_rotation_seq);
+    };
+    let trust_path = root.join("trust/keys.json");
+    let bytes = fs::read(&trust_path).map_err(|_| invalid_record())?;
+    let mut store = release::parse_trust_store(&bytes)?;
+    let parsed = release::parse_rotation(rotation_bytes)?;
+    if parsed.rotation_seq <= store.rotation_seq {
+        // The rotation was already applied by an earlier attempt; it is not a
+        // replay to be refused during recovery.
+        return Ok(store.rotation_seq);
+    }
+    release::apply_rotation(&mut store, rotation_bytes, signature_bytes)?;
+    let value = json!({
+        "format_version": release::TRUST_FORMAT_VERSION,
+        "rotation_seq": store.rotation_seq,
+        "keys": store.keys.iter().map(|key| json!({
+            "key_id": key.key_id,
+            "algorithm": key.algorithm,
+            "public_key": key.public_key,
+            "not_before": key.not_before,
+            "not_after": key.not_after,
+        })).collect::<Vec<_>>(),
+        "revoked": store.revoked,
+    });
+    let bytes = serde_json::to_vec(&value).map_err(|_| write_failed())?;
+    write_atomic(&trust_path, &bytes, 0o600)?;
+    Ok(store.rotation_seq)
+}
+
+fn snapshot_path(state_dir: &Path, snapshot_id: &str) -> Result<PathBuf, ErrorBody> {
+    let index = state_dir.join(SNAPSHOT_DIR).join(SNAPSHOT_INDEX);
+    let bytes = fs::read(&index).map_err(|_| ErrorBody::rollback_unavailable())?;
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| ErrorBody::rollback_unavailable())?;
+    let entry = value
+        .get("snapshots")
+        .and_then(Value::as_array)
+        .and_then(|snapshots| {
+            snapshots
+                .iter()
+                .find(|entry| entry.get("snapshot_id").and_then(Value::as_str) == Some(snapshot_id))
+        })
+        .ok_or_else(ErrorBody::rollback_unavailable)?;
+    let schema = entry
+        .get("schema_version")
+        .and_then(Value::as_i64)
+        .ok_or_else(ErrorBody::rollback_unavailable)?;
+    let created = entry
+        .get("created_at")
+        .and_then(Value::as_str)
+        .ok_or_else(ErrorBody::rollback_unavailable)?;
+    let stamp = created.replace(['-', ':'], "");
+    Ok(state_dir
+        .join(SNAPSHOT_DIR)
+        .join(format!("journal-{schema}-{stamp}-{snapshot_id}.sqlite")))
+}
+
+fn restore_snapshot(state_dir: &Path, snapshot_id: &str) -> Result<(), ErrorBody> {
+    let source = snapshot_path(state_dir, snapshot_id)?;
+    let journal = state_dir.join(crate::ipc::JOURNAL_FILE);
+    let temp = state_dir.join(format!(".journal.restore-{}", Uuid::new_v4()));
+    fs::copy(&source, &temp).map_err(|_| ErrorBody::rollback_failed())?;
+    set_mode(&temp, 0o600)?;
+    let file = fs::File::open(&temp).map_err(|_| ErrorBody::rollback_failed())?;
+    file.sync_all().map_err(|_| ErrorBody::rollback_failed())?;
+    drop(file);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = journal.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(sidecar));
+    }
+    fs::rename(&temp, &journal).map_err(|_| ErrorBody::rollback_failed())?;
+    sync_directory(state_dir).map_err(|_| ErrorBody::rollback_failed())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    fn state_journal(directory: &Path) -> Connection {
+        let connection = Connection::open(directory.join(crate::ipc::JOURNAL_FILE)).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA user_version = 19;
+                 CREATE TABLE channels (
+                     channel_id TEXT PRIMARY KEY,
+                     desired_state TEXT NOT NULL,
+                     observed_state TEXT NOT NULL,
+                     generation INTEGER NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE outbox (
+                     channel_id TEXT NOT NULL,
+                     state TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+        connection
+    }
+
+    #[test]
+    fn free_space_requires_archive_extracted_snapshot_and_headroom() {
+        assert_eq!(required_space(10, 10, 10), 30 + HEADROOM_BYTES);
+        assert_eq!(required_space(u64::MAX, u64::MAX, 0), u64::MAX);
+        assert!(!free_space_allows(HEADROOM_BYTES - 1, HEADROOM_BYTES));
+        assert!(free_space_allows(HEADROOM_BYTES, HEADROOM_BYTES));
+    }
+
+    #[test]
+    fn every_phase_round_trips_and_an_unknown_phase_is_refused() {
+        for phase in [
+            PHASE_REQUESTED,
+            PHASE_LOCKED,
+            PHASE_STAGED,
+            PHASE_VERIFIED,
+            PHASE_SNAPSHOT_TAKEN,
+            PHASE_REPLACED,
+            PHASE_SERVICE_STARTED,
+            PHASE_HEALTH_CHECKED,
+            PHASE_COMMITTED,
+            PHASE_ROLLED_BACK,
+            PHASE_FAILED,
+        ] {
+            let pending = PendingUpdate {
+                phase: phase.to_owned(),
+                from_version: "0.1.0".to_owned(),
+                to_version: "0.1.1".to_owned(),
+                target: env!("POSTQUAY_TARGET").to_owned(),
+                archive_sha256: "0".repeat(64),
+                archive_size: 1,
+                local_schema_min: 1,
+                local_schema_max: 19,
+                protocol_major: 1,
+                snapshot_id: None,
+                prior_service_state: "running".to_owned(),
+                prior_channel_states: Vec::new(),
+                staging: Some("staging-test".to_owned()),
+                trust_rotation_seq: Some(4),
+                started_at: "2026-01-01T00:00:00Z".to_owned(),
+                updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            };
+            let parsed = PendingUpdate::from_json(&pending.to_json()).unwrap();
+            assert_eq!(parsed.phase, phase);
+            assert_eq!(parsed.trust_rotation_seq, Some(4));
+        }
+        let mut value = json!({
+            "format_version": UPDATE_FORMAT_VERSION,
+            "phase": "bogus",
+            "from_version": "0.1.0",
+            "to_version": "0.1.1",
+            "target": env!("POSTQUAY_TARGET"),
+            "archive_sha256": "0".repeat(64),
+            "archive_size": 1,
+            "local_schema_min": 1,
+            "local_schema_max": 19,
+            "protocol_major": 1,
+            "snapshot_id": null,
+            "prior_service_state": "running",
+            "prior_channel_states": [],
+            "staging": "staging-test",
+            "started_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        });
+        assert!(PendingUpdate::from_json(&value).is_err());
+        value["phase"] = json!(PHASE_STAGED);
+        assert!(PendingUpdate::from_json(&value).is_ok());
+    }
+
+    #[test]
+    fn the_fingerprint_covers_rows_and_never_reads_content() {
+        let directory = tempdir().unwrap();
+        let connection = state_journal(directory.path());
+        connection
+            .execute(
+                "INSERT INTO channels VALUES ('a', 'running', 'running', 1, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let first = journal_fingerprint(directory.path()).unwrap();
+        assert_eq!(first.len(), 64);
+        assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
+        connection
+            .execute(
+                "INSERT INTO outbox VALUES ('a', 'queued', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let second = journal_fingerprint(directory.path()).unwrap();
+        assert_ne!(
+            first, second,
+            "an in-place insert must change the fingerprint"
+        );
+        assert!(!first.contains("running"));
+        assert!(!second.contains("queued"));
+    }
+
+    #[test]
+    fn a_stopped_channel_stays_stopped_and_is_only_recorded() {
+        let directory = tempdir().unwrap();
+        let connection = state_journal(directory.path());
+        connection
+            .execute_batch(
+                "INSERT INTO channels VALUES ('running-id', 'running', 'running', 4, '2026-01-01T00:00:00Z');
+                 INSERT INTO channels VALUES ('stopped-id', 'stopped', 'stopped', 7, '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        let switches = channel_switches(directory.path()).unwrap();
+        assert_eq!(switches.len(), 2);
+        let stopped = switches
+            .iter()
+            .find(|channel| channel.channel_id == "stopped-id")
+            .unwrap();
+        assert_eq!(stopped.desired, "stopped");
+        assert_eq!(stopped.observed, "stopped");
+        assert_eq!(stopped.generation, 7);
+        let observed: String = connection
+            .query_row(
+                "SELECT desired_state FROM channels WHERE channel_id = 'stopped-id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            observed, "stopped",
+            "recording must not start a stopped channel"
+        );
+    }
+
+    #[test]
+    fn the_update_lock_refuses_a_second_updater() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let first = acquire_update_lock(root).unwrap();
+        let second = acquire_update_lock(root);
+        assert_eq!(second.unwrap_err().code, "update_in_progress");
+        drop(first);
+        assert!(acquire_update_lock(root).is_ok());
+    }
+
+    #[test]
+    fn the_update_lock_never_deletes_a_staging_directory() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let staging = root.join("updates/staging-live");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("manifest.json"), b"{}").unwrap();
+        let lock = acquire_update_lock(root).unwrap();
+        assert!(
+            staging.is_dir(),
+            "the lock must not delete a staging tree that recovery needs (S11-R12)"
+        );
+        drop(lock);
+        cleanup_staging(root).unwrap();
+        assert!(!staging.exists(), "cleanup after recovery removes it");
+    }
+
+    #[test]
+    fn a_base_url_must_be_https_or_file_and_never_plain_http() {
+        assert!(valid_base_url("https://get.postquay.dev"));
+        assert!(valid_base_url("file:///tmp/mirror"));
+        assert!(!valid_base_url("http://get.postquay.dev"));
+        assert!(!valid_base_url("ftp://example"));
+        assert!(!valid_base_url("https://"));
+    }
+}

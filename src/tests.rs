@@ -17,7 +17,8 @@ fn type_keys(a: &mut App, s: &str) {
 
 fn render(a: &App, w: u16, h: u16, color: bool) -> Buffer {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-    term.draw(|f| ui::draw(f, a, color)).unwrap();
+    term.draw(|f| ui::draw(f, a, ui::RenderOptions::colored(color)))
+        .unwrap();
     term.backend().buffer().clone()
 }
 

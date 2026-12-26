@@ -11,16 +11,47 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn home() -> PathBuf {
-    let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!("pq-journal-{}-{}", std::process::id(), &id[..8]));
-    fs::create_dir_all(&path).expect("state dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+fn home() -> TempHome {
+    TempHome::new()
+}
+
+/// Removes the disposable state directory on success and failure.
+struct TempHome {
+    path: PathBuf,
+}
+
+impl TempHome {
+    fn new() -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path =
+            std::env::temp_dir().join(format!("pq-journal-{}-{}", std::process::id(), &id[..8]));
+        fs::create_dir_all(&path).expect("state dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        Self { path }
     }
-    path
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
 }
 
 fn fixture() -> PathBuf {
@@ -929,4 +960,213 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
         "an incomplete version 18 must be refused without migration"
     );
     let _ = fs::remove_dir_all(&incomplete_eighteen);
+}
+
+#[cfg(unix)]
+#[test]
+fn self_snapshot_copies_schema_nineteen_without_writing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = home();
+    let database = home.join("journal.sqlite");
+    fs::copy(fixture(), &database).expect("copy fixture");
+    let guard = start(&home);
+    wait_ready(&home);
+    stop(&home, guard);
+
+    assert_eq!(version(&database), 19);
+    let source_before = fs::read(&database).expect("read source");
+    let events_before = {
+        let connection = rusqlite::Connection::open(&database).expect("open database");
+        connection
+            .query_row("SELECT count(*) FROM events", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("events count")
+    };
+
+    let output = run(&home, &["self", "snapshot", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let value = envelope(&output);
+    assert_eq!(value["data"]["schema_version"].as_i64(), Some(19));
+    let snapshot_id = value["data"]["snapshot_id"].as_str().expect("snapshot id");
+    assert!(Uuid::parse_str(snapshot_id).is_ok());
+    let size_bytes = value["data"]["size_bytes"].as_u64().expect("size");
+    assert!(size_bytes > 0);
+    let sha256 = value["data"]["sha256"].as_str().expect("sha256");
+    assert_eq!(sha256.len(), 64);
+    assert!(
+        sha256
+            .chars()
+            .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character))
+    );
+
+    let snapshots = home.join("snapshots");
+    let files: Vec<PathBuf> = fs::read_dir(&snapshots)
+        .expect("snapshots dir")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("sqlite"))
+        .collect();
+    assert_eq!(files.len(), 1);
+    let snapshot = &files[0];
+    let mode = fs::metadata(snapshot)
+        .expect("snapshot metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "snapshot must be owner-only");
+
+    {
+        use sha2::{Digest, Sha256};
+        let bytes = fs::read(snapshot).expect("read snapshot");
+        assert_eq!(bytes.len() as u64, size_bytes);
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), sha256);
+        let connection = rusqlite::Connection::open(snapshot).expect("open snapshot");
+        let snapshot_version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(snapshot_version, 19);
+        let quick_check: String = connection
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .expect("quick_check");
+        assert_eq!(quick_check, "ok");
+        let snapshot_events: i64 = connection
+            .query_row("SELECT count(*) FROM events", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("events count");
+        assert_eq!(snapshot_events, events_before);
+    }
+
+    let index_path = snapshots.join("index.json");
+    let index_mode = fs::metadata(&index_path)
+        .expect("index metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(index_mode, 0o600, "index must be owner-only");
+    let index: Value =
+        serde_json::from_slice(&fs::read(&index_path).expect("read index")).expect("parse index");
+    assert_eq!(index["format_version"].as_u64(), Some(1));
+    let entries = index["snapshots"].as_array().expect("snapshots array");
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    let keys: Vec<&str> = entry
+        .as_object()
+        .expect("entry object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            "created_at",
+            "schema_version",
+            "sha256",
+            "size_bytes",
+            "snapshot_id"
+        ],
+        "the index entry is content-free"
+    );
+    assert_eq!(entry["snapshot_id"].as_str(), Some(snapshot_id));
+    assert_eq!(entry["schema_version"].as_i64(), Some(19));
+
+    assert_eq!(fs::read(&database).expect("read source"), source_before);
+    assert_eq!(version(&database), 19);
+    let events_after = {
+        let connection = rusqlite::Connection::open(&database).expect("open database");
+        connection
+            .query_row("SELECT count(*) FROM events", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("events count")
+    };
+    assert_eq!(
+        events_after, events_before,
+        "snapshot writes no journal row"
+    );
+
+    let custom = home.join("custom-snapshots");
+    let output = run(
+        &home,
+        &[
+            "self",
+            "snapshot",
+            "--out",
+            custom.to_str().expect("custom path"),
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(custom.join("index.json").is_file());
+    let custom_files = fs::read_dir(&custom)
+        .expect("custom dir")
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|value| value.to_str()) == Some("sqlite"))
+        .count();
+    assert_eq!(custom_files, 1);
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn self_snapshot_refuses_a_missing_or_newer_journal() {
+    let missing = home();
+    let output = run(&missing, &["self", "snapshot", "--json"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("not_found")
+    );
+    let _ = fs::remove_dir_all(&missing);
+
+    let newer = home();
+    let database = newer.join("journal.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open");
+        connection
+            .execute_batch("PRAGMA user_version = 20;")
+            .expect("version");
+    }
+    let output = run(&newer, &["self", "snapshot", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("schema_newer")
+    );
+    assert_eq!(
+        version(&database),
+        20,
+        "the refusal must not modify the journal"
+    );
+    let _ = fs::remove_dir_all(&newer);
+}
+
+#[test]
+fn the_update_state_adds_no_journal_table_or_migration() {
+    let home = home();
+    let database = home.join("journal.sqlite");
+    fs::copy(fixture(), &database).expect("copy fixture");
+    let guard = start(&home);
+    wait_ready(&home);
+    stop(&home, guard);
+    assert_eq!(version(&database), 19);
+    let connection = rusqlite::Connection::open(&database).expect("open database");
+    let update_tables: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table'
+             AND (name LIKE '%update%' OR name LIKE '%release%' OR name LIKE '%rollback%')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("update table count");
+    assert_eq!(
+        update_tables, 0,
+        "F-062 must keep update state in files, not migration 20"
+    );
+    let max_version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("user_version");
+    assert_eq!(max_version, 19);
 }

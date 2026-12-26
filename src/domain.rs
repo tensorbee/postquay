@@ -728,6 +728,162 @@ impl ErrorBody {
         )
     }
 
+    /// An operator confirmation phrase is required (F-035/F-057).
+    pub fn confirmation_required() -> Self {
+        Self::new(
+            "confirmation_required",
+            false,
+            "An explicit confirmation phrase is required before this change.",
+        )
+    }
+
+    /// A release signature, archive size or SHA-256 did not verify (F-057).
+    pub fn release_unverified() -> Self {
+        Self::new(
+            "release_unverified",
+            false,
+            "The release signature, archive size or SHA-256 did not verify.",
+        )
+    }
+
+    /// Release metadata or its signing key has expired (F-057).
+    pub fn release_expired() -> Self {
+        Self::new(
+            "release_expired",
+            false,
+            "The release metadata or its signing key has expired.",
+        )
+    }
+
+    /// A release or key-rotation sequence is not newer than recorded state (F-057).
+    pub fn release_replay() -> Self {
+        Self::new(
+            "release_replay",
+            false,
+            "The release sequence or key rotation is not newer than the recorded state.",
+        )
+    }
+
+    /// A release targets another platform, version, schema or protocol (F-057).
+    pub fn release_incompatible() -> Self {
+        Self::new(
+            "release_incompatible",
+            false,
+            "The release targets another platform, version or schema.",
+        )
+    }
+
+    /// A requested release version is not available (F-057/F-062).
+    #[allow(dead_code)] // Documented for F-062's update check.
+    pub fn version_unavailable() -> Self {
+        Self::new(
+            "version_unavailable",
+            false,
+            "The requested release version is not available.",
+        )
+    }
+
+    /// An older release needs explicit downgrade approval (F-057/F-062).
+    #[allow(dead_code)] // Documented for F-062's pinned update.
+    pub fn downgrade_refused() -> Self {
+        Self::new(
+            "downgrade_refused",
+            false,
+            "An older release requires an explicit downgrade approval.",
+        )
+    }
+
+    /// An install destination conflicts with an existing managed install (F-057).
+    #[allow(dead_code)] // Documented for F-061's installer.
+    pub fn install_conflict() -> Self {
+        Self::new(
+            "install_conflict",
+            false,
+            "The install destination conflicts with an existing managed install.",
+        )
+    }
+
+    /// An unmanaged install or a digest mismatch refuses uninstall (F-057).
+    pub fn uninstall_conflict() -> Self {
+        Self::new(
+            "uninstall_conflict",
+            false,
+            "The managed install is unmanaged or has drifted from its recorded ownership.",
+        )
+    }
+
+    /// Another updater already holds the update lock (F-062).
+    pub fn update_in_progress() -> Self {
+        Self::new(
+            "update_in_progress",
+            true,
+            "Another updater holds the update lock; retry after it finishes.",
+        )
+    }
+
+    /// A package-managed install must be upgraded by its package manager (F-062).
+    pub fn package_managed() -> Self {
+        Self::new(
+            "package_managed",
+            false,
+            "This install is package-managed; use the package manager's upgrade command.",
+        )
+    }
+
+    /// The update destination lacks the free space the plan requires (F-062).
+    pub fn insufficient_storage() -> Self {
+        Self::new(
+            "insufficient_storage",
+            true,
+            "The update destination does not have enough free space.",
+        )
+    }
+
+    /// No verified previous release or compatible snapshot can be restored (F-062).
+    pub fn rollback_unavailable() -> Self {
+        Self::new(
+            "rollback_unavailable",
+            false,
+            "No verified previous release or compatible snapshot is available.",
+        )
+    }
+
+    /// The journal changed since the update; a rollback would lose newer writes (F-062).
+    pub fn rollback_would_lose_writes() -> Self {
+        Self::new(
+            "rollback_would_lose_writes",
+            false,
+            "The journal contains newer writes; restoring the previous release would lose them.",
+        )
+    }
+
+    /// The previous release or snapshot could not be restored (F-062).
+    pub fn rollback_failed() -> Self {
+        Self::new(
+            "rollback_failed",
+            false,
+            "The previous release or its compatible snapshot could not be restored.",
+        )
+    }
+
+    /// The replacement failed its post-update health check (F-062).
+    pub fn update_health_failed() -> Self {
+        Self::new(
+            "update_health_failed",
+            false,
+            "The new release failed its version, protocol, schema or doctor health check.",
+        )
+    }
+
+    /// The local journal schema is newer than this build supports (F-057).
+    pub fn schema_newer() -> Self {
+        Self::new(
+            "schema_newer",
+            false,
+            "The local journal schema is newer than this build supports.",
+        )
+    }
+
     #[allow(dead_code)] // Used by the exit-code unit test and future callers.
     pub fn cursor_expired() -> Self {
         Self::new(
@@ -1243,6 +1399,17 @@ impl ErrorBody {
             "skill_conflict" => 6,
             "skill_unmanaged" | "unsupported_host" | "host_required" | "invalid_project"
             | "write_failed" => 2,
+            // F-057: a failed signature, hash or size is exit 8; expired
+            // metadata is also 8; replay and ownership conflicts are 6.
+            "release_unverified" | "release_expired" => 8,
+            "release_replay" | "install_conflict" | "uninstall_conflict" => 6,
+            "release_incompatible" | "downgrade_refused" | "schema_newer" => 2,
+            "version_unavailable" | "rollback_unavailable" => 3,
+            // F-062: an update lock conflict and a write-loss rollback refusal
+            // are conflicts; a failed replacement or restore is exit 8.
+            "update_in_progress" | "rollback_would_lose_writes" => 6,
+            "rollback_failed" | "update_health_failed" => 8,
+            "package_managed" => 2,
             _ => 2,
         }
     }

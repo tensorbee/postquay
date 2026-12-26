@@ -3,8 +3,10 @@
 //! A session pins one binding, channel generation, agent, instance, allowed
 //! actions and expiry. The service stores only a SHA-256 digest of the
 //! capability. Linux launchers pass the capability to a child through a sealed
-//! memfd on file descriptor 3, never through argv, environment or logs.
-//! Sessions live in service memory and fail closed on restart or revoke.
+//! memfd on file descriptor 3; macOS launchers use an unlinked, read-only POSIX
+//! shared-memory object on the same descriptor. The capability never appears in
+//! argv, environment, logs, files or snapshots. Sessions live in service memory
+//! and fail closed on restart or revoke.
 
 use crate::bindings::Context;
 use crate::domain::ErrorBody;
@@ -41,10 +43,15 @@ pub const ACTIONS: &[&str] = &[
 ];
 
 const REVOKED_GRACE_SECONDS: u64 = 60;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const HANDLE_PREFIX: &str = "postquay-session-v1:";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const HANDLE_FD: i32 = 3;
+/// Fixed size of the macOS shared-memory handle. The capability line is
+/// written at offset 0 and the rest stays zero, so a reader can map the whole
+/// object and reject an unrelated regular file of another size.
+#[cfg(target_os = "macos")]
+const HANDLE_BYTES: usize = 4096;
 
 /// Verified send-time identity captured when a session is approved. Local
 /// channels use the fixed labels `local`/`local`/`unknown` plus a deterministic
@@ -361,7 +368,68 @@ pub fn read_handle() -> Option<String> {
     valid_capability(capability).then(|| capability.to_owned())
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Read the capability from the unlinked shared-memory handle inherited on FD 3.
+///
+/// macOS has no `memfd_create`; the launcher creates a POSIX shared-memory
+/// object, reopens it read-only, unlinks the name immediately and writes the
+/// capability through `mmap` only after the unlink. This reader requires a read-only regular
+/// object of the fixed handle size, maps it from offset 0 and unmaps it, so the
+/// same descriptor can serve any number of agent commands and an unrelated
+/// regular file of another size or a writable descriptor is never treated as a
+/// handle.
+#[cfg(target_os = "macos")]
+pub fn read_handle() -> Option<String> {
+    read_handle_at(HANDLE_FD)
+}
+
+#[cfg(target_os = "macos")]
+fn read_handle_at(fd: i32) -> Option<String> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return None;
+    }
+    let mode = stat.st_mode as u32;
+    if mode & (libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+        return None;
+    }
+    if stat.st_size != HANDLE_BYTES as libc::off_t {
+        return None;
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_ACCMODE != libc::O_RDONLY {
+        return None;
+    }
+
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            HANDLE_BYTES,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            fd,
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), HANDLE_BYTES) };
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == b'\n' || *byte == 0)
+        .unwrap_or(bytes.len());
+    let capability = std::str::from_utf8(&bytes[..end])
+        .ok()
+        .and_then(|text| text.strip_prefix(HANDLE_PREFIX))
+        .filter(|capability| valid_capability(capability))
+        .map(str::to_owned);
+    unsafe {
+        libc::munmap(mapped, HANDLE_BYTES);
+    }
+    capability
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn read_handle() -> Option<String> {
     None
 }
@@ -416,7 +484,144 @@ pub fn spawn(
     Ok(child)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Create the macOS shared-memory handle: a random `O_EXCL` name, mode 0600,
+/// a read-only descriptor and an immediate unlink. The capability is written
+/// only after the name is gone, so even an abrupt crash cannot leave a named
+/// object carrying it. On every error path the name is unlinked and the
+/// descriptors are closed; if `shm_open` is unavailable the launch fails closed.
+#[cfg(target_os = "macos")]
+fn create_shared_handle(capability: &str) -> Result<std::os::fd::OwnedFd, HandleError> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let content = format!("{HANDLE_PREFIX}{capability}\n");
+    if content.len() >= HANDLE_BYTES {
+        return Err(HandleError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the session handle does not fit the shared-memory object",
+        )));
+    }
+
+    // 96 random bits in a name short enough for the POSIX shared-memory name
+    // limit; `O_EXCL` makes a collision fail closed instead of reusing another
+    // object. The name never persists: it is unlinked before the spawn.
+    let unique = Uuid::new_v4().simple().to_string();
+    let name = format!("/pq{}", &unique[..24]);
+    let cname = std::ffi::CString::new(name).map_err(|_| {
+        HandleError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the session handle name is invalid",
+        ))
+    })?;
+
+    let rw = unsafe {
+        libc::shm_open(
+            cname.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+            0o600,
+        )
+    };
+    if rw < 0 {
+        return Err(HandleError::Io(io::Error::last_os_error()));
+    }
+    let rw = unsafe { OwnedFd::from_raw_fd(rw) };
+
+    if unsafe { libc::ftruncate(rw.as_raw_fd(), HANDLE_BYTES as libc::off_t) } != 0 {
+        let error = io::Error::last_os_error();
+        unsafe { libc::shm_unlink(cname.as_ptr()) };
+        return Err(HandleError::Io(error));
+    }
+
+    // Reopen read-only before unlinking; the read-only descriptor keeps the
+    // object alive and sees the write below through the same memory object.
+    let ro = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0) };
+    if ro < 0 {
+        let error = io::Error::last_os_error();
+        let _ = unsafe { libc::ftruncate(rw.as_raw_fd(), 0) };
+        unsafe { libc::shm_unlink(cname.as_ptr()) };
+        return Err(HandleError::Io(error));
+    }
+    let ro = unsafe { OwnedFd::from_raw_fd(ro) };
+
+    if unsafe { libc::shm_unlink(cname.as_ptr()) } != 0 {
+        // Never leave a readable capability behind a named object. Zeroing the
+        // object makes a failed launch harmless even when unlink fails.
+        let error = io::Error::last_os_error();
+        let _ = unsafe { libc::ftruncate(rw.as_raw_fd(), 0) };
+        drop(ro);
+        return Err(HandleError::Io(error));
+    }
+
+    // Write only after the name is gone, so a crash cannot leave a named object
+    // carrying the capability.
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            HANDLE_BYTES,
+            libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            rw.as_raw_fd(),
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        return Err(HandleError::Io(io::Error::last_os_error()));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(content.as_ptr(), mapped.cast::<u8>(), content.len());
+    }
+    if unsafe { libc::munmap(mapped, HANDLE_BYTES) } != 0 {
+        return Err(HandleError::Io(io::Error::last_os_error()));
+    }
+    drop(rw);
+
+    if unsafe { libc::fcntl(ro.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(HandleError::Io(io::Error::last_os_error()));
+    }
+    Ok(ro)
+}
+
+/// Spawn a program with the capability on an unlinked shared-memory handle.
+///
+/// macOS has no `memfd_create`, so this uses POSIX shared memory: the object is
+/// unnamed, memory-only and read-only for the child, which receives it on FD 3
+/// with `FD_CLOEXEC` cleared. It is not sealed like Linux's memfd, but the
+/// read-write descriptor is closed before the spawn and the name is gone, so
+/// the capability cannot be extended or rewritten. Because the object is a
+/// seekable regular object, any number of agent commands can re-read it from
+/// offset 0.
+#[cfg(target_os = "macos")]
+pub fn spawn(
+    program: &str,
+    args: &[String],
+    capability: &str,
+    root: &str,
+) -> Result<std::process::Child, HandleError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let handle = create_shared_handle(capability)?;
+    let raw = handle.as_raw_fd();
+
+    let mut command = std::process::Command::new(program);
+    command.args(args).current_dir(root);
+    unsafe {
+        command.pre_exec(move || {
+            if raw == HANDLE_FD {
+                if libc::fcntl(HANDLE_FD, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else if libc::dup2(raw, HANDLE_FD) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().map_err(HandleError::Io)?;
+    drop(handle);
+    Ok(child)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn spawn(
     _program: &str,
     _args: &[String],
@@ -680,6 +885,62 @@ mod tests {
                 .create(&context(), &identity(), MAX_TTL_SECONDS)
                 .is_ok()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shared_memory_handle_is_re_readable() {
+        use std::os::fd::AsRawFd;
+
+        let capability = new_capability();
+        let handle = create_shared_handle(&capability).expect("shared handle");
+        for _ in 0..3 {
+            assert_eq!(
+                read_handle_at(handle.as_raw_fd()).as_deref(),
+                Some(capability.as_str()),
+                "each read starts at offset 0 and returns the same capability"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unrelated_regular_file_is_not_a_shared_handle() {
+        use std::os::fd::AsRawFd;
+
+        let path = std::env::temp_dir().join(format!("pq-fake-handle-{}", Uuid::new_v4()));
+        std::fs::write(&path, format!("{HANDLE_PREFIX}{}\n", "a".repeat(64)))
+            .expect("fake handle file");
+        let file = std::fs::File::open(&path).expect("open fake handle");
+        assert!(
+            read_handle_at(file.as_raw_fd()).is_none(),
+            "an unrelated regular file is not a shared-memory handle"
+        );
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writable_regular_file_is_not_a_shared_handle() {
+        use std::os::fd::AsRawFd;
+
+        let path = std::env::temp_dir().join(format!("pq-writable-handle-{}", Uuid::new_v4()));
+        let line = format!("{HANDLE_PREFIX}{}\n", "a".repeat(64));
+        let mut content = vec![0u8; HANDLE_BYTES];
+        content[..line.len()].copy_from_slice(line.as_bytes());
+        std::fs::write(&path, &content).expect("writable fake handle");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open writable fake handle");
+        assert!(
+            read_handle_at(file.as_raw_fd()).is_none(),
+            "a writable descriptor is not a session handle"
+        );
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -1,0 +1,243 @@
+"""Reproducibility and safety checks for `scripts/release.py` (F-057).
+
+Every key and archive is created in a temporary directory. No test contacts a
+host, publishes an artefact or uses a real signing key.
+"""
+
+import gzip
+import hashlib
+import importlib.util
+import io
+import os
+import pathlib
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "release.py"
+
+SPEC = importlib.util.spec_from_file_location("release_script", SCRIPT)
+release = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(release)
+
+TARGET = "x86_64-unknown-linux-gnu"
+VERSION = "0.1.0"
+
+
+def fake_binary(directory: pathlib.Path) -> pathlib.Path:
+    path = directory / "postquay-fake"
+    path.write_bytes(b"#!/bin/sh\nexit 0\n")
+    path.chmod(0o755)
+    return path
+
+
+class ReleaseScriptTests(unittest.TestCase):
+    def test_archive_is_reproducible_and_fixed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            binary = fake_binary(temp)
+            first = release.build_release(
+                target=TARGET,
+                version=VERSION,
+                out=temp / "out1",
+                binary=binary,
+                source_date_epoch=0,
+            )
+            second = release.build_release(
+                target=TARGET,
+                version=VERSION,
+                out=temp / "out2",
+                binary=binary,
+                source_date_epoch=0,
+            )
+            first_bytes = pathlib.Path(first["archive"]).read_bytes()
+            second_bytes = pathlib.Path(second["archive"]).read_bytes()
+            self.assertEqual(first_bytes, second_bytes)
+            self.assertEqual(first["sha256"], second["sha256"])
+            self.assertEqual(
+                first["sha256"], hashlib.sha256(first_bytes).hexdigest()
+            )
+
+            # gzip: no timestamp and no embedded filename.
+            self.assertEqual(first_bytes[:2], b"\x1f\x8b")
+            self.assertEqual(int.from_bytes(first_bytes[4:8], "little"), 0)
+            self.assertEqual(first_bytes[3], 0)
+
+            with tarfile.open(fileobj=io.BytesIO(gzip.decompress(first_bytes))) as tar:
+                members = tar.getmembers()
+            names = [member.name for member in members]
+            self.assertEqual(
+                names,
+                [
+                    f"postquay-{VERSION}-{TARGET}",
+                    f"postquay-{VERSION}-{TARGET}/postquay",
+                ],
+            )
+            for member in members:
+                self.assertEqual(member.mtime, 0)
+                self.assertEqual(member.uid, 0)
+                self.assertEqual(member.gid, 0)
+                self.assertEqual(member.uname, "")
+                self.assertEqual(member.gname, "")
+                self.assertEqual(member.mode, 0o755)
+
+    def test_manifest_is_canonical_and_schema_bounded(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            binary = fake_binary(temp)
+            result = release.build_release(
+                target=TARGET,
+                version=VERSION,
+                out=temp / "out",
+                binary=binary,
+                source_date_epoch=0,
+                release_seq=7,
+                notes="synthetic",
+            )
+            raw = pathlib.Path(result["manifest"]).read_bytes()
+            value = release.json.loads(raw)
+            self.assertEqual(raw, release.canonical_json(value))
+            self.assertEqual(value["format_version"], 1)
+            self.assertEqual(value["release_seq"], 7)
+            self.assertEqual(value["target"], TARGET)
+            self.assertEqual(value["channel"], "stable")
+            self.assertEqual(value["local_schema_min"], 1)
+            self.assertEqual(value["local_schema_max"], 19)
+            self.assertEqual(value["protocol_major"], 1)
+            self.assertEqual(value["archive"], f"postquay-{VERSION}-{TARGET}.tar.gz")
+            self.assertEqual(
+                value["sha256"], hashlib.sha256(pathlib.Path(result["archive"]).read_bytes()).hexdigest()
+            )
+            self.assertTrue(raw.startswith(b'{"archive":'))
+
+    def test_build_without_signing_key_writes_no_private_key(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            binary = fake_binary(temp)
+            result = release.build_release(
+                target=TARGET,
+                version=VERSION,
+                out=temp / "out",
+                binary=binary,
+                source_date_epoch=0,
+            )
+            self.assertFalse(result["signed"])
+            for path in (temp / "out").rglob("*"):
+                if path.is_file():
+                    self.assertNotIn("PRIVATE KEY", path.read_text(errors="ignore"))
+                    self.assertNotIn(path.name, {"id_ed25519", "id_rsa", "signing.key"})
+
+    def test_signing_key_must_be_owner_only_and_signature_verifies(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            binary = fake_binary(temp)
+            key = temp / "key"
+            subprocess.run(
+                ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            key.chmod(0o644)
+            with self.assertRaises(SystemExit):
+                release.build_release(
+                    target=TARGET,
+                    version=VERSION,
+                    out=temp / "refused",
+                    binary=binary,
+                    signing_key=key,
+                    source_date_epoch=0,
+                )
+
+            key.chmod(0o600)
+            result = release.build_release(
+                target=TARGET,
+                version=VERSION,
+                out=temp / "out",
+                binary=binary,
+                signing_key=key,
+                key_id="test-key",
+                source_date_epoch=0,
+            )
+            self.assertTrue(result["signed"])
+            signature = pathlib.Path(result["manifest"]).with_name("manifest.json.sig")
+            self.assertTrue(signature.is_file())
+            self.assertTrue(signature.read_bytes().startswith(b"-----BEGIN SSH SIGNATURE-----"))
+            stable_signature = pathlib.Path(result["stable"]).with_name("stable.json.sig")
+            self.assertEqual(signature.read_bytes(), stable_signature.read_bytes())
+
+            public_key = pathlib.Path(str(key) + ".pub").read_text().strip()
+            allowed = temp / "allowed_signers"
+            allowed.write_text(f"test-key {public_key}\n")
+            verified = subprocess.run(
+                [
+                    "ssh-keygen",
+                    "-Y",
+                    "verify",
+                    "-f",
+                    str(allowed),
+                    "-I",
+                    "test-key",
+                    "-n",
+                    "postquay-release",
+                    "-s",
+                    str(signature),
+                ],
+                input=pathlib.Path(result["manifest"]).read_bytes(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(verified.returncode, 0, verified.stderr.decode())
+
+    def test_keygen_writes_a_disposable_key_outside_the_repository(self):
+        with tempfile.TemporaryDirectory() as temp:
+            key = pathlib.Path(temp) / "operator-key"
+            result = release.keygen(key)
+            self.assertTrue(pathlib.Path(result["private_key"]).is_file())
+            self.assertTrue(pathlib.Path(result["public_key"]).is_file())
+            if os.name == "posix":
+                self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(SystemExit):
+                release.keygen(key)
+            with self.assertRaises(SystemExit):
+                release.keygen(ROOT / "should-not-exist-key")
+            self.assertFalse((ROOT / "should-not-exist-key").exists())
+
+    def test_unsupported_targets_are_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            binary = fake_binary(temp)
+            for target in ("x86_64-pc-windows-msvc", "unknown-target"):
+                with self.assertRaises(SystemExit):
+                    release.build_release(
+                        target=target,
+                        version=VERSION,
+                        out=temp / "out",
+                        binary=binary,
+                        source_date_epoch=0,
+                    )
+
+    def test_expired_metadata_before_creation_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            binary = fake_binary(temp)
+            with self.assertRaises(SystemExit):
+                release.build_release(
+                    target=TARGET,
+                    version=VERSION,
+                    out=temp / "out",
+                    binary=binary,
+                    source_date_epoch=0,
+                    expires_at="1970-01-01T00:00:00Z",
+                )
+
+    def test_script_never_uses_the_network(self):
+        source = SCRIPT.read_text()
+        for marker in ("urllib", "http.client", "socket", "requests", "https://", "http://"):
+            self.assertNotIn(marker, source)
+
+
+if __name__ == "__main__":
+    unittest.main()

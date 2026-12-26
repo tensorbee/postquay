@@ -82,6 +82,13 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("postquay agent attachment MESSAGE_ID FILE_ID --json"));
     assert!(help.contains("postquay session launch --binding BINDING_UUID"));
     assert!(help.contains("postquay session revoke SESSION_ID"));
+    assert!(help.contains("postquay --version"));
+    assert!(help.contains("postquay self verify"));
+    assert!(help.contains("postquay self snapshot"));
+    assert!(help.contains("postquay self update --check"));
+    assert!(help.contains("postquay self update [--version V]"));
+    assert!(help.contains("postquay self rollback"));
+    assert!(help.contains("postquay uninstall"));
     assert!(help.contains("postquay serve --config PATH"));
     assert!(help.contains("--check-config"));
     assert!(help.contains("postquay backup create --config PATH --output DIR"));
@@ -1502,5 +1509,277 @@ fn legacy_import_requires_json_and_its_fields() {
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
         Some("service_unavailable")
+    );
+}
+
+#[test]
+fn doctor_spellings_and_exit_codes_match_the_documented_surface() {
+    // A fresh disposable home with no state directory is a valid fresh install.
+    let home = std::env::temp_dir().join(format!("pq-cli-doctor-{}", Uuid::new_v4()));
+    let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(["doctor", "--json"])
+        .env("POSTQUAY_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run postquay");
+    assert_eq!(output.status.code(), Some(0));
+    let value = envelope(&output);
+    assert_eq!(value["data"]["status"].as_str(), Some("ok"));
+    assert_eq!(value["data"]["schema_version"].as_i64(), None);
+    assert!(!home.exists(), "doctor must not create the state directory");
+
+    let human = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(["doctor"])
+        .env("POSTQUAY_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run postquay");
+    assert_eq!(human.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("binary: ok"));
+    assert!(text.contains("status: ok"));
+
+    for (values, code) in [
+        (&["doctor", "--bogus"][..], "unsupported_command"),
+        (&["doctor", "--json", "--json"][..], "invalid_request"),
+        (&["doctor", "--bundle"][..], "invalid_request"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(values)
+            .env("POSTQUAY_HOME", &home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run postquay");
+        assert_eq!(output.status.code(), Some(2), "{values:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some(code),
+            "{values:?}"
+        );
+    }
+
+    let help = postquay(&["--help"]);
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8_lossy(&help.stdout)
+            .contains("postquay doctor [--json] [--bundle PATH] [--require-service]")
+    );
+}
+
+#[test]
+fn version_prints_the_compiled_binary_version() {
+    let output = postquay(&["--version"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout is UTF-8"),
+        format!("postquay {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(output.stderr.is_empty());
+
+    let output = postquay(&["--version", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let value = envelope(&output);
+    assert_eq!(value["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(value["managed"].as_bool(), Some(false));
+    assert!(value["release_version"].is_null());
+    assert_eq!(value["target"].as_str(), Some(env!("POSTQUAY_TARGET")));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn self_verify_requires_arguments_and_reports_missing_files() {
+    let missing = postquay(&["self"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert_eq!(
+        envelope(&missing)["error"]["code"].as_str(),
+        Some("missing_command")
+    );
+
+    let missing_arguments = postquay(&["self", "verify"]);
+    assert_eq!(missing_arguments.status.code(), Some(2));
+    assert_eq!(
+        envelope(&missing_arguments)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    let duplicate = postquay(&["self", "verify", "--manifest", "a", "--manifest", "b"]);
+    assert_eq!(duplicate.status.code(), Some(2));
+    assert_eq!(
+        envelope(&duplicate)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    let no_trust = postquay(&[
+        "self",
+        "verify",
+        "--manifest",
+        "a",
+        "--signature",
+        "b",
+        "--archive",
+        "c",
+    ]);
+    assert_eq!(no_trust.status.code(), Some(2));
+    assert_eq!(
+        envelope(&no_trust)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    let two_trusts = postquay(&[
+        "self",
+        "verify",
+        "--manifest",
+        "a",
+        "--signature",
+        "b",
+        "--archive",
+        "c",
+        "--trust-key",
+        "d",
+        "--trust-store",
+        "e",
+    ]);
+    assert_eq!(two_trusts.status.code(), Some(2));
+    assert_eq!(
+        envelope(&two_trusts)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    let missing_files = postquay(&[
+        "self",
+        "verify",
+        "--manifest",
+        "/nonexistent/postquay-manifest.json",
+        "--signature",
+        "/nonexistent/postquay-manifest.json.sig",
+        "--archive",
+        "/nonexistent/postquay.tar.gz",
+        "--trust-key",
+        "/nonexistent/postquay-key.pub",
+        "--json",
+    ]);
+    assert_eq!(missing_files.status.code(), Some(3));
+    assert_eq!(
+        envelope(&missing_files)["error"]["code"].as_str(),
+        Some("not_found")
+    );
+
+    let unknown = postquay(&["self", "verify", "--bogus"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert_eq!(
+        envelope(&unknown)["error"]["code"].as_str(),
+        Some("unsupported_command")
+    );
+}
+
+#[test]
+fn self_snapshot_and_uninstall_fail_closed_without_install() {
+    let snapshot = postquay(&["self", "snapshot", "--json"]);
+    assert_eq!(snapshot.status.code(), Some(3));
+    assert_eq!(
+        envelope(&snapshot)["error"]["code"].as_str(),
+        Some("not_found")
+    );
+
+    let uninstall = postquay(&["uninstall", "--json"]);
+    assert_eq!(uninstall.status.code(), Some(6));
+    assert_eq!(
+        envelope(&uninstall)["error"]["code"].as_str(),
+        Some("uninstall_conflict")
+    );
+
+    let purge = postquay(&["uninstall", "--purge-data", "--json"]);
+    assert_eq!(purge.status.code(), Some(6));
+    assert_eq!(
+        envelope(&purge)["error"]["code"].as_str(),
+        Some("uninstall_conflict")
+    );
+
+    let unknown = postquay(&["uninstall", "--bogus"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert_eq!(
+        envelope(&unknown)["error"]["code"].as_str(),
+        Some("unsupported_command")
+    );
+
+    let snapshot_unknown = postquay(&["self", "snapshot", "--bogus"]);
+    assert_eq!(snapshot_unknown.status.code(), Some(2));
+    assert_eq!(
+        envelope(&snapshot_unknown)["error"]["code"].as_str(),
+        Some("unsupported_command")
+    );
+}
+
+#[test]
+fn self_update_and_rollback_route_spellings_and_fail_closed_without_an_install() {
+    let check = postquay(&["self", "update", "--check", "--json"]);
+    assert_eq!(check.status.code(), Some(2));
+    assert_eq!(
+        envelope(&check)["error"]["code"].as_str(),
+        Some("invalid_request"),
+        "a source build must not claim a managed install"
+    );
+
+    let update = postquay(&["self", "update", "--json"]);
+    assert_eq!(update.status.code(), Some(2));
+    assert_eq!(
+        envelope(&update)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    let rollback = postquay(&["self", "rollback", "--yes", "--json"]);
+    assert_eq!(rollback.status.code(), Some(2));
+    assert_eq!(
+        envelope(&rollback)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    // --check never mutates, so it refuses --yes and --allow-downgrade.
+    let check_yes = postquay(&["self", "update", "--check", "--yes"]);
+    assert_eq!(check_yes.status.code(), Some(2));
+    assert_eq!(
+        envelope(&check_yes)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+    let check_downgrade = postquay(&["self", "update", "--check", "--allow-downgrade"]);
+    assert_eq!(check_downgrade.status.code(), Some(2));
+    assert_eq!(
+        envelope(&check_downgrade)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    let duplicate_version =
+        postquay(&["self", "update", "--version", "0.1.0", "--version", "0.1.1"]);
+    assert_eq!(duplicate_version.status.code(), Some(2));
+    assert_eq!(
+        envelope(&duplicate_version)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    let unknown_update = postquay(&["self", "update", "--bogus"]);
+    assert_eq!(unknown_update.status.code(), Some(2));
+    assert_eq!(
+        envelope(&unknown_update)["error"]["code"].as_str(),
+        Some("unsupported_command")
+    );
+
+    let unknown_rollback = postquay(&["self", "rollback", "--bogus"]);
+    assert_eq!(unknown_rollback.status.code(), Some(2));
+    assert_eq!(
+        envelope(&unknown_rollback)["error"]["code"].as_str(),
+        Some("unsupported_command")
+    );
+
+    let duplicate_yes = postquay(&["self", "rollback", "--yes", "--yes"]);
+    assert_eq!(duplicate_yes.status.code(), Some(2));
+    assert_eq!(
+        envelope(&duplicate_yes)["error"]["code"].as_str(),
+        Some("invalid_request")
     );
 }
