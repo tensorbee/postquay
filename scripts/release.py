@@ -171,6 +171,13 @@ def _sign(signing_key: pathlib.Path, manifest_path: pathlib.Path) -> bytes:
         mode = signing_key.stat().st_mode & 0o777
         if mode & 0o077:
             raise SystemExit("signing key must be owner-only (0600)")
+    # `ssh-keygen -Y sign` prompts before overwriting an existing signature and
+    # returns success without writing when stdin is closed, which would leave a
+    # stale signature from an earlier build. Remove it first so a rebuild signs
+    # the current manifest bytes.
+    signature_path = manifest_path.with_name(manifest_path.name + ".sig")
+    if signature_path.exists():
+        signature_path.unlink()
     result = subprocess.run(
         [
             "ssh-keygen",

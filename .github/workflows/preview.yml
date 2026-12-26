@@ -31,6 +31,9 @@ jobs:
       - run: cargo +stable test --locked
       - run: cargo +stable test --locked --test native_macos
       - run: cargo +stable test --locked --test release
+      - run: sh -n packaging/install.sh
+      - run: python3 -m unittest tests.test_installer
+      - run: cargo +stable test --locked --test installer
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
   python-reference:
     strategy:

@@ -64,3 +64,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S11 · [F-057 Cross-platform packaging and upgrades](as-built/S11/F-057.md) · 2026-12-26
 - S11 · [F-058 Terminal accessibility and fault handling](as-built/S11/F-058.md) · 2026-12-26
 - S11 · [F-059 Operational drills and diagnostic redaction](as-built/S11/F-059.md) · 2026-12-26
+- S11 · [F-061 One-command installation from a stable URL](as-built/S11/F-061.md) · 2026-12-26
