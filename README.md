@@ -613,3 +613,9 @@ python3 scripts/verify.py
 ```
 
 The final command needs Rust with rustfmt and Clippy plus Python 3.10+ with Textual 7.5.0. For a disposable environment run `uv run --with textual==7.5.0 python scripts/verify.py`. Use the current Python executable in place of python3 where appropriate.
+
+## License
+
+Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.
+
+Unless you say otherwise, anything you contribute is offered under both licences, with no extra terms.
