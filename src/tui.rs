@@ -8860,6 +8860,26 @@ mod tests {
     }
 
     #[test]
+    fn the_header_shows_the_logo_without_colour_and_never_in_plain_mode() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![]));
+        let screen = |width, options| text(&render_with(&state, width, 30, options));
+        let mono = screen(100, ui::RenderOptions::colored(false));
+        let mut rows = mono.lines();
+        assert!(
+            rows.next().unwrap().starts_with("  ████▒▒  POSTQUAY LIVE"),
+            "{mono}"
+        );
+        assert!(
+            rows.next().unwrap().starts_with("  ▒▒████  ● Live"),
+            "{mono}"
+        );
+        assert!(screen(64, ui::RenderOptions::colored(false)).contains('◈'));
+        let plain = screen(100, ui::RenderOptions::plain());
+        assert!(!plain.contains(['█', '▒']), "{plain}");
+    }
+
+    #[test]
     fn plain_mode_and_one_pane_layout_keep_widths_and_key_bars_distinct() {
         let mut state = LiveState::default();
         state.apply(snapshot(vec![channel(

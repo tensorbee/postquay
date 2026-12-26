@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-13, macos-14]
+        os: [macos-15-intel, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +32,7 @@ jobs:
       - run: cargo +stable test --locked --test native_macos
       - run: cargo +stable test --locked --test release
       - run: sh -n packaging/install.sh
-      - run: python3 -m unittest tests.test_installer
+      - run: python3 -m unittest tests.test_installer tests.test_pipe_install
       - run: cargo +stable test --locked --test installer
       - run: cargo +stable test --locked --test self_update
       - run: cargo +stable test --locked --test exit_s11

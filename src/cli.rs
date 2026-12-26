@@ -478,7 +478,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::Demo(flags) => demo(flags),
         Route::Tui(flags) => tui(flags),
         Route::Help => {
-            print!("{}", help());
+            print!("{}{}", banner(), help());
             ExitCode::SUCCESS
         }
         Route::AgentContext => agent_context(session.as_deref()),
@@ -627,6 +627,29 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::Uninstall(options) => uninstall_command(options),
         Route::Failure(error) => failure(error),
     }
+}
+
+/// The colour banner above `--help`, for a person at a wide enough terminal
+/// only. Pipes, agents, `NO_COLOR` and dumb terminals get plain help.
+fn banner() -> String {
+    let plain = !io::stdout().is_terminal()
+        || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+        || std::env::var("TERM").map_or(true, |term| term == "dumb")
+        || crossterm::terminal::size().map_or(true, |(columns, _)| columns < 72);
+    if plain {
+        String::new()
+    } else {
+        paint_banner(include_str!("banner.txt"))
+    }
+}
+
+/// Turn each `{N}` marker into the 256-colour background N and `{}` into a reset.
+fn paint_banner(art: &str) -> String {
+    let painted = art
+        .replace("{}", "\x1b[0m")
+        .replace('{', "\x1b[48;5;")
+        .replace('}', "m");
+    format!("\n{painted}\x1b[0m\n")
 }
 
 fn route(args: &[String], has_session: bool) -> Route {

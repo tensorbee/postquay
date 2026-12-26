@@ -2034,6 +2034,7 @@ dependencies = [
  "crossterm",
  "flate2",
  "futures-util",
+ "http-body",
  "http-body-util",
  "jsonwebtoken",
  "keyring",

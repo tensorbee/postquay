@@ -678,15 +678,21 @@ fn two_concurrent_demotions_leave_exactly_one_human_administrator() {
     });
     let first = first.join().expect("thread");
     let second = second.join().expect("thread");
-    let mut statuses = [first.0, second.0];
-    statuses.sort_unstable();
-    assert_eq!(
-        statuses,
-        [200, 409],
-        "exactly one demotion wins and the loser sees 409: {first:?} {second:?}"
+    // The loser is refused as the last admin, or as a plain member when the
+    // winner's commit lands before the loser is authorised.
+    let (winner, loser) = if first.0 == 200 {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    assert_eq!(winner.0, 200, "one demotion wins: {first:?} {second:?}");
+    assert!(
+        matches!(
+            (loser.0, loser.1["error"]["code"].as_str()),
+            (409, Some("last_admin")) | (403, Some("forbidden"))
+        ),
+        "exactly one demotion wins: {first:?} {second:?}"
     );
-    let loser = if first.0 == 409 { &first.1 } else { &second.1 };
-    assert_eq!(loser["error"]["code"].as_str(), Some("last_admin"));
 
     let database = server.database();
     assert_eq!(active_human_admins(&database, ORG_B), 1);

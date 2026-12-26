@@ -140,7 +140,7 @@ class InstallerScriptTests(unittest.TestCase):
     def test_help_is_available_without_detection(self):
         result = run(["--help"])
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertIn(b"Usage: sh packaging/install.sh", result.stdout)
+        self.assertIn(b"Usage: sh install.sh", result.stdout)
 
     def test_unsafe_flag_combinations_are_refused(self):
         with tempfile.TemporaryDirectory() as temp:

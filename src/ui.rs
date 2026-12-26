@@ -102,6 +102,32 @@ fn card(title: String, color: Color) -> Block<'static> {
         .bg(PANEL)
 }
 
+/// The Postquay mark, exactly as in `banner.txt`: two rows of containers. Cells
+/// are filled by their background, so no font can leave gaps between them.
+/// It needs the header row and the row below it.
+fn draw_logo(f: &mut Frame, options: RenderOptions) {
+    const CORAL: Color = Color::Indexed(203);
+    const AMBER: Color = Color::Indexed(214);
+    const BLUE: Color = Color::Indexed(33);
+    const GREEN: Color = Color::Indexed(36);
+    const CONTAINERS: [(u16, u16, u16, Color, &str); 4] = [
+        (2, 0, 4, CORAL, "█"),
+        (6, 0, 2, AMBER, "▒"),
+        (2, 1, 2, BLUE, "▒"),
+        (4, 1, 4, GREEN, "█"),
+    ];
+    for (x, y, width, color, shade) in CONTAINERS {
+        for column in x..x + width {
+            let cell = &mut f.buffer_mut()[(column, y)];
+            if options.color {
+                cell.set_symbol(" ").set_bg(color);
+            } else {
+                cell.set_symbol(shade);
+            }
+        }
+    }
+}
+
 pub fn draw(f: &mut Frame, app: &App, options: RenderOptions) {
     let area = f.area();
     f.render_widget(Block::new().bg(BG).fg(TEXT), area);
@@ -126,7 +152,7 @@ pub fn draw(f: &mut Frame, app: &App, options: RenderOptions) {
         } else {
             ("Online", MINT)
         };
-        let brand = if options.plain { "(*)" } else { "◈" };
+        let brand = if options.plain { "(*)" } else { "      " };
         let mut head = vec![
             tag(format!("  {brand}  POSTQUAY    "), MINT),
             tag("SANDBOX    ", SKY),
@@ -136,6 +162,9 @@ pub fn draw(f: &mut Frame, app: &App, options: RenderOptions) {
             head.push("      DigitalOcean  /  London  ·  demo".fg(MUTED));
         }
         f.render_widget(Paragraph::new(Line::from(head)).bg(BAR), header);
+        if !options.plain {
+            draw_logo(f, options);
+        }
         let running = app
             .channels
             .iter()
@@ -235,14 +264,27 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
         Constraint::Length(3),
     ])
     .areas(area);
-    let brand = if options.plain { "(*)" } else { "◈" };
+    // The two-row mark indents the status line, so narrow screens keep a glyph.
+    let logo = !options.plain && area.width >= 86;
+    let brand = match (options.plain, logo) {
+        (true, _) => "(*)",
+        (false, true) => "      ",
+        (false, false) => "◈",
+    };
     let head = vec![
         tag(format!("  {brand}  POSTQUAY LIVE    "), MINT),
         tag("LOCAL DAEMON", SKY),
         "    live operator view".fg(MUTED),
     ];
     f.render_widget(Paragraph::new(Line::from(head)).bg(BAR), header);
-    f.render_widget(Paragraph::new(status_line(state)), status);
+    let mut status_text = status_line(state);
+    if logo {
+        status_text.spans.insert(0, "          ".into());
+    }
+    f.render_widget(Paragraph::new(status_text), status);
+    if logo {
+        draw_logo(f, options);
+    }
 
     let body = body.inner(Margin::new(1, 0));
     if state.view != crate::tui::LiveView::Channels {

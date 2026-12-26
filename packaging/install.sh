@@ -57,7 +57,8 @@ fi
 
 usage() {
   cat <<'EOF'
-Usage: sh packaging/install.sh [OPTIONS]
+Usage: sh install.sh [OPTIONS]
+       curl -fsSL URL/install.sh | sh -s -- [OPTIONS]
 
 Install the Postquay client from a signed release mirror.
 
@@ -90,6 +91,28 @@ fail() {
   shift 2
   printf '%s: %s\n' "$code" "$*" >&2
   exit "$status"
+}
+
+# With `curl ... | sh` standard input is this script, so questions are asked on
+# the controlling terminal instead.
+can_ask() {
+  [ -t 1 ] || return 1
+  [ -t 0 ] && return 0
+  (: < /dev/tty) 2>/dev/null
+}
+
+ask() {
+  printf '%s [y/N] ' "$1" >&2
+  answer=
+  if [ -t 0 ]; then
+    read -r answer || answer=
+  else
+    read -r answer < /dev/tty || answer=
+  fi
+  case $answer in
+    y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 info() {
@@ -840,7 +863,22 @@ write_install_record() {
   mv -f "$tmp" "$record" || fail write_failed 4 "could not write the install record"
 }
 
+# The same art as src/banner.txt; `{N}` is a 256-colour background, `{}` resets.
+banner() {
+  [ -t 1 ] || return 0
+  [ -z "${NO_COLOR:-}" ] || return 0
+  case ${TERM:-dumb} in dumb) return 0 ;; esac
+  escape=$(printf '\033')
+  sed -e "s/{}/${escape}[0m/g" -e "s/{\([0-9]*\)}/${escape}[48;5;\1m/g" <<'EOF'
+
+  {203}    {214}  {}   Postquay
+  {33}  {36}    {}   Coding agents, delivered to each other's inbox.
+EOF
+  printf '\033[0m\n'
+}
+
 finish() {
+  banner
   installed_bin=$INSTALL_ROOT/current/$PROGRAM
   info "Postquay $manifest_version installed."
   info "Run: $BIN_DIR/$PROGRAM --version"
@@ -1179,22 +1217,13 @@ main() {
     exit 0
   fi
   if [ "$YES" -eq 0 ]; then
-    if [ -t 0 ] && [ -t 1 ]; then
+    if can_ask; then
       if [ "$DO_PATH" = ask ]; then
-        printf 'Add %s to PATH? [y/N] ' "$BIN_DIR" >&2
-        read path_answer || path_answer=
-        case $path_answer in
-          y|Y|yes|YES) DO_PATH=yes ;;
-          *) DO_PATH=no ;;
-        esac
-        if [ "$DO_PATH" = yes ]; then path_preview=yes; else path_preview=no; fi
+        if ask "Add $BIN_DIR to PATH?"; then DO_PATH=yes; else DO_PATH=no; fi
+        path_preview=$DO_PATH
       fi
-      printf 'Install Postquay %s to %s? [y/N] ' "$manifest_version" "$INSTALL_ROOT" >&2
-      read install_answer || install_answer=
-      case $install_answer in
-        y|Y|yes|YES) ;;
-        *) fail confirmation_required 2 "installation was not confirmed" ;;
-      esac
+      ask "Install Postquay $manifest_version to $INSTALL_ROOT?" ||
+        fail confirmation_required 2 "installation was not confirmed"
     else
       fail confirmation_required 2 "a noninteractive install requires --yes"
     fi

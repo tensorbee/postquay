@@ -1663,7 +1663,8 @@ mod tests {
         assert_eq!(count, 0);
     }
 
-    #[cfg(unix)]
+    // APFS refuses to create a name that is not valid UTF-8.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn preflight_reports_a_non_utf8_role_entry_as_a_problem() {
         use std::os::unix::ffi::OsStringExt;

@@ -16,6 +16,7 @@ use crate::server::db::WriterError;
 use crate::server::error::AuthError;
 use crate::server::events::EventError;
 use crate::server::routes;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{Method, StatusCode};
@@ -23,8 +24,12 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, patch, post};
 use axum::{Json, Router};
+use http_body::{Frame, SizeHint};
+use http_body_util::BodyExt;
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -35,6 +40,9 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Verification and rename may hash a 256 MiB file on a slow disk.
 pub const COMPLETION_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// The unread request bytes and time spent before an early response is sent.
+const DRAIN_LIMIT: usize = 2 * 1024 * 1024;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_HOSTNAME_LABEL: usize = 128;
 pub const MAX_PLATFORM_LENGTH: usize = 64;
 pub const MAX_NONCE_LENGTH: usize = 256;
@@ -627,7 +635,60 @@ pub fn router(state: AppState) -> Router {
     limited
         .merge(chunk)
         .with_state(state)
+        .layer(middleware::from_fn(drain_unread_body))
         .layer(middleware::from_fn(log_requests))
+}
+
+/// A request body that stays readable after a handler has dropped it.
+struct SharedBody(Arc<Mutex<Body>>);
+
+impl HttpBody for SharedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let mut body = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Pin::new(&mut *body).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        let body = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let body = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        body.size_hint()
+    }
+}
+
+/// Read what a refused request is still sending before answering it. Closing a
+/// connection with unread bytes resets it, and a macOS client then discards the
+/// response: a 401 or 413 would look like a lost connection. Bytes and time are
+/// bounded, so a larger or slower body still gets the reset.
+async fn drain_unread_body(request: Request, next: Next) -> Response {
+    if request.body().is_end_stream() {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let shared = Arc::new(Mutex::new(body));
+    let request = Request::from_parts(parts, Body::new(SharedBody(Arc::clone(&shared))));
+    let response = next.run(request).await;
+    let mut rest = SharedBody(shared);
+    let drain = async {
+        let mut drained = 0usize;
+        while drained <= DRAIN_LIMIT && !rest.is_end_stream() {
+            match rest.frame().await {
+                Some(Ok(frame)) => drained += frame.data_ref().map_or(0, Bytes::len),
+                _ => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
+    response
 }
 
 /// Build the method router for one route table entry.
@@ -1153,9 +1214,7 @@ mod tests {
     use crate::server::context::AuthContext;
     use crate::server::db::WriterClient;
     use crate::server::test_support::FixedClock;
-    use axum::body::Body;
     use axum::http::Request;
-    use http_body_util::BodyExt;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
     use std::time::SystemTime;

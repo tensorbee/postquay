@@ -372,11 +372,14 @@ pub fn read_handle() -> Option<String> {
 ///
 /// macOS has no `memfd_create`; the launcher creates a POSIX shared-memory
 /// object, reopens it read-only, unlinks the name immediately and writes the
-/// capability through `mmap` only after the unlink. This reader requires a read-only regular
-/// object of the fixed handle size, maps it from offset 0 and unmaps it, so the
-/// same descriptor can serve any number of agent commands and an unrelated
-/// regular file of another size or a writable descriptor is never treated as a
-/// handle.
+/// capability through `mmap` only after the unlink. The kernel reports a
+/// shared-memory object with no file type bits and rounds its size up to a whole
+/// page (16 KiB on Apple Silicon), and it refuses `read` and private mappings.
+/// This reader therefore requires a read-only object with no file type and
+/// exactly the rounded handle size, maps it shared and read-only from offset 0
+/// and unmaps it. The same descriptor can serve any number of agent commands,
+/// and a regular file, pipe, socket or writable descriptor is never treated as
+/// a handle.
 #[cfg(target_os = "macos")]
 pub fn read_handle() -> Option<String> {
     read_handle_at(HANDLE_FD)
@@ -389,10 +392,13 @@ fn read_handle_at(fd: i32) -> Option<String> {
         return None;
     }
     let mode = stat.st_mode as u32;
-    if mode & (libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+    if mode & (libc::S_IFMT as u32) != 0 {
         return None;
     }
-    if stat.st_size != HANDLE_BYTES as libc::off_t {
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .ok()
+        .filter(|page| *page > 0)?;
+    if stat.st_size != HANDLE_BYTES.next_multiple_of(page) as libc::off_t {
         return None;
     }
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -405,7 +411,7 @@ fn read_handle_at(fd: i32) -> Option<String> {
             std::ptr::null_mut(),
             HANDLE_BYTES,
             libc::PROT_READ,
-            libc::MAP_PRIVATE,
+            libc::MAP_SHARED,
             fd,
             0,
         )
@@ -586,9 +592,8 @@ fn create_shared_handle(capability: &str) -> Result<std::os::fd::OwnedFd, Handle
 /// unnamed, memory-only and read-only for the child, which receives it on FD 3
 /// with `FD_CLOEXEC` cleared. It is not sealed like Linux's memfd, but the
 /// read-write descriptor is closed before the spawn and the name is gone, so
-/// the capability cannot be extended or rewritten. Because the object is a
-/// seekable regular object, any number of agent commands can re-read it from
-/// offset 0.
+/// the capability cannot be extended or rewritten. Each agent command maps the
+/// object again, so any number of commands can read it from offset 0.
 #[cfg(target_os = "macos")]
 pub fn spawn(
     program: &str,
@@ -900,6 +905,47 @@ mod tests {
                 Some(capability.as_str()),
                 "each read starts at offset 0 and returns the same capability"
             );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writable_or_differently_sized_shared_memory_is_not_a_handle() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let expected = HANDLE_BYTES.next_multiple_of(page);
+        for (size, writable) in [(expected, true), (expected + page, false)] {
+            let name = format!("/pq{}", &Uuid::new_v4().simple().to_string()[..24]);
+            let name = std::ffi::CString::new(name).unwrap();
+            let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR;
+            let rw = unsafe { libc::shm_open(name.as_ptr(), flags, 0o600) };
+            assert!(rw >= 0);
+            let rw = unsafe { OwnedFd::from_raw_fd(rw) };
+            assert_eq!(
+                unsafe { libc::ftruncate(rw.as_raw_fd(), size as libc::off_t) },
+                0
+            );
+            let ro = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
+            unsafe { libc::shm_unlink(name.as_ptr()) };
+            assert!(ro >= 0);
+            let ro = unsafe { OwnedFd::from_raw_fd(ro) };
+            let line = format!("{HANDLE_PREFIX}{}\n", new_capability());
+            unsafe {
+                let mapped = libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    rw.as_raw_fd(),
+                    0,
+                );
+                assert_ne!(mapped, libc::MAP_FAILED);
+                std::ptr::copy_nonoverlapping(line.as_ptr(), mapped.cast::<u8>(), line.len());
+                libc::munmap(mapped, size);
+            }
+            let fd = if writable { &rw } else { &ro };
+            assert!(read_handle_at(fd.as_raw_fd()).is_none());
         }
     }
 

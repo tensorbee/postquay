@@ -20,12 +20,12 @@ The user-facing guide is [docs/guide/index.html](../guide/index.html). It is one
 | macOS Apple Silicon, macOS 12+ | `postquay-0.1.0-aarch64-apple-darwin.tar.gz` | POSIX `sh` | yes | yes | yes | yes | **pending** F-065 CI |
 | Windows x64 and arm64 | not built | not provided | not provided | not provided | not provided | not provided | **deferred** by S11-O1 |
 
-Linux x86-64 is built and tested natively here. Linux arm64 and macOS archives use the same reproducible `scripts/release.py` path with those targets; native macOS evidence comes from F-065's `macos-native` CI job (`macos-13` and `macos-14`) and remains pending until the operator runs it (S11-O4). The F-065 plan named a `tests/macos_drill.rs`; the job instead runs `native_macos`, `release`, `installer`, `self_update` and `exit_s11`, as `docs/native-macos.md` records. Windows native support is deferred by S11-O1 and is never presented as a supported target; the portable code still compiles for the Windows target and strict cross-Clippy is green. There is no deb or rpm package: the client is per-user and self-updating.
+Linux x86-64 is built and tested natively here. Linux arm64 and macOS archives use the same reproducible `scripts/release.py` path with those targets; native macOS evidence comes from F-065's `macos-native` CI job (`macos-15-intel` and `macos-15`) and remains pending until the operator runs it (S11-O4). The F-065 plan named a `tests/macos_drill.rs`; the job instead runs `native_macos`, `release`, `installer`, `self_update` and `exit_s11`, as `docs/native-macos.md` records. Windows native support is deferred by S11-O1 and is never presented as a supported target; the portable code still compiles for the Windows target and strict cross-Clippy is green. There is no deb or rpm package: the client is per-user and self-updating.
 
 ## Residual risks
 
 - macOS CI has not run yet; native macOS install, update, rollback and terminal acceptance remain pending (S11-O4).
-- Apple signing and notarisation are not done. The archives are not notarised, and Gatekeeper policy on a real Mac is unverified (S11-O3).
+- Apple signing and notarisation are not used, by operator decision on 2026-12-26: installs go through `curl`, which macOS does not quarantine. An archive downloaded in a browser may show a Gatekeeper warning. See [publishing](../publishing.md).
 - The production signing key ceremony, stable HTTPS URL and DNS ownership are not done. `get.postquay.dev` has no verified ownership or live installer in this project; do not run scripts from that address (S11-O3).
 - No real release host was contacted. The installer and updater were exercised against local `file://` mirrors with test keys generated inside temporary directories.
 - No live DigitalOcean pilot: TLS chain and expiry, private listeners, a forced restart, a Caddy restart, a real WebSocket reconnect and catch-up, a replacement-host restore and the full-disk guard are operator-only (S5-O1).
@@ -182,10 +182,10 @@ No message body, subject, attachment name, token, key, header or local path is r
 | S5-O1: live DigitalOcean pilot, TLS chain and expiry, private listeners, forced restart, Caddy restart, real WebSocket reconnect and catch-up, replacement-host restore, full-disk guard | Operator | external; no live Droplet contacted |
 | S9-O1: live Codex, Claude Code, Antigravity, OpenCode and OMP runs; no model credits spent | Operator | external; Antigravity and OMP binaries absent |
 | S10-O1: real Desktop/comms layout; the assumed v1 protocol may mismatch the real share | Operator | external; real share never read by tests |
-| S11-O3: production key ceremony, Apple signing and notarisation, stable HTTPS URL and DNS ownership | Operator | external; `get.postquay.dev` unverified |
+| S11-O3: production key ceremony, stable HTTPS URL and DNS ownership | Operator | external; `get.postquay.dev` unverified |
 | S11-O4: native macOS CI evidence | Operator/CI | pending until the `macos-native` job runs |
 | S11-O1: Windows x64/arm64 native support | Operator/F-065 | deferred |
 
 ## Release decision boundary
 
-This candidate record does not create a tag, upload a release, deploy infrastructure, change DNS or contact a real release host. The separate [RELEASE_DECISION.md](RELEASE_DECISION.md) records `decision: conditional`, `shipping:false`, `tag:none`, `publish:none`, `deploy:none` and version `0.1.0`. The operator decides shipping after the macOS CI run, key ceremony, URL/DNS ownership and notarisation are recorded.
+This candidate record does not create a tag, upload a release, deploy infrastructure, change DNS or contact a real release host. The separate [RELEASE_DECISION.md](RELEASE_DECISION.md) records `decision: conditional`, `shipping:false`, `tag:none`, `publish:none`, `deploy:none` and version `0.1.0`. The operator decides shipping after the macOS CI run, key ceremony and URL ownership are recorded.

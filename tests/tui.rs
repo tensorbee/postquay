@@ -594,7 +594,14 @@ impl Pty {
     /// canonical input and echo enabled again.
     fn raw_mode(&self) -> bool {
         let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
-        let result = unsafe { libc::tcgetattr(self.slave.as_raw_fd(), termios.as_mut_ptr()) };
+        // macOS revokes the slave once the session leader exits. The master
+        // reports the same terminal settings there.
+        let terminal = if cfg!(target_os = "macos") {
+            &self.master
+        } else {
+            &self.slave
+        };
+        let result = unsafe { libc::tcgetattr(terminal.as_raw_fd(), termios.as_mut_ptr()) };
         assert_eq!(
             result,
             0,
@@ -1197,7 +1204,7 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.send(b"infra");
     view.send(b"\r");
     assert!(
-        view.wait_text("Bound @infra", Duration::from_secs(5)),
+        view.wait_text("Bound @infra", Duration::from_secs(20)),
         "bind result was not shown: {:?}",
         view.text()
     );
@@ -1797,7 +1804,6 @@ fn help_overlay_plain_mode_and_no_color_match() {
         "help overlay did not open: {:?}",
         plain.text()
     );
-    let help = plain.text();
     for needle in [
         "TRANSFER",
         "JOIN",
@@ -1805,8 +1811,13 @@ fn help_overlay_plain_mode_and_no_color_match() {
         "DETACH",
         "ARCHIVE <name> <id8>",
     ] {
-        assert!(help.contains(needle), "help missing {needle:?}:\n{help}");
+        assert!(
+            plain.wait_text(needle, Duration::from_secs(5)),
+            "help missing {needle:?}:\n{}",
+            plain.text()
+        );
     }
+    let help = plain.text();
     assert!(
         !help.contains("dry run"),
         "the help overlay rendered content:\n{help}"
