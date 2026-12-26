@@ -536,7 +536,11 @@ fn wrong_size_target_version_and_schema_are_refused() {
         ),
         (
             "target",
-            json!("aarch64-unknown-linux-gnu"),
+            json!(if cfg!(target_arch = "aarch64") {
+                "x86_64-unknown-linux-gnu"
+            } else {
+                "aarch64-unknown-linux-gnu"
+            }),
             "release_incompatible",
             2,
         ),

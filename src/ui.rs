@@ -7,8 +7,8 @@ use ratatui::{
 
 /// Rendering options shared by the demo and the live view (F-058).
 ///
-/// `plain` selects the ASCII glyph set for chrome (borders, arrows, dots and
-/// the brand mark) without changing any data, selection or confirmation
+/// `plain` selects the ASCII glyph set for chrome (borders, arrows and dots)
+/// without changing any data, selection or confirmation
 /// semantics. User text keeps its Unicode content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderOptions {
@@ -57,7 +57,7 @@ fn ascii_cells(f: &mut Frame) {
                 '\u{2500}' | '\u{2501}' => "-",
                 _ => "+",
             },
-            '◈' | '●' => "*",
+            '●' => "*",
             '↑' => "^",
             '↓' => "v",
             '←' => "<",
@@ -126,9 +126,8 @@ pub fn draw(f: &mut Frame, app: &App, options: RenderOptions) {
         } else {
             ("Online", MINT)
         };
-        let brand = if options.plain { "(*)" } else { "◈" };
         let mut head = vec![
-            tag(format!("  {brand}  POSTQUAY    "), MINT),
+            tag("  POSTQUAY    ", MINT),
             tag("SANDBOX    ", SKY),
             tag(format!("● {net}"), tone),
         ];
@@ -235,9 +234,8 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
         Constraint::Length(3),
     ])
     .areas(area);
-    let brand = if options.plain { "(*)" } else { "◈" };
     let head = vec![
-        tag(format!("  {brand}  POSTQUAY LIVE    "), MINT),
+        tag("  POSTQUAY LIVE    ", MINT),
         tag("LOCAL DAEMON", SKY),
         "    live operator view".fg(MUTED),
     ];

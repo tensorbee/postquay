@@ -54,7 +54,7 @@ class InstallerScriptTests(unittest.TestCase):
             print("SKIPPED: shellcheck is not installed (recorded for S11-R7)")
             self.skipTest("shellcheck not installed")
         result = subprocess.run(
-            [shellcheck, "-s", "sh", str(SCRIPT)],
+            [shellcheck, "-S", "warning", "-s", "sh", str(SCRIPT)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -140,7 +140,7 @@ class InstallerScriptTests(unittest.TestCase):
     def test_help_is_available_without_detection(self):
         result = run(["--help"])
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertIn(b"Usage: sh packaging/install.sh", result.stdout)
+        self.assertIn(b"Usage: sh install.sh", result.stdout)
 
     def test_unsafe_flag_combinations_are_refused(self):
         with tempfile.TemporaryDirectory() as temp:

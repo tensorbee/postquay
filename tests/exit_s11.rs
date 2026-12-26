@@ -635,7 +635,11 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
     let _uninstall_guard = start_service(&home);
     let login = run_installed_with_home(&home, &["service", "install-at-login"]);
     assert_eq!(login.status.code(), Some(0), "{login:?}");
-    let unit = home.join(".config/systemd/user/postquay.service");
+    let unit = home.join(if cfg!(target_os = "macos") {
+        "Library/LaunchAgents/dev.postquay.service.plist"
+    } else {
+        ".config/systemd/user/postquay.service"
+    });
     assert!(
         unit.is_file(),
         "the test login unit must be written under HOME"

@@ -113,7 +113,12 @@ fn git(cwd: &Path, args: &[&str]) {
 
 fn git_worktrees() -> (PathBuf, PathBuf, PathBuf) {
     let id = Uuid::new_v4().to_string();
-    let base = std::env::temp_dir().join(format!("pq-ws-{}-{}", std::process::id(), &id[..8]));
+    // Bindings store the canonical path; macOS temporary paths are symlinked.
+    let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "pq-ws-{}-{}",
+        std::process::id(),
+        &id[..8]
+    ));
     let repo = base.join("repo");
     let first = base.join("wt1");
     let second = base.join("wt2");

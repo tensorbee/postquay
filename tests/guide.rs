@@ -1,7 +1,8 @@
 //! F-060 guide drift and self-containment test.
 //!
-//! The offline guide at `docs/guide/index.html` must stay honest about the
-//! shipped CLI. Every command in a `<code class="cmd">` or `<pre class="cmd">`
+//! The offline guide at `docs/guide/index.html` and the operator reference at
+//! `docs/guide/operator-reference.html` must stay honest about the shipped CLI.
+//! Every command in a `<code class="cmd">` or `<pre class="cmd">`
 //! block is matched against `postquay --help`: the full literal verb path and
 //! every flag must exist. A command that names a verb or flag the binary does
 //! not accept fails this test, so a guide edit and a CLI edit cannot drift.
@@ -25,12 +26,12 @@ struct Signature {
     raw: String,
 }
 
-fn guide_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/guide/index.html")
-}
+const GUIDES: [&str; 2] = ["index.html", "operator-reference.html"];
 
-fn read_guide() -> String {
-    let path = guide_path();
+fn read_guide(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("docs/guide")
+        .join(name);
     fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("the F-060 guide must exist at {}: {error}", path.display()))
 }
@@ -438,30 +439,38 @@ fn assert_no_external_resources(html: &str) {
 }
 
 #[test]
-fn guide_commands_match_the_real_cli_and_the_file_is_self_contained() {
-    let html = read_guide();
-    assert!(
-        html.to_ascii_lowercase().contains("<!doctype html>"),
-        "the guide must be a complete HTML document"
-    );
-    assert!(
-        html.contains("@media print"),
-        "the guide must carry a print stylesheet"
-    );
-    assert!(
-        html.contains("class=\"toc\"") || html.contains("id=\"toc\""),
-        "the guide must have a table of contents"
-    );
-
-    assert_no_external_resources(&html);
-
+fn guide_commands_match_the_real_cli_and_the_files_are_self_contained() {
     let help = help_text();
-    let paths = command_paths(&html, &help);
-    assert!(
-        paths.len() >= 40,
-        "the guide should carry a substantial set of copyable commands, found {}",
-        paths.len()
-    );
+    let mut found: BTreeSet<Vec<String>> = BTreeSet::new();
+    for name in GUIDES {
+        let html = read_guide(name);
+        assert!(
+            html.to_ascii_lowercase().contains("<!doctype html>"),
+            "{name} must be a complete HTML document"
+        );
+        assert!(
+            html.contains("@media print"),
+            "{name} must carry a print stylesheet"
+        );
+        assert!(
+            html.contains("class=\"toc\"") || html.contains("id=\"toc\""),
+            "{name} must have a table of contents"
+        );
+        // The one Windows statement is allowed; a Windows command is not.
+        assert!(
+            html.contains("Windows is not supported in this release"),
+            "{name} must state the S11-O1 Windows boundary"
+        );
+        assert_no_external_resources(&html);
+
+        let paths = command_paths(&html, &help);
+        assert!(
+            paths.len() >= 40,
+            "{name} should carry a substantial set of copyable commands, found {}",
+            paths.len()
+        );
+        found.extend(paths);
+    }
 
     let required: &[&[&str]] = &[
         &["--version"],
@@ -504,21 +513,14 @@ fn guide_commands_match_the_real_cli_and_the_file_is_self_contained() {
         &["queue", "list"],
         &["sync", "status"],
     ];
-    let found: BTreeSet<Vec<String>> = paths.into_iter().collect();
     for path in required {
         let path: Vec<String> = path.iter().map(|part| (*part).to_owned()).collect();
         assert!(
             found.contains(&path),
-            "the guide must show a copyable `postquay {}` command",
+            "the guides must show a copyable `postquay {}` command",
             path.join(" ")
         );
     }
-
-    // The one Windows statement is allowed; a Windows command is not.
-    assert!(
-        html.contains("Windows is not supported in this release"),
-        "the guide must state the S11-O1 Windows boundary once"
-    );
 }
 
 #[cfg(unix)]
@@ -536,16 +538,19 @@ fn installer_snippets_are_posix_sh() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let html = read_guide();
-    let commands = command_lines(&html).join("\n").to_ascii_lowercase();
-    for bash_only in ["[[ ", "function ", "local ", "let ", "pipefail"] {
-        assert!(
-            !commands.contains(bash_only),
-            "the guide must not show Bash-only syntax in a command: {bash_only}"
-        );
+    for name in GUIDES {
+        let commands = command_lines(&read_guide(name))
+            .join("\n")
+            .to_ascii_lowercase();
+        for bash_only in ["[[ ", "function ", "local ", "let ", "pipefail"] {
+            assert!(
+                !commands.contains(bash_only),
+                "{name} must not show Bash-only syntax in a command: {bash_only}"
+            );
+        }
     }
     assert!(
-        html.contains("sh packaging/install.sh"),
-        "the guide must show the POSIX installer entry point"
+        read_guide("operator-reference.html").contains("sh packaging/install.sh"),
+        "the operator reference must show the POSIX installer entry point"
     );
 }

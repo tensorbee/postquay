@@ -202,6 +202,13 @@ fn session_request(capability: &str, command: &str, fields: Value) -> Value {
     Value::Object(object)
 }
 
+/// A shell command that prints the capability line inherited on descriptor 3.
+/// macOS shared memory can only be mapped, never read, so it needs a helper.
+#[cfg(not(target_os = "macos"))]
+const PRINT_HANDLE: &str = "cat <&3";
+#[cfg(target_os = "macos")]
+const PRINT_HANDLE: &str = "python3 -c 'import mmap; print(mmap.mmap(3, 4096, mmap.MAP_SHARED, mmap.PROT_READ)[:].split(bytes([10]))[0].decode())'";
+
 struct SessionHandle {
     child: Child,
     capability: String,
@@ -224,7 +231,7 @@ impl SessionHandle {
                 "--",
                 "/bin/sh",
                 "-c",
-                "cat <&3; read line",
+                &format!("{PRINT_HANDLE}; read line"),
             ],
         )
         .stdin(Stdio::piped())
@@ -276,7 +283,8 @@ impl Drop for SessionHandle {
 fn workspace(base: &Path) -> PathBuf {
     let path = base.join("workspace");
     fs::create_dir(&path).unwrap();
-    path
+    // Bindings store the canonical path; macOS temporary paths are symlinked.
+    path.canonicalize().unwrap()
 }
 
 fn prepare(home: &Path, channel: &str, agent: &str, root: &Path) -> String {

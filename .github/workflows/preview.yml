@@ -1,7 +1,16 @@
 name: Terminal previews
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
+env:
+  # Smaller, faster builds. Failures still name their file and line.
+  CARGO_PROFILE_DEV_DEBUG: '0'
 jobs:
   ratatui:
     strategy:
@@ -15,24 +24,43 @@ jobs:
       - name: Disposable Secret Service for credential tests
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus gnome-keyring
+      # The server refuses uploads on a nearly full disk, and some runner images
+      # arrive nearly full. Tests get a temporary disk of their own.
+      - name: Temporary disk for tests
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil create -quiet -size 20g -type SPARSE -fs APFS -volname postquay-tests "$RUNNER_TEMP/tests"
+          hdiutil attach -quiet -owners on "$RUNNER_TEMP/tests.sparseimage"
+          echo "TMPDIR=/Volumes/postquay-tests" >> "$GITHUB_ENV"
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
-      - run: cargo +stable test --locked
+      # Windows is not a supported target yet (S11-O1). Its tests run and are
+      # reported, but only Linux and macOS failures block a change.
+      - run: cargo +stable test --locked --no-fail-fast
+        continue-on-error: ${{ runner.os == 'Windows' }}
       - run: cargo +stable build --locked
   macos-native:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-13, macos-14]
+        os: [macos-15-intel, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      - run: cargo +stable test --locked
+      # The server refuses uploads on a nearly full disk, and some runner images
+      # arrive nearly full. Tests get a temporary disk of their own.
+      - name: Temporary disk for tests
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil create -quiet -size 20g -type SPARSE -fs APFS -volname postquay-tests "$RUNNER_TEMP/tests"
+          hdiutil attach -quiet -owners on "$RUNNER_TEMP/tests.sparseimage"
+          echo "TMPDIR=/Volumes/postquay-tests" >> "$GITHUB_ENV"
+      - run: cargo +stable test --locked --no-fail-fast
       - run: cargo +stable test --locked --test native_macos
       - run: cargo +stable test --locked --test release
       - run: sh -n packaging/install.sh
-      - run: python3 -m unittest tests.test_installer
+      - run: python3 -m unittest tests.test_installer tests.test_pipe_install
       - run: cargo +stable test --locked --test installer
       - run: cargo +stable test --locked --test self_update
       - run: cargo +stable test --locked --test exit_s11

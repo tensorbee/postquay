@@ -2,7 +2,7 @@
 
 //! Native macOS acceptance that does not need a logged-in desktop.
 //!
-//! These tests run on GitHub-hosted `macos-13` and `macos-14` runners in the
+//! These tests run on GitHub-hosted `macos-15-intel` and `macos-15` runners in the
 //! `macos-native` CI job. They use disposable state and a temporary `HOME`, and
 //! never call `launchctl`, write a real login keychain, read a real Desktop
 //! share or contact a real server, channel, identity provider or coding host.
@@ -216,6 +216,10 @@ fn session_request(capability: &str, command: &str, fields: Value) -> Value {
     Value::Object(object)
 }
 
+/// A shell command that prints the capability line inherited on descriptor 3.
+/// Shared memory can only be mapped, never read, so it needs a helper.
+const PRINT_HANDLE: &str = "python3 -c 'import mmap; print(mmap.mmap(3, 4096, mmap.MAP_SHARED, mmap.PROT_READ)[:].split(bytes([10]))[0].decode())'";
+
 struct SessionHandle {
     child: Child,
     capability: String,
@@ -238,7 +242,7 @@ impl SessionHandle {
                 "--",
                 "/bin/sh",
                 "-c",
-                "IFS= read -r line <&3; printf '%s\\n' \"$line\"; read line",
+                &format!("{PRINT_HANDLE}; read line"),
             ],
         )
         .stdin(Stdio::piped())
@@ -304,7 +308,7 @@ fn launch_capture(state: &Path, home: &Path, binding: &str) -> (String, String, 
             "--",
             "/bin/sh",
             "-c",
-            "IFS= read -r line <&3; printf '%s\\n' \"$line\"",
+            PRINT_HANDLE,
         ],
     );
     assert!(
@@ -858,7 +862,8 @@ fn a_local_question_and_answer_survive_a_service_restart() {
 
 struct Pty {
     master: File,
-    slave: File,
+    // Held open so the last slave descriptor does not close with the child.
+    _slave: File,
     output: Arc<Mutex<Vec<u8>>>,
     child: Child,
     cols: u16,
@@ -949,7 +954,7 @@ impl Pty {
 
         Self {
             master,
-            slave,
+            _slave: slave,
             output,
             child,
             cols,
@@ -1005,7 +1010,9 @@ impl Pty {
 
     fn raw_mode(&self) -> bool {
         let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
-        let result = unsafe { libc::tcgetattr(self.slave.as_raw_fd(), termios.as_mut_ptr()) };
+        // macOS revokes the slave once the session leader exits. The master
+        // reports the same terminal settings.
+        let result = unsafe { libc::tcgetattr(self.master.as_raw_fd(), termios.as_mut_ptr()) };
         assert_eq!(
             result,
             0,
@@ -1037,14 +1044,17 @@ fn tui_pty_accepts_keys_narrow_resize_no_color_and_detaches() {
     let mut pty = Pty::spawn(&state, &home, 100, 30);
     pty.wait_for("POSTQUAY LIVE");
 
-    // Keyboard onboarding: N opens the new-channel form.
+    // Keyboard onboarding: N opens the new-channel form. It is refused until the
+    // first snapshot has loaded.
+    pty.wait_for("updated");
     pty.send(b"n");
-    pty.wait_for("New channel");
+    // One word only: a redraw skips the unchanged blank between two words.
+    pty.wait_for("submit");
     pty.send(b"\x1b");
 
     // Narrow resize: below 64x20 the view shows a resize hint.
     pty.resize(40, 12);
-    pty.wait_for("Resize to");
+    pty.wait_for("64x20+");
 
     let raw = pty.raw();
     assert!(

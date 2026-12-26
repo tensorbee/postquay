@@ -8871,11 +8871,6 @@ mod tests {
         let compact = text(&render_with(&state, 64, 20, ui::RenderOptions::plain()));
         assert!(compact.contains("東"), "{compact}");
         assert!(compact.contains("京"), "{compact}");
-        assert!(
-            compact.contains("(*)"),
-            "plain brand glyph missing:\n{compact}"
-        );
-        assert!(!compact.contains('◈'), "plain mode kept the brand glyph");
         for glyph in ['┌', '┐', '└', '┘', '│', '─', '▸', '▏'] {
             assert!(
                 !compact.contains(glyph),

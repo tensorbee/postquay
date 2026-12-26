@@ -493,8 +493,9 @@ mod tests {
 
     impl PrivateDir {
         fn new(label: &str) -> Self {
+            // The macOS per-user temporary directory is too long for a socket.
             let path =
-                std::env::temp_dir().join(format!("pq-peer-{label}-{}", uuid::Uuid::new_v4()));
+                PathBuf::from("/tmp").join(format!("pq-peer-{label}-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
             Self { path }

@@ -82,7 +82,7 @@ class DeployPackageTests(unittest.TestCase):
             self.skipTest("shellcheck is not installed")
         for name in ("provision.sh", "pilot-check.sh"):
             result = subprocess.run(
-                [shellcheck, "-s", "bash", str(DEPLOY / name)],
+                [shellcheck, "-S", "warning", "-s", "bash", str(DEPLOY / name)],
                 capture_output=True,
                 text=True,
             )

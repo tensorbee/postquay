@@ -2130,7 +2130,9 @@ mod tests {
         assert!(started && finished);
         let text = std::fs::read_to_string(&log).unwrap();
         let mut lines = text.lines();
-        assert_eq!(lines.next(), Some(directory.to_str().unwrap()));
+        // `pwd` prints the physical path; macOS temporary paths are symlinked.
+        let physical = directory.canonicalize().unwrap();
+        assert_eq!(lines.next(), physical.to_str());
         assert_eq!(lines.next(), Some("--fixed"));
         assert_eq!(lines.next(), Some("two words"));
         assert_eq!(lines.next(), None);

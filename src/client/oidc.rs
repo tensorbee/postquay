@@ -232,8 +232,11 @@ fn handle_callback(
     mut stream: TcpStream,
     expected_state: &str,
 ) -> Result<Option<Result<Zeroizing<String>, ClientError>>, ClientError> {
+    // On macOS an accepted socket inherits the listener's non-blocking mode, so
+    // the read below would fail before the browser's request arrives.
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_nonblocking(false)
+        .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(5))))
         .map_err(|_| ClientError::OidcTimeout)?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 1024];

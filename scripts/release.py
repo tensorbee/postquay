@@ -23,6 +23,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tarfile
@@ -318,6 +319,37 @@ def build_release(
     }
 
 
+def render_installer(
+    base_url: str, public_key: pathlib.Path | str, key_id: str, out: pathlib.Path | str
+) -> dict:
+    """Write install.sh with the download address and public key pinned in it."""
+    _validate_key_id(key_id)
+    scheme, _, address = base_url.partition("://")
+    if scheme not in ("https", "file") or not re.fullmatch(
+        r"[A-Za-z0-9._~/:-]+[A-Za-z0-9]", address
+    ):
+        raise SystemExit("base_url must be a plain https or file URL")
+    fields = pathlib.Path(public_key).read_text(encoding="utf-8").split()
+    if len(fields) < 2 or fields[0] != "ssh-ed25519":
+        raise SystemExit("the public key must be an ssh-ed25519 key")
+    if not re.fullmatch(r"[A-Za-z0-9+/]+=*", fields[1]):
+        raise SystemExit("the public key is invalid")
+    script = (ROOT / "packaging" / "install.sh").read_text(encoding="utf-8")
+    default = re.findall(r"(?m)^DEFAULT_BASE_URL=(.+)$", script)
+    script, keys = re.subn(
+        r"(?ms)^# OPERATOR KEY CEREMONY REQUIRED.*?^postquay-release-placeholder [^\n]*$",
+        lambda _: f"{key_id} {fields[0]} {fields[1]}",
+        script,
+    )
+    if len(default) != 1 or keys != 1:
+        raise SystemExit("packaging/install.sh no longer has the expected markers")
+    script = script.replace(default[0], base_url)
+    path = pathlib.Path(out).expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(script, encoding="utf-8")
+    return {"installer": str(path), "base_url": base_url, "key_id": key_id}
+
+
 def keygen(out: pathlib.Path | str) -> dict:
     """Write a disposable Ed25519 keypair outside the repository."""
     path = pathlib.Path(out).expanduser().resolve()
@@ -371,9 +403,21 @@ def main(argv: list[str] | None = None) -> int:
     key = commands.add_parser("keygen", help="write a disposable operator keypair")
     key.add_argument("--out", required=True)
 
+    installer = commands.add_parser(
+        "installer", help="write install.sh with a pinned address and public key"
+    )
+    installer.add_argument("--base-url", required=True)
+    installer.add_argument("--public-key", required=True)
+    installer.add_argument("--key-id", required=True)
+    installer.add_argument("--out", required=True)
+
     arguments = parser.parse_args(argv)
     if arguments.command == "keygen":
         result = keygen(arguments.out)
+    elif arguments.command == "installer":
+        result = render_installer(
+            arguments.base_url, arguments.public_key, arguments.key_id, arguments.out
+        )
     else:
         result = build_release(
             target=arguments.target,
