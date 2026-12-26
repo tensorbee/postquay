@@ -68,3 +68,4 @@ Generated from done stories and completion records.
 | F-059 | Operational drills and diagnostic redaction | S11 | M | not measured | 2026-12-26 |
 | F-061 | One-command installation from a stable URL | S11 | S | not measured | 2026-12-26 |
 | F-062 | Verified client self-update and rollback | S11 | M | not measured | 2026-12-26 |
+| F-060 | Release candidate and operator guide | S11 | M | not measured | 2026-12-26 |

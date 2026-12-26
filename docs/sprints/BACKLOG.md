@@ -70,4 +70,4 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-059 | Operational drills and diagnostic redaction | S11 | M | done | - | F-032, F-047, F-051 |
 | F-061 | One-command installation from a stable URL | S11 | S | done | - | F-057 |
 | F-062 | Verified client self-update and rollback | S11 | M | done | - | F-057, F-061 |
-| F-060 | Release candidate and operator guide | S11 | M | pending | - | F-056, F-057, F-058, F-059, F-061, F-062 |
+| F-060 | Release candidate and operator guide | S11 | M | done | - | F-056, F-057, F-058, F-059, F-061, F-062 |

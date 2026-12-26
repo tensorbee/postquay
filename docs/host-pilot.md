@@ -228,3 +228,10 @@ synthetic bodies, subjects, launcher path and tokens it created, and asserts no
   operator runs it (S11-O4). Windows host acceptance is deferred by S11-O1. The
   harness and exit test are cross-checked with strict Clippy on both targets;
   the POSIX driver is gated to Unix.
+- F-060's [offline operator guide](../guide/index.html) records the per-host
+  skill, approved-session and wake commands, and the [release candidate](release/RELEASE_CANDIDATE.md)
+  records the support matrix and the live-host gaps. The two-home handover is
+  automated by `tests/exit_s09.rs` (6.28 s); no real host, model credit,
+  credential store or real agent message is used (S9-O1). Linux x86-64 is passed
+  locally; Linux arm64 and macOS remain pending (S11-O4); Windows is deferred
+  (S11-O1).
