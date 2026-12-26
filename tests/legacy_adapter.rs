@@ -355,6 +355,65 @@ fn attach_status_start_detach_keeps_history_and_never_writes_a_peer_role() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// Every entry name and size under a directory tree, in stable order. Reading a
+/// directory never changes its mtime, so a stable set proves a command created
+/// nothing.
+fn entry_set(root: &Path) -> Vec<(String, u64)> {
+    fn walk(root: &Path, path: &Path, out: &mut Vec<(String, u64)>) {
+        let mut entries: Vec<_> = fs::read_dir(path)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry"))
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let metadata = fs::symlink_metadata(entry.path()).expect("metadata");
+            let relative = entry
+                .path()
+                .strip_prefix(root)
+                .expect("relative")
+                .to_string_lossy()
+                .into_owned();
+            out.push((relative, metadata.len()));
+            if metadata.is_dir() {
+                walk(root, &entry.path(), out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Finding 3 (S10-R10): attach records only the local binding. It never takes
+/// the role lock, removes a temporary or creates anything in the share; the
+/// started adapter owns every write.
+#[test]
+fn attach_is_read_only_and_never_creates_a_lock() {
+    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let share = root.join("share");
+    make_share(&share, CHANNEL);
+    let node = node();
+    create_channel(&node, "cleanroom", "owner");
+    let before = entry_set(&share);
+    let (attached, code) = attach(
+        &node,
+        &share,
+        "OWNER",
+        "cleanroom",
+        "OWNER=owner,INFRA=infra",
+    );
+    assert_eq!(code, Some(0), "{attached}");
+    assert_eq!(attached["data"]["state"], "idle");
+    assert_eq!(
+        entry_set(&share),
+        before,
+        "attach must not create, lock or rename anything in the share"
+    );
+    assert!(!share.join("OWNER").join(".lock").exists());
+    assert!(!share.join("INFRA").join(".lock").exists());
+    fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn attach_refuses_remote_running_pending_and_invalid_shares() {
     let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
@@ -454,16 +513,24 @@ fn a_second_home_writer_is_refused_and_channel_mismatch_freezes() {
         status(&first, Some("cleanroom"))["data"]["attachments"][0]["state"] == "running"
     });
 
-    // The same role is locked while the first adapter writes.
-    let (locked, code) = attach(
+    // Attach is read-only (S10-R10): the second home can record the binding,
+    // but starting it must refuse while the first adapter holds the role lock.
+    let (attached_second, code) = attach(
         &second,
         &share,
         "OWNER",
         "cleanroom",
         "OWNER=owner,INFRA=infra",
     );
+    assert_eq!(code, Some(0), "{attached_second}");
+    let (locked, code) = start_channel(&second, "cleanroom");
     assert_eq!(code, Some(6), "{locked}");
     assert_eq!(locked["error"]["code"], "legacy_writer_conflict");
+    let (detached, code) = run_json(
+        &second.home,
+        &["legacy", "detach", "--channel", "cleanroom", "--json"],
+    );
+    assert_eq!(code, Some(0), "{detached}");
 
     // The INFRA role is free.
     let (infra, code) = attach(

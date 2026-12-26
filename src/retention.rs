@@ -645,7 +645,12 @@ fn local_preview_inner(
         })
         .collect();
     let mut facts = RetentionFacts::default();
-    if local_channel != 0 {
+    // A purely local channel has no other copy, so a local trim would destroy
+    // the only history (F-045's conservative barrier). An attached legacy
+    // channel is different: the source share keeps the original bytes, so a
+    // local trim evicts only this device's cache and stays available (F-054).
+    let attached = crate::legacy::adapter::is_attached(&transaction, channel_id)?;
+    if local_channel != 0 && !attached {
         facts.local_only_history = threads.iter().map(|t| t.thread_id.clone()).collect();
     }
     let collect = |sql: &str, target: &mut BTreeSet<String>| -> Result<(), ErrorBody> {

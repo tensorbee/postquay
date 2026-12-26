@@ -108,7 +108,9 @@ counts, bytes, manifests, temporary directories, the advisory processed state,
 message roots and replies, an ordered parity digest, duplicate IDs and broken
 chains, with IDs, counts, sizes, digests, role names and share-relative paths
 only. It never prints a body, subject, attachment name or absolute path. A
-damaged share exits 0 with a content-free `problems` list; a missing or unmounted
+damaged share exits 0 with a content-free `problems` list; a directory entry
+whose name is not valid UTF-8 is reported as `invalid_name` with the role and a
+count only, never the name bytes. A missing or unmounted
 share is retryable `legacy_share_unavailable` (exit 4), an existing non-directory
 path is `invalid_request` (exit 2), an invalid, unsupported or mismatched channel
 is `legacy_channel_invalid` or `legacy_channel_mismatch` (exit 2), and the
@@ -131,18 +133,22 @@ assumed v1 share. The map must name two distinct local agents. A channel with a
 profile or remote transport is `legacy_not_isolated`; a running channel or one
 with queued, uncertain or held work is `legacy_not_isolated` with
 `reason:"running"` or `"pending_work"`; an already attached channel is
-`legacy_conflict`. `channel start` takes the role's advisory `.lock` (`flock` on
-Unix, `LockFileEx` on Windows) and runs the poller and publisher instead of a
-profile worker; a lock held by another process is `legacy_writer_conflict`
-(exit 6). The adapter writes only inside its own role directory, by temporary
-directory plus rename with an absent-target check, verifies every peer manifest
-and file digest before reading a body, and freezes with
-`state='frozen'`/`freeze_reason='missing_mount'|'channel_mismatch'` when the
-share disappears or changes channel. `legacy detach` stops the adapter,
+`legacy_conflict`. Attach reads the share read-only and never takes the role
+lock, removes a temporary or creates anything in it (S10-R10); `channel start`
+takes the role's advisory `.lock` (`flock` on Unix, `LockFileEx` on Windows) and
+runs the poller and publisher instead of a profile worker; a lock held by
+another process is `legacy_writer_conflict` (exit 6). The adapter writes only
+inside its own role directory, by temporary directory plus rename with an
+absent-target check, verifies every peer manifest and file digest before reading
+a body, reports a non-UTF-8 peer entry as a content-free `invalid_name` problem
+and freezes with `state='frozen'`/`freeze_reason='missing_mount'|'channel_mismatch'`
+when the share disappears or changes channel. `legacy detach` stops the adapter,
 releases the lock, marks pending publications failed with class `detached` and
 never writes to the share. `legacy status` reports the role, protocol version,
 state, freeze reason, last scan/publish times, publish and ingest counts and the
-last content-free error.
+last content-free error; it and `legacy cutover status` may show the operator's
+own share and export paths (S10-R7a), while every other report stays
+share-relative or ID-only.
 
 On an attached channel `agent context` carries
 `features.legacy:{enabled, role, protocol_version, capabilities, unsupported}`,
@@ -211,7 +217,7 @@ postquay legacy cutover plan --channel NAME --json
 postquay legacy cutover freeze --channel NAME --json
 postquay legacy cutover import-delta --channel NAME --json
 postquay legacy cutover parity --channel NAME --json
-postquay legacy cutover activate --channel NAME --json
+postquay legacy cutover activate --channel NAME [--accept-unresolved COUNT] --json
 postquay legacy cutover rollback-export --channel NAME --out DIR --json
 postquay legacy cutover status --channel NAME --json
 ```
@@ -226,10 +232,19 @@ writes a peer role or the share. The operator must pause the other poller and
 `status` reports whether the peer role's `.lock` exists. `import-delta` reuses
 F-055's bounded, idempotent import; `parity` compares counts, ordered IDs, every
 per-message legacy manifest digest and the attachment subset digest, attachment
-digests and unresolved-thread IDs digests, never a body, and exits 8 with
-`legacy_parity_failed` on a mismatch while leaving the state unchanged.
-`activate` retires the attachment and leaves a plain local channel with no role
-lock; held publications stay held. `rollback-export --out DIR` writes a
+digests, the count of non-UTF-8 share names and unresolved-thread IDs digests,
+never a body, and exits 8 with `legacy_parity_failed` on a mismatch while leaving
+the state unchanged. A share message counts as present only through matching
+legacy evidence (an import provenance row, a live ingest row with the same
+manifest digest, or a published local message whose writer digest recomputed
+from the journal matches), so the documented runbook order — import, attach and
+run, freeze, import-delta, parity, activate — reaches parity with live traffic in
+both directions (S10-R8). `activate` re-scans the share, refuses
+`share_changed`/`peer_writer_active`, and refuses `unresolved_replies` until the
+operator passes the exact `--accept-unresolved COUNT`; each accepted reply is
+recorded in `legacy_quarantine` as `missing_parent` and appears in a later
+bundle. It then retires the attachment and leaves a plain local channel with no
+role lock; held publications stay held. `rollback-export --out DIR` writes a
 legacy-layout bundle (`channel.json`, role directories with `state.json`,
 message directories with verified manifests, `quarantine.json`) to a separate
 empty directory that is never the share, inside it or containing it, then
@@ -243,7 +258,10 @@ anything in the source share, and a rollback never deletes it. The adapter adds
 local migration 19 only: server 001-015 and local 001-018 stay byte-identical
 (S10-R1). `tests/exit_s10.rs` is Linux-only with no skip path and proves the
 whole demonstration under 120 s without a server, Secret Service or OIDC
-issuer; native macOS and Windows acceptance is deferred to F-065.
+issuer; it snapshots the untouched source share before the first inventory,
+attaches without ever starting the adapter on it, and compares entry set, bytes,
+modes and mtimes after the rollback export (S10-R3, S10-R10). Native macOS and
+Windows acceptance is deferred to F-065.
 
 ### Native acceptance checklist
 

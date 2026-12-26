@@ -79,18 +79,29 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Sorted directory entry names. Non-UTF-8 names are skipped because the v1
-/// layout is portable text.
-pub fn list_dir(path: &Path) -> io::Result<Vec<String>> {
+/// One directory listing. `invalid` counts entries whose names are not valid
+/// UTF-8: the v1 layout is portable text, so such an entry cannot be read or
+/// represented. The names themselves are never carried into a report, only the
+/// count (S10-R7).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirListing {
+    pub names: Vec<String>,
+    pub invalid: usize,
+}
+
+/// Sorted directory entry names plus the count of non-UTF-8 names.
+pub fn list_dir(path: &Path) -> io::Result<DirListing> {
     let mut names = Vec::new();
+    let mut invalid = 0usize;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
-        if let Some(name) = entry.file_name().to_str() {
-            names.push(name.to_owned());
+        match entry.file_name().to_str() {
+            Some(name) => names.push(name.to_owned()),
+            None => invalid += 1,
         }
     }
     names.sort();
-    Ok(names)
+    Ok(DirListing { names, invalid })
 }
 
 /// Join a share-relative path under the root for reading only.

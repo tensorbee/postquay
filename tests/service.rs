@@ -2378,26 +2378,39 @@ fn a_legacy_role_lock_is_held_while_running_and_released_on_stop() {
         String::from_utf8_lossy(&started.stdout)
     );
 
-    // The second home cannot take the same role while the first adapter runs.
-    let locked = attach(&second);
+    // Attach is read-only (S10-R10): the second home records the same binding,
+    // but starting it must refuse while the first adapter holds the role lock.
+    let attached_second = attach(&second);
+    assert!(
+        attached_second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&attached_second.stdout)
+    );
+    let locked = run(&second, &["channel", "start", "cleanroom"]);
     assert_eq!(locked.status.code(), Some(6));
     assert_eq!(
         envelope(&locked)["error"]["code"].as_str(),
         Some("legacy_writer_conflict")
     );
 
-    // A stop releases the OS lock, so the second home can attach.
+    // A stop releases the OS lock, so the second home can start its adapter.
     let stopped = run(&first, &["channel", "stop", "cleanroom"]);
     assert!(
         stopped.status.success(),
         "{}",
         String::from_utf8_lossy(&stopped.stdout)
     );
-    let released = attach(&second);
+    let started_second = run(&second, &["channel", "start", "cleanroom"]);
     assert!(
-        released.status.success(),
+        started_second.status.success(),
         "{}",
-        String::from_utf8_lossy(&released.stdout)
+        String::from_utf8_lossy(&started_second.stdout)
+    );
+    let stopped_second = run(&second, &["channel", "stop", "cleanroom"]);
+    assert!(
+        stopped_second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped_second.stdout)
     );
 
     drop(guard_first);

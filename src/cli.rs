@@ -214,6 +214,7 @@ enum LegacyCommand {
         action: String,
         channel: String,
         out: Option<String>,
+        accept_unresolved: Option<u64>,
     },
 }
 
@@ -2210,13 +2211,20 @@ fn route_legacy(args: &[String]) -> Route {
                     if parsed.out.is_some() {
                         return Route::Failure(ErrorBody::unsupported());
                     }
+                    if parsed.accept_unresolved.is_some() && action != "activate" {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
                     Route::Legacy(LegacyCommand::Cutover {
                         action: action.clone(),
                         channel,
                         out: None,
+                        accept_unresolved: parsed.accept_unresolved,
                     })
                 }
                 "rollback-export" => {
+                    if parsed.accept_unresolved.is_some() {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
                     let Some(out) = parsed.out else {
                         return Route::Failure(ErrorBody::invalid_request());
                     };
@@ -2224,6 +2232,7 @@ fn route_legacy(args: &[String]) -> Route {
                         action: "rollback-export".into(),
                         channel,
                         out: Some(out),
+                        accept_unresolved: None,
                     })
                 }
                 _ => Route::Failure(ErrorBody::unsupported()),
@@ -2236,6 +2245,9 @@ fn route_legacy(args: &[String]) -> Route {
             };
             if !parsed.json {
                 return Route::Failure(ErrorBody::json_required());
+            }
+            if parsed.accept_unresolved.is_some() {
+                return Route::Failure(ErrorBody::unsupported());
             }
             match command.as_str() {
                 "attach" => {
@@ -2311,6 +2323,7 @@ struct LegacyFlags {
     channel: Option<String>,
     map: Option<String>,
     out: Option<String>,
+    accept_unresolved: Option<u64>,
     dry_run: bool,
     json: bool,
 }
@@ -2354,6 +2367,20 @@ fn parse_legacy_flags(args: &[String]) -> Result<LegacyFlags, ErrorBody> {
                     return Err(ErrorBody::unsupported());
                 }
                 flags.out = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
+                index += 2;
+            }
+            "--accept-unresolved" => {
+                if flags.accept_unresolved.is_some() {
+                    return Err(ErrorBody::unsupported());
+                }
+                let text = value.ok_or_else(ErrorBody::invalid_request)?;
+                if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(ErrorBody::invalid_request());
+                }
+                flags.accept_unresolved = Some(
+                    text.parse::<u64>()
+                        .map_err(|_| ErrorBody::invalid_request())?,
+                );
                 index += 2;
             }
             "--dry-run" => {
@@ -2412,12 +2439,16 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
             action,
             channel,
             out,
+            accept_unresolved,
         } => match action.as_str() {
             "plan" => service_result(service::legacy_cutover_plan(&channel)),
             "freeze" => service_result(service::legacy_cutover_freeze(&channel)),
             "import-delta" => service_result(service::legacy_cutover_import_delta(&channel)),
             "parity" => service_result(service::legacy_cutover_parity(&channel)),
-            "activate" => service_result(service::legacy_cutover_activate(&channel)),
+            "activate" => service_result(service::legacy_cutover_activate(
+                &channel,
+                accept_unresolved,
+            )),
             "rollback-export" => {
                 let Some(out) = out else {
                     return failure(ErrorBody::invalid_request());
@@ -4937,15 +4968,25 @@ Usage:
                                 only when the run is complete with no more.
   postquay legacy cutover parity --channel NAME --json
                                 Compare counts, ordered IDs, per-message and
-                                ordered manifest digests, attachment digests and
-                                unresolved threads without any body. A mismatch
-                                is legacy_parity_failed (exit 8) and leaves the
+                                ordered manifest digests, attachment digests,
+                                invalid share names and unresolved threads
+                                without any body. A share message counts as
+                                present only through import provenance, a live
+                                ingest or a published local message with the
+                                same digest and timestamp. A mismatch is
+                                legacy_parity_failed (exit 8) and leaves the
                                 state at delta_imported.
-  postquay legacy cutover activate --channel NAME --json
+  postquay legacy cutover activate --channel NAME
+                                  [--accept-unresolved COUNT] --json
                                 CAS parity_ok -> active and retire the
                                 attachment, leaving a plain local channel that
                                 starts with no role lock. Held publications
-                                stay held.
+                                stay held. Unresolved share replies refuse
+                                activation with legacy_conflict
+                                unresolved_replies (exit 6) until the operator
+                                passes the exact count; each accepted reply is
+                                recorded in legacy_quarantine as missing_parent
+                                and appears in a later rollback bundle.
   postquay legacy cutover rollback-export --channel NAME --out DIR --json
                                 Write a legacy-layout bundle plus
                                 quarantine.json into DIR, verify every manifest
@@ -5977,10 +6018,12 @@ mod tests {
                     action: got,
                     channel,
                     out,
+                    accept_unresolved,
                 }) => {
                     assert_eq!(got, action);
                     assert_eq!(channel, "cleanroom");
                     assert!(out.is_none());
+                    assert!(accept_unresolved.is_none());
                 }
                 _ => panic!("expected cutover {action}"),
             }
@@ -6002,10 +6045,12 @@ mod tests {
                 action,
                 channel,
                 out,
+                accept_unresolved,
             }) => {
                 assert_eq!(action, "rollback-export");
                 assert_eq!(channel, "cleanroom");
                 assert_eq!(out.as_deref(), Some("/tmp/synthetic-bundle"));
+                assert!(accept_unresolved.is_none());
             }
             _ => panic!("expected rollback-export"),
         }
@@ -6052,6 +6097,98 @@ mod tests {
                             | "unsupported_command"
                             | "missing_command"
                     ),
+                    "unexpected code {} for {values:?}",
+                    error.code
+                ),
+                _ => panic!("expected a refusal for {values:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn routes_the_activate_unresolved_acceptance_count() {
+        match route(
+            &args(&[
+                "legacy",
+                "cutover",
+                "activate",
+                "--channel",
+                "cleanroom",
+                "--accept-unresolved",
+                "1",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::Legacy(LegacyCommand::Cutover {
+                action,
+                accept_unresolved,
+                ..
+            }) => {
+                assert_eq!(action, "activate");
+                assert_eq!(accept_unresolved, Some(1));
+            }
+            _ => panic!("expected activate with a count"),
+        }
+        for values in [
+            &[
+                "legacy",
+                "cutover",
+                "activate",
+                "--channel",
+                "c",
+                "--accept-unresolved",
+                "-1",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "activate",
+                "--channel",
+                "c",
+                "--accept-unresolved",
+                "many",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "activate",
+                "--channel",
+                "c",
+                "--accept-unresolved",
+                "1",
+                "--accept-unresolved",
+                "1",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "plan",
+                "--channel",
+                "c",
+                "--accept-unresolved",
+                "1",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "rollback-export",
+                "--channel",
+                "c",
+                "--out",
+                "o",
+                "--accept-unresolved",
+                "1",
+                "--json",
+            ][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => assert!(
+                    matches!(error.code, "invalid_request" | "unsupported_command"),
                     "unexpected code {} for {values:?}",
                     error.code
                 ),

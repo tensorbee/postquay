@@ -1947,12 +1947,15 @@ pub fn legacy_cutover_parity(channel: &str) -> Result<Value, ServiceError> {
 
 /// `postquay legacy cutover activate` (F-056). Retires the attachment after a
 /// clean parity and leaves the channel stopped as a plain local channel.
-pub fn legacy_cutover_activate(channel: &str) -> Result<Value, ServiceError> {
-    request_with(
-        "legacy_cutover_activate",
-        json!({"channel": channel}),
-        false,
-    )
+pub fn legacy_cutover_activate(
+    channel: &str,
+    accept_unresolved: Option<u64>,
+) -> Result<Value, ServiceError> {
+    let mut payload = json!({"channel": channel});
+    if let Some(count) = accept_unresolved {
+        payload["accept_unresolved"] = json!(count);
+    }
+    request_with("legacy_cutover_activate", payload, false)
 }
 
 /// `postquay legacy cutover rollback-export` (F-056). Writes a legacy-layout
@@ -6160,6 +6163,7 @@ fn dispatch_async(
                     attachment: Some(attachment),
                     cutover_id: None,
                     out: None,
+                    accept_unresolved: None,
                     scan: Some(receiver),
                     scan_handle: Some(handle),
                     validate: None,
@@ -6240,6 +6244,7 @@ fn dispatch_async(
                     attachment: None,
                     cutover_id: Some(row.cutover_id),
                     out: None,
+                    accept_unresolved: None,
                     scan: Some(receiver),
                     scan_handle: Some(handle),
                     validate: None,
@@ -6392,6 +6397,7 @@ fn dispatch_async(
                     attachment: None,
                     cutover_id: Some(row.cutover_id),
                     out: None,
+                    accept_unresolved: None,
                     scan: Some(receiver),
                     scan_handle: Some(handle),
                     validate: None,
@@ -6416,7 +6422,20 @@ fn dispatch_async(
         }
         "legacy_cutover_activate" => {
             let result = (|| -> Result<Box<PendingCutover>, ErrorBody> {
-                reject_fields(value, &["version", "request_id", "command", "channel"])?;
+                reject_fields(
+                    value,
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "channel",
+                        "accept_unresolved",
+                    ],
+                )?;
+                let accept_unresolved = match value.get("accept_unresolved") {
+                    None | Some(Value::Null) => None,
+                    Some(number) => Some(number.as_u64().ok_or_else(invalid_request)?),
+                };
                 let channel = field(value, "channel")?;
                 let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
                 let Some(row) = crate::legacy::cutover::open_cutover(
@@ -6451,6 +6470,7 @@ fn dispatch_async(
                     attachment: None,
                     cutover_id: Some(row.cutover_id),
                     out: None,
+                    accept_unresolved,
                     scan: Some(receiver),
                     scan_handle: Some(handle),
                     validate: None,
@@ -6541,6 +6561,7 @@ fn dispatch_async(
                     attachment: None,
                     cutover_id: Some(row.cutover_id),
                     out: Some(out.to_owned()),
+                    accept_unresolved: None,
                     scan: Some(receiver),
                     scan_handle: Some(handle),
                     validate: Some(validate_receiver),
@@ -8173,6 +8194,7 @@ fn apply_legacy_events(
                     match crate::legacy::adapter::preflight_ingest(
                         journal.connection(),
                         &channel_id,
+                        &attachment.role_map,
                         &record,
                     ) {
                         Ok(crate::legacy::adapter::IngestPreflight::Ready) => {
@@ -9015,6 +9037,9 @@ struct PendingCutover {
     attachment: Option<crate::legacy::adapter::AttachmentRow>,
     cutover_id: Option<String>,
     out: Option<String>,
+    /// The exact unresolved-reply count the operator accepted at activation
+    /// (S10-R9). `None` refuses a non-zero count.
+    accept_unresolved: Option<u64>,
     scan: Option<Receiver<Result<crate::legacy::import::ShareScan, ErrorBody>>>,
     scan_handle: Option<thread::JoinHandle<()>>,
     /// A rollback target validation that runs before the channel is stopped.
@@ -9208,10 +9233,16 @@ impl PendingCutover {
                         CutoverAction::Parity => {
                             let cutover_id = self.cutover_id.clone().expect("cutover");
                             let result = (|| -> Result<Value, ErrorBody> {
+                                let attachment = crate::legacy::adapter::attachment(
+                                    journal.connection(),
+                                    &self.channel_id,
+                                )?
+                                .ok_or_else(|| ErrorBody::legacy_conflict("not_attached"))?;
                                 let (report, equal) = crate::legacy::cutover::compare(
                                     journal.connection(),
                                     &self.channel_id,
                                     &scan,
+                                    &attachment.role_map,
                                 )?;
                                 let transaction = journal
                                     .connection_mut()
@@ -9257,11 +9288,22 @@ impl PendingCutover {
                                     return Err(ErrorBody::legacy_conflict("state"));
                                 };
                                 crate::legacy::cutover::activation_check(&row, &scan)?;
+                                let unresolved =
+                                    crate::legacy::cutover::unresolved_share_ids(&scan);
+                                crate::legacy::cutover::activation_unresolved(
+                                    &row,
+                                    &scan,
+                                    self.accept_unresolved,
+                                )?;
                                 let transaction = journal
                                     .connection_mut()
                                     .transaction()
                                     .map_err(|_| service_busy())?;
-                                crate::legacy::cutover::activate(&transaction, &row.cutover_id)?;
+                                crate::legacy::cutover::activate(
+                                    &transaction,
+                                    &row.cutover_id,
+                                    &unresolved,
+                                )?;
                                 transaction.commit().map_err(|_| service_busy())?;
                                 crate::legacy::cutover::report_value(
                                     journal.connection(),

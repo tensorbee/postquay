@@ -1,0 +1,23 @@
+# S10 sprint review, pass 2 (Claude)
+
+Branch: sprint/s10 at 4079c50, diff s09..HEAD. Read .claude/reviews/S10-sprint-pass-1.md (DeepSeek, changes requested) and re-checked its findings in the code.
+
+## Confirmed findings and rulings
+
+1. **High, confirmed: parity ignores adapter traffic.** `compare` (src/legacy/cutover.rs ~1020-1141) builds its matched set only from `legacy_import_messages` (`provenance_rows`), so any share message that is present because the F-054 adapter ingested it (`legacy_ingest`) or published it (`legacy_publish` state `published`) counts as `unmatched_share`, and `counts_equal` fails forever. The documented runbook (import history, attach and run, freeze, import-delta, parity, activate) therefore cannot reach `parity_ok`. **Ruling S10-R8:** parity treats a share message as present in the channel when the journal holds that message ID with matching content evidence from any of: a `legacy_import_messages` row, a `legacy_ingest` row with the same share manifest digest, or a `legacy_publish` row in state `published` for a message whose share manifest digest equals the digest recomputed from the journal message (body, kind, subject, parent, thread, created_at and attachment digests as the writer published them). A mismatch on any of these is `share_unmatched` (with IDs, no content), never silently matched. Per-message and ordered digests in the report use the same evidence. Test the full documented runbook order with live ingest in both directions, then parity `equal:true` and activate.
+
+2. **Medium, confirmed: an unresolved reply passes parity.** `counts_equal` compares `matched.len() == provenance.len()`, so a share reply whose parent never existed is excluded from both sides and parity is equal while that reply is never imported; activate then retires the adapter. **Ruling S10-R9:** parity is `equal:true` only when every share message is matched or explicitly accepted. Add `legacy cutover activate --accept-unresolved N`: activation is refused with `legacy_conflict {reason:"unresolved_replies", count}` while the parity report has `unresolved_replies > 0`, unless N equals that count exactly; on acceptance each such reply is recorded in `legacy_quarantine` with reason `missing_parent` (ID only) and appears in any later rollback bundle's `quarantine.json`. Test both refusal and acceptance.
+
+3. **Medium, confirmed: the exit test breaks S10-R3.** `tests/exit_s10.rs` attaches and starts the adapter on the source share (the running writer creates `<role>/.lock`) and takes its first snapshot after the first import. **Ruling S10-R10:** `legacy attach` itself must not write, lock or create anything in the share; only a started adapter takes the lock and writes. The exit test snapshots the source share before the first inventory, attaches without ever starting the adapter on the source share, runs import twice, plan, freeze, import-delta, parity and rollback-export, and compares the snapshot after the export (entry set, bytes, modes, mtimes). Live ingest is proven on a separate temp share in tests/legacy_adapter.rs (already present) and in the new runbook-order test for finding 1. Keep it Linux-only, never skipped, under 120 s. Correct the F-056 as-built sentence if it changes.
+
+4. **Medium, confirmed (evidence gap): two safety refusals are untested.** Add tests that local `history apply` is refused with `legacy_conflict {reason:"pending_publication"}` while a `legacy_publish` row is `pending` or `held`, and that `channel start` is refused with `legacy_conflict {reason:"cutover_frozen"}` on a cutover-frozen channel.
+
+5. **Low, ruled as an exception: absolute paths in status.** `legacy status` and `legacy cutover status` show the operator-supplied `share_root` and the export directory. **Ruling S10-R7a:** these two local operator reads may show the operator's own share and export paths; inventory, parity reports, `quarantine.json`, logs and wake records stay share-relative or ID-only. Record the exception in docs/legacy-protocol.md. No code change.
+
+6. **Low, fix now: non-UTF-8 names are skipped silently** (src/legacy/share.rs ~84-94, deferred from F-053). Report each as a problem `invalid_name` (no name bytes, a count and the parent role only) in inventory, and as a scan problem in import, adapter and parity, so counts can no longer come up short silently. Test on Linux with a non-UTF-8 directory name (cfg(unix)).
+
+## Additional checks
+
+Verified myself: verify 1538/0 at 4079c50; macOS and Windows strict Clippy clean; exit_s10 passes in under a second; no server migration and local 17-19 only; no shipped migration edited.
+
+Verdict: changes requested

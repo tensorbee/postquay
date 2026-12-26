@@ -337,6 +337,9 @@ struct Adapter {
     /// How many times each deferred name has been retried.
     retry_attempts: HashMap<String, u32>,
     last_problem: HashMap<String, &'static str>,
+    /// The last reported count of non-UTF-8 peer entries, so a problem is
+    /// reported once per change and never once per scan.
+    invalid_names_reported: usize,
     publishes: VecDeque<PublishJob>,
     processed: Vec<String>,
     last_scan: Instant,
@@ -629,6 +632,7 @@ fn start_adapter(
             deferred: HashMap::new(),
             retry_attempts: HashMap::new(),
             last_problem: HashMap::new(),
+            invalid_names_reported: 0,
             publishes: VecDeque::new(),
             processed,
             last_scan: Instant::now() - poll_interval,
@@ -640,8 +644,9 @@ fn start_adapter(
 }
 
 /// Validate a share for attach. It canonicalises the root, refuses a symlink or
-/// a `..` path, reads the descriptor read-only, takes the role lock briefly,
-/// removes only our stale temporaries and releases the lock.
+/// a `..` path and reads the descriptor and role directory read-only. It never
+/// takes the role lock, removes a temporary or creates anything in the share
+/// (S10-R10): only a started adapter writes.
 pub fn attach_share(share: &Path, role: &str) -> Result<AttachInfo, ErrorBody> {
     if !matches!(role, ROLE_OWNER | ROLE_INFRA) {
         return Err(ErrorBody::legacy_channel_invalid());
@@ -651,13 +656,7 @@ pub fn attach_share(share: &Path, role: &str) -> Result<AttachInfo, ErrorBody> {
     if !channel.roles.iter().any(|name| name == role) {
         return Err(ErrorBody::legacy_channel_invalid());
     }
-    let role_dir = check_role_dir(&share_root, role)?;
-    let _lock = writer::lock_role(&role_dir).map_err(|failure| match failure {
-        writer::LockFailure::Conflict => ErrorBody::legacy_writer_conflict(),
-        writer::LockFailure::Invalid => ErrorBody::invalid_request(),
-        writer::LockFailure::Io => ErrorBody::legacy_share_unavailable(),
-    })?;
-    let _ = writer::remove_stale_temps(&role_dir);
+    check_role_dir(&share_root, role)?;
     Ok(AttachInfo {
         share_root,
         channel_id: channel.channel_id,
@@ -781,10 +780,24 @@ fn scan(adapter: &mut Adapter, events: &SyncSender<Event>) {
         return;
     }
     let peer_dir = adapter.share_root.join(adapter.peer_role);
-    let names = share::list_dir(&peer_dir).unwrap_or_default();
+    let listing = share::list_dir(&peer_dir).unwrap_or_default();
+    if listing.invalid > 0 {
+        if adapter.invalid_names_reported != listing.invalid {
+            adapter.invalid_names_reported = listing.invalid;
+            // Content-free: a count and the peer role only, never name bytes.
+            let _ = events.send(Event::Problem {
+                channel_id: adapter.channel_id.clone(),
+                code: "invalid_name",
+                role: Some(adapter.peer_role),
+                relative_dir: None,
+            });
+        }
+    } else {
+        adapter.invalid_names_reported = 0;
+    }
     let now = Instant::now();
     let mut records = Vec::new();
-    for name in names {
+    for name in listing.names {
         if name == writer::LOCK_FILE
             || name == writer::STATE_FILE
             || share::is_temporary(&name)
@@ -897,7 +910,11 @@ fn verify_message(adapter: &Adapter, dir: &Path, name: &str) -> Result<IngestRec
     let manifest: Manifest = protocol::parse_manifest(&manifest_bytes)?;
 
     let mut actual = Vec::new();
-    for entry in share::list_dir(dir).map_err(|_| "unreadable_message_dir")? {
+    let listing = share::list_dir(dir).map_err(|_| "unreadable_message_dir")?;
+    if listing.invalid > 0 {
+        return Err("invalid_name");
+    }
+    for entry in listing.names {
         if entry == "manifest.json" {
             continue;
         }
@@ -1561,6 +1578,191 @@ fn peer_role_of(role_map: &RoleMap) -> Result<&'static str, ErrorBody> {
     }
 }
 
+/// Recompute the legacy manifest digest the writer published for one journal
+/// message, from the journal fields and the role map (S10-R8). The reconstruction
+/// uses the same `message.json` shape, body bytes and ordered attachment list as
+/// `build_publication`, so the digest is comparable with a verified share
+/// manifest. `None` means the message or one of its roles cannot be resolved, so
+/// the caller treats the evidence as absent.
+#[allow(clippy::type_complexity)]
+pub fn published_manifest_digest(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+    role_map: &RoleMap,
+) -> Result<Option<String>, ErrorBody> {
+    let row: Option<(
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        Option<String>,
+    )> = connection
+        .query_row(
+            "SELECT thread_id, parent_id, kind, subject, body, requires_response,
+                    created_at, sender_agent_id, recipient_agent_id
+             FROM messages WHERE channel_id = ?1 AND message_id = ?2",
+            params![channel_id, message_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| crate::bindings::journal_error())?;
+    let Some((
+        thread_id,
+        parent_id,
+        kind,
+        subject,
+        body,
+        requires_response,
+        created_at,
+        sender_agent_id,
+        recipient_agent_id,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let Some(sender_role) = role_for_agent(connection, channel_id, role_map, &sender_agent_id)
+    else {
+        return Ok(None);
+    };
+    let Ok(recipient_role) = recipient_role_for(
+        connection,
+        channel_id,
+        role_map,
+        &kind,
+        parent_id.as_deref(),
+        &sender_agent_id,
+        recipient_agent_id.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    let message_json = json!({
+        "message_id": message_id,
+        "thread_id": thread_id,
+        "parent_id": parent_id,
+        "sender_role": sender_role,
+        "recipient_role": recipient_role,
+        "kind": kind,
+        "subject": subject,
+        "requires_response": requires_response != 0,
+        "created_at": created_at,
+        "body_file": "body.txt",
+    })
+    .to_string();
+    let mut files: Vec<(String, u64, String)> = vec![
+        (
+            "message.json".to_owned(),
+            message_json.len() as u64,
+            hex_sha(message_json.as_bytes()),
+        ),
+        (
+            "body.txt".to_owned(),
+            body.len() as u64,
+            hex_sha(body.as_bytes()),
+        ),
+    ];
+    let mut statement = connection
+        .prepare(
+            "SELECT name, size_bytes, sha256 FROM message_attachments
+             WHERE channel_id = ?1 AND message_id = ?2 AND spool_id IS NOT NULL
+             ORDER BY attachment_index",
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id, message_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|_| crate::bindings::journal_error())?;
+    for row in rows {
+        let (name, size_bytes, sha256) = row.map_err(|_| crate::bindings::journal_error())?;
+        files.push((name, size_bytes.max(0) as u64, sha256));
+    }
+    let entries: Vec<ManifestEntry> = files
+        .iter()
+        .enumerate()
+        .map(|(offset, (name, size_bytes, sha256))| {
+            ManifestEntry::new(
+                String::new(),
+                (offset + 1) as u32,
+                name.clone(),
+                *size_bytes,
+                sha256.clone(),
+            )
+        })
+        .collect();
+    Ok(Some(attachments::manifest_digest(&entries)))
+}
+
+/// True when the journal already holds this share message with matching legacy
+/// evidence: a live ingest row, an import provenance row with the same digest and
+/// timestamp, or a published local message whose recomputed digest matches
+/// (S10-R8). A message present without such evidence is a real collision.
+fn existing_matches(
+    connection: &Connection,
+    channel_id: &str,
+    role_map: &RoleMap,
+    message_id: &str,
+    share_digest: &str,
+    created_at: &str,
+) -> Result<bool, ErrorBody> {
+    if let Some(Some(existing)) = ingest_digest(connection, channel_id, message_id)?
+        && existing == share_digest
+    {
+        return Ok(true);
+    }
+    let import: Option<(Option<String>, String)> = connection
+        .query_row(
+            "SELECT manifest_digest, legacy_created_at FROM legacy_import_messages
+             WHERE channel_id = ?1 AND legacy_message_id = ?2",
+            params![channel_id, message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| crate::bindings::journal_error())?;
+    if let Some((Some(digest), legacy_created_at)) = import
+        && digest == share_digest
+        && legacy_created_at == created_at
+    {
+        return Ok(true);
+    }
+    let published: i64 = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM legacy_publish
+             WHERE channel_id = ?1 AND message_id = ?2 AND state = 'published')",
+            params![channel_id, message_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    if published != 0
+        && let Some(digest) =
+            published_manifest_digest(connection, channel_id, message_id, role_map)?
+        && digest == share_digest
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// The pending publish jobs for one channel, with spool paths. Used at start
 /// and after a freeze resumes so no committed message is lost from the share.
 pub fn pending_publish_jobs(
@@ -1738,11 +1940,12 @@ fn ingest_digest(
 }
 
 /// Classify a verified message before any quota reservation or copy. A message
-/// whose ID collides with an existing row but has no matching ingest digest is
-/// a conflict and is never overwritten (S10-R6, F-054 review).
+/// whose ID collides with an existing row but has no matching legacy evidence is
+/// a conflict and is never overwritten (S10-R6, S10-R8).
 pub fn preflight_ingest(
     connection: &Connection,
     channel_id: &str,
+    role_map: &RoleMap,
     record: &IngestRecord,
 ) -> Result<IngestPreflight, ErrorBody> {
     if let Some(parent_id) = record.parent_id.as_deref()
@@ -1757,11 +1960,17 @@ pub fn preflight_ingest(
     }
     if message_exists(connection, channel_id, &record.message_id)? {
         return Ok(
-            match ingest_digest(connection, channel_id, &record.message_id)? {
-                Some(Some(existing)) if existing == record.share_manifest_digest => {
-                    IngestPreflight::Duplicate
-                }
-                _ => IngestPreflight::Conflict,
+            if existing_matches(
+                connection,
+                channel_id,
+                role_map,
+                &record.message_id,
+                &record.share_manifest_digest,
+                &record.created_at,
+            )? {
+                IngestPreflight::Duplicate
+            } else {
+                IngestPreflight::Conflict
             },
         );
     }
@@ -1804,22 +2013,27 @@ pub fn apply_ingest(
     {
         return Ok(IngestOutcome::Retry);
     }
-    // A colliding ID is never overwritten. A matching ingest digest is a
+    // A colliding ID is never overwritten. Matching legacy evidence is a
     // duplicate; anything else is a reported conflict and no ingest row is
-    // written (S10-R6, F-054 review).
+    // written (S10-R6, S10-R8).
     if message_exists(&transaction, channel_id, &record.message_id)? {
-        match ingest_digest(&transaction, channel_id, &record.message_id)? {
-            Some(Some(existing)) if existing == record.share_manifest_digest => {
-                transaction
-                    .commit()
-                    .map_err(|_| crate::bindings::journal_error())?;
-                return Ok(IngestOutcome::Applied {
-                    inserted: false,
-                    recipient_agent_id,
-                });
-            }
-            _ => return Err(ErrorBody::legacy_conflict("id_collision")),
+        if existing_matches(
+            &transaction,
+            channel_id,
+            role_map,
+            &record.message_id,
+            &record.share_manifest_digest,
+            &record.created_at,
+        )? {
+            transaction
+                .commit()
+                .map_err(|_| crate::bindings::journal_error())?;
+            return Ok(IngestOutcome::Applied {
+                inserted: false,
+                recipient_agent_id,
+            });
         }
+        return Err(ErrorBody::legacy_conflict("id_collision"));
     }
     let generation: i64 = transaction
         .query_row(
@@ -2323,7 +2537,7 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(
-            preflight_ingest(journal.connection(), CHANNEL, &record).expect("preflight"),
+            preflight_ingest(journal.connection(), CHANNEL, &map(), &record).expect("preflight"),
             IngestPreflight::Conflict
         );
         let error = apply_ingest(journal.connection_mut(), CHANNEL, &map(), &record, &[])
@@ -2368,7 +2582,7 @@ mod tests {
             .expect("ingest row");
         let record = ingest_record(MESSAGE, MESSAGE, None, "peer body", &digest, Vec::new());
         assert_eq!(
-            preflight_ingest(journal.connection(), CHANNEL, &record).expect("preflight"),
+            preflight_ingest(journal.connection(), CHANNEL, &map(), &record).expect("preflight"),
             IngestPreflight::Duplicate
         );
         let outcome = apply_ingest(journal.connection_mut(), CHANNEL, &map(), &record, &[])
@@ -2415,7 +2629,7 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(
-            preflight_ingest(journal.connection(), CHANNEL, &record).expect("preflight"),
+            preflight_ingest(journal.connection(), CHANNEL, &map(), &record).expect("preflight"),
             IngestPreflight::Conflict
         );
         let error = apply_ingest(journal.connection_mut(), CHANNEL, &map(), &record, &[])

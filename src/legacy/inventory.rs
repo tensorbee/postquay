@@ -25,6 +25,8 @@ struct Problem {
     code: &'static str,
     role: Option<&'static str>,
     relative_path: Option<String>,
+    /// A count for a problem that aggregates entries (a non-UTF-8 name count).
+    count: Option<usize>,
 }
 
 #[derive(Default)]
@@ -37,10 +39,21 @@ impl Problems {
         role: Option<&'static str>,
         relative_path: Option<String>,
     ) {
+        self.push_count(code, role, relative_path, None);
+    }
+
+    fn push_count(
+        &mut self,
+        code: &'static str,
+        role: Option<&'static str>,
+        relative_path: Option<String>,
+        count: Option<usize>,
+    ) {
         self.0.push(Problem {
             code,
             role,
             relative_path,
+            count,
         });
     }
 
@@ -49,11 +62,15 @@ impl Problems {
             .0
             .iter()
             .map(|problem| {
-                json!({
+                let mut row = json!({
                     "code": problem.code,
                     "role": problem.role,
                     "relative_path": problem.relative_path,
-                })
+                });
+                if let Some(count) = problem.count {
+                    row["count"] = json!(count);
+                }
+                row
             })
             .collect();
         rows.sort_by_key(|row| {
@@ -367,16 +384,21 @@ fn scan_role(root: &Path, role: &'static str, problems: &mut Problems) -> RoleSc
         problems.push("invalid_role_dir", Some(role), Some(role.to_owned()));
         return scan;
     }
-    let names = match share::list_dir(&role_path) {
-        Ok(names) => names,
+    let listing = match share::list_dir(&role_path) {
+        Ok(listing) => listing,
         Err(_) => {
             scan.state.missing = true;
             problems.push("unreadable_role_dir", Some(role), Some(role.to_owned()));
             return scan;
         }
     };
+    if listing.invalid > 0 {
+        // A non-UTF-8 entry cannot be represented in v1 and is never read. The
+        // problem carries the count and the parent role only, never name bytes.
+        problems.push_count("invalid_name", Some(role), None, Some(listing.invalid));
+    }
     let mut state_seen = false;
-    for name in names {
+    for name in listing.names {
         if name == ".lock" {
             scan.lock_present = true;
             continue;
@@ -586,8 +608,8 @@ fn collect_files(
     problems: &mut Problems,
 ) -> Vec<ActualFile> {
     let mut files = Vec::new();
-    let names = match share::list_dir(dir) {
-        Ok(names) => names,
+    let listing = match share::list_dir(dir) {
+        Ok(listing) => listing,
         Err(_) => {
             problems.push(
                 "unreadable_message_dir",
@@ -597,7 +619,15 @@ fn collect_files(
             return files;
         }
     };
-    for name in names {
+    if listing.invalid > 0 {
+        problems.push_count(
+            "invalid_name",
+            Some(role),
+            Some(relative_dir.to_owned()),
+            Some(listing.invalid),
+        );
+    }
+    for name in listing.names {
         if name == "manifest.json" {
             continue;
         }
@@ -843,6 +873,32 @@ mod tests {
                 .any(|problem| problem["code"] == "symlink_refused")
         );
         assert_eq!(report["roles"][0]["messages"], 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_a_non_utf8_role_entry_without_name_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+        let temp = TempDir::new().expect("temp");
+        write_channel(temp.path());
+        write_message(temp.path(), "OWNER", MESSAGE);
+        fs::create_dir_all(temp.path().join("INFRA")).expect("infra");
+        let invalid = std::ffi::OsString::from_vec(vec![b'n', 0x80, b'x']);
+        fs::create_dir(temp.path().join("INFRA").join(&invalid)).expect("invalid entry");
+        let report = inventory(temp.path(), None).expect("inventory");
+        let problem = report["problems"]
+            .as_array()
+            .expect("problems")
+            .iter()
+            .find(|problem| problem["code"].as_str() == Some("invalid_name"))
+            .expect("invalid_name problem");
+        assert_eq!(problem["role"].as_str(), Some("INFRA"));
+        assert_eq!(problem["count"].as_u64(), Some(1));
+        assert!(
+            problem["relative_path"].is_null(),
+            "the report never carries the invalid name bytes"
+        );
+        assert_eq!(report["roles"][1]["messages"], 0);
     }
 
     #[test]

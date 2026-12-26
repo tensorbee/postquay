@@ -447,8 +447,14 @@ pub fn record_parity(
 
 /// CAS `parity_ok -> active`, retire the attachment so the channel becomes a
 /// plain local channel with no role lock, and leave it stopped. Held
-/// publications stay held.
-pub fn activate(connection: &Connection, cutover_id: &str) -> Result<(), ErrorBody> {
+/// publications stay held. Every unresolved share reply the operator accepted is
+/// recorded as a content-free quarantine row so a later rollback bundle carries
+/// it (S10-R9).
+pub fn activate(
+    connection: &Connection,
+    cutover_id: &str,
+    unresolved: &[String],
+) -> Result<(), ErrorBody> {
     let changed = connection
         .execute(
             "UPDATE legacy_cutovers
@@ -473,6 +479,17 @@ pub fn activate(connection: &Connection, cutover_id: &str) -> Result<(), ErrorBo
             params![row.channel_id],
         )
         .map_err(|_| journal_error())?;
+    let now = crate::server::events::rfc3339_utc(std::time::SystemTime::now());
+    for item_id in unresolved {
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO legacy_quarantine
+                 (cutover_id, item_id, item_kind, reason, detail_json, recorded_at)
+                 VALUES (?1, ?2, 'message', ?3, NULL, ?4)",
+                params![cutover_id, item_id, REASON_MISSING_PARENT, now],
+            )
+            .map_err(|_| journal_error())?;
+    }
     Ok(())
 }
 
@@ -677,6 +694,39 @@ pub fn activation_check(row: &CutoverRow, scan: &ShareScan) -> Result<(), ErrorB
     Ok(())
 }
 
+/// Refuse activation while the parity report records unresolved replies unless
+/// the operator accepts exactly that count (S10-R9). A changed share cannot slip
+/// past the count because `activation_check` already refused it, but the fresh
+/// scan is also counted so the acceptance always matches what will be
+/// quarantined.
+pub fn activation_unresolved(
+    row: &CutoverRow,
+    scan: &ShareScan,
+    accept: Option<u64>,
+) -> Result<(), ErrorBody> {
+    let report = parse_report(row.parity_report_json.as_deref());
+    let recorded = report["share"]["unresolved_replies"].as_u64().unwrap_or(0);
+    let fresh = unresolved_share_ids(scan).len() as u64;
+    let count = recorded.max(fresh);
+    match accept {
+        Some(accepted) if accepted == count => Ok(()),
+        Some(accepted) => Err(
+            ErrorBody::legacy_conflict("unresolved_replies").with_details(json!({
+                "reason": "unresolved_replies",
+                "count": count,
+                "accepted": accepted,
+            })),
+        ),
+        None if count == 0 => Ok(()),
+        None => Err(
+            ErrorBody::legacy_conflict("unresolved_replies").with_details(json!({
+                "reason": "unresolved_replies",
+                "count": count,
+            })),
+        ),
+    }
+}
+
 /// The content-free report for one cutover.
 pub fn report_value(connection: &Connection, cutover_id: &str) -> Result<Value, ErrorBody> {
     let row = load_cutover(connection, cutover_id)?;
@@ -816,9 +866,19 @@ pub fn status_value(connection: &Connection, channel: &str) -> Result<Value, Err
 
 struct JournalMessage {
     kind: String,
+    created_at: String,
     manifest_digest: Option<String>,
     sender_agent_id: String,
     recipient_agent_id: Option<String>,
+}
+
+/// One message the journal can prove is present in the legacy share, from the
+/// import provenance, a live ingest or a published local message (S10-R8).
+struct Evidence {
+    created_at: String,
+    digest: String,
+    sender_role: Option<String>,
+    kind: Option<String>,
 }
 
 struct Provenance {
@@ -864,8 +924,8 @@ fn journal_messages(
 ) -> Result<HashMap<String, JournalMessage>, ErrorBody> {
     let mut statement = connection
         .prepare(
-            "SELECT message_id, thread_id, parent_id, kind, manifest_digest,
-                    sender_agent_id, recipient_agent_id
+            "SELECT message_id, thread_id, parent_id, kind, created_at,
+                    manifest_digest, sender_agent_id, recipient_agent_id
              FROM messages WHERE channel_id = ?1",
         )
         .map_err(|_| journal_error())?;
@@ -875,9 +935,10 @@ fn journal_messages(
                 row.get::<_, String>(0)?,
                 JournalMessage {
                     kind: row.get(3)?,
-                    manifest_digest: row.get(4)?,
-                    sender_agent_id: row.get(5)?,
-                    recipient_agent_id: row.get(6)?,
+                    created_at: row.get(4)?,
+                    manifest_digest: row.get(5)?,
+                    sender_agent_id: row.get(6)?,
+                    recipient_agent_id: row.get(7)?,
                 },
             ))
         })
@@ -1005,46 +1066,171 @@ fn unresolved_threads(
     open
 }
 
+/// Build the per-message evidence map: the import provenance, every live
+/// ingest row with the same verified share digest, and every published local
+/// message whose writer digest is recomputed from the journal (S10-R8). A
+/// message present in the journal without matching evidence is never counted as
+/// present in the share.
+fn evidence_rows(
+    connection: &Connection,
+    channel_id: &str,
+    role_map: &RoleMap,
+    journal: &HashMap<String, JournalMessage>,
+) -> Result<HashMap<String, Evidence>, ErrorBody> {
+    let mut entries: HashMap<String, Evidence> = HashMap::new();
+    for (id, provenance) in provenance_rows(connection, channel_id)? {
+        let kind = journal.get(&id).map(|message| message.kind.clone());
+        entries.insert(
+            id,
+            Evidence {
+                created_at: provenance.legacy_created_at,
+                digest: provenance.manifest_digest.unwrap_or_default(),
+                sender_role: Some(provenance.sender_role),
+                kind,
+            },
+        );
+    }
+    // A live ingest stores the same verified share digest and the local message
+    // keeps the share's created_at (S10-R5).
+    let mut statement = connection
+        .prepare(
+            "SELECT legacy_message_id, sender_role, manifest_digest
+             FROM legacy_ingest WHERE channel_id = ?1",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    for row in rows {
+        let (id, sender_role, digest) = row.map_err(|_| journal_error())?;
+        let Some(message) = journal.get(&id) else {
+            continue;
+        };
+        entries.entry(id).or_insert_with(|| Evidence {
+            created_at: message.created_at.clone(),
+            digest: digest.unwrap_or_default(),
+            sender_role: Some(sender_role),
+            kind: Some(message.kind.clone()),
+        });
+    }
+    // Our own published message is present with the digest the writer wrote.
+    let mut statement = connection
+        .prepare(
+            "SELECT message_id FROM legacy_publish
+             WHERE channel_id = ?1 AND state = 'published'",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id], |row| row.get::<_, String>(0))
+        .map_err(|_| journal_error())?;
+    let mut published_ids = Vec::new();
+    for row in rows {
+        published_ids.push(row.map_err(|_| journal_error())?);
+    }
+    for id in published_ids {
+        let Some(message) = journal.get(&id) else {
+            continue;
+        };
+        if entries.contains_key(&id) {
+            continue;
+        }
+        let Some(digest) =
+            adapter::published_manifest_digest(connection, channel_id, &id, role_map)?
+        else {
+            continue;
+        };
+        let sender_role = membership_names(connection, channel_id)?
+            .get(&message.sender_agent_id)
+            .and_then(|name| role_map.role_for_name(name))
+            .map(str::to_owned);
+        entries.insert(
+            id,
+            Evidence {
+                created_at: message.created_at.clone(),
+                digest,
+                sender_role,
+                kind: Some(message.kind.clone()),
+            },
+        );
+    }
+    Ok(entries)
+}
+
+/// True when the journal evidence proves this exact share message is present.
+fn evidence_matches(evidence: &Evidence, message: &PlannedMessage) -> bool {
+    evidence.created_at == message.created_at && evidence.digest == message.legacy_manifest_digest
+}
+
+/// The share message IDs that are unresolved inside the verified share: a reply
+/// whose parent or thread root is absent (S10-R9). Sorted and deduplicated.
+pub fn unresolved_share_ids(scan: &ShareScan) -> Vec<String> {
+    let share_ids: HashSet<String> = scan.scanned.keys().cloned().collect();
+    let mut ids: Vec<String> = scan
+        .scanned
+        .values()
+        .filter(|message| unresolved_in_share(message, &share_ids))
+        .map(|message| message.message_id.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// Compare the verified share against the imported channel. Returns the
-/// content-free report and whether every field is equal.
+/// content-free report and whether every field is equal. A share message counts
+/// as matched only through matching legacy evidence, never through a bare ID
+/// collision (S10-R8).
 pub fn compare(
     connection: &Connection,
     channel_id: &str,
     scan: &ShareScan,
+    role_map: &RoleMap,
 ) -> Result<(Value, bool), ErrorBody> {
-    let provenance = provenance_rows(connection, channel_id)?;
     let journal = journal_messages(connection, channel_id)?;
     let attachments = journal_attachments(connection, channel_id)?;
+    let evidence = evidence_rows(connection, channel_id, role_map, &journal)?;
     let share_ids: HashSet<String> = scan.scanned.keys().cloned().collect();
 
-    let mut matched: Vec<&PlannedMessage> = scan
-        .scanned
-        .values()
-        .filter(|message| provenance.contains_key(&message.message_id))
-        .collect();
+    let mut matched: Vec<&PlannedMessage> = Vec::new();
+    let mut unimported: Vec<&PlannedMessage> = Vec::new();
+    let mut unmatched_ids: Vec<String> = Vec::new();
+    for message in scan.scanned.values() {
+        match evidence.get(&message.message_id) {
+            Some(entry) if evidence_matches(entry, message) => matched.push(message),
+            Some(_) => unmatched_ids.push(message.message_id.clone()),
+            None => {
+                unimported.push(message);
+                if !unresolved_in_share(message, &share_ids) {
+                    unmatched_ids.push(message.message_id.clone());
+                }
+            }
+        }
+    }
     matched.sort_by(|left, right| {
         left.created_at
             .cmp(&right.created_at)
             .then_with(|| left.message_id.cmp(&right.message_id))
     });
-    let unimported: Vec<&PlannedMessage> = scan
-        .scanned
-        .values()
-        .filter(|message| !provenance.contains_key(&message.message_id))
-        .collect();
-    let mut unmatched_share = 0usize;
-    let mut unresolved_share = 0usize;
-    for message in &unimported {
-        if unresolved_in_share(message, &share_ids) {
-            unresolved_share += 1;
-        } else {
-            unmatched_share += 1;
-        }
-    }
-    let missing_from_share = provenance
+    unmatched_ids.sort();
+    let unmatched_share = unmatched_ids.len();
+    // Every unresolved reply in the share, imported or not: the operator must
+    // accept that exact count before activation (S10-R9).
+    let unresolved_share = unresolved_share_ids(scan).len();
+    let invalid_names: usize = scan.invalid_names.values().sum();
+    let missing_ids: Vec<String> = evidence
         .keys()
         .filter(|id| !share_ids.contains(*id))
-        .count();
+        .cloned()
+        .collect();
+    let mut missing_ids = missing_ids;
+    missing_ids.sort();
+    let missing_from_share = missing_ids.len();
 
     // Ordered IDs.
     let mut share_records: Vec<(String, String, String)> = matched
@@ -1059,15 +1245,9 @@ pub fn compare(
         .collect();
     share_records.sort();
     let share_ordered = share::ordered_digest(&share_records);
-    let mut import_records: Vec<(String, String, String)> = provenance
+    let mut import_records: Vec<(String, String, String)> = evidence
         .iter()
-        .map(|(id, entry)| {
-            (
-                entry.legacy_created_at.clone(),
-                id.clone(),
-                entry.manifest_digest.clone().unwrap_or_default(),
-            )
-        })
+        .map(|(id, entry)| (entry.created_at.clone(), id.clone(), entry.digest.clone()))
         .collect();
     import_records.sort();
     let import_ordered = share::ordered_digest(&import_records);
@@ -1081,10 +1261,12 @@ pub fn compare(
         *share_roles.entry(message.sender_role.clone()).or_insert(0) += 1;
         *share_kinds.entry(message.kind.clone()).or_insert(0) += 1;
     }
-    for (id, entry) in &provenance {
-        *import_roles.entry(entry.sender_role.clone()).or_insert(0) += 1;
-        if let Some(message) = journal.get(id) {
-            *import_kinds.entry(message.kind.clone()).or_insert(0) += 1;
+    for entry in evidence.values() {
+        if let Some(role) = &entry.sender_role {
+            *import_roles.entry(role.clone()).or_insert(0) += 1;
+        }
+        if let Some(kind) = &entry.kind {
+            *import_kinds.entry(kind.clone()).or_insert(0) += 1;
         }
     }
 
@@ -1096,11 +1278,11 @@ pub fn compare(
     let mut share_attachment_digests = Vec::new();
     let mut import_attachment_digests = Vec::new();
     for message in &matched {
-        let Some(entry) = provenance.get(&message.message_id) else {
+        let Some(entry) = evidence.get(&message.message_id) else {
             manifests_equal = false;
             continue;
         };
-        if message.legacy_manifest_digest != entry.manifest_digest.clone().unwrap_or_default() {
+        if !evidence_matches(entry, message) {
             manifests_equal = false;
         }
         match journal.get(&message.message_id) {
@@ -1134,11 +1316,12 @@ pub fn compare(
         .iter()
         .map(|message| message.message_id.clone())
         .collect();
-    let import_ids: HashSet<String> = provenance.keys().cloned().collect();
+    let import_ids: HashSet<String> = evidence.keys().cloned().collect();
     let share_open = unresolved_threads(&matched_ids, &scan.scanned, &journal);
     let import_open = unresolved_threads(&import_ids, &scan.scanned, &journal);
 
-    let counts_equal = matched.len() == provenance.len() && unmatched_share == 0;
+    let counts_equal =
+        matched.len() == evidence.len() && unmatched_share == 0 && invalid_names == 0;
     let roles_equal = share_roles == import_roles;
     let kinds_equal = share_kinds == import_kinds;
     let ordered_equal = share_ordered == import_ordered;
@@ -1181,6 +1364,8 @@ pub fn compare(
             "unimported": unimported.len(),
             "unresolved_replies": unresolved_share,
             "unmatched": unmatched_share,
+            "unmatched_ids": bounded_ids(&unmatched_ids),
+            "invalid_names": invalid_names,
             "ordered_digest": share_ordered,
             "scan_digest": scan_digest(scan),
             "unresolved_threads": share_open.len(),
@@ -1194,8 +1379,9 @@ pub fn compare(
             ),
         },
         "import": {
-            "messages": provenance.len(),
+            "messages": evidence.len(),
             "missing_from_share": missing_from_share,
+            "missing_from_share_ids": bounded_ids(&missing_ids),
             "ordered_digest": import_ordered,
             "unresolved_threads": import_open.len(),
             "unresolved_threads_digest": ids_digest(&import_open),
@@ -1209,12 +1395,18 @@ pub fn compare(
         },
         "counts": {
             "share_matched": matched.len(),
-            "import": provenance.len(),
+            "import": evidence.len(),
             "share_unmatched": unmatched_share,
             "share_missing_from_import": missing_from_share,
+            "share_invalid_names": invalid_names,
         },
     });
     Ok((report, equal))
+}
+
+/// At most 64 IDs in a report, so the stored JSON stays inside `MAX_REPORT_JSON`.
+fn bounded_ids(ids: &[String]) -> Vec<&String> {
+    ids.iter().take(64).collect()
 }
 
 /// The content-free parity failure details: the mismatched field names and
@@ -1563,6 +1755,39 @@ pub fn build_export(
         });
     }
 
+    // Every item already recorded for this cutover, including the unresolved
+    // replies the operator accepted at activation, is carried in the bundle.
+    // Stored reason words map back to the fixed set; anything else is ignored.
+    let mut stored = connection
+        .prepare(
+            "SELECT item_id, item_kind, reason FROM legacy_quarantine
+             WHERE cutover_id = ?1",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = stored
+        .query_map(params![row.cutover_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    for row in rows {
+        let (item_id, item_kind, reason) = row.map_err(|_| journal_error())?;
+        let Some(item_kind) = static_item_kind(&item_kind) else {
+            continue;
+        };
+        let Some(reason) = static_reason(&reason) else {
+            continue;
+        };
+        quarantined.push(QuarantineItem {
+            item_id,
+            item_kind,
+            reason,
+        });
+    }
+
     // Parent-first order so the legacy workers can consume the bundle in order.
     let mut pending: BTreeMap<(String, String), Candidate> = candidates
         .into_iter()
@@ -1611,6 +1836,8 @@ pub fn build_export(
             .cmp(&right.item_id)
             .then_with(|| left.reason.cmp(right.reason))
     });
+    quarantined
+        .dedup_by(|left, right| left.item_id == right.item_id && left.reason == right.reason);
     Ok(ExportPlan {
         legacy_channel_id: scan.legacy_channel_id.clone(),
         poll_interval_ms: 1000,
@@ -1627,6 +1854,28 @@ fn role_static(role: &str) -> Result<&'static str, ErrorBody> {
         Ok(ROLE_INFRA)
     } else {
         Err(ErrorBody::legacy_role_map_conflict())
+    }
+}
+
+/// Map a stored quarantine reason back to the fixed set of reason words.
+fn static_reason(reason: &str) -> Option<&'static str> {
+    match reason {
+        REASON_UNMAPPED_SENDER => Some(REASON_UNMAPPED_SENDER),
+        REASON_UNREPRESENTABLE_KIND => Some(REASON_UNREPRESENTABLE_KIND),
+        REASON_UNREPRESENTABLE_EVENT => Some(REASON_UNREPRESENTABLE_EVENT),
+        REASON_ID_COLLISION => Some(REASON_ID_COLLISION),
+        REASON_MISSING_PARENT => Some(REASON_MISSING_PARENT),
+        REASON_OUTSIDE_THREAD => Some(REASON_OUTSIDE_THREAD),
+        _ => None,
+    }
+}
+
+/// Map a stored quarantine item kind to the fixed set of item kinds.
+fn static_item_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "message" => Some("message"),
+        "event" => Some("event"),
+        _ => None,
     }
 }
 
@@ -2005,9 +2254,12 @@ fn verify_staging(staging: &Path, plan: &ExportPlan) -> Result<(), ErrorBody> {
         let manifest: Manifest = protocol::parse_manifest(&manifest_bytes)
             .map_err(|_| ErrorBody::legacy_export_failed("write_failed"))?;
         let mut actual = Vec::new();
-        for name in
-            share::list_dir(&dir).map_err(|_| ErrorBody::legacy_export_failed("write_failed"))?
-        {
+        let listing =
+            share::list_dir(&dir).map_err(|_| ErrorBody::legacy_export_failed("write_failed"))?;
+        if listing.invalid > 0 {
+            return Err(ErrorBody::legacy_export_failed("write_failed"));
+        }
+        for name in listing.names {
             if name == "manifest.json" {
                 continue;
             }
@@ -2101,6 +2353,7 @@ mod tests {
             legacy_channel_id: CHANNEL.into(),
             scanned,
             role_ids: HashMap::new(),
+            invalid_names: BTreeMap::new(),
             states: Vec::new(),
         }
     }
@@ -2240,7 +2493,7 @@ mod tests {
         )
         .expect("parse");
         let mut actual = Vec::new();
-        for name in share::list_dir(&dir).expect("list") {
+        for name in share::list_dir(&dir).expect("list").names {
             if name == "manifest.json" {
                 continue;
             }

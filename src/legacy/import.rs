@@ -84,6 +84,9 @@ pub struct ShareScan {
     pub scanned: HashMap<String, PlannedMessage>,
     /// The verified message IDs per role directory.
     pub role_ids: HashMap<&'static str, HashSet<String>>,
+    /// Non-UTF-8 entry counts per role directory. Such entries are never read;
+    /// the count is reported so it cannot silently shorten a total (S10-R6).
+    pub invalid_names: BTreeMap<&'static str, usize>,
     pub states: Vec<StateReport>,
 }
 
@@ -111,6 +114,8 @@ pub struct StateReport {
 pub struct ImportProblem {
     pub code: &'static str,
     pub role: Option<&'static str>,
+    /// A count for an aggregated problem (non-UTF-8 names).
+    pub count: Option<usize>,
 }
 
 /// One cumulative ordered-digest entry.
@@ -195,10 +200,16 @@ impl ImportPlan {
                 "unknown": entry.unknown,
                 "missing": entry.missing,
             })).collect::<Vec<_>>(),
-            "problems": self.problems.iter().map(|problem| json!({
-                "code": problem.code,
-                "role": problem.role,
-            })).collect::<Vec<_>>(),
+            "problems": self.problems.iter().map(|problem| {
+                let mut row = json!({
+                    "code": problem.code,
+                    "role": problem.role,
+                });
+                if let Some(count) = problem.count {
+                    row["count"] = json!(count);
+                }
+                row
+            }).collect::<Vec<_>>(),
             "has_more": self.has_more,
             "complete": !self.has_more,
         })
@@ -316,11 +327,13 @@ pub fn finish_batch(
 }
 
 /// Every legacy digest already recorded for one message, from the import
-/// provenance or a live F-054 ingest. Empty when no legacy provenance exists.
+/// provenance, a live F-054 ingest or a published local message whose digest is
+/// recomputed from the journal. Empty when no legacy provenance exists.
 fn known_legacy_digests(
     connection: &Connection,
     channel_id: &str,
     message_id: &str,
+    role_map: &RoleMap,
 ) -> Result<Vec<String>, ErrorBody> {
     let mut digests = Vec::new();
     if let Some(digest) = connection
@@ -346,6 +359,21 @@ fn known_legacy_digests(
         .optional()
         .map_err(|_| journal_error())?
         .flatten()
+        && !digests.iter().any(|known| known == &digest)
+    {
+        digests.push(digest);
+    }
+    let published: i64 = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM legacy_publish
+             WHERE channel_id = ?1 AND message_id = ?2 AND state = 'published')",
+            params![channel_id, message_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if published != 0
+        && let Some(digest) =
+            adapter::published_manifest_digest(connection, channel_id, message_id, role_map)?
         && !digests.iter().any(|known| known == &digest)
     {
         digests.push(digest);
@@ -456,7 +484,8 @@ pub fn commit_chunk(
                 result.release_spool_ids.extend(ids.iter().cloned());
                 continue;
             }
-            let known = known_legacy_digests(&transaction, channel_id, &message.message_id)?;
+            let known =
+                known_legacy_digests(&transaction, channel_id, &message.message_id, role_map)?;
             if known.is_empty()
                 || known
                     .iter()
@@ -628,13 +657,17 @@ pub fn scan_share(share: &Path) -> Result<ShareScan, ErrorBody> {
     let channel_json = read_channel(&share_root)?;
     let mut scanned: HashMap<String, PlannedMessage> = HashMap::new();
     let mut role_ids: HashMap<&'static str, HashSet<String>> = HashMap::new();
+    let mut invalid_names: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut states = Vec::new();
     for role in protocol::SUPPORTED_ROLES {
         let role_dir = role_dir(&share_root, role)?;
-        let names =
+        let listing =
             share::list_dir(&role_dir).map_err(|_| ErrorBody::legacy_manifest_mismatch())?;
+        if listing.invalid > 0 {
+            invalid_names.insert(role, listing.invalid);
+        }
         let mut ids = HashSet::new();
-        for name in &names {
+        for name in &listing.names {
             if name == ".lock" || name == "state.json" || share::is_temporary(name) {
                 continue;
             }
@@ -656,6 +689,7 @@ pub fn scan_share(share: &Path) -> Result<ShareScan, ErrorBody> {
         legacy_channel_id: channel_json.channel_id,
         scanned,
         role_ids,
+        invalid_names,
         states,
     })
 }
@@ -676,9 +710,10 @@ pub fn build_plan(
         legacy_channel_id,
         scanned,
         role_ids,
+        invalid_names,
         states,
     } = scan;
-    let existing = existing_messages(connection, channel_id)?;
+    let existing = existing_messages(connection, channel_id, role_map)?;
     let provenance = provenance_entries(connection, channel_id)?;
 
     let mut skipped = 0usize;
@@ -859,14 +894,23 @@ pub fn build_plan(
             problems.push(ImportProblem {
                 code: "state_incomplete",
                 role: Some(role),
+                count: None,
             });
         }
         if state.unknown > 0 {
             problems.push(ImportProblem {
                 code: "state_unknown",
                 role: Some(role),
+                count: None,
             });
         }
+    }
+    for (role, count) in &invalid_names {
+        problems.push(ImportProblem {
+            code: "invalid_name",
+            role: Some(role),
+            count: Some(*count),
+        });
     }
 
     let unresolved_threads = unresolved
@@ -946,6 +990,7 @@ struct Existing {
 fn existing_messages(
     connection: &Connection,
     channel_id: &str,
+    role_map: &RoleMap,
 ) -> Result<HashMap<String, Existing>, ErrorBody> {
     let mut statement = connection
         .prepare(
@@ -1015,6 +1060,34 @@ fn existing_messages(
         let (message_id, digest) = row.map_err(|_| journal_error())?;
         if let Some(existing) = messages.get_mut(&message_id)
             && let Some(digest) = digest
+            && !existing.legacy_digests.iter().any(|known| known == &digest)
+        {
+            existing.legacy_digests.push(digest);
+        }
+    }
+    // A locally published message is already present in the channel with the
+    // digest the writer published (S10-R8). Recompute it from the journal so a
+    // delta import treats our own message as present instead of a conflict.
+    let mut published = connection
+        .prepare(
+            "SELECT message_id FROM legacy_publish
+             WHERE channel_id = ?1 AND state = 'published'",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = published
+        .query_map(params![channel_id], |row| row.get::<_, String>(0))
+        .map_err(|_| journal_error())?;
+    let mut published_ids = Vec::new();
+    for row in rows {
+        published_ids.push(row.map_err(|_| journal_error())?);
+    }
+    for message_id in published_ids {
+        if !messages.contains_key(&message_id) {
+            continue;
+        }
+        if let Some(digest) =
+            adapter::published_manifest_digest(connection, channel_id, &message_id, role_map)?
+            && let Some(existing) = messages.get_mut(&message_id)
             && !existing.legacy_digests.iter().any(|known| known == &digest)
         {
             existing.legacy_digests.push(digest);
@@ -1305,8 +1378,14 @@ fn scan_message(
 
     // The directory holds exactly the manifest entries except `manifest.json`.
     let entries = manifest.entries();
+    let listing = share::list_dir(&dir).map_err(|_| ErrorBody::legacy_manifest_mismatch())?;
+    if listing.invalid > 0 {
+        // A name that is not portable text cannot be verified against the
+        // manifest; refuse the run rather than silently drop the entry.
+        return Err(ErrorBody::legacy_manifest_mismatch());
+    }
     let mut actual: HashSet<String> = HashSet::new();
-    for entry in share::list_dir(&dir).map_err(|_| ErrorBody::legacy_manifest_mismatch())? {
+    for entry in listing.names {
         if entry == "manifest.json" {
             continue;
         }
@@ -1582,6 +1661,36 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_reports_a_non_utf8_role_entry_as_a_problem() {
+        use std::os::unix::ffi::OsStringExt;
+        let (temp, journal) = journal();
+        let share = temp.path().join("share");
+        fs::create_dir_all(share.join("OWNER")).expect("owner");
+        fs::create_dir_all(share.join("INFRA")).expect("infra");
+        write_channel(&share);
+        write_message(&share, "OWNER", MESSAGE, None);
+        let invalid = std::ffi::OsString::from_vec(vec![b'n', 0x80, b'x']);
+        fs::create_dir(share.join("INFRA").join(&invalid)).expect("invalid entry");
+        let plan = preflight(
+            journal.connection(),
+            &share,
+            CHANNEL,
+            "migration",
+            &role_map(),
+        )
+        .expect("plan");
+        assert_eq!(plan.new_messages.len(), 1);
+        let problem = plan
+            .problems
+            .iter()
+            .find(|problem| problem.code == "invalid_name")
+            .expect("invalid_name problem");
+        assert_eq!(problem.role, Some("INFRA"));
+        assert_eq!(problem.count, Some(1));
     }
 
     #[test]

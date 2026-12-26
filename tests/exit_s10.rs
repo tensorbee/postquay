@@ -377,10 +377,20 @@ fn exit_s10_cutover_and_rollback_rehearsal() {
     let root = std::env::temp_dir().join(format!("pq-exit-s10-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
+    // The ruling's baseline is the untouched source share, before the first
+    // inventory and before any attach (S10-R3, S10-R10).
+    let baseline = snapshot(&share);
     let mut node = Node::new();
     create_channel(&node, "exit", "owner");
+    // Attach only records the local binding. The adapter is never started on the
+    // source share, so no role lock or writer exists there.
     attach(&node, &share, "exit");
     let channel = channel_id(&node, "exit");
+    assert_eq!(
+        snapshot(&share),
+        baseline,
+        "attach must not touch the share"
+    );
 
     // Replay the synthetic legacy channel twice: the second import adds
     // nothing and keeps the same message set.
@@ -395,39 +405,43 @@ fn exit_s10_cutover_and_rollback_rehearsal() {
         ],
     );
     assert_eq!(inventory_code, Some(0), "inventory: {inventory}");
+    assert_eq!(
+        snapshot(&share),
+        baseline,
+        "inventory must not touch the share"
+    );
     let (first, code) = import(&node, &share, "exit");
     assert_eq!(code, Some(0), "{first}");
     assert_eq!(first["data"]["inserted"].as_i64(), Some(2));
     assert_eq!(first["data"]["complete"].as_bool(), Some(true));
     let first_count = message_count(&node.home, &channel);
     assert_eq!(first_count, 2);
-    let before_replay = snapshot(&share);
+    assert_eq!(
+        snapshot(&share),
+        baseline,
+        "the first import must not touch the share"
+    );
     let (second, code) = import(&node, &share, "exit");
     assert_eq!(code, Some(0), "{second}");
     assert_eq!(second["data"]["inserted"].as_i64(), Some(0));
     assert_eq!(message_count(&node.home, &channel), first_count);
     assert_eq!(
         snapshot(&share),
-        before_replay,
+        baseline,
         "the second import must not touch the share"
     );
 
     // Plan and freeze, then simulate a crash between freeze and activation.
-    let before_plan = snapshot(&share);
     let (planned, code) = cutover(&node, "plan", "exit");
     assert_eq!(code, Some(0), "{planned}");
     assert_eq!(planned["data"]["state"].as_str(), Some("planned"));
-    assert_eq!(
-        snapshot(&share),
-        before_plan,
-        "plan must not touch the share"
-    );
+    assert_eq!(snapshot(&share), baseline, "plan must not touch the share");
     let (frozen, code) = cutover(&node, "freeze", "exit");
     assert_eq!(code, Some(0), "{frozen}");
     assert_eq!(frozen["data"]["state"].as_str(), Some("frozen"));
     assert_eq!(
         snapshot(&share),
-        before_plan,
+        baseline,
         "freeze must not touch the share"
     );
     node.restart();

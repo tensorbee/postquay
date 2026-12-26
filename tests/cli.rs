@@ -1186,7 +1186,9 @@ fn help_lists_the_read_only_legacy_inventory_surface() {
     assert!(help.contains("postquay legacy cutover freeze --channel NAME --json"));
     assert!(help.contains("postquay legacy cutover import-delta --channel NAME --json"));
     assert!(help.contains("postquay legacy cutover parity --channel NAME --json"));
-    assert!(help.contains("postquay legacy cutover activate --channel NAME --json"));
+    assert!(help.contains("postquay legacy cutover activate --channel NAME"));
+    assert!(help.contains("[--accept-unresolved COUNT] --json"));
+    assert!(help.contains("unresolved_replies"));
     assert!(
         help.contains("postquay legacy cutover rollback-export --channel NAME --out DIR --json")
     );
