@@ -409,6 +409,50 @@ pub fn apply_rotation(
 /// `release_incompatible` (2); an equal or lower `release_seq` without
 /// `--allow-downgrade` is `release_replay` (6).
 pub fn verify_release(options: &VerifyOptions) -> Result<VerificationReport, ErrorBody> {
+    verify_with_archive(options, true)
+}
+
+/// Verify metadata already held in memory against the pinned trust store,
+/// without reading or hashing an archive. Used by `self update --check` so the
+/// check writes nothing and downloads no archive.
+pub fn verify_metadata_bytes(
+    manifest_bytes: &[u8],
+    signature_bytes: &[u8],
+    trust_store: &Path,
+    install_root: Option<&Path>,
+    allow_downgrade: bool,
+) -> Result<VerificationReport, ErrorBody> {
+    let manifest = parse_manifest(manifest_bytes)?;
+    let signature =
+        SshSig::from_pem(signature_bytes).map_err(|_| ErrorBody::release_unverified())?;
+    let store = parse_trust_store(&read_bytes(trust_store)?)?;
+    let options = VerifyOptions {
+        install_root: install_root.map(Path::to_path_buf),
+        allow_downgrade,
+        ..VerifyOptions::default()
+    };
+    let downgrade = verify_with_store(
+        &manifest,
+        manifest_bytes,
+        &signature,
+        &store,
+        &options,
+        false,
+    )?;
+    Ok(VerificationReport {
+        version: manifest.version,
+        release_seq: manifest.release_seq,
+        target: manifest.target,
+        channel: manifest.channel,
+        key_id: manifest.key_id,
+        downgrade,
+    })
+}
+
+fn verify_with_archive(
+    options: &VerifyOptions,
+    check_archive: bool,
+) -> Result<VerificationReport, ErrorBody> {
     let manifest_bytes = read_bytes(&options.manifest)?;
     let manifest = parse_manifest(&manifest_bytes)?;
     let signature_bytes = read_bytes(&options.signature)?;
@@ -447,7 +491,14 @@ pub fn verify_release(options: &VerifyOptions) -> Result<VerificationReport, Err
         _ => return Err(release_invalid()),
     }
 
-    let downgrade = verify_with_store(&manifest, &manifest_bytes, &signature, &store, options)?;
+    let downgrade = verify_with_store(
+        &manifest,
+        &manifest_bytes,
+        &signature,
+        &store,
+        options,
+        check_archive,
+    )?;
     Ok(VerificationReport {
         version: manifest.version,
         release_seq: manifest.release_seq,
@@ -464,6 +515,7 @@ fn verify_with_store(
     signature: &SshSig,
     store: &TrustStore,
     options: &VerifyOptions,
+    check_archive: bool,
 ) -> Result<bool, ErrorBody> {
     let now = now_seconds();
     let key = store
@@ -505,11 +557,12 @@ fn verify_with_store(
     if manifest.archive != expected_archive {
         return Err(ErrorBody::release_incompatible());
     }
-    if options
-        .archive
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_none_or(|name| name != manifest.archive)
+    if check_archive
+        && options
+            .archive
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|name| name != manifest.archive)
     {
         return Err(ErrorBody::release_incompatible());
     }
@@ -519,6 +572,10 @@ fn verify_with_store(
     let local_schema = current_local_schema()?;
     if local_schema < manifest.local_schema_min || local_schema > manifest.local_schema_max {
         return Err(ErrorBody::release_incompatible());
+    }
+
+    if !check_archive {
+        return downgrade_decision(manifest, options, false);
     }
 
     let metadata = fs::metadata(&options.archive).map_err(|error| {
@@ -535,30 +592,41 @@ fn verify_with_store(
         return Err(ErrorBody::release_unverified());
     }
 
-    let mut downgrade = false;
+    downgrade_decision(manifest, options, true)
+}
+
+/// `last_release_seq` replay protection. A check (`strict=false`) reports a
+/// downgrade instead of refusing it; an install refuses an equal or lower
+/// sequence unless `--allow-downgrade` was given.
+fn downgrade_decision(
+    manifest: &Manifest,
+    options: &VerifyOptions,
+    strict: bool,
+) -> Result<bool, ErrorBody> {
     let install_root = options
         .install_root
         .clone()
         .or_else(crate::self_update::managed_install_root);
-    if let Some(root) = install_root {
-        let state_path = root.join(crate::self_update::UPDATE_STATE);
-        if state_path.exists() {
-            let state_bytes = read_bytes(&state_path)?;
-            let state: Value =
-                serde_json::from_slice(&state_bytes).map_err(|_| release_invalid())?;
-            let last_release_seq = state
-                .get("last_release_seq")
-                .and_then(Value::as_u64)
-                .ok_or_else(release_invalid)?;
-            if manifest.release_seq <= last_release_seq {
-                if !options.allow_downgrade {
-                    return Err(ErrorBody::release_replay());
-                }
-                downgrade = manifest.release_seq < last_release_seq;
-            }
-        }
+    let Some(root) = install_root else {
+        return Ok(false);
+    };
+    let state_path = root.join(crate::self_update::UPDATE_STATE);
+    if !state_path.exists() {
+        return Ok(false);
     }
-    Ok(downgrade)
+    let state_bytes = read_bytes(&state_path)?;
+    let state: Value = serde_json::from_slice(&state_bytes).map_err(|_| release_invalid())?;
+    let last_release_seq = state
+        .get("last_release_seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(release_invalid)?;
+    if manifest.release_seq > last_release_seq {
+        return Ok(false);
+    }
+    if strict && !options.allow_downgrade {
+        return Err(ErrorBody::release_replay());
+    }
+    Ok(options.allow_downgrade && manifest.release_seq < last_release_seq)
 }
 
 fn current_local_schema() -> Result<i64, ErrorBody> {
@@ -873,5 +941,21 @@ mod tests {
         ] {
             assert_eq!(parse_rfc3339(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn metadata_only_verification_refuses_bad_bytes_without_an_archive() {
+        // The check path has no archive argument at all: malformed metadata is
+        // refused before a trust store or archive could be read.
+        let error = verify_metadata_bytes(
+            b"{}",
+            b"not-an-ssh-signature",
+            Path::new("/nonexistent/postquay-trust.json"),
+            None,
+            false,
+        )
+        .expect_err("malformed metadata must be refused");
+        assert_eq!(error.code, "release_unverified");
+        assert!(!error.retryable);
     }
 }

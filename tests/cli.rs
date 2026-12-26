@@ -85,6 +85,9 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("postquay --version"));
     assert!(help.contains("postquay self verify"));
     assert!(help.contains("postquay self snapshot"));
+    assert!(help.contains("postquay self update --check"));
+    assert!(help.contains("postquay self update [--version V]"));
+    assert!(help.contains("postquay self rollback"));
     assert!(help.contains("postquay uninstall"));
     assert!(help.contains("postquay serve --config PATH"));
     assert!(help.contains("--check-config"));
@@ -1710,5 +1713,73 @@ fn self_snapshot_and_uninstall_fail_closed_without_install() {
     assert_eq!(
         envelope(&snapshot_unknown)["error"]["code"].as_str(),
         Some("unsupported_command")
+    );
+}
+
+#[test]
+fn self_update_and_rollback_route_spellings_and_fail_closed_without_an_install() {
+    let check = postquay(&["self", "update", "--check", "--json"]);
+    assert_eq!(check.status.code(), Some(2));
+    assert_eq!(
+        envelope(&check)["error"]["code"].as_str(),
+        Some("invalid_request"),
+        "a source build must not claim a managed install"
+    );
+
+    let update = postquay(&["self", "update", "--json"]);
+    assert_eq!(update.status.code(), Some(2));
+    assert_eq!(
+        envelope(&update)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    let rollback = postquay(&["self", "rollback", "--yes", "--json"]);
+    assert_eq!(rollback.status.code(), Some(2));
+    assert_eq!(
+        envelope(&rollback)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    // --check never mutates, so it refuses --yes and --allow-downgrade.
+    let check_yes = postquay(&["self", "update", "--check", "--yes"]);
+    assert_eq!(check_yes.status.code(), Some(2));
+    assert_eq!(
+        envelope(&check_yes)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+    let check_downgrade = postquay(&["self", "update", "--check", "--allow-downgrade"]);
+    assert_eq!(check_downgrade.status.code(), Some(2));
+    assert_eq!(
+        envelope(&check_downgrade)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    let duplicate_version =
+        postquay(&["self", "update", "--version", "0.1.0", "--version", "0.1.1"]);
+    assert_eq!(duplicate_version.status.code(), Some(2));
+    assert_eq!(
+        envelope(&duplicate_version)["error"]["code"].as_str(),
+        Some("invalid_request")
+    );
+
+    let unknown_update = postquay(&["self", "update", "--bogus"]);
+    assert_eq!(unknown_update.status.code(), Some(2));
+    assert_eq!(
+        envelope(&unknown_update)["error"]["code"].as_str(),
+        Some("unsupported_command")
+    );
+
+    let unknown_rollback = postquay(&["self", "rollback", "--bogus"]);
+    assert_eq!(unknown_rollback.status.code(), Some(2));
+    assert_eq!(
+        envelope(&unknown_rollback)["error"]["code"].as_str(),
+        Some("unsupported_command")
+    );
+
+    let duplicate_yes = postquay(&["self", "rollback", "--yes", "--yes"]);
+    assert_eq!(duplicate_yes.status.code(), Some(2));
+    assert_eq!(
+        envelope(&duplicate_yes)["error"]["code"].as_str(),
+        Some("invalid_request")
     );
 }

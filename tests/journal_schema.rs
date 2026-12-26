@@ -1111,3 +1111,31 @@ fn self_snapshot_refuses_a_missing_or_newer_journal() {
     );
     let _ = fs::remove_dir_all(&newer);
 }
+
+#[test]
+fn the_update_state_adds_no_journal_table_or_migration() {
+    let home = home();
+    let database = home.join("journal.sqlite");
+    fs::copy(fixture(), &database).expect("copy fixture");
+    let guard = start(&home);
+    wait_ready(&home);
+    stop(&home, guard);
+    assert_eq!(version(&database), 19);
+    let connection = rusqlite::Connection::open(&database).expect("open database");
+    let update_tables: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table'
+             AND (name LIKE '%update%' OR name LIKE '%release%' OR name LIKE '%rollback%')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("update table count");
+    assert_eq!(
+        update_tables, 0,
+        "F-062 must keep update state in files, not migration 20"
+    );
+    let max_version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("user_version");
+    assert_eq!(max_version, 19);
+}

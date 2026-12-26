@@ -8,7 +8,8 @@
 //! disconnect, mutations are gated while state is uncertain, and the worker
 //! retries until the service returns.
 
-use crate::service;
+use crate::domain::{self, Envelope, ErrorBody};
+use crate::service::{self, ServiceError};
 use crate::snapshot::COORDINATION_STALE_AFTER;
 use crate::terminal;
 use crate::ui;
@@ -599,6 +600,16 @@ pub enum OperatorAction {
         profile: String,
         job_id: String,
     },
+    /// Read the local update state for Settings -> Updates (F-062).
+    UpdateStatus,
+    /// Run `self update --check` after an explicit operator request (F-062).
+    UpdateCheck,
+    /// Install the checked release after the typed UPDATE phrase (F-062).
+    UpdateApply,
+    /// Preview the previous release before the typed ROLLBACK phrase (F-062).
+    RollbackPreview,
+    /// Restore the previous verified release after the typed phrase (F-062).
+    RollbackApply,
     /// Detach one remote channel locally and persistently (F-039/F-043).
     Detach {
         channel: String,
@@ -690,6 +701,8 @@ pub enum LiveView {
     History,
     /// The content-free wake activity view opened with W (F-051).
     Wake,
+    /// Settings -> Updates opened with `,` (F-062).
+    Updates,
 }
 
 /// One bounded coordination read, parsed from the operator IPC response. IDs,
@@ -2023,6 +2036,10 @@ pub enum CoordFormKind {
     HistoryPolicy { server_channel: String },
     /// W: the typed DISABLE confirmation for one binding's host wake (F-051).
     WakeDisableConfirm { binding_id: String },
+    /// Settings -> Updates: the typed UPDATE confirmation (F-062).
+    UpdateConfirm,
+    /// Settings -> Updates: the typed ROLLBACK confirmation (F-062).
+    RollbackConfirm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2054,6 +2071,8 @@ impl CoordForm {
             CoordFormKind::HistoryTrimConfirm { phrase, .. } => Some(phrase.clone()),
             CoordFormKind::HistoryPolicy { .. } => None,
             CoordFormKind::WakeDisableConfirm { .. } => Some("DISABLE".to_owned()),
+            CoordFormKind::UpdateConfirm => Some("UPDATE".to_owned()),
+            CoordFormKind::RollbackConfirm => Some("ROLLBACK".to_owned()),
         }
     }
 
@@ -2793,6 +2812,157 @@ pub struct LiveState {
     pub pending_transfer: Option<PendingTransfer>,
     /// A follow-up action to submit once the current one finishes.
     pub pending_action: Option<OperatorAction>,
+    /// Settings -> Updates local state, checked release and rollback preview.
+    pub update_status: Option<UpdateStatusView>,
+    pub update_check: Option<UpdateCheckView>,
+    pub update_preview: Option<RollbackPreviewView>,
+    pub update_error: Option<String>,
+    pub update_loading: bool,
+}
+
+/// The local update state shown by Settings -> Updates (F-062). It is a
+/// bounded, content-free view of `updates/state.json` and the journal counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateStatusView {
+    pub managed: bool,
+    pub current_release: Option<String>,
+    pub current_seq: Option<u64>,
+    pub previous_release: Option<String>,
+    pub pending_phase: Option<String>,
+    pub last_outcome: Option<String>,
+    pub rollback_available: bool,
+    pub queued: i64,
+    pub held: i64,
+    pub schema_version: Option<i64>,
+}
+
+impl UpdateStatusView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            managed: value
+                .get("managed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            current_release: value
+                .get("current_release")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 64)),
+            current_seq: value.get("current_release_seq").and_then(Value::as_u64),
+            previous_release: value
+                .get("previous_version")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 64)),
+            pending_phase: value
+                .get("pending_phase")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 32)),
+            last_outcome: value
+                .get("last_outcome")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 32)),
+            rollback_available: value
+                .get("rollback_available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            queued: value.get("queued").and_then(Value::as_i64).unwrap_or(0),
+            held: value.get("held").and_then(Value::as_i64).unwrap_or(0),
+            schema_version: value.get("schema_version").and_then(Value::as_i64),
+        })
+    }
+}
+
+/// The checked release shown only after an explicit `U` check (F-062).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheckView {
+    pub available_version: String,
+    pub available_seq: u64,
+    pub target: String,
+    pub current: bool,
+    pub downgrade: bool,
+    pub replay: bool,
+    pub expires_at: String,
+    pub notes: String,
+}
+
+impl UpdateCheckView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            available_version: value
+                .get("available_version")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 64))
+                .unwrap_or_default(),
+            available_seq: value
+                .get("available_release_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            target: value
+                .get("target")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 40))
+                .unwrap_or_default(),
+            current: value
+                .get("current")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            downgrade: value
+                .get("downgrade")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            replay: value
+                .get("replay")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            expires_at: value
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 32))
+                .unwrap_or_default(),
+            notes: value
+                .get("notes")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 200))
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// The rollback impact preview shown before the typed ROLLBACK phrase (F-062).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackPreviewView {
+    pub current_version: String,
+    pub previous_version: String,
+    pub schema_version: i64,
+    pub queued: i64,
+    pub held: i64,
+    pub newer_writes: bool,
+}
+
+impl RollbackPreviewView {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            current_version: value
+                .get("current_version")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 64))
+                .unwrap_or_default(),
+            previous_version: value
+                .get("previous_version")
+                .and_then(Value::as_str)
+                .map(|value| sanitize(value, 64))
+                .unwrap_or_default(),
+            schema_version: value
+                .get("schema_version")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            queued: value.get("queued").and_then(Value::as_i64).unwrap_or(0),
+            held: value.get("held").and_then(Value::as_i64).unwrap_or(0),
+            newer_writes: value
+                .get("newer_writes")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
 }
 
 /// The exact items and target a transfer preview was run for.
@@ -3543,6 +3713,111 @@ impl LiveState {
                     self.lifecycle_job_error = Some(outcome.message.clone());
                 }
             }
+            OperatorAction::UpdateStatus => {
+                self.update_loading = false;
+                if outcome.ok {
+                    match outcome.data.as_ref().and_then(UpdateStatusView::from_value) {
+                        Some(status) => {
+                            self.update_status = Some(status);
+                            self.update_error = None;
+                        }
+                        None => {
+                            self.update_status = None;
+                            self.update_error =
+                                Some("The update read returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.update_status = None;
+                    self.update_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::UpdateCheck => {
+                self.update_loading = false;
+                if outcome.ok {
+                    match outcome.data.as_ref().and_then(UpdateCheckView::from_value) {
+                        Some(check) => {
+                            self.update_check = Some(check.clone());
+                            self.update_error = None;
+                            if check.current {
+                                self.set_action_notice(
+                                    "This release is current; no update is needed.",
+                                    false,
+                                    false,
+                                );
+                            } else if check.replay {
+                                self.set_action_notice(
+                                    "The checked release repeats a recorded sequence.",
+                                    true,
+                                    false,
+                                );
+                            } else {
+                                self.open_update_confirm();
+                            }
+                        }
+                        None => {
+                            self.update_check = None;
+                            self.update_error =
+                                Some("The update check returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.update_check = None;
+                    self.update_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::UpdateApply => {
+                self.update_loading = false;
+                self.coord_form = None;
+                if outcome.ok {
+                    self.update_check = None;
+                    self.pending_action = Some(OperatorAction::UpdateStatus);
+                } else {
+                    self.update_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::RollbackPreview => {
+                self.update_loading = false;
+                if outcome.ok {
+                    match outcome
+                        .data
+                        .as_ref()
+                        .and_then(RollbackPreviewView::from_value)
+                    {
+                        Some(preview) => {
+                            self.update_preview = Some(preview.clone());
+                            self.update_error = None;
+                            if preview.newer_writes {
+                                self.set_action_notice(
+                                    "The journal has newer writes; rollback is refused.",
+                                    true,
+                                    false,
+                                );
+                            } else {
+                                self.open_rollback_confirm();
+                            }
+                        }
+                        None => {
+                            self.update_preview = None;
+                            self.update_error =
+                                Some("The rollback preview returned no usable data.".to_owned());
+                        }
+                    }
+                } else {
+                    self.update_preview = None;
+                    self.update_error = Some(outcome.message.clone());
+                }
+            }
+            OperatorAction::RollbackApply => {
+                self.update_loading = false;
+                self.coord_form = None;
+                if outcome.ok {
+                    self.update_preview = None;
+                    self.pending_action = Some(OperatorAction::UpdateStatus);
+                } else {
+                    self.update_error = Some(outcome.message.clone());
+                }
+            }
             OperatorAction::Detach { .. } if outcome.ok => {
                 self.view = LiveView::Channels;
                 self.show_help = false;
@@ -3912,6 +4187,18 @@ impl LiveState {
                     scope: "local".to_owned(),
                 })
             }
+            LiveView::Updates => {
+                self.view = LiveView::Updates;
+                self.update_status = None;
+                self.update_check = None;
+                self.update_preview = None;
+                self.update_error = None;
+                self.update_loading = true;
+                self.coord_form = None;
+                self.action_notice = None;
+                // An explicit local read only; no release host is contacted.
+                KeyAction::Submit(OperatorAction::UpdateStatus)
+            }
             _ => {
                 let Some((channel, profile)) = self.selected_remote() else {
                     self.set_action_notice(
@@ -3974,6 +4261,11 @@ impl LiveState {
                 self.history_policy_loading = false;
                 self.history_target = None;
                 self.clear_join();
+                self.update_status = None;
+                self.update_check = None;
+                self.update_preview = None;
+                self.update_error = None;
+                self.update_loading = false;
                 self.set_action_notice("Closed · no changes", false, false);
                 KeyAction::Continue
             }
@@ -3987,6 +4279,33 @@ impl LiveState {
                     self.selection += 1;
                 }
                 KeyAction::Continue
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') if self.view == LiveView::Updates => {
+                if self.update_loading {
+                    self.set_action_notice("An update read is still running.", true, false);
+                    return KeyAction::Continue;
+                }
+                self.update_loading = true;
+                self.update_error = None;
+                self.update_check = None;
+                KeyAction::Submit(OperatorAction::UpdateCheck)
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') if self.view == LiveView::Updates => {
+                if self.update_loading {
+                    self.set_action_notice("An update read is still running.", true, false);
+                    return KeyAction::Continue;
+                }
+                self.update_loading = true;
+                self.update_error = None;
+                self.update_preview = None;
+                KeyAction::Submit(OperatorAction::RollbackPreview)
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') if self.view == LiveView::Updates => {
+                self.update_loading = true;
+                self.update_error = None;
+                self.update_check = None;
+                self.update_preview = None;
+                KeyAction::Submit(OperatorAction::UpdateStatus)
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 if self.view == LiveView::Wake {
@@ -4146,6 +4465,7 @@ impl LiveState {
                 .selected_channel()
                 .and_then(|channel| channel.wake.as_ref())
                 .map_or(0, |block| block.bindings.len()),
+            LiveView::Updates => 0,
             _ => 0,
         }
     }
@@ -4206,6 +4526,7 @@ impl LiveState {
             LiveView::Lifecycle => self.open_lifecycle_confirm_from_preview(),
             LiveView::History => KeyAction::Continue,
             LiveView::Wake => KeyAction::Continue,
+            LiveView::Updates => KeyAction::Continue,
             LiveView::Join | LiveView::Channels => KeyAction::Continue,
         }
     }
@@ -5246,6 +5567,46 @@ impl LiveState {
                     confirm: (!confirm.is_empty()).then_some(confirm),
                 })
             }
+            CoordFormKind::UpdateConfirm => {
+                if self.view != LiveView::Updates {
+                    form.error = "Open Settings -> Updates with `,` first.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                let Some(check) = self.update_check.as_ref() else {
+                    form.error = "The update check expired; press U again.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                };
+                if check.current {
+                    form.error = "This release is already current.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                self.coord_form = None;
+                self.update_loading = true;
+                KeyAction::Submit(OperatorAction::UpdateApply)
+            }
+            CoordFormKind::RollbackConfirm => {
+                if self.view != LiveView::Updates {
+                    form.error = "Open Settings -> Updates with `,` first.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                if self
+                    .update_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.newer_writes)
+                {
+                    form.error =
+                        "The journal has newer writes; rollback would lose them.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                self.coord_form = None;
+                self.update_loading = true;
+                KeyAction::Submit(OperatorAction::RollbackApply)
+            }
             CoordFormKind::WakeDisableConfirm { binding_id } => {
                 if let Some(reason) = self.mutation_block() {
                     form.error = reason.to_owned();
@@ -5292,6 +5653,38 @@ impl LiveState {
                 })
             }
         }
+    }
+
+    fn open_update_confirm(&mut self) {
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::UpdateConfirm,
+            fields: vec![CoordField {
+                label: "Type UPDATE",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: String::new(),
+            channel_name: String::new(),
+            profile: String::new(),
+            error: String::new(),
+        });
+    }
+
+    fn open_rollback_confirm(&mut self) {
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::RollbackConfirm,
+            fields: vec![CoordField {
+                label: "Type ROLLBACK",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: String::new(),
+            channel_name: String::new(),
+            profile: String::new(),
+            error: String::new(),
+        });
     }
 
     pub fn handle_key(&mut self, code: KeyCode) -> KeyAction {
@@ -5377,6 +5770,7 @@ impl LiveState {
             KeyCode::Char('z') | KeyCode::Char('Z') => self.open_view(LiveView::History),
             KeyCode::Char('w') | KeyCode::Char('W') => self.open_wake_view(),
             KeyCode::Char('y') | KeyCode::Char('Y') => self.open_view(LiveView::Lifecycle),
+            KeyCode::Char(',') => self.open_view(LiveView::Updates),
             KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => KeyAction::Quit,
             KeyCode::Char('r') | KeyCode::Char('R') => KeyAction::Refresh,
             KeyCode::Char('i') | KeyCode::Char('I') => {
@@ -5663,6 +6057,23 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
                 false,
             )
         }
+        OperatorAction::UpdateStatus => {
+            update_result(crate::self_update::update_status().map(|report| report.to_json()))
+        }
+        OperatorAction::UpdateCheck => update_result(
+            crate::self_update::update_check(&crate::self_update::UpdateOptions::default())
+                .map(|report| report.to_json()),
+        ),
+        OperatorAction::UpdateApply => update_result(
+            crate::self_update::update(&crate::self_update::UpdateOptions::default())
+                .map(|report| report.to_json()),
+        ),
+        OperatorAction::RollbackPreview => {
+            update_result(crate::self_update::rollback_preview().map(|report| report.to_json()))
+        }
+        OperatorAction::RollbackApply => {
+            update_result(crate::self_update::rollback().map(|report| report.to_json()))
+        }
         OperatorAction::Detach { channel, profile } => {
             // The terminal detach never settles pending work implicitly; the
             // CLI exposes the explicit keep, discard and export flags.
@@ -5711,6 +6122,17 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
         Ok(value) => outcome_from_envelope(action, &value),
         Err(error) => outcome_from_error(error),
     }
+}
+
+/// Wrap an update result in the same versioned envelope the IPC commands use,
+/// so the terminal renders a refusal exactly like the CLI.
+fn update_result(result: Result<Value, ErrorBody>) -> Result<Value, ServiceError> {
+    Ok(match result {
+        Ok(data) => {
+            Envelope::success(domain::request_id(), json!({"service": "operator"}), data).to_json()
+        }
+        Err(error) => Envelope::failure(domain::request_id(), error).to_json(),
+    })
 }
 
 fn outcome_from_envelope(action: &OperatorAction, value: &Value) -> ActionOutcome {
@@ -5894,6 +6316,33 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
         OperatorAction::JobStatus { job_id, .. } => format!("Job {job_id} read."),
         OperatorAction::WakeDisable { .. } => {
             "Host wake disabled · pending wakes cancelled.".to_owned()
+        }
+        OperatorAction::UpdateStatus => "Update state read.".to_owned(),
+        OperatorAction::UpdateCheck => {
+            let version = data_str(data, "available_version");
+            format!("Checked release {version} · type UPDATE to install.")
+        }
+        OperatorAction::UpdateApply => {
+            let outcome = data_str(data, "outcome");
+            if outcome == "current" {
+                "This release is current; no changes.".to_owned()
+            } else {
+                format!(
+                    "Updated to {} · service {} · queued {} · held {}.",
+                    data_str(data, "to_version"),
+                    data_str(data, "service_state"),
+                    data.and_then(|data| data.get("queued"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    data.and_then(|data| data.get("held"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                )
+            }
+        }
+        OperatorAction::RollbackPreview => "Rollback preview ready · type ROLLBACK.".to_owned(),
+        OperatorAction::RollbackApply => {
+            format!("Rolled back to {}.", data_str(data, "to_version"))
         }
         OperatorAction::Detach { channel, .. } => {
             format!("Detached {channel} locally · no server call.")
@@ -8458,5 +8907,177 @@ mod tests {
         assert!(full.contains("^v Channel"), "{full}");
         assert!(full.contains("U Resume"), "{full}");
         assert!(full.contains("Q Detach"), "{full}");
+    }
+
+    #[test]
+    fn settings_updates_reads_locally_and_never_starts_a_background_check() {
+        let mut state = LiveState::default();
+        let action = state.open_view(LiveView::Updates);
+        assert_eq!(state.view, LiveView::Updates);
+        assert!(
+            matches!(action, KeyAction::Submit(OperatorAction::UpdateStatus)),
+            "opening Settings -> Updates must only read local state"
+        );
+        assert!(state.update_check.is_none());
+        assert!(state.update_preview.is_none());
+        assert!(state.update_loading);
+
+        state.update_status = Some(UpdateStatusView {
+            managed: false,
+            current_release: None,
+            current_seq: None,
+            previous_release: None,
+            pending_phase: None,
+            last_outcome: None,
+            rollback_available: false,
+            queued: 0,
+            held: 0,
+            schema_version: Some(19),
+        });
+        state.update_loading = false;
+        let screen = text(&render(&state, 120, 30, true));
+        assert!(screen.contains("SETTINGS · UPDATES"), "{screen}");
+        assert!(screen.contains("Unmanaged source build"), "{screen}");
+        assert!(
+            screen.contains("No release host is contacted unless you press U."),
+            "{screen}"
+        );
+        assert!(screen.contains("schema 19"), "{screen}");
+    }
+
+    #[test]
+    fn updates_and_rollback_require_the_typed_phrase_and_a_fresh_check() {
+        let mut state = LiveState {
+            view: LiveView::Updates,
+            ..LiveState::default()
+        };
+
+        let mut form = CoordForm {
+            kind: CoordFormKind::UpdateConfirm,
+            fields: vec![CoordField {
+                label: "Type UPDATE",
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: String::new(),
+            channel_name: String::new(),
+            profile: String::new(),
+            error: String::new(),
+        };
+        let action = state.submit_coord_form(form.clone());
+        assert!(matches!(action, KeyAction::Continue));
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .is_some_and(|form| form.error.contains("UPDATE")),
+            "a missing check must keep the form open"
+        );
+
+        state.update_check = Some(UpdateCheckView {
+            available_version: "0.1.1".into(),
+            available_seq: 2,
+            target: env!("POSTQUAY_TARGET").into(),
+            current: false,
+            downgrade: false,
+            replay: false,
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            notes: String::new(),
+        });
+        form.fields[0].value = "update".into();
+        let action = state.submit_coord_form(form.clone());
+        assert!(matches!(action, KeyAction::Continue));
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .is_some_and(|form| form.error.contains("exactly")),
+            "the phrase must match exactly"
+        );
+        form.fields[0].value = "UPDATE".into();
+        let action = state.submit_coord_form(form);
+        assert!(
+            matches!(action, KeyAction::Submit(OperatorAction::UpdateApply)),
+            "the typed phrase submits exactly one update"
+        );
+        assert!(state.coord_form.is_none());
+
+        state.update_preview = Some(RollbackPreviewView {
+            current_version: "0.1.1".into(),
+            previous_version: "0.1.0".into(),
+            schema_version: 19,
+            queued: 1,
+            held: 0,
+            newer_writes: true,
+        });
+        let rollback = CoordForm {
+            kind: CoordFormKind::RollbackConfirm,
+            fields: vec![CoordField {
+                label: "Type ROLLBACK",
+                value: "ROLLBACK".into(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: String::new(),
+            channel_name: String::new(),
+            profile: String::new(),
+            error: String::new(),
+        };
+        let action = state.submit_coord_form(rollback.clone());
+        assert!(matches!(action, KeyAction::Continue));
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .is_some_and(|form| form.error.contains("newer writes")),
+            "newer writes must block the rollback"
+        );
+
+        state.update_preview = Some(RollbackPreviewView {
+            newer_writes: false,
+            ..rollback_preview_value()
+        });
+        let action = state.submit_coord_form(rollback);
+        assert!(
+            matches!(action, KeyAction::Submit(OperatorAction::RollbackApply)),
+            "an unchanged journal allows one rollback"
+        );
+    }
+
+    fn rollback_preview_value() -> RollbackPreviewView {
+        RollbackPreviewView {
+            current_version: "0.1.1".into(),
+            previous_version: "0.1.0".into(),
+            schema_version: 19,
+            queued: 1,
+            held: 0,
+            newer_writes: false,
+        }
+    }
+
+    #[test]
+    fn an_unmanaged_settings_read_reports_the_install_requirement() {
+        let value = json!({
+            "managed": false,
+            "queued": 0,
+            "held": 0,
+            "schema_version": 19,
+        });
+        let status = UpdateStatusView::from_value(&value).expect("status");
+        assert!(!status.managed);
+        assert_eq!(status.schema_version, Some(19));
+        let check = UpdateCheckView::from_value(&json!({
+            "available_version": "0.1.1",
+            "available_release_seq": 2,
+            "target": env!("POSTQUAY_TARGET"),
+            "current": false,
+            "downgrade": false,
+            "replay": false,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "notes": "",
+        }))
+        .expect("check");
+        assert_eq!(check.available_seq, 2);
     }
 }

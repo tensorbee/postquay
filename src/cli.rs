@@ -428,6 +428,16 @@ enum Route {
         json: bool,
     },
     SelfSnapshot(SelfSnapshotOptions),
+    SelfUpdate {
+        options: self_update::UpdateOptions,
+        check: bool,
+        yes: bool,
+        json: bool,
+    },
+    SelfRollback {
+        yes: bool,
+        json: bool,
+    },
     Uninstall(UninstallOptions),
     Failure(ErrorBody),
 }
@@ -603,6 +613,13 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::Version { json } => version_command(json),
         Route::SelfVerify { options, json } => self_verify(options, json),
         Route::SelfSnapshot(options) => self_snapshot(options),
+        Route::SelfUpdate {
+            options,
+            check,
+            yes,
+            json,
+        } => self_update_command(options, check, yes, json),
+        Route::SelfRollback { yes, json } => self_rollback_command(yes, json),
         Route::Uninstall(options) => uninstall_command(options),
         Route::Failure(error) => failure(error),
     }
@@ -803,6 +820,8 @@ fn route_self(args: &[String]) -> Route {
     match args {
         [command, rest @ ..] if command == "verify" => route_self_verify(rest),
         [command, rest @ ..] if command == "snapshot" => route_self_snapshot(rest),
+        [command, rest @ ..] if command == "update" => route_self_update(rest),
+        [command, rest @ ..] if command == "rollback" => route_self_rollback(rest),
         [] => Route::Failure(ErrorBody::missing_command()),
         _ => Route::Failure(ErrorBody::unsupported()),
     }
@@ -984,6 +1003,92 @@ fn route_self_snapshot(args: &[String]) -> Route {
         }
     }
     Route::SelfSnapshot(options)
+}
+
+fn route_self_update(args: &[String]) -> Route {
+    let mut options = self_update::UpdateOptions::default();
+    let mut check = false;
+    let mut yes = false;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--check" => {
+                if check {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                check = true;
+                index += 1;
+            }
+            "--version" => {
+                if options.version.is_some() {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let Some(value) = path_value(args, index) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                options.version = Some(value);
+                index += 2;
+            }
+            "--allow-downgrade" => {
+                if options.allow_downgrade {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                options.allow_downgrade = true;
+                index += 1;
+            }
+            "--yes" => {
+                if yes {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                yes = true;
+                index += 1;
+            }
+            "--json" => {
+                if json {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                json = true;
+                index += 1;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    if check && (yes || options.allow_downgrade) {
+        return Route::Failure(ErrorBody::invalid_request());
+    }
+    Route::SelfUpdate {
+        options,
+        check,
+        yes,
+        json,
+    }
+}
+
+fn route_self_rollback(args: &[String]) -> Route {
+    let mut yes = false;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--yes" => {
+                if yes {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                yes = true;
+                index += 1;
+            }
+            "--json" => {
+                if json {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                json = true;
+                index += 1;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    Route::SelfRollback { yes, json }
 }
 
 fn route_uninstall(args: &[String]) -> Route {
@@ -3819,6 +3924,191 @@ fn self_snapshot(options: SelfSnapshotOptions) -> ExitCode {
     }
 }
 
+fn self_update_command(
+    options: self_update::UpdateOptions,
+    check: bool,
+    yes: bool,
+    json: bool,
+) -> ExitCode {
+    if check {
+        return match self_update::update_check(&options) {
+            Ok(report) => {
+                if json {
+                    println!(
+                        "{}",
+                        Envelope::success(
+                            domain::request_id(),
+                            json!({"service": "operator"}),
+                            report.to_json()
+                        )
+                    );
+                } else {
+                    println!(
+                        "current postquay {} (release_seq {}) · available {} for {} · {} · expires {}",
+                        report.current_release,
+                        report.current_seq,
+                        report.available_version,
+                        report.target,
+                        if report.current {
+                            "already current"
+                        } else if report.downgrade {
+                            "downgrade"
+                        } else if report.replay {
+                            "replayed sequence"
+                        } else {
+                            "compatible"
+                        },
+                        report.expires_at
+                    );
+                    if !report.notes.is_empty() {
+                        println!("notes: {}", report.notes);
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => failure(error),
+        };
+    }
+    if !yes {
+        // A no-op needs no confirmation; otherwise preview and require the
+        // typed phrase (or `--yes`) before any mutation.
+        match self_update::update_check(&options) {
+            Ok(report) if report.current => {
+                if json {
+                    println!(
+                        "{}",
+                        Envelope::success(
+                            domain::request_id(),
+                            json!({"service": "operator"}),
+                            json!({
+                                "command": "update",
+                                "outcome": "current",
+                                "current_version": report.current_version,
+                                "current_release": report.current_release,
+                                "release_seq": report.current_seq,
+                                "installed": false,
+                            })
+                        )
+                    );
+                } else {
+                    println!(
+                        "postquay {} is current; no changes.",
+                        report.current_release
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Ok(report) => {
+                println!(
+                    "update preview: {} -> {} for {} (release_seq {})",
+                    report.current_release,
+                    report.available_version,
+                    report.target,
+                    report.available_seq
+                );
+                if report.downgrade {
+                    println!("warning: this is an older release and needs --allow-downgrade.");
+                }
+                if typed_confirmation("Type UPDATE to confirm: ", "UPDATE").is_none() {
+                    return failure(ErrorBody::confirmation_required());
+                }
+            }
+            Err(error) => return failure(error),
+        }
+    }
+    match self_update::update(&options) {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    Envelope::success(
+                        domain::request_id(),
+                        json!({"service": "operator"}),
+                        report.to_json()
+                    )
+                );
+            } else if report.outcome == "current" {
+                println!("postquay {} is current; no changes.", report.to_version);
+            } else {
+                println!(
+                    "updated postquay {} -> {} (release_seq {}); service {}; queued {}; held {}",
+                    report.from_version,
+                    report.to_version,
+                    report.release_seq,
+                    report.service_state,
+                    report.queued,
+                    report.held
+                );
+                if let Some(recovered) = report.recovered.as_deref() {
+                    println!("recovery: {recovered}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => failure(error),
+    }
+}
+
+fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
+    let preview = match self_update::rollback_preview() {
+        Ok(preview) => preview,
+        Err(error) => return failure(error),
+    };
+    if preview.newer_writes {
+        return failure(ErrorBody::rollback_would_lose_writes().with_details(json!({
+            "current_release": preview.current_version,
+            "previous_release": preview.previous_version,
+            "queued": preview.queued,
+            "held": preview.held,
+            "recovery": [
+                "keep the current release",
+                "or restore the pre-update snapshot explicitly and accept the data loss"
+            ],
+        })));
+    }
+    if !json {
+        println!(
+            "rollback preview: {} -> {}; schema {}; queued {}; held {}; newer writes {}",
+            preview.current_version,
+            preview.previous_version,
+            preview.schema_version,
+            preview.queued,
+            preview.held,
+            preview.newer_writes
+        );
+    }
+    if !yes && typed_confirmation("Type ROLLBACK to confirm: ", "ROLLBACK").is_none() {
+        return failure(ErrorBody::confirmation_required());
+    }
+    match self_update::rollback() {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    Envelope::success(
+                        domain::request_id(),
+                        json!({"service": "operator"}),
+                        report.to_json()
+                    )
+                );
+            } else {
+                println!(
+                    "rolled back postquay {} -> {} (release_seq {}); schema {}; queued {}; held {}; snapshot restored {}",
+                    report.from_version,
+                    report.to_version,
+                    report.release_seq,
+                    report.schema_version,
+                    report.queued,
+                    report.held,
+                    report.snapshot_restored
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => failure(error),
+    }
+}
+
 fn uninstall_command(options: UninstallOptions) -> ExitCode {
     match self_update::uninstall(options.yes, options.purge_data) {
         Ok(report) => {
@@ -5052,6 +5342,7 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
             false,
             "The local service returned an invalid response.",
         ),
+        service::ServiceError::Update(error) => error,
     }
 }
 
@@ -5194,6 +5485,32 @@ Usage:
                                 migrates or writes a journal row; a missing
                                 journal is not_found (3), a newer schema is
                                 schema_newer (2).
+  postquay self update --check [--version V] [--json]
+                                Verify the signed stable (or pinned) manifest and
+                                report current and available versions, target,
+                                compatibility, expiry and release notes without
+                                installing, stopping or writing anything.
+  postquay self update [--version V] [--allow-downgrade] [--yes] [--json]
+                                Install the latest compatible stable release, or
+                                the pinned version. A no-op succeeds unchanged. A
+                                pinned older release needs --allow-downgrade and
+                                otherwise is downgrade_refused (2). It takes one
+                                updater lock, stages on the destination
+                                filesystem, snapshots before a migration, checks
+                                the version, protocol, schema and doctor health
+                                before releasing the queue, restarts only
+                                previously running services, keeps stopped
+                                channels stopped and preserves queued, held and
+                                uncertain work. A package-managed install is
+                                package_managed (2); a client update never
+                                upgrades a server.
+  postquay self rollback [--yes] [--json]
+                                Preview and restore the previous verified release
+                                and compatible snapshot. It refuses
+                                rollback_would_lose_writes (6) when the
+                                content-free journal fingerprint shows newer
+                                writes, never lowers last_release_seq, and
+                                reports recovery steps.
   postquay uninstall [--yes] [--purge-data] [--json]
                                 Remove only the paths recorded as owned by
                                 install.json and the marked PATH block. A digest

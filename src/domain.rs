@@ -812,6 +812,69 @@ impl ErrorBody {
         )
     }
 
+    /// Another updater already holds the update lock (F-062).
+    pub fn update_in_progress() -> Self {
+        Self::new(
+            "update_in_progress",
+            true,
+            "Another updater holds the update lock; retry after it finishes.",
+        )
+    }
+
+    /// A package-managed install must be upgraded by its package manager (F-062).
+    pub fn package_managed() -> Self {
+        Self::new(
+            "package_managed",
+            false,
+            "This install is package-managed; use the package manager's upgrade command.",
+        )
+    }
+
+    /// The update destination lacks the free space the plan requires (F-062).
+    pub fn insufficient_storage() -> Self {
+        Self::new(
+            "insufficient_storage",
+            true,
+            "The update destination does not have enough free space.",
+        )
+    }
+
+    /// No verified previous release or compatible snapshot can be restored (F-062).
+    pub fn rollback_unavailable() -> Self {
+        Self::new(
+            "rollback_unavailable",
+            false,
+            "No verified previous release or compatible snapshot is available.",
+        )
+    }
+
+    /// The journal changed since the update; a rollback would lose newer writes (F-062).
+    pub fn rollback_would_lose_writes() -> Self {
+        Self::new(
+            "rollback_would_lose_writes",
+            false,
+            "The journal contains newer writes; restoring the previous release would lose them.",
+        )
+    }
+
+    /// The previous release or snapshot could not be restored (F-062).
+    pub fn rollback_failed() -> Self {
+        Self::new(
+            "rollback_failed",
+            false,
+            "The previous release or its compatible snapshot could not be restored.",
+        )
+    }
+
+    /// The replacement failed its post-update health check (F-062).
+    pub fn update_health_failed() -> Self {
+        Self::new(
+            "update_health_failed",
+            false,
+            "The new release failed its version, protocol, schema or doctor health check.",
+        )
+    }
+
     /// The local journal schema is newer than this build supports (F-057).
     pub fn schema_newer() -> Self {
         Self::new(
@@ -1341,7 +1404,12 @@ impl ErrorBody {
             "release_unverified" | "release_expired" => 8,
             "release_replay" | "install_conflict" | "uninstall_conflict" => 6,
             "release_incompatible" | "downgrade_refused" | "schema_newer" => 2,
-            "version_unavailable" => 3,
+            "version_unavailable" | "rollback_unavailable" => 3,
+            // F-062: an update lock conflict and a write-loss rollback refusal
+            // are conflicts; a failed replacement or restore is exit 8.
+            "update_in_progress" | "rollback_would_lose_writes" => 6,
+            "rollback_failed" | "update_health_failed" => 8,
+            "package_managed" => 2,
             _ => 2,
         }
     }

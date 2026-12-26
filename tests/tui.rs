@@ -2108,3 +2108,79 @@ fn history_f_previews_and_applies_a_local_trim_without_rendering_content() {
     wait_exit(&mut service);
     cleanup(&home);
 }
+
+#[test]
+fn settings_updates_opens_with_comma_and_never_contacts_a_host_unasked() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    let mut view = Pty::spawn(&home, 110, 34, false);
+    assert!(
+        view.wait_text("Live", Duration::from_secs(5)),
+        "live view did not start: {:?}",
+        view.text()
+    );
+
+    view.send(b",");
+    assert!(
+        view.wait_text("SETTINGS · UPDATES", Duration::from_secs(5)),
+        "Settings -> Updates did not open: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("Unmanaged source build", Duration::from_secs(5)),
+        "an unmanaged build was not reported: {:?}",
+        view.text()
+    );
+    assert!(
+        view.text()
+            .contains("No release host is contacted unless you press U."),
+        "the operator-only rule was not shown: {:?}",
+        view.text()
+    );
+
+    // U on an unmanaged source build fails before any host is contacted; the
+    // view reports the install requirement and opens no confirmation form.
+    view.send(b"u");
+    assert!(
+        view.wait_text("not a managed install", Duration::from_secs(5)),
+        "the unmanaged refusal was not shown: {:?}",
+        view.text()
+    );
+    assert!(
+        !view.text().contains("CONFIRM · UPDATE"),
+        "an unmanaged check opened a confirmation: {:?}",
+        view.text()
+    );
+
+    view.send(b"\x1b");
+    assert!(
+        view.wait_gone("SETTINGS · UPDATES", Duration::from_secs(5)),
+        "Esc did not close Settings: {:?}",
+        view.text()
+    );
+    assert!(
+        view.wait_text("Live", Duration::from_secs(5)),
+        "the live view did not return: {:?}",
+        view.text()
+    );
+
+    view.send(b"?");
+    assert!(
+        view.wait_text("POSTQUAY HELP", Duration::from_secs(5)),
+        "help overlay did not open: {:?}",
+        view.text()
+    );
+    let help = view.text();
+    for needle in ["Settings", "UPDATE", "ROLLBACK"] {
+        assert!(help.contains(needle), "help missing {needle:?}:\n{help}");
+    }
+    view.send(b"\x1b");
+    assert!(view.wait_gone("POSTQUAY HELP", Duration::from_secs(5)));
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}

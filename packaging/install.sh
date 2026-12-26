@@ -684,8 +684,8 @@ write_install_record() {
       previous_json=\"$existing_previous\"
     fi
   fi
-  printf '{"format_version":1,"version":"%s","release_version":"%s","release_seq":%s,"target":"%s","channel":"stable","install_id":"%s","install_root":"%s","bin_dir":"%s","releases_dir":"%s","current":"%s","previous_release":%s,"trust_store":{"path":"%s","expires_at":"%s"},"path_edit":%s,"owned_files":[%s],"created_at":"%s","updated_at":"%s"}' \
-    "$compiled_version" "$manifest_version" "$release_seq" "$TARGET" "$install_id" \
+  printf '{"format_version":1,"version":"%s","release_version":"%s","release_seq":%s,"target":"%s","channel":"stable","base_url":"%s","install_id":"%s","install_root":"%s","bin_dir":"%s","releases_dir":"%s","current":"%s","previous_release":%s,"trust_store":{"path":"%s","expires_at":"%s"},"path_edit":%s,"owned_files":[%s],"created_at":"%s","updated_at":"%s"}' \
+    "$compiled_version" "$manifest_version" "$release_seq" "$TARGET" "$BASE_URL" "$install_id" \
     "$INSTALL_ROOT" "$BIN_DIR" "$INSTALL_ROOT/releases" "$INSTALL_ROOT/current" \
     "$previous_json" "$INSTALL_ROOT/trust/keys.json" "$expires" \
     "$path_edit_json" "$owned_json" "$created" "$updated" > "$tmp"

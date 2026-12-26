@@ -34,6 +34,8 @@ jobs:
       - run: sh -n packaging/install.sh
       - run: python3 -m unittest tests.test_installer
       - run: cargo +stable test --locked --test installer
+      - run: cargo +stable test --locked --test self_update
+      - run: cargo +stable test --locked --test exit_s11
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
   python-reference:
     strategy:

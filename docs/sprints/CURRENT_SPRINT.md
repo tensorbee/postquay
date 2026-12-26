@@ -21,9 +21,9 @@ Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [a
 | F-058 | [plan](../../.claude/plans/F-058-design.md) | Terminal accessibility and fault handling | S | done | - | F-038, F-048 |
 | F-059 | [plan](../../.claude/plans/F-059-design.md) | Operational drills and diagnostic redaction | M | done | - | F-032, F-047, F-051 |
 | F-061 | [plan](../../.claude/plans/F-061-design.md) | One-command installation from a stable URL | S | done | - | F-057 |
-| F-062 | [plan](../../.claude/plans/F-062-design.md) | Verified client self-update and rollback | M | pending | - | F-057, F-061 |
+| F-062 | [plan](../../.claude/plans/F-062-design.md) | Verified client self-update and rollback | M | done | - | F-057, F-061 |
 | F-060 | [plan](../../.claude/plans/F-060-design.md) | Release candidate and operator guide | M | pending | - | F-056, F-057, F-058, F-059, F-061, F-062 |
 
-Ready to start: F-062
+Ready to start: F-060
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.

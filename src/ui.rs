@@ -277,17 +277,17 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
         view_keys(state, wide_keys)
     } else if area.width >= 100 {
         (
-            "  ↑↓ Channel   ←→ Thread   PgUp/PgDn Messages   Home/End   I Roster   R Refresh   ? Help   Q Detach",
+            "  ↑↓ Channel  ←→ Thread  PgUp/PgDn  Home/End  I Roster  R Refresh  ? Help  , Settings  Q Detach",
             "  N New channel   B Bind workspace   S Start channel   X Stop channel   P Pause   U Resume   C H T J V L Y Z W",
         )
     } else if wide_keys {
         (
-            "  ↑↓ Channel   ←→ Thread   PgUp/PgDn   I Roster   R Refresh   ? Help   Q Detach",
+            "  ↑↓ Ch   ←→ Th   PgUp/PgDn   I Roster   R Refresh   ? Help   , Settings   Q Detach",
             "  N New   B Bind   S Start   X Stop   P Pause   U Resume   C H T J V L Y Z W",
         )
     } else {
         (
-            "  ^ v Ch   < > Th   PgUp/PgDn   Tab Pane   ? Help   Q Detach",
+            "  ^v Ch  <> Th  PgUp/Dn  Tab Pane  ? Help  , Settings  Q Detach",
             "  N New  B Bind  S Start  X Stop  P Pause  U Resume",
         )
     };
@@ -355,6 +355,9 @@ fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             "History: L local   S server   F apply   T trim   C cancel"
         }
         crate::tui::LiveView::Wake => "Wake: D disable   R re-read   Esc close",
+        crate::tui::LiveView::Updates => {
+            "Updates: U check/update   B rollback   R re-read   Esc close"
+        }
     };
     let lines = vec![
         Line::from(tag("POSTQUAY HELP · ? or Esc closes", MINT)),
@@ -364,11 +367,11 @@ fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         Line::from(" Ctrl-C restores the terminal and exits 0".fg(TEXT)),
         Line::from("Keys".fg(MUTED)),
         Line::from(" N new   B bind   S start   X stop   P pause   U resume".fg(TEXT)),
-        Line::from(" C H T J V L Y Z W open a view   I roster".fg(TEXT)),
+        Line::from(" C H T J V L Y Z W open a view   I roster   , Settings".fg(TEXT)),
         Line::from("View".fg(MUTED)),
         Line::from(view_line.fg(TEXT)),
         Line::from("Confirm".fg(MUTED)),
-        Line::from(" TRANSFER   LEAVE   DETACH   DISABLE".fg(TEXT)),
+        Line::from(" TRANSFER   LEAVE   DETACH   DISABLE   UPDATE   ROLLBACK".fg(TEXT)),
         Line::from(" ARCHIVE <name> <id8>   RESTORE <name> <id8>".fg(TEXT)),
         Line::from(" PURGE <name> <id8>   TRIM <name> <id8> <count>".fg(TEXT)),
         Line::from("Forms: Tab field   Enter submit   Esc cancel".fg(TEXT)),
@@ -545,6 +548,10 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
             "  ↑↓ Binding   D Disable   R Re-read   Esc Close",
             "  Counts, states and failure classes only · no message content",
         ),
+        crate::tui::LiveView::Updates => (
+            "  U Check and update   B Rollback   R Re-read   Esc Close   Q Detach",
+            "  Operator-initiated only · no background check · typed phrases confirm",
+        ),
         crate::tui::LiveView::Channels => ("  ↑↓ Channel   ←→ Thread   R Refresh   Q Detach", ""),
     }
 }
@@ -560,6 +567,7 @@ fn live_view(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         crate::tui::LiveView::Lifecycle => view_lifecycle(f, state, area),
         crate::tui::LiveView::History => view_history(f, state, area),
         crate::tui::LiveView::Wake => view_wake(f, state, area),
+        crate::tui::LiveView::Updates => view_updates(f, state, area),
         crate::tui::LiveView::Channels => {}
     }
 }
@@ -1727,6 +1735,120 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
 /// The content-free wake activity view (F-051). It renders IDs, state words,
 /// counts, bounds and failure classes from the snapshot's bounded block and
 /// never a launcher path, a body, a subject or a label.
+fn view_updates(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(tag("SETTINGS · UPDATES", MINT)));
+    match &state.update_status {
+        Some(status) => {
+            if status.managed {
+                lines.push(Line::from(
+                    format!(
+                        "Installed release: {} (release_seq {})",
+                        status.current_release.as_deref().unwrap_or("unknown"),
+                        status.current_seq.unwrap_or(0)
+                    )
+                    .fg(TEXT),
+                ));
+                lines.push(Line::from(
+                    format!(
+                        "Previous release: {} · rollback {}",
+                        status.previous_release.as_deref().unwrap_or("none"),
+                        if status.rollback_available {
+                            "available"
+                        } else {
+                            "unavailable"
+                        }
+                    )
+                    .fg(TEXT),
+                ));
+            } else {
+                lines.push(Line::from(
+                    "Unmanaged source build · install with packaging/install.sh first".fg(GOLD),
+                ));
+            }
+            lines.push(Line::from(
+                format!(
+                    "Pending phase: {} · last outcome: {}",
+                    status.pending_phase.as_deref().unwrap_or("none"),
+                    status.last_outcome.as_deref().unwrap_or("none")
+                )
+                .fg(TEXT),
+            ));
+            lines.push(Line::from(
+                format!(
+                    "Queued {} · held {} · schema {}",
+                    status.queued,
+                    status.held,
+                    status.schema_version.unwrap_or(0)
+                )
+                .fg(MUTED),
+            ));
+        }
+        None => lines.push(Line::from("Reading local update state…".fg(MUTED))),
+    }
+    if let Some(check) = &state.update_check {
+        lines.push(Line::from(
+            format!(
+                "Available: {} for {} (release_seq {}) · {} · expires {}",
+                check.available_version,
+                check.target,
+                check.available_seq,
+                if check.current {
+                    "current"
+                } else if check.downgrade {
+                    "older release · needs --allow-downgrade"
+                } else if check.replay {
+                    "replayed sequence"
+                } else {
+                    "compatible"
+                },
+                check.expires_at
+            )
+            .fg(SKY),
+        ));
+        if !check.notes.is_empty() {
+            lines.push(Line::from(format!("Notes: {}", check.notes).fg(MUTED)));
+        }
+    } else if state.update_status.as_ref().is_some_and(|s| s.managed) {
+        lines.push(Line::from(
+            "Press U for an explicit check; no background check runs.".fg(MUTED),
+        ));
+    }
+    if let Some(preview) = &state.update_preview {
+        lines.push(Line::from(
+            format!(
+                "Rollback preview: {} -> {} · schema {} · queued {} · held {}",
+                preview.current_version,
+                preview.previous_version,
+                preview.schema_version,
+                preview.queued,
+                preview.held
+            )
+            .fg(SKY),
+        ));
+        if preview.newer_writes {
+            lines.push(Line::from(
+                "Newer journal writes exist · rollback is refused with recovery steps.".fg(ROSE),
+            ));
+        }
+    }
+    if let Some(error) = &state.update_error {
+        lines.push(Line::from(error.clone().fg(ROSE)));
+    }
+    if state.update_loading {
+        lines.push(Line::from("Working…".fg(GOLD)));
+    }
+    lines.push(Line::from(
+        "No release host is contacted unless you press U.".fg(MUTED),
+    ));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card("Updates".into(), MINT))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let channel = state.selected_channel();
@@ -1890,6 +2012,8 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
         crate::tui::CoordFormKind::HistoryTrimConfirm { .. } => "CONFIRM · TRIM",
         crate::tui::CoordFormKind::HistoryPolicy { .. } => "POLICY · RETENTION",
         crate::tui::CoordFormKind::WakeDisableConfirm { .. } => "CONFIRM · DISABLE",
+        crate::tui::CoordFormKind::UpdateConfirm => "CONFIRM · UPDATE",
+        crate::tui::CoordFormKind::RollbackConfirm => "CONFIRM · ROLLBACK",
     };
     let mut lines = Vec::new();
     match &form.kind {

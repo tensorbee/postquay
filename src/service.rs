@@ -62,6 +62,9 @@ pub enum ServiceError {
     /// worker. The worker may still finish the remote operation.
     ClientTimeout(String),
     Protocol(String),
+    /// An interrupted self-update could not be recovered before the daemon
+    /// opened the journal (F-062).
+    Update(ErrorBody),
 }
 
 impl fmt::Display for ServiceError {
@@ -90,6 +93,7 @@ impl fmt::Display for ServiceError {
                 "the local service did not answer {command} before the remote timeout"
             ),
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
+            Self::Update(error) => write!(formatter, "self-update error: {}", error.description),
         }
     }
 }
@@ -243,6 +247,11 @@ fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
         print_skipped(&state, lifecycle.preferences())?;
         return Ok(());
     }
+
+    // F-062: recover an interrupted self-update before the journal is opened or
+    // any queued work can run. A `replaced` journal is health-checked and
+    // committed here; a `staged` one resumes the replacement.
+    crate::self_update::recover_pending_before_start(&state).map_err(ServiceError::Update)?;
 
     let store: Arc<dyn CredentialStore> = Arc::new(KeyringStore);
     let auth_http: Arc<dyn AuthHttp> = Arc::new(UreqAuthHttp);
