@@ -1,26 +1,29 @@
-# Current Sprint, S10
+# Current Sprint, S11
 
-Branch: `sprint/s10`
+Branch: `sprint/s11`
 
-## S10, Legacy migration and recovery
+## S11, Cross-platform production readiness
 
 Milestone: Release
 
-Goal: Migrate the OWNER and INFRA workflow without duplicating work.
+Goal: Package, test and recover the first release on all supported systems.
 
-Exit: Replay a synthetic legacy channel twice. Freeze, import the delta and roll back without modifying the source share.
+Exit: Demonstrate one-command URL installation, verified self-update, rollback and recovery on every supported target.
 
-Design: [docs/delivery.md](../delivery.md)
+Design: [docs/delivery.md](../delivery.md) and [installation requirements](../installation.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-053 | [plan](../../.claude/plans/F-053-design.md) | Read-only legacy inventory | S | done | - | F-028 |
-| F-054 | [plan](../../.claude/plans/F-054-design.md) | Legacy share adapter | M | done | - | F-012, F-053 |
-| F-055 | [plan](../../.claude/plans/F-055-design.md) | Idempotent history import | M | done | - | F-047, F-053 |
-| F-056 | [plan](../../.claude/plans/F-056-design.md) | Cutover and rollback rehearsal | M | done | - | F-052, F-054, F-055 |
+| F-065 | - | Native macOS and Windows acceptance | L | pending | - | F-014, F-015, F-016, F-017, F-052, F-056 |
+| F-057 | - | Cross-platform packaging and upgrades | M | pending | - | F-014, F-049, F-065 |
+| F-058 | - | Terminal accessibility and fault handling | S | pending | - | F-038, F-048 |
+| F-059 | - | Operational drills and diagnostic redaction | M | pending | - | F-032, F-047, F-051 |
+| F-061 | - | One-command installation from a stable URL | S | pending | - | F-057 |
+| F-062 | - | Verified client self-update and rollback | M | pending | - | F-057, F-061 |
+| F-060 | - | Release candidate and operator guide | M | pending | - | F-056, F-057, F-058, F-059, F-061, F-062 |
 
-Ready to start: none
+Ready to start: F-065, F-058, F-059
 
 Use `/run-sprint` for the sprint or `/design F-ID` for one story. The sprint clock starts when the first story starts.
