@@ -417,7 +417,14 @@ enum Route {
     },
     QueueDiscard(String),
     QueueResubmit(String),
+    Doctor(DoctorOptions),
     Failure(ErrorBody),
+}
+
+struct DoctorOptions {
+    json: bool,
+    bundle: Option<String>,
+    require_service: bool,
 }
 
 struct LoginOptions {
@@ -568,6 +575,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::QueueResubmit(operation_id) => {
             service_result(service::queue_resubmit(&operation_id))
         }
+        Route::Doctor(options) => doctor_command(options),
         Route::Failure(error) => failure(error),
     }
 }
@@ -599,6 +607,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "skills"
                         | "wake"
                         | "legacy"
+                        | "doctor"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -624,6 +633,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "device" => route_device(rest),
         [first, rest @ ..] if first == "queue" => route_queue(rest),
         [first, rest @ ..] if first == "coordination" => route_coordination(rest),
+        [first, rest @ ..] if first == "doctor" => route_doctor(rest),
         [_, ..] => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -707,6 +717,50 @@ fn route_queue(args: &[String]) -> Route {
         [] => Route::Failure(ErrorBody::missing_command()),
         _ => Route::Failure(ErrorBody::unsupported()),
     }
+}
+
+/// `postquay doctor [--json] [--bundle PATH] [--require-service]`. A repeated
+/// flag is a usage refusal, never a silent override.
+fn route_doctor(args: &[String]) -> Route {
+    let mut options = DoctorOptions {
+        json: false,
+        bundle: None,
+        require_service: false,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => {
+                if options.json {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                options.json = true;
+                index += 1;
+            }
+            "--require-service" => {
+                if options.require_service {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                options.require_service = true;
+                index += 1;
+            }
+            "--bundle" => {
+                if options.bundle.is_some() {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let Some(path) = args.get(index + 1) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                if path.is_empty() || path.starts_with('-') {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                options.bundle = Some(path.clone());
+                index += 2;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    Route::Doctor(options)
 }
 
 fn route_coordination(args: &[String]) -> Route {
@@ -3406,6 +3460,45 @@ fn backup_command(command: BackupCommand) -> ExitCode {
     }
 }
 
+/// `postquay doctor`: the client-install diagnostic. The JSON envelope is the
+/// same object written by `--bundle`; `--json` only chooses the presentation.
+fn doctor_command(options: DoctorOptions) -> ExitCode {
+    let bundle = options.bundle.as_ref().map(PathBuf::from);
+    let doctor_options = crate::doctor::Options {
+        bundle: bundle.clone(),
+        require_service: options.require_service,
+    };
+    match crate::doctor::run(&doctor_options) {
+        Ok(report) => {
+            let envelope = report.envelope();
+            if let Some(path) = bundle.as_deref()
+                && let Err(error) = crate::doctor::write_bundle(path, &envelope)
+            {
+                let code = error.exit_code();
+                println!(
+                    "{}",
+                    Envelope::failure(domain::request_id(), error.to_error_body())
+                );
+                return ExitCode::from(code);
+            }
+            if options.json {
+                println!("{envelope}");
+            } else {
+                report.print_human();
+            }
+            ExitCode::from(report.exit_code())
+        }
+        Err(error) => {
+            let code = error.exit_code();
+            println!(
+                "{}",
+                Envelope::failure(domain::request_id(), error.to_error_body())
+            );
+            ExitCode::from(code)
+        }
+    }
+}
+
 /// Operator commands print the versioned envelope; `ok`, the set path and the
 /// content-free counts and timings are the only fields (no bodies, names,
 /// lease paths or key material).
@@ -4758,6 +4851,19 @@ Usage:
                                 Install the opt-in Linux systemd user unit.
   postquay service uninstall-at-login
                                 Remove the owned Linux systemd user unit.
+  postquay doctor [--json] [--bundle PATH] [--require-service]
+                                Client-install diagnostic: binary, install,
+                                state, read-only journal, service, profile and
+                                channel counts, disk, login and updates. It
+                                never starts, stops, pauses or migrates the
+                                service and never writes a journal row. A
+                                stopped service is ok with an informational
+                                detail; --require-service makes it exit 4.
+                                --json prints the versioned envelope; --bundle
+                                writes the same envelope to a new 0600 file and
+                                refuses an existing file or symlink. No
+                                credential, token, header, body, subject,
+                                attachment name or local path is ever printed.
   postquay serve --config PATH  Run the private self-hosted server.
                                 Requires an absolute data_dir in the TOML config.
   postquay serve --config PATH --check-config
@@ -5673,6 +5779,71 @@ mod tests {
         match route(&args(&["queue", "list", "--json"]), true) {
             Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
             _ => panic!("expected operator_forbidden"),
+        }
+    }
+
+    #[test]
+    fn doctor_parses_the_documented_flags() {
+        match route(&args(&["doctor"]), false) {
+            Route::Doctor(options) => {
+                assert!(!options.json);
+                assert!(options.bundle.is_none());
+                assert!(!options.require_service);
+            }
+            _ => panic!("expected the doctor route"),
+        }
+        match route(
+            &args(&[
+                "doctor",
+                "--json",
+                "--bundle",
+                "/tmp/diagnostics.json",
+                "--require-service",
+            ]),
+            false,
+        ) {
+            Route::Doctor(options) => {
+                assert!(options.json);
+                assert_eq!(options.bundle.as_deref(), Some("/tmp/diagnostics.json"));
+                assert!(options.require_service);
+            }
+            _ => panic!("expected the doctor route"),
+        }
+        for values in [
+            &["doctor", "--json", "--json"][..],
+            &["doctor", "--require-service", "--require-service"][..],
+            &["doctor", "--bundle", "a", "--bundle", "b"][..],
+            &["doctor", "--bundle"][..],
+            &["doctor", "--bundle", "--json"][..],
+            &["doctor", "--bundle", ""][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => assert_eq!(error.code, "invalid_request", "{values:?}"),
+                _ => panic!("expected invalid_request for {values:?}"),
+            }
+        }
+        for values in [&["doctor", "--bogus"][..], &["doctor", "extra"][..]] {
+            match route(&args(values), false) {
+                Route::Failure(error) => {
+                    assert_eq!(error.code, "unsupported_command", "{values:?}");
+                }
+                _ => panic!("expected unsupported_command for {values:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn doctor_is_forbidden_inside_an_agent_session() {
+        for values in [
+            &["doctor"][..],
+            &["doctor", "--json"][..],
+            &["doctor", "--bundle", "/tmp/diagnostics.json"][..],
+            &["doctor", "--help"][..],
+        ] {
+            match route(&args(values), true) {
+                Route::Failure(error) => assert_eq!(error.code, "operator_forbidden", "{values:?}"),
+                _ => panic!("expected operator_forbidden for {values:?}"),
+            }
         }
     }
 

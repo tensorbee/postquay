@@ -30,9 +30,9 @@
 //! journals are refused before any migration runs. Each migration is one
 //! transaction, so a failure leaves the previous version intact.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const SCHEMA_VERSION: i64 = 19;
 
@@ -117,7 +117,9 @@ impl Journal {
     /// Open a journal, install every pending migration on a blank or older
     /// database and refuse any schema version newer than this build.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
+        let path = path.as_ref();
         let mut connection = Connection::open(path)?;
+        secure_journal_file(path);
         let version = read_schema_version(&connection)?;
         validate(&connection, version)?;
         configure(&connection)?;
@@ -150,6 +152,96 @@ impl Journal {
         read_schema_version(&self.connection)
     }
 }
+
+/// A bounded, content-free diagnosis of one journal file (F-059).
+///
+/// The file is opened `SQLITE_OPEN_READ_ONLY` and marked `query_only`: the
+/// diagnosis never migrates, repairs or writes a row. The schema object list
+/// for the reported version is validated without applying a migration, and a
+/// transient `-shm` created by a WAL read is accepted and reported through
+/// `wal_present`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalDiagnosis {
+    pub version: i64,
+    pub supported: bool,
+    pub objects: usize,
+    pub complete: bool,
+    pub missing: Vec<&'static str>,
+    pub quick_check: String,
+    pub wal_present: bool,
+}
+
+/// Read-only diagnosis of a journal. A newer schema, an unversioned nonempty
+/// database or an invalid version is refused; every other outcome is reported.
+pub fn diagnose(path: impl AsRef<Path>) -> Result<JournalDiagnosis, JournalError> {
+    let path = path.as_ref();
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    // A running service may hold the writer lock for a short transaction; a
+    // diagnosis waits briefly instead of reporting a false journal failure.
+    let _ = connection.busy_timeout(std::time::Duration::from_secs(5));
+    let _ = connection.pragma_update(None, "query_only", true);
+    let version = read_schema_version(&connection)?;
+    if version > SCHEMA_VERSION {
+        return Err(JournalError::UnsupportedSchema {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if version == 0 {
+        return Err(if is_nonempty(&connection)? {
+            JournalError::UnversionedNonEmpty
+        } else {
+            JournalError::InvalidSchema { found: version }
+        });
+    }
+    let supported = version == SCHEMA_VERSION;
+    let (complete, missing) = match validate(&connection, version) {
+        Ok(()) => (true, Vec::new()),
+        Err(JournalError::IncompleteSchema { missing }) => (false, missing),
+        Err(error) => return Err(error),
+    };
+    let objects: i64 = connection.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    let quick_check: String = connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    Ok(JournalDiagnosis {
+        version,
+        supported,
+        objects: objects.max(0) as usize,
+        complete,
+        missing,
+        quick_check,
+        wal_present: sidecar_present(path, "-wal"),
+    })
+}
+
+fn sidecar_present(path: &Path, suffix: &str) -> bool {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name).exists()
+}
+
+/// The local journal carries message bodies, so the file is owner-only (0600).
+/// The service creates it inside an owner-only state directory; this closes the
+/// gap left by SQLite's default mode (F-059).
+#[cfg(unix)]
+fn secure_journal_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && metadata.file_type().is_file()
+        && metadata.permissions().mode() & 0o777 != 0o600
+    {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(not(unix))]
+fn secure_journal_file(_path: &Path) {}
 
 const V1_TABLES: &[&str] = &[
     "channels",

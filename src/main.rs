@@ -10,6 +10,7 @@ mod cli;
 mod client;
 mod contract;
 mod coordinator;
+mod doctor;
 mod domain;
 mod file_io;
 mod ipc;

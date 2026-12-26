@@ -63,3 +63,4 @@ Generated from done stories and completion records.
 | F-055 | Idempotent history import | S10 | M | not measured | 2026-12-25 |
 | F-056 | Cutover and rollback rehearsal | S10 | M | not measured | 2026-12-26 |
 | F-058 | Terminal accessibility and fault handling | S11 | S | not measured | 2026-12-26 |
+| F-059 | Operational drills and diagnostic redaction | S11 | M | not measured | 2026-12-26 |

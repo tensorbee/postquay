@@ -3958,6 +3958,12 @@ impl PendingUpload {
             Ok(None) => {}
             Err(_) => return false,
         }
+        if !channel_running(journal.connection(), &self.channel_id) {
+            // A local stop ends the in-flight transfer without publishing. The
+            // outbox row and `upload_progress` stay durable, so `channel start`
+            // resumes from the server's offset (F-029/F-059).
+            return true;
+        }
         if !self.session_id.is_empty() && sessions.check(&self.session_id).is_err() {
             self.hold(journal, "profile_logged_out", false);
             return true;
@@ -4659,6 +4665,11 @@ fn resume_uploads(
             continue;
         }
         if !profile_sendable(journal.connection(), profiles, &operation.profile_id) {
+            continue;
+        }
+        if !channel_running(journal.connection(), &operation.channel_id) {
+            // A stopped channel keeps its deferred upload durable but paused;
+            // `channel start` resumes it from the recorded offset.
             continue;
         }
         let Ok(progress) = messages::upload_progress_rows(
@@ -6688,6 +6699,12 @@ fn dispatch_async(
                         // retirement feed before its first replay (F-042/F-047).
                         sync_runtime.require_purge_check(channel_id);
                         sync_runtime.require_retirement_check(channel_id);
+                        // A deferred upload whose manifest completed while the
+                        // channel was stopped is published by reconciliation,
+                        // not by `resume_uploads`; schedule that pass again.
+                        if let Some(profile_id) = data.get("profile_id").and_then(Value::as_str) {
+                            sync_runtime.reconcile_due.insert(profile_id.to_owned());
+                        }
                         if let Some(deferred) =
                             session_background(journal, profiles, workers, channel_id, true)
                         {
@@ -17063,6 +17080,20 @@ fn profile_sendable(
     status == profiles::CONNECTED || (status == profiles::OFFLINE && last_error.is_none())
 }
 
+/// Whether a channel is locally running. A deferred upload only drives a
+/// running channel; stopping it leaves the outbox row and durable progress for
+/// a later `channel start`, so a stopped channel never publishes in flight.
+fn channel_running(connection: &rusqlite::Connection, channel_id: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT desired_state = 'running' AND observed_state = 'running'
+             FROM channels WHERE channel_id = ?1",
+            [channel_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+}
+
 /// The retryable refusal for a send without consent while the profile is not
 /// connected. It names the explicit per-send flag.
 fn send_unavailable_without_consent() -> ErrorBody {
@@ -18450,7 +18481,14 @@ fn prepare_queue_entries(
                 prepared_entry.replay = None;
                 prepared.push(prepared_entry);
             }
-            Ok(None) => prepared.push(queue_request(journal.connection(), entry)),
+            Ok(None) => {
+                if !channel_running(journal.connection(), &entry.channel_id) {
+                    // A stopped channel never publishes queued work through a
+                    // reconciliation pass; `channel start` schedules it again.
+                    continue;
+                }
+                prepared.push(queue_request(journal.connection(), entry));
+            }
             Err(_) => continue,
         }
     }
@@ -20139,7 +20177,7 @@ mod tests {
                 "INSERT INTO channels
                  (channel_id, generation, name, desired_state, observed_state,
                   policy_revision, profile_id, remote_channel_id, created_at, updated_at)
-                 VALUES (?1, 1, 'cleanroom', 'running', 'connected', 0, ?2, ?3,
+                 VALUES (?1, 1, 'cleanroom', 'running', 'running', 0, ?2, ?3,
                          strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                          strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
                 rusqlite::params![&channel_id, &profile_id, &remote_channel_id],

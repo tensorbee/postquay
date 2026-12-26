@@ -67,7 +67,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-065 | Native macOS and Windows acceptance | S11 | L | pending | - | F-014, F-015, F-016, F-017, F-052, F-056 |
 | F-057 | Cross-platform packaging and upgrades | S11 | M | pending | - | F-014, F-049, F-065 |
 | F-058 | Terminal accessibility and fault handling | S11 | S | done | - | F-038, F-048 |
-| F-059 | Operational drills and diagnostic redaction | S11 | M | pending | - | F-032, F-047, F-051 |
+| F-059 | Operational drills and diagnostic redaction | S11 | M | done | - | F-032, F-047, F-051 |
 | F-061 | One-command installation from a stable URL | S11 | S | pending | - | F-057 |
 | F-062 | Verified client self-update and rollback | S11 | M | pending | - | F-057, F-061 |
 | F-060 | Release candidate and operator guide | S11 | M | pending | - | F-056, F-057, F-058, F-059, F-061, F-062 |

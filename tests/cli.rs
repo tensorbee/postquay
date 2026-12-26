@@ -1504,3 +1504,63 @@ fn legacy_import_requires_json_and_its_fields() {
         Some("service_unavailable")
     );
 }
+
+#[test]
+fn doctor_spellings_and_exit_codes_match_the_documented_surface() {
+    // A fresh disposable home with no state directory is a valid fresh install.
+    let home = std::env::temp_dir().join(format!("pq-cli-doctor-{}", Uuid::new_v4()));
+    let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(["doctor", "--json"])
+        .env("POSTQUAY_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run postquay");
+    assert_eq!(output.status.code(), Some(0));
+    let value = envelope(&output);
+    assert_eq!(value["data"]["status"].as_str(), Some("ok"));
+    assert_eq!(value["data"]["schema_version"].as_i64(), None);
+    assert!(!home.exists(), "doctor must not create the state directory");
+
+    let human = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(["doctor"])
+        .env("POSTQUAY_HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run postquay");
+    assert_eq!(human.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("binary: ok"));
+    assert!(text.contains("status: ok"));
+
+    for (values, code) in [
+        (&["doctor", "--bogus"][..], "unsupported_command"),
+        (&["doctor", "--json", "--json"][..], "invalid_request"),
+        (&["doctor", "--bundle"][..], "invalid_request"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(values)
+            .env("POSTQUAY_HOME", &home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run postquay");
+        assert_eq!(output.status.code(), Some(2), "{values:?}");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some(code),
+            "{values:?}"
+        );
+    }
+
+    let help = postquay(&["--help"]);
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8_lossy(&help.stdout)
+            .contains("postquay doctor [--json] [--bundle PATH] [--require-service]")
+    );
+}
