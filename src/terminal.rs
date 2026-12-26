@@ -369,6 +369,9 @@ mod signals {
     static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
     extern "C" fn handler(signal: libc::c_int) {
+        // Save and restore `errno` so a signal delivered while the interrupted
+        // code inspects the last OS error cannot change its result.
+        let saved_errno = unsafe { *errno_location() };
         SIGNAL.store(signal, Ordering::SeqCst);
         PENDING.store(true, Ordering::SeqCst);
         let fd = WRITE_FD.load(Ordering::Relaxed);
@@ -380,6 +383,31 @@ mod signals {
                 libc::write(fd, byte.as_ptr().cast::<libc::c_void>(), 1);
             }
         }
+        unsafe {
+            *errno_location() = saved_errno;
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn errno_location() -> *mut libc::c_int {
+        unsafe { libc::__errno_location() }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe fn errno_location() -> *mut libc::c_int {
+        unsafe { libc::__error() }
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    unsafe fn errno_location() -> *mut libc::c_int {
+        // Other Unix targets are not supported release targets; keep the module
+        // compiling by using the POSIX `errno` accessor the libc crate exposes.
+        unsafe { libc::__errno_location() }
     }
 
     fn set_flags(fd: libc::c_int) -> io::Result<()> {
@@ -465,6 +493,32 @@ mod signals {
             Some(if signal == 0 { libc::SIGINT } else { signal })
         } else {
             None
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_signal_handler_restores_errno() {
+            let saved_errno = unsafe { *errno_location() };
+            let saved_signal = SIGNAL.swap(0, Ordering::SeqCst);
+            let saved_pending = PENDING.swap(false, Ordering::SeqCst);
+            unsafe {
+                *errno_location() = 4242;
+            }
+            handler(libc::SIGTERM);
+            assert_eq!(
+                unsafe { *errno_location() },
+                4242,
+                "the handler must not leak its own errno"
+            );
+            unsafe {
+                *errno_location() = saved_errno;
+            }
+            SIGNAL.store(saved_signal, Ordering::SeqCst);
+            PENDING.store(saved_pending, Ordering::SeqCst);
         }
     }
 }

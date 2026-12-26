@@ -15,9 +15,41 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn home() -> PathBuf {
-    let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-tui-{}-{}", std::process::id(), &id[..8]))
+fn home() -> TempHome {
+    TempHome::new()
+}
+
+/// Removes the disposable home, journal and spool on success and failure. Tests
+/// that call `cleanup` explicitly still get the drop guard as a backstop.
+struct TempHome {
+    path: PathBuf,
+}
+
+impl TempHome {
+    fn new() -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path = std::env::temp_dir().join(format!("pq-tui-{}-{}", std::process::id(), &id[..8]));
+        Self { path }
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
 }
 
 fn command(home: &Path, args: &[&str]) -> Command {
@@ -1766,7 +1798,13 @@ fn help_overlay_plain_mode_and_no_color_match() {
         plain.text()
     );
     let help = plain.text();
-    for needle in ["TRANSFER", "LEAVE", "DETACH", "ARCHIVE <name> <id8>"] {
+    for needle in [
+        "TRANSFER",
+        "JOIN",
+        "LEAVE",
+        "DETACH",
+        "ARCHIVE <name> <id8>",
+    ] {
         assert!(help.contains(needle), "help missing {needle:?}:\n{help}");
     }
     assert!(

@@ -19,12 +19,42 @@ fn target() -> &'static str {
     env!("POSTQUAY_TARGET")
 }
 
-fn temp_home() -> PathBuf {
-    let id = Uuid::new_v4().to_string();
-    let home =
-        std::env::temp_dir().join(format!("pq-installer-{}-{}", std::process::id(), &id[..8]));
-    fs::create_dir_all(&home).expect("temp home");
-    home
+fn temp_home() -> TempHome {
+    TempHome::new()
+}
+
+/// Removes the disposable home, mirror and key on success and failure.
+struct TempHome {
+    path: PathBuf,
+}
+
+impl TempHome {
+    fn new() -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path =
+            std::env::temp_dir().join(format!("pq-installer-{}-{}", std::process::id(), &id[..8]));
+        fs::create_dir_all(&path).expect("temp home");
+        Self { path }
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
 }
 
 fn install_script() -> PathBuf {
@@ -94,6 +124,29 @@ fn build_release(
     key: &Path,
     expires_at: &str,
 ) -> Value {
+    build_release_with_key_id(
+        out,
+        release_target,
+        version,
+        release_seq,
+        binary,
+        key,
+        "test-key",
+        expires_at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_release_with_key_id(
+    out: &Path,
+    release_target: &str,
+    version: &str,
+    release_seq: u64,
+    binary: &Path,
+    key: &Path,
+    key_id: &str,
+    expires_at: &str,
+) -> Value {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release.py");
     let status = Command::new("python3")
         .arg(&script)
@@ -112,7 +165,7 @@ fn build_release(
         .arg(key)
         .args([
             "--key-id",
-            "test-key",
+            key_id,
             "--source-date-epoch",
             "0",
             "--release-seq",
@@ -399,6 +452,7 @@ fn pinned_install_switches_release_and_preserves_path() {
     pinned.extend([
         "--version".to_owned(),
         "0.1.0".to_owned(),
+        "--allow-downgrade".to_owned(),
         "--yes".to_owned(),
     ]);
     let output = run_install_args(&directory, &pinned);
@@ -503,6 +557,7 @@ fn same_version_path_repair_preserves_record_identity() {
     pinned.extend([
         "--version".to_owned(),
         "0.1.0".to_owned(),
+        "--allow-downgrade".to_owned(),
         "--yes".to_owned(),
     ]);
     assert_eq!(run_install_args(&directory, &pinned).status.code(), Some(0));
@@ -775,6 +830,7 @@ fn rerun_preserves_state_data() {
     pinned.extend([
         "--version".to_owned(),
         "0.1.0".to_owned(),
+        "--allow-downgrade".to_owned(),
         "--yes".to_owned(),
     ]);
     let output = run_install_args(&directory, &pinned);
@@ -866,6 +922,25 @@ fn fallback_uninstall_removes_only_owned_files_when_binary_is_missing() {
     let state = state_dir(&directory);
     fs::create_dir_all(&state).expect("state");
     fs::write(state.join("journal.sqlite"), b"synthetic journal").expect("journal");
+    // A login unit owned by this install must be removed by the fallback too.
+    let login_unit = if cfg!(target_os = "macos") {
+        directory.join("Library/LaunchAgents/dev.postquay.service.plist")
+    } else {
+        directory.join(".config/systemd/user/postquay.service")
+    };
+    fs::create_dir_all(login_unit.parent().expect("unit parent")).expect("unit dir");
+    let login_content = if cfg!(target_os = "macos") {
+        format!(
+            "<!-- Managed by Postquay; remove with: postquay service uninstall-at-login -->\n<plist><dict><key>ProgramArguments</key><array><string>{}/current/postquay</string><string>service</string><string>run</string></array></dict></plist>\n",
+            root.display()
+        )
+    } else {
+        format!(
+            "# Managed by Postquay; remove with: postquay service uninstall-at-login\n[Service]\nExecStart=\"{}/current/postquay\" service run\n",
+            root.display()
+        )
+    };
+    fs::write(&login_unit, login_content).expect("login unit");
     let record = format!(
         "{{\"format_version\":1,\"version\":\"0.1.0\",\"release_version\":\"0.1.0\",\"release_seq\":1,\"target\":\"{}\",\"channel\":\"stable\",\"install_id\":\"test\",\"install_root\":\"{}\",\"bin_dir\":\"{}\",\"releases_dir\":\"{}\",\"current\":\"{}\",\"previous_release\":null,\"trust_store\":{{\"path\":\"{}\",\"expires_at\":\"2099-01-01T00:00:00Z\"}},\"path_edit\":{{\"file\":\"{}\",\"marker\":\"postquay-installer\",\"added\":true}},\"owned_files\":[{{\"path\":\"releases/0.1.0/postquay\",\"sha256\":\"{}\"}},{{\"path\":\"trust/keys.json\",\"sha256\":\"{}\"}}],\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}",
         target(),
@@ -895,8 +970,256 @@ fn fallback_uninstall_removes_only_owned_files_when_binary_is_missing() {
     assert!(!root.exists());
     assert!(!bin.join("postquay").exists());
     assert!(state.join("journal.sqlite").exists());
+    assert!(
+        !login_unit.exists(),
+        "the fallback must remove an owned login unit for this install"
+    );
     let profile = fs::read_to_string(&profile).expect("profile");
     assert!(!profile.contains("# >>> postquay installer >>>"));
+}
+
+#[test]
+fn rerun_merges_the_trust_store_and_never_unrevokes() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    let trust_path = install_root(&directory).join("trust/keys.json");
+    let mut trust = read_json(&trust_path);
+    trust["rotation_seq"] = Value::from(7);
+    trust["revoked"] = serde_json::json!(["old-key"]);
+    fs::write(&trust_path, serde_json::to_vec(&trust).unwrap()).expect("write trust store");
+
+    build_release(
+        &mirror,
+        target(),
+        "0.1.2",
+        3,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let output = run_install_args(&directory, &args);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let merged = read_json(&trust_path);
+    assert_eq!(
+        merged["rotation_seq"].as_u64(),
+        Some(7),
+        "a rerun must keep the applied rotation sequence"
+    );
+    assert_eq!(
+        merged["revoked"],
+        serde_json::json!(["old-key"]),
+        "a rerun must never un-revoke a key"
+    );
+    assert!(
+        merged["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .any(|key| key["key_id"].as_str() == Some("test-key")),
+        "{merged}"
+    );
+    let record = read_json(&install_root(&directory).join("install.json"));
+    assert_eq!(record["release_version"].as_str(), Some("0.1.2"));
+}
+
+#[test]
+fn a_revoked_trust_key_is_refused_on_rerun() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    let trust_path = install_root(&directory).join("trust/keys.json");
+    let mut trust = read_json(&trust_path);
+    trust["revoked"] = serde_json::json!(["test-key"]);
+    fs::write(&trust_path, serde_json::to_vec(&trust).unwrap()).expect("write trust store");
+    let before = fs::read(&trust_path).expect("trust store");
+
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let output = run_install_args(&directory, &args);
+    assert_error(&output, "release_unverified", 8);
+    assert_eq!(
+        fs::read(&trust_path).expect("trust store"),
+        before,
+        "a refused rerun must not rewrite the trust store"
+    );
+    assert_eq!(
+        fs::read_link(install_root(&directory).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.0")
+    );
+}
+
+#[test]
+fn an_unknown_supplied_key_requires_replace_trust() {
+    let directory = temp_home();
+    let (old_key, old_public) = keypair(&directory);
+    let (new_key, new_public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &old_key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &old_public);
+    args.push("--yes".to_owned());
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    build_release_with_key_id(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &new_key,
+        "new-key",
+        "2099-01-01T00:00:00Z",
+    );
+    let mut supplied = mirror_args(&mirror, &new_public);
+    supplied.push("--yes".to_owned());
+    let refused = run_install_args(&directory, &supplied);
+    assert_error(&refused, "release_unverified", 8);
+    assert_eq!(
+        fs::read_link(install_root(&directory).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.0")
+    );
+
+    let mut replace = mirror_args(&mirror, &new_public);
+    replace.extend(["--yes".to_owned(), "--replace-trust".to_owned()]);
+    let output = run_install_args(&directory, &replace);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("replacing the pinned trust store"),
+        "{stdout}"
+    );
+    let trust = read_json(&install_root(&directory).join("trust/keys.json"));
+    assert_eq!(trust["rotation_seq"].as_u64(), Some(0));
+    assert_eq!(trust["revoked"], serde_json::json!([]));
+    let keys = trust["keys"].as_array().expect("keys");
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["key_id"].as_str(), Some("new-key"));
+    let record = read_json(&install_root(&directory).join("install.json"));
+    assert_eq!(record["release_version"].as_str(), Some("0.1.1"));
+}
+
+#[test]
+fn a_lower_release_seq_needs_allow_downgrade_and_a_replay_is_refused() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let marker = directory.join("uninstall-called");
+    let fake = fake_binary(&directory, &marker);
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    assert_eq!(run_install_args(&directory, &args).status.code(), Some(0));
+    let mut pinned = mirror_args(&mirror, &public);
+    pinned.extend([
+        "--version".to_owned(),
+        "0.1.0".to_owned(),
+        "--yes".to_owned(),
+    ]);
+    let refused = run_install_args(&directory, &pinned);
+    assert_error(&refused, "downgrade_refused", 2);
+    assert_eq!(
+        fs::read_link(install_root(&directory).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.1")
+    );
+    let mut downgrade = mirror_args(&mirror, &public);
+    downgrade.extend([
+        "--version".to_owned(),
+        "0.1.0".to_owned(),
+        "--allow-downgrade".to_owned(),
+        "--yes".to_owned(),
+    ]);
+    let output = run_install_args(&directory, &downgrade);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let record = read_json(&install_root(&directory).join("install.json"));
+    assert_eq!(record["release_version"].as_str(), Some("0.1.0"));
+    assert_eq!(record["previous_release"].as_str(), Some("0.1.1"));
+
+    // An equal release_seq with a different version is a replay.
+    build_release(
+        &mirror,
+        target(),
+        "0.1.9",
+        1,
+        &fake,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let replay = run_install_args(&directory, &args);
+    assert_error(&replay, "release_replay", 6);
+    assert_eq!(
+        fs::read_link(install_root(&directory).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.0")
+    );
 }
 
 #[test]

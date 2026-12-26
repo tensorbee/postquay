@@ -102,6 +102,11 @@ pub struct UninstallReport {
     pub removed_path_block: bool,
     pub data_purged: bool,
     pub state_present: bool,
+    /// A running daemon owned by this install was stopped first (finding 4).
+    pub stopped_service: bool,
+    /// The owned systemd unit or launchd plist pointing at this install was
+    /// removed (finding 4).
+    pub login_unit_removed: bool,
 }
 
 impl UninstallReport {
@@ -112,6 +117,8 @@ impl UninstallReport {
             "removed_path_block": self.removed_path_block,
             "data_purged": self.data_purged,
             "state_present": self.state_present,
+            "stopped_service": self.stopped_service,
+            "login_unit_removed": self.login_unit_removed,
         })
     }
 }
@@ -730,6 +737,23 @@ pub fn uninstall(yes: bool, purge_data: bool) -> Result<UninstallReport, ErrorBo
         }
     }
 
+    // A running daemon and the owned login unit are stopped/removed before the
+    // binary is deleted, so uninstall cannot leave a process running from a
+    // deleted executable or a login unit pointing at a missing path (finding 4).
+    let mut stopped_service = false;
+    // An unreachable service cannot be running from this install: a daemon
+    // refuses an insecure state directory, and a stopped service reports a
+    // stopped state. A reachable running daemon is stopped before deletion.
+    if let Ok(value) = service::state()
+        && value["data"]["state"].as_str() == Some("running")
+    {
+        service::stop().map_err(|_| ErrorBody::uninstall_conflict())?;
+        stopped_service = true;
+    }
+    let login_unit_removed = crate::supervisor::uninstall_for_install(&root)
+        .map_err(|_| ErrorBody::uninstall_conflict())?
+        .is_some();
+
     // Remove the reversible pieces first so a failed profile write leaves every
     // owned file and `install.json` intact for a retry.
     let removed_path_block = match path_edit {
@@ -771,6 +795,8 @@ pub fn uninstall(yes: bool, purge_data: bool) -> Result<UninstallReport, ErrorBo
         removed_path_block,
         data_purged,
         state_present,
+        stopped_service,
+        login_unit_removed,
     })
 }
 
@@ -923,6 +949,9 @@ const STAGING_PREFIX: &str = "staging-";
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
 const MAX_ROTATION_BYTES: usize = 64 * 1024;
+
+/// A rotation file and its detached signature, when a release carries one.
+type RotationFiles = Option<(Vec<u8>, Vec<u8>)>;
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1064,6 +1093,8 @@ pub struct StatusReport {
     pub queued: i64,
     pub held: i64,
     pub schema_version: Option<i64>,
+    /// The rotation sequence persisted in the pinned trust store (S11-R12).
+    pub trust_rotation_seq: Option<u64>,
 }
 
 impl StatusReport {
@@ -1081,6 +1112,7 @@ impl StatusReport {
             "queued": self.queued,
             "held": self.held,
             "schema_version": self.schema_version,
+            "trust_rotation_seq": self.trust_rotation_seq,
         })
     }
 }
@@ -1221,6 +1253,10 @@ struct PendingUpdate {
     prior_service_state: String,
     prior_channel_states: Vec<ChannelSwitch>,
     staging: Option<String>,
+    /// The rotation sequence actually written to the pinned trust store by this
+    /// update. It is persisted so a resumed update can commit the applied value
+    /// instead of the pre-update state (S11-R12).
+    trust_rotation_seq: Option<u64>,
     started_at: String,
     updated_at: String,
 }
@@ -1254,6 +1290,7 @@ impl PendingUpdate {
             "prior_service_state": self.prior_service_state,
             "prior_channel_states": channels,
             "staging": self.staging,
+            "trust_rotation_seq": self.trust_rotation_seq,
             "started_at": self.started_at,
             "updated_at": self.updated_at,
         })
@@ -1353,6 +1390,7 @@ impl PendingUpdate {
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
+            trust_rotation_seq: object.get("trust_rotation_seq").and_then(Value::as_u64),
             started_at: string("started_at")?,
             updated_at: string("updated_at")?,
         })
@@ -1474,16 +1512,42 @@ fn parse_manifest_bytes(bytes: &[u8]) -> Result<release::Manifest, ErrorBody> {
     release::parse_manifest(bytes)
 }
 
+/// Fetch the optional signed rotation beside a release directory. A missing
+/// rotation is `None`; a rotation without its signature is a download failure.
+fn fetch_rotation(base: &str, dir: &str) -> Result<RotationFiles, ErrorBody> {
+    let rotation = match fetch_bytes(base, &format!("{dir}/rotation.json"), MAX_ROTATION_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if error.code == "not_found" => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let signature = fetch_bytes(
+        base,
+        &format!("{dir}/rotation.json.sig"),
+        MAX_SIGNATURE_BYTES,
+    )?;
+    Ok(Some((rotation, signature)))
+}
+
 /// `self update --check`: verify the signed metadata and report it. It takes no
 /// lock and writes nothing; the archive is never downloaded.
 pub fn update_check(options: &UpdateOptions) -> Result<CheckReport, ErrorBody> {
     let root = managed_install_root().ok_or_else(update_unmanaged)?;
     let record = read_install_record(&root)?;
     let base = base_url(&record)?;
-    let (manifest_bytes, signature_bytes, _) = fetch_metadata(&base, options.version.as_deref())?;
+    let (manifest_bytes, signature_bytes, dir) = fetch_metadata(&base, options.version.as_deref())?;
     let manifest = parse_manifest_bytes(&manifest_bytes)?;
     let trust = root.join("trust/keys.json");
-    release::verify_metadata_bytes(&manifest_bytes, &signature_bytes, &trust, Some(&root), true)?;
+    let rotation = fetch_rotation(&base, &dir)?;
+    release::verify_metadata_bytes_with_rotation(
+        &manifest_bytes,
+        &signature_bytes,
+        &trust,
+        Some(&root),
+        true,
+        rotation
+            .as_ref()
+            .map(|(rotation, signature)| (rotation.as_slice(), signature.as_slice())),
+    )?;
     let state = read_update_state(&root, &record)?;
     let current =
         record.release_version == manifest.version && record.release_seq == manifest.release_seq;
@@ -1518,6 +1582,9 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
     let lock = acquire_update_lock(&root)?;
     let recovered = recover_pending_locked(&root, &state_dir, true)?;
 
+    // Recovery may have committed the interrupted release, so the record and
+    // state must be read again before the replay and current checks (S11-R12).
+    let record = read_install_record(&root)?;
     let (manifest_bytes, signature_bytes, dir) = fetch_metadata(&base, options.version.as_deref())?;
     let manifest = parse_manifest_bytes(&manifest_bytes)?;
     let state = read_update_state(&root, &record)?;
@@ -1547,12 +1614,16 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
     }
 
     let trust = root.join("trust/keys.json");
-    release::verify_metadata_bytes(
+    let rotation = fetch_rotation(&base, &dir)?;
+    release::verify_metadata_bytes_with_rotation(
         &manifest_bytes,
         &signature_bytes,
         &trust,
         Some(&root),
         options.allow_downgrade,
+        rotation
+            .as_ref()
+            .map(|(rotation, signature)| (rotation.as_slice(), signature.as_slice())),
     )?;
     check_free_space(&root, &state_dir, manifest.size_bytes)?;
 
@@ -1573,6 +1644,7 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
         prior_service_state: "unknown".to_owned(),
         prior_channel_states: channel_switches(&state_dir)?,
         staging: Some(staging_name.clone()),
+        trust_rotation_seq: None,
         started_at: now.clone(),
         updated_at: now,
     };
@@ -1591,6 +1663,7 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
         &staging,
         &mut pending,
         true,
+        false,
     );
     if result.is_err() {
         let _ = cleanup_staging(&root);
@@ -1629,17 +1702,21 @@ fn recover_pending_locked(
     spawn_service: bool,
 ) -> Result<Option<String>, ErrorBody> {
     let Some(mut pending) = read_pending(root)? else {
-        let _ = cleanup_staging(root);
+        // No journal references a staging directory, so every staging tree is
+        // stale (S11-R12).
+        cleanup_staging(root)?;
         return Ok(None);
     };
     match pending.phase.as_str() {
         PHASE_COMMITTED | PHASE_FAILED | PHASE_ROLLED_BACK => {
-            let _ = cleanup_staging(root);
+            cleanup_staging(root)?;
             Ok(Some(format!("previous update phase {}", pending.phase)))
         }
         PHASE_REQUESTED | PHASE_LOCKED => {
-            let _ = cleanup_staging(root);
+            // Nothing was staged yet; discard the journal and any staging left
+            // behind before the first verified phase.
             let _ = fs::remove_file(root.join(UPDATE_PENDING));
+            cleanup_staging(root)?;
             Ok(Some(
                 "discarded an update interrupted before staging".to_owned(),
             ))
@@ -1651,29 +1728,9 @@ fn recover_pending_locked(
             let staging = root.join(UPDATE_DIR).join(&staging_name);
             let manifest_path = staging.join("manifest.json");
             let signature_path = staging.join("manifest.json.sig");
-            let archive_name = format!("postquay-{}-{}.tar.gz", pending.to_version, pending.target);
-            let archive_path = staging.join(&archive_name);
             let manifest_bytes = fs::read(&manifest_path).map_err(|_| staging_failed())?;
             let signature_bytes = fs::read(&signature_path).map_err(|_| staging_failed())?;
             let manifest = parse_manifest_bytes(&manifest_bytes)?;
-            let trust = root.join("trust/keys.json");
-            release::verify_release(&release::VerifyOptions {
-                manifest: manifest_path,
-                signature: signature_path,
-                archive: archive_path,
-                trust_store: Some(trust),
-                install_root: Some(root.to_path_buf()),
-                allow_downgrade: true,
-                ..release::VerifyOptions::default()
-            })?;
-            pending.phase = PHASE_VERIFIED.to_owned();
-            pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
-            write_pending(root, &pending)?;
-            let remote_dir = pending
-                .staging
-                .clone()
-                .map(|name| format!("{UPDATE_DIR}/{name}"))
-                .unwrap_or_default();
             let result = run_update(
                 root,
                 state_dir,
@@ -1682,18 +1739,22 @@ fn recover_pending_locked(
                 &manifest,
                 &manifest_bytes,
                 &signature_bytes,
-                &remote_dir,
-                &base_url(&record)?,
+                "",
+                "",
                 &staging,
                 &mut pending,
                 spawn_service,
+                true,
             );
             match result {
                 Ok(report) => Ok(Some(format!(
                     "resumed an interrupted update to {}",
                     report.to_version
                 ))),
-                Err(error) => Err(error),
+                Err(error) => {
+                    fail_pending(root, &mut pending);
+                    Err(error)
+                }
             }
         }
         PHASE_REPLACED | PHASE_SERVICE_STARTED | PHASE_HEALTH_CHECKED => {
@@ -1703,17 +1764,13 @@ fn recover_pending_locked(
             let staging = root.join(UPDATE_DIR).join(&staging_name);
             let manifest_bytes =
                 fs::read(staging.join("manifest.json")).map_err(|_| staging_failed())?;
-            let signature_bytes =
-                fs::read(staging.join("manifest.json.sig")).map_err(|_| staging_failed())?;
             let manifest = parse_manifest_bytes(&manifest_bytes)?;
-            let result = finish_replacement(
+            let result = resume_replaced_update(
                 root,
                 state_dir,
                 &record,
                 &state,
                 &manifest,
-                &manifest_bytes,
-                &signature_bytes,
                 &staging,
                 &mut pending,
                 spawn_service,
@@ -1723,11 +1780,82 @@ fn recover_pending_locked(
                     "completed an interrupted update to {}",
                     report.to_version
                 ))),
-                Err(error) => Err(error),
+                Err(error) => {
+                    fail_pending(root, &mut pending);
+                    Err(error)
+                }
             }
         }
         _ => Err(invalid_record()),
     }
+}
+
+/// Every recovery path that cannot finish marks the journal terminal and
+/// removes the referenced staging tree, so a later command never fails on a
+/// stale journal (S11-R12).
+fn fail_pending(root: &Path, pending: &mut PendingUpdate) {
+    pending.phase = PHASE_FAILED.to_owned();
+    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    let _ = write_pending(root, pending);
+    let _ = cleanup_staging(root);
+}
+
+/// Resume a `replaced` or later phase from the staged metadata and archive. The
+/// binary is already active; re-verify the staged bytes, apply a rotation that
+/// was not yet written, then finish the health check and commit or roll back.
+#[allow(clippy::too_many_arguments)]
+fn resume_replaced_update(
+    root: &Path,
+    state_dir: &Path,
+    record: &InstallRecord,
+    state: &UpdateState,
+    manifest: &release::Manifest,
+    staging: &Path,
+    pending: &mut PendingUpdate,
+    spawn_service: bool,
+) -> Result<UpdateReport, ErrorBody> {
+    let manifest_path = staging.join("manifest.json");
+    let signature_path = staging.join("manifest.json.sig");
+    let archive_name = format!("postquay-{}-{}.tar.gz", manifest.version, manifest.target);
+    let archive_path = staging.join(&archive_name);
+    let rotation = rotation_from_staging(staging)?;
+    let mut verify = release::VerifyOptions {
+        manifest: manifest_path,
+        signature: signature_path,
+        archive: archive_path,
+        trust_store: Some(root.join("trust/keys.json")),
+        install_root: Some(root.to_path_buf()),
+        allow_downgrade: true,
+        ..release::VerifyOptions::default()
+    };
+    if let Some((rotation_bytes, _)) = &rotation {
+        let store_bytes = fs::read(root.join("trust/keys.json")).map_err(|_| invalid_record())?;
+        let store = release::parse_trust_store(&store_bytes)?;
+        let parsed = release::parse_rotation(rotation_bytes)?;
+        if parsed.rotation_seq > store.rotation_seq {
+            verify.rotation = Some(staging.join("rotation.json"));
+            verify.rotation_signature = Some(staging.join("rotation.json.sig"));
+        }
+    }
+    release::verify_release(&verify)?;
+
+    let sequence = apply_rotation(root, &rotation, state)?;
+    pending.trust_rotation_seq = Some(sequence);
+    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+    write_pending(root, pending)?;
+
+    finish_replacement(
+        root,
+        state_dir,
+        record,
+        state,
+        manifest,
+        &[],
+        &[],
+        staging,
+        pending,
+        spawn_service,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1744,53 +1872,70 @@ fn run_update(
     staging: &Path,
     pending: &mut PendingUpdate,
     spawn_service: bool,
+    resume: bool,
 ) -> Result<UpdateReport, ErrorBody> {
     prepare_directory(&root.join(UPDATE_DIR))?;
-    if let Ok(metadata) = fs::symlink_metadata(staging)
-        && (metadata.file_type().is_symlink() || !metadata.is_dir())
-    {
-        return Err(staging_failed());
+    if resume {
+        match fs::symlink_metadata(staging) {
+            Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {}
+            _ => return Err(staging_failed()),
+        }
+    } else {
+        if let Ok(metadata) = fs::symlink_metadata(staging)
+            && (metadata.file_type().is_symlink() || !metadata.is_dir())
+        {
+            return Err(staging_failed());
+        }
+        fs::create_dir_all(staging).map_err(|_| staging_failed())?;
+        set_mode(staging, 0o700)?;
+        write_atomic(&staging.join("manifest.json"), manifest_bytes, 0o600)?;
+        write_atomic(&staging.join("manifest.json.sig"), signature_bytes, 0o600)?;
     }
-    fs::create_dir_all(staging).map_err(|_| staging_failed())?;
-    set_mode(staging, 0o700)?;
-    write_atomic(&staging.join("manifest.json"), manifest_bytes, 0o600)?;
-    write_atomic(&staging.join("manifest.json.sig"), signature_bytes, 0o600)?;
 
     // Optional signed key rotation beside the manifest. It is applied to the
-    // pinned store only after the release metadata verifies.
+    // pinned store only after the release metadata verifies. A resume reads the
+    // already-fetched files and never downloads again (S11-R12).
     let rotation_path = staging.join("rotation.json");
     let rotation_signature_path = staging.join("rotation.json.sig");
-    let rotation = match fetch_bytes(
-        base,
-        &format!("{remote_dir}/rotation.json"),
-        MAX_ROTATION_BYTES,
-    ) {
-        Ok(bytes) => {
-            let signature = fetch_bytes(
-                base,
-                &format!("{remote_dir}/rotation.json.sig"),
-                MAX_SIGNATURE_BYTES,
-            )?;
-            write_atomic(&rotation_path, &bytes, 0o600)?;
-            write_atomic(&rotation_signature_path, &signature, 0o600)?;
-            Some((bytes, signature))
+    let rotation = if resume {
+        rotation_from_staging(staging)?
+    } else {
+        match fetch_bytes(
+            base,
+            &format!("{remote_dir}/rotation.json"),
+            MAX_ROTATION_BYTES,
+        ) {
+            Ok(bytes) => {
+                let signature = fetch_bytes(
+                    base,
+                    &format!("{remote_dir}/rotation.json.sig"),
+                    MAX_SIGNATURE_BYTES,
+                )?;
+                write_atomic(&rotation_path, &bytes, 0o600)?;
+                write_atomic(&rotation_signature_path, &signature, 0o600)?;
+                Some((bytes, signature))
+            }
+            Err(error) if error.code == "not_found" => None,
+            Err(error) => return Err(error),
         }
-        Err(error) if error.code == "not_found" => None,
-        Err(error) => return Err(error),
     };
 
     let archive_name = format!("postquay-{}-{}.tar.gz", manifest.version, manifest.target);
     let archive_path = staging.join(&archive_name);
-    let archive_bytes = fetch_archive(
-        base,
-        &format!("{remote_dir}/{archive_name}"),
-        &archive_path,
-        manifest,
-    )?;
-    if archive_bytes != manifest.size_bytes {
-        return Err(ErrorBody::release_unverified());
+    if !resume {
+        let archive_bytes = fetch_archive(
+            base,
+            &format!("{remote_dir}/{archive_name}"),
+            &archive_path,
+            manifest,
+        )?;
+        if archive_bytes != manifest.size_bytes {
+            return Err(ErrorBody::release_unverified());
+        }
     }
 
+    // Re-verify the staged bytes from disk in both paths: signature, size and
+    // SHA-256 are checked again before anything is extracted or activated.
     let mut verify = release::VerifyOptions {
         manifest: staging.join("manifest.json"),
         signature: staging.join("manifest.json.sig"),
@@ -1856,12 +2001,19 @@ fn run_update(
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
     write_pending(root, pending)?;
 
-    if let Err(error) = apply_rotation(root, &rotation, pending, state) {
-        // The rotation is independent of the release; report it but keep the
-        // previous release active.
-        restore_current(root, &pending.from_version)?;
-        let _ = restart_prior_service(&prior, paused_for_health || prior == "paused", false);
-        return Err(error);
+    match apply_rotation(root, &rotation, state) {
+        Ok(sequence) => {
+            pending.trust_rotation_seq = Some(sequence);
+            pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+            write_pending(root, pending)?;
+        }
+        Err(error) => {
+            // The rotation is independent of the release; report it but keep
+            // the previous release active.
+            restore_current(root, &pending.from_version)?;
+            let _ = restart_prior_service(&prior, paused_for_health || prior == "paused", false);
+            return Err(error);
+        }
     }
 
     finish_replacement(
@@ -1881,6 +2033,26 @@ fn run_update(
         report.service_state = prior;
         report
     })
+}
+
+/// Read a rotation that was already fetched into the staging directory. Both
+/// files must exist together; a half-written rotation is a staging failure.
+fn rotation_from_staging(staging: &Path) -> Result<RotationFiles, ErrorBody> {
+    let rotation_path = staging.join("rotation.json");
+    let signature_path = staging.join("rotation.json.sig");
+    let rotation = match fs::symlink_metadata(&rotation_path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {
+            Some(fs::read(&rotation_path).map_err(|_| staging_failed())?)
+        }
+        Ok(_) => return Err(staging_failed()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(staging_failed()),
+    };
+    let Some(rotation) = rotation else {
+        return Ok(None);
+    };
+    let signature = fs::read(&signature_path).map_err(|_| staging_failed())?;
+    Ok(Some((rotation, signature)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1969,7 +2141,9 @@ fn finish_replacement(
             record,
             &format!("releases/{}/{}", record.release_version, BIN_NAME),
         ),
-        trust_rotation_seq: state.trust_rotation_seq,
+        trust_rotation_seq: pending
+            .trust_rotation_seq
+            .unwrap_or(state.trust_rotation_seq),
         snapshot_id: pending.snapshot_id.clone(),
         journal_fingerprint: Some(fingerprint),
         last_service_state: prior.clone(),
@@ -2254,6 +2428,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
         prior_service_state: prior_state.clone(),
         prior_channel_states: Vec::new(),
         staging: None,
+        trust_rotation_seq: Some(state.trust_rotation_seq),
         started_at: crate::server::events::rfc3339_utc(SystemTime::now()),
         updated_at: crate::server::events::rfc3339_utc(SystemTime::now()),
     });
@@ -2294,6 +2469,7 @@ pub fn update_status() -> Result<StatusReport, ErrorBody> {
             queued,
             held,
             schema_version: journal_schema(&state_dir).ok(),
+            trust_rotation_seq: None,
         });
     };
     let record = read_install_record(&root)?;
@@ -2323,6 +2499,7 @@ pub fn update_status() -> Result<StatusReport, ErrorBody> {
         queued,
         held,
         schema_version: journal_schema(&state_dir).ok(),
+        trust_rotation_seq: Some(state.trust_rotation_seq),
     })
 }
 
@@ -2354,16 +2531,10 @@ fn acquire_update_lock(root: &Path) -> Result<UpdateLock, ErrorBody> {
         }
         Err(std::fs::TryLockError::Error(_)) => return Err(write_failed()),
     }
-    // A crashed updater leaves its staging directory behind; the lock is
-    // released by the OS, so the next updater removes stale staging.
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with(STAGING_PREFIX) {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
-    }
+    // A crashed updater leaves its staging directory behind, but the lock must
+    // not delete a directory named by a non-terminal pending journal: recovery
+    // reads those staged files (S11-R12). Stale-staging cleanup runs only after
+    // recovery has finished.
     Ok(UpdateLock { _file: file })
 }
 
@@ -3051,13 +3222,13 @@ fn set_owned(object: &mut serde_json::Map<String, Value>, relative: &str, digest
     }
 }
 
-/// Persist an applied signed key rotation and record its sequence in update
-/// state. The rotated store is written atomically and its digest is recorded in
-/// `install.json` so `uninstall` still verifies ownership.
+/// Persist an applied signed key rotation and return the rotation sequence that
+/// is now in the trust store. The install record is updated in the commit step
+/// (`finish_replacement`) so a crash between rotation and commit cannot leave a
+/// stale release record; the recovery path finishes the commit (S11-R12).
 fn apply_rotation(
     root: &Path,
-    rotation: &Option<(Vec<u8>, Vec<u8>)>,
-    _pending: &mut PendingUpdate,
+    rotation: &RotationFiles,
     state: &UpdateState,
 ) -> Result<u64, ErrorBody> {
     let Some((rotation_bytes, signature_bytes)) = rotation else {
@@ -3066,6 +3237,12 @@ fn apply_rotation(
     let trust_path = root.join("trust/keys.json");
     let bytes = fs::read(&trust_path).map_err(|_| invalid_record())?;
     let mut store = release::parse_trust_store(&bytes)?;
+    let parsed = release::parse_rotation(rotation_bytes)?;
+    if parsed.rotation_seq <= store.rotation_seq {
+        // The rotation was already applied by an earlier attempt; it is not a
+        // replay to be refused during recovery.
+        return Ok(store.rotation_seq);
+    }
     release::apply_rotation(&mut store, rotation_bytes, signature_bytes)?;
     let value = json!({
         "format_version": release::TRUST_FORMAT_VERSION,
@@ -3081,16 +3258,6 @@ fn apply_rotation(
     });
     let bytes = serde_json::to_vec(&value).map_err(|_| write_failed())?;
     write_atomic(&trust_path, &bytes, 0o600)?;
-    let record = read_install_record(root)?;
-    update_install_record(
-        root,
-        &record.release_version,
-        &record.release_version,
-        record.release_seq,
-        &record.version,
-        "",
-        false,
-    )?;
     Ok(store.rotation_seq)
 }
 
@@ -3206,11 +3373,13 @@ mod update_tests {
                 prior_service_state: "running".to_owned(),
                 prior_channel_states: Vec::new(),
                 staging: Some("staging-test".to_owned()),
+                trust_rotation_seq: Some(4),
                 started_at: "2026-01-01T00:00:00Z".to_owned(),
                 updated_at: "2026-01-01T00:00:00Z".to_owned(),
             };
             let parsed = PendingUpdate::from_json(&pending.to_json()).unwrap();
             assert_eq!(parsed.phase, phase);
+            assert_eq!(parsed.trust_rotation_seq, Some(4));
         }
         let mut value = json!({
             "format_version": UPDATE_FORMAT_VERSION,
@@ -3304,6 +3473,23 @@ mod update_tests {
         assert_eq!(second.unwrap_err().code, "update_in_progress");
         drop(first);
         assert!(acquire_update_lock(root).is_ok());
+    }
+
+    #[test]
+    fn the_update_lock_never_deletes_a_staging_directory() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let staging = root.join("updates/staging-live");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("manifest.json"), b"{}").unwrap();
+        let lock = acquire_update_lock(root).unwrap();
+        assert!(
+            staging.is_dir(),
+            "the lock must not delete a staging tree that recovery needs (S11-R12)"
+        );
+        drop(lock);
+        cleanup_staging(root).unwrap();
+        assert!(!staging.exists(), "cleanup after recovery removes it");
     }
 
     #[test]

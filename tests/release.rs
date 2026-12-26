@@ -19,9 +19,42 @@ fn target() -> &'static str {
     env!("POSTQUAY_TARGET")
 }
 
-fn home() -> PathBuf {
-    let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-release-{}-{}", std::process::id(), &id[..8]))
+fn home() -> TempHome {
+    TempHome::new()
+}
+
+/// Removes the disposable home and all keys, archives and installs on success
+/// and failure.
+struct TempHome {
+    path: PathBuf,
+}
+
+impl TempHome {
+    fn new() -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path =
+            std::env::temp_dir().join(format!("pq-release-{}-{}", std::process::id(), &id[..8]));
+        Self { path }
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
 }
 
 fn run(home: &Path, args: &[&str]) -> Output {

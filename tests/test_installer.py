@@ -97,6 +97,8 @@ class InstallerScriptTests(unittest.TestCase):
         for code in (
             "release_unverified",
             "release_expired",
+            "release_replay",
+            "downgrade_refused",
             "unsupported_target",
             "confirmation_required",
             "version_unavailable",
@@ -106,6 +108,8 @@ class InstallerScriptTests(unittest.TestCase):
             "insufficient_storage",
         ):
             self.assertIn(code, source)
+        for flag in ("--allow-downgrade", "--replace-trust"):
+            self.assertIn(flag, source)
 
     def test_script_commands_exist_in_the_cli_help(self):
         source = SCRIPT.read_text()

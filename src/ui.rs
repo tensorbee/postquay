@@ -371,7 +371,7 @@ fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         Line::from("View".fg(MUTED)),
         Line::from(view_line.fg(TEXT)),
         Line::from("Confirm".fg(MUTED)),
-        Line::from(" TRANSFER   LEAVE   DETACH   DISABLE   UPDATE   ROLLBACK".fg(TEXT)),
+        Line::from(" TRANSFER   JOIN   LEAVE   DETACH   DISABLE   UPDATE   ROLLBACK".fg(TEXT)),
         Line::from(" ARCHIVE <name> <id8>   RESTORE <name> <id8>".fg(TEXT)),
         Line::from(" PURGE <name> <id8>   TRIM <name> <id8> <count>".fg(TEXT)),
         Line::from("Forms: Tab field   Enter submit   Esc cancel".fg(TEXT)),

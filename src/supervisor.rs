@@ -85,14 +85,37 @@ pub fn uninstall() -> Result<Removal, SupervisorError> {
     linux::uninstall()
 }
 
+/// Remove the owned login registration only when it points at `install_root`.
+/// An unrelated or user-edited unit/plist is left in place (finding 4).
+#[cfg(target_os = "linux")]
+pub fn uninstall_for_install(
+    install_root: &std::path::Path,
+) -> Result<Option<Removal>, SupervisorError> {
+    linux::uninstall_for_install(install_root)
+}
+
 #[cfg(target_os = "macos")]
 pub fn uninstall() -> Result<Removal, SupervisorError> {
     macos::uninstall()
 }
 
+#[cfg(target_os = "macos")]
+pub fn uninstall_for_install(
+    install_root: &std::path::Path,
+) -> Result<Option<Removal>, SupervisorError> {
+    macos::uninstall_for_install(install_root)
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn uninstall() -> Result<Removal, SupervisorError> {
     Err(SupervisorError::Unsupported)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn uninstall_for_install(
+    _install_root: &std::path::Path,
+) -> Result<Option<Removal>, SupervisorError> {
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
@@ -219,6 +242,37 @@ mod macos {
             changed,
             deactivation_commands,
         })
+    }
+
+    pub fn uninstall_for_install(install_root: &Path) -> Result<Option<Removal>, SupervisorError> {
+        let home = home()?;
+        uninstall_for_install_at(&home, install_root)
+    }
+
+    fn uninstall_for_install_at(
+        home: &Path,
+        install_root: &Path,
+    ) -> Result<Option<Removal>, SupervisorError> {
+        let plist = plist_path(home);
+        let Some(content) = read_regular_optional(&plist)? else {
+            return Ok(None);
+        };
+        if !is_owned(&content) {
+            return Ok(None);
+        }
+        let root = install_root
+            .to_str()
+            .ok_or_else(|| SupervisorError::Invalid("the install root is not UTF-8".into()))?;
+        if !String::from_utf8_lossy(&content).contains(root) {
+            return Ok(None);
+        }
+        fs::remove_file(&plist)?;
+        Ok(Some(Removal {
+            unit_path: plist.clone(),
+            wants_path: plist,
+            changed: true,
+            deactivation_commands: Vec::new(),
+        }))
     }
 
     fn is_installed_at(home: &Path) -> Result<bool, SupervisorError> {
@@ -540,6 +594,49 @@ mod linux {
             changed,
             deactivation_commands: Vec::new(),
         })
+    }
+
+    pub fn uninstall_for_install(install_root: &Path) -> Result<Option<Removal>, SupervisorError> {
+        let config = config_home()?;
+        uninstall_for_install_at(&config, install_root)
+    }
+
+    fn uninstall_for_install_at(
+        config: &Path,
+        install_root: &Path,
+    ) -> Result<Option<Removal>, SupervisorError> {
+        let paths = unit_paths(config);
+        let Some(content) = read_regular_optional(&paths.unit)? else {
+            return Ok(None);
+        };
+        if !is_owned(&content) {
+            return Ok(None);
+        }
+        let root = install_root
+            .to_str()
+            .ok_or_else(|| SupervisorError::Invalid("the install root is not UTF-8".into()))?;
+        if !String::from_utf8_lossy(&content).contains(root) {
+            return Ok(None);
+        }
+        let mut changed = false;
+        if let Some(target) = read_link_optional(&paths.wants)?
+            && target == paths.unit
+        {
+            fs::remove_file(&paths.wants)?;
+            changed = true;
+        }
+        if let Err(error) = fs::remove_file(&paths.unit) {
+            if changed {
+                let _ = symlink(&paths.unit, &paths.wants);
+            }
+            return Err(error.into());
+        }
+        Ok(Some(Removal {
+            unit_path: paths.unit,
+            wants_path: paths.wants,
+            changed: true,
+            deactivation_commands: Vec::new(),
+        }))
     }
 
     fn is_installed_at(config: &Path) -> Result<bool, SupervisorError> {

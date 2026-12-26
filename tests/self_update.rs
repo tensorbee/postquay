@@ -9,7 +9,7 @@
 
 #![cfg(unix)]
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,11 +22,42 @@ fn target() -> &'static str {
     env!("POSTQUAY_TARGET")
 }
 
-fn temp_home() -> PathBuf {
-    let id = Uuid::new_v4().to_string();
-    let home = std::env::temp_dir().join(format!("pq-update-{}-{}", std::process::id(), &id[..8]));
-    fs::create_dir_all(&home).expect("temp home");
-    home
+fn temp_home() -> TempHome {
+    TempHome::new("pq-update")
+}
+
+/// Removes the disposable home, mirror and key on success and failure.
+struct TempHome {
+    path: PathBuf,
+}
+
+impl TempHome {
+    fn new(prefix: &str) -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path =
+            std::env::temp_dir().join(format!("{prefix}-{}-{}", std::process::id(), &id[..8]));
+        fs::create_dir_all(&path).expect("temp home");
+        Self { path }
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
 }
 
 fn install_script() -> PathBuf {
@@ -65,6 +96,27 @@ fn build_release(
     key: &Path,
     expires_at: &str,
 ) {
+    build_release_with_key_id(
+        out,
+        version,
+        release_seq,
+        binary,
+        key,
+        "test-key",
+        expires_at,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_release_with_key_id(
+    out: &Path,
+    version: &str,
+    release_seq: u64,
+    binary: &Path,
+    key: &Path,
+    key_id: &str,
+    expires_at: &str,
+) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release.py");
     let output = Command::new("python3")
         .arg(&script)
@@ -76,7 +128,7 @@ fn build_release(
         .arg(key)
         .args([
             "--key-id",
-            "test-key",
+            key_id,
             "--source-date-epoch",
             "0",
             "--release-seq",
@@ -101,6 +153,37 @@ fn build_release(
         "release script must build the fixture: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn sign_rotation(mirror: &Path, rotation: &Value, key: &Path) {
+    let directory = mirror.join(target()).join("stable");
+    let rotation_path = directory.join("rotation.json");
+    let signature_path = directory.join("rotation.json.sig");
+    fs::write(
+        &rotation_path,
+        serde_json::to_vec(rotation).expect("rotation JSON"),
+    )
+    .expect("write rotation");
+    let status = Command::new("ssh-keygen")
+        .args(["-Y", "sign", "-n", "postquay-release", "-f"])
+        .arg(key)
+        .arg(&rotation_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .status()
+        .expect("run ssh-keygen -Y sign");
+    assert!(status.success(), "the rotation must be signed");
+    assert!(
+        signature_path.is_file(),
+        "ssh-keygen must write the signature"
+    );
+}
+
+fn remove_rotation(mirror: &Path) {
+    let directory = mirror.join(target()).join("stable");
+    let _ = fs::remove_file(directory.join("rotation.json"));
+    let _ = fs::remove_file(directory.join("rotation.json.sig"));
 }
 
 /// Build 0.1.1 then 0.1.0 so `stable` first points at 0.1.0 while both release
@@ -450,6 +533,118 @@ fn a_missing_previous_release_is_rollback_unavailable() {
     let _ = prepare(&directory);
     let output = run_installed(&directory, &["self", "rollback", "--yes", "--json"]);
     assert_error(&output, "rollback_unavailable", 3);
+}
+
+#[test]
+fn a_signed_rotation_is_persisted_and_used_for_the_next_release() {
+    let directory = temp_home();
+    let (old_key, old_public) = keypair(&directory);
+    let (new_key, new_public) = keypair(&directory);
+    let binary = release_binary(&directory);
+    let mirror = directory.join("mirror");
+    build_release(
+        &mirror,
+        "0.1.0",
+        1,
+        &binary,
+        &old_key,
+        "2099-01-01T00:00:00Z",
+    );
+    let output = install(&directory, &mirror, &old_public);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    ensure_journal(&directory);
+
+    // The next release is signed by the new key. The rotation is signed by the
+    // currently trusted old key, adds the new key and revokes the old one.
+    build_release_with_key_id(
+        &mirror,
+        "0.1.1",
+        2,
+        &binary,
+        &new_key,
+        "new-key",
+        "2099-01-01T00:00:00Z",
+    );
+    let rotation = json!({
+        "format_version": 1,
+        "rotation_seq": 1,
+        "add_keys": [{
+            "key_id": "new-key",
+            "algorithm": "ssh-ed25519",
+            "public_key": fs::read_to_string(&new_public).expect("public key").trim(),
+            "not_before": null,
+            "not_after": null
+        }],
+        "revoke_keys": ["test-key"]
+    });
+    sign_rotation(&mirror, &rotation, &old_key);
+
+    let update = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(update.status.code(), Some(0), "{update:?}");
+    let root = install_root(&directory);
+    let record = read_json(&root.join("install.json"));
+    assert_eq!(record["release_version"].as_str(), Some("0.1.1"));
+    let trust = read_json(&root.join("trust/keys.json"));
+    assert_eq!(trust["rotation_seq"].as_u64(), Some(1));
+    assert!(
+        trust["revoked"]
+            .as_array()
+            .expect("revoked")
+            .iter()
+            .any(|key| key.as_str() == Some("test-key")),
+        "{trust}"
+    );
+    assert!(
+        trust["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .any(|key| key["key_id"].as_str() == Some("new-key")),
+        "{trust}"
+    );
+    let state = read_json(&root.join("updates/state.json"));
+    assert_eq!(
+        state["trust_rotation_seq"].as_u64(),
+        Some(1),
+        "the applied rotation sequence must be persisted through the commit"
+    );
+    let status = run_installed(&directory, &["self", "update", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{status:?}");
+    let value = envelope(&status);
+    assert_eq!(
+        value["data"]["trust_rotation_seq"].as_u64(),
+        Some(1),
+        "{value}"
+    );
+
+    // The new key verifies the next release; the revoked old key is refused.
+    remove_rotation(&mirror);
+    build_release_with_key_id(
+        &mirror,
+        "0.1.2",
+        3,
+        &binary,
+        &new_key,
+        "new-key",
+        "2099-01-01T00:00:00Z",
+    );
+    let update = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(update.status.code(), Some(0), "{update:?}");
+    build_release_with_key_id(
+        &mirror,
+        "0.1.3",
+        4,
+        &binary,
+        &old_key,
+        "test-key",
+        "2099-01-01T00:00:00Z",
+    );
+    let refused = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_error(&refused, "release_unverified", 8);
+    assert_eq!(
+        fs::read_link(root.join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.2")
+    );
 }
 
 #[test]

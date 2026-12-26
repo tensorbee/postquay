@@ -438,6 +438,9 @@ enum Route {
         yes: bool,
         json: bool,
     },
+    SelfUpdateStatus {
+        json: bool,
+    },
     Uninstall(UninstallOptions),
     Failure(ErrorBody),
 }
@@ -620,6 +623,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             json,
         } => self_update_command(options, check, yes, json),
         Route::SelfRollback { yes, json } => self_rollback_command(yes, json),
+        Route::SelfUpdateStatus { json } => self_update_status_command(json),
         Route::Uninstall(options) => uninstall_command(options),
         Route::Failure(error) => failure(error),
     }
@@ -820,7 +824,10 @@ fn route_self(args: &[String]) -> Route {
     match args {
         [command, rest @ ..] if command == "verify" => route_self_verify(rest),
         [command, rest @ ..] if command == "snapshot" => route_self_snapshot(rest),
-        [command, rest @ ..] if command == "update" => route_self_update(rest),
+        [command, rest @ ..] if command == "update" => match rest {
+            [status, rest @ ..] if status == "status" => route_self_update_status(rest),
+            _ => route_self_update(rest),
+        },
         [command, rest @ ..] if command == "rollback" => route_self_rollback(rest),
         [] => Route::Failure(ErrorBody::missing_command()),
         _ => Route::Failure(ErrorBody::unsupported()),
@@ -1089,6 +1096,24 @@ fn route_self_rollback(args: &[String]) -> Route {
         }
     }
     Route::SelfRollback { yes, json }
+}
+
+fn route_self_update_status(args: &[String]) -> Route {
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => {
+                if json {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                json = true;
+                index += 1;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    Route::SelfUpdateStatus { json }
 }
 
 fn route_uninstall(args: &[String]) -> Route {
@@ -4109,6 +4134,38 @@ fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
     }
 }
 
+fn self_update_status_command(json: bool) -> ExitCode {
+    match self_update::update_status() {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    Envelope::success(
+                        domain::request_id(),
+                        json!({"service": "operator"}),
+                        report.to_json()
+                    )
+                );
+            } else if !report.managed {
+                println!("not a managed install; no update state is available.");
+            } else {
+                println!(
+                    "current {} (release_seq {}); previous {}; pending {}; trust rotation seq {}; queued {}; held {}",
+                    report.current_release.as_deref().unwrap_or("unknown"),
+                    report.current_seq.unwrap_or(0),
+                    report.previous_version.as_deref().unwrap_or("none"),
+                    report.pending_phase.as_deref().unwrap_or("none"),
+                    report.trust_rotation_seq.unwrap_or(0),
+                    report.queued,
+                    report.held
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => failure(error),
+    }
+}
+
 fn uninstall_command(options: UninstallOptions) -> ExitCode {
     match self_update::uninstall(options.yes, options.purge_data) {
         Ok(report) => {
@@ -4121,11 +4178,13 @@ fn uninstall_command(options: UninstallOptions) -> ExitCode {
                 println!("{envelope}");
             } else {
                 println!(
-                    "removed {} owned files; bin link {}; PATH block {}; data purged {}",
+                    "removed {} owned files; bin link {}; PATH block {}; data purged {}; service stopped {}; login unit removed {}",
                     report.removed_files,
                     report.removed_bin_link,
                     report.removed_path_block,
-                    report.data_purged
+                    report.data_purged,
+                    report.stopped_service,
+                    report.login_unit_removed
                 );
             }
             ExitCode::SUCCESS
@@ -5504,6 +5563,11 @@ Usage:
                                 uncertain work. A package-managed install is
                                 package_managed (2); a client update never
                                 upgrades a server.
+  postquay self update status [--json]
+                                Report the local update state without contacting a
+                                release host: current and previous releases,
+                                pending phase, queued and held counts and the
+                                applied trust rotation sequence.
   postquay self rollback [--yes] [--json]
                                 Preview and restore the previous verified release
                                 and compatible snapshot. It refuses
@@ -6375,6 +6439,10 @@ mod tests {
                 assert!(options.json);
             }
             _ => panic!("expected the self snapshot route"),
+        }
+        match route(&args(&["self", "update", "status", "--json"]), false) {
+            Route::SelfUpdateStatus { json } => assert!(json),
+            _ => panic!("expected the self update status route"),
         }
         match route(
             &args(&["uninstall", "--yes", "--purge-data", "--json"]),

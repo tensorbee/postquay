@@ -11,16 +11,47 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn home() -> PathBuf {
-    let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!("pq-journal-{}-{}", std::process::id(), &id[..8]));
-    fs::create_dir_all(&path).expect("state dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+fn home() -> TempHome {
+    TempHome::new()
+}
+
+/// Removes the disposable state directory on success and failure.
+struct TempHome {
+    path: PathBuf,
+}
+
+impl TempHome {
+    fn new() -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path =
+            std::env::temp_dir().join(format!("pq-journal-{}-{}", std::process::id(), &id[..8]));
+        fs::create_dir_all(&path).expect("state dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        Self { path }
     }
-    path
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
 }
 
 fn fixture() -> PathBuf {

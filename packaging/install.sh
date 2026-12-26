@@ -29,6 +29,8 @@ YES=0
 DRY_RUN=0
 UNINSTALL=0
 PURGE_DATA=0
+ALLOW_DOWNGRADE=0
+REPLACE_TRUST=0
 TMP_DIR=
 STAGING_DIR=
 PATH_EDITED=0
@@ -69,7 +71,10 @@ Install the Postquay client from a signed release mirror.
   --yes             noninteractive install; fail on conflicts
   --noninteractive  alias for --yes
   --dry-run         fetch, verify and preview without installing
+  --allow-downgrade install a pinned release with a lower release_seq
   --trust-key PATH  use a test or offline public key instead of pinned keys
+  --replace-trust   replace the pinned trust store with --trust-key, discarding
+                    existing keys, rotations and revocations
   --uninstall       remove the managed install (keeps data unless --purge-data)
   --purge-data      with --uninstall, erase the state directory (needs --yes)
   --help            show this help
@@ -116,6 +121,38 @@ json_field() {
 
 json_number() {
   sed -n "s/.*\"$2\":\([0-9][0-9]*\).*/\1/p" "$1" | head -n 1
+}
+
+# Print one key object per line from an existing trust store. The store is the
+# compact JSON written by this installer and by the Rust updater: the `keys`
+# array is followed by `,"revoked"`, and a key object contains no nested arrays.
+trust_objects() {
+  sed -n 's/.*"keys":\[\(.*\)\],"revoked":.*/\1/p' "$1" | sed 's/},{/}\
+{/g' | sed '/^$/d' || true
+}
+
+store_key_public() {
+  file=$1
+  id=$2
+  trust_objects "$file" | awk -v id="$id" '
+    index($0, "\"key_id\":\"" id "\"") > 0 {
+      if (match($0, /"public_key":"[^"]*"/)) {
+        print substr($0, RSTART + 14, RLENGTH - 15)
+      }
+    }'
+}
+
+store_has_key() {
+  file=$1
+  id=$2
+  trust_objects "$file" | awk -v id="$id" '
+    index($0, "\"key_id\":\"" id "\"") > 0 { found = 1 }
+    END { exit(found ? 0 : 1) }'
+}
+
+store_revoked_ids() {
+  sed -n 's/.*"revoked":\[\(.*\)\].*/\1/p' "$1" \
+    | tr ',' '\n' | sed -n 's/^"\([^"]*\)"$/\1/p'
 }
 
 sha256_file() {
@@ -418,17 +455,35 @@ install_is_complete() {
   return $result
 }
 
-write_trust_store() {
-  keys_file=$INSTALL_ROOT/trust/keys.json
-  tmp=$INSTALL_ROOT/trust/.keys.tmp.$$
-  first=1
-  printf '{"format_version":1,"rotation_seq":0,"keys":[' > "$tmp"
+# Validate a supplied or embedded key against an existing trust store before
+# anything is extracted. A revoked key, a conflicting public key or an unknown
+# supplied key without --replace-trust refuses with release_unverified (S11-R13).
+validate_trust() {
+  existing=$INSTALL_ROOT/trust/keys.json
+  [ -f "$existing" ] || return 0
+  if ! grep -q '"format_version":1' "$existing" 2>/dev/null \
+    || ! grep -q '"keys":\[' "$existing" 2>/dev/null \
+    || ! grep -q '"revoked":' "$existing" 2>/dev/null \
+    || [ -z "$(json_number "$existing" rotation_seq)" ]; then
+    fail release_unverified 8 "the existing pinned trust store is invalid"
+  fi
+  revoked=$(store_revoked_ids "$existing")
   if [ -n "$TRUST_KEY" ]; then
-    public=$(head -n 1 "$TRUST_KEY")
-    printf '{"key_id":"%s","algorithm":"ssh-ed25519","public_key":"%s"}' "$key_id" "$public" >> "$tmp"
+    candidate_public=$(head -n 1 "$TRUST_KEY")
+    if printf '%s\n' "$revoked" | grep -Fxq "$key_id"; then
+      fail release_unverified 8 "the release signing key is revoked in the pinned trust store"
+    fi
+    if store_has_key "$existing" "$key_id"; then
+      stored_public=$(store_key_public "$existing" "$key_id")
+      if [ "$stored_public" != "$candidate_public" ]; then
+        fail release_unverified 8 "the supplied key conflicts with the pinned trust store"
+      fi
+    elif [ "$REPLACE_TRUST" -ne 1 ]; then
+      fail release_unverified 8 "the supplied key is not in the pinned trust store; pass --replace-trust to replace it"
+    fi
   else
-    embedded_allowed > "$TMP_DIR/embedded_allowed"
-    while IFS= read -r line; do
+    embedded_allowed > "$TMP_DIR/embedded_check"
+    while IFS= read -r line || [ -n "$line" ]; do
       case $line in
         ''|'#'*) continue ;;
       esac
@@ -436,15 +491,108 @@ write_trust_store() {
       key=$(printf '%s\n' "$line" | awk '{$1=""; sub(/^ /,""); print}')
       [ -n "$id" ] || continue
       [ -n "$key" ] || continue
-      if [ "$first" -eq 1 ]; then
-        first=0
-      else
-        printf ',' >> "$tmp"
+      if printf '%s\n' "$revoked" | grep -Fxq "$id"; then
+        fail release_unverified 8 "an embedded release key is revoked in the pinned trust store"
       fi
-      printf '{"key_id":"%s","algorithm":"ssh-ed25519","public_key":"%s"}' "$id" "$key" >> "$tmp"
+      if store_has_key "$existing" "$id"; then
+        stored_public=$(store_key_public "$existing" "$id")
+        if [ "$stored_public" != "$key" ]; then
+          fail release_unverified 8 "an embedded key conflicts with the pinned trust store"
+        fi
+      fi
+    done < "$TMP_DIR/embedded_check"
+  fi
+}
+
+# A release with a lower release_seq than the installed record is refused unless
+# --allow-downgrade is given; an equal sequence with a different version is a
+# replay (S11-R13, matching the Rust updater).
+check_release_order() {
+  record=$INSTALL_ROOT/install.json
+  [ -f "$record" ] || return 0
+  installed_seq=$(json_number "$record" release_seq)
+  installed_version=$(json_field "$record" release_version)
+  [ -n "$installed_seq" ] || return 0
+  if [ "$release_seq" -lt "$installed_seq" ] && [ "$ALLOW_DOWNGRADE" -ne 1 ]; then
+    fail downgrade_refused 2 "the requested release_seq is lower than the installed release; pass --allow-downgrade"
+  fi
+  if [ "$release_seq" -eq "$installed_seq" ] && [ "$manifest_version" != "$installed_version" ]; then
+    fail release_replay 6 "the requested release_seq replays the installed release"
+  fi
+}
+
+append_key() {
+  if [ "$first" -eq 1 ]; then first=0; else printf ',' >> "$tmp"; fi
+  printf '{"key_id":"%s","algorithm":"ssh-ed25519","public_key":"%s"}' "$1" "$2" >> "$tmp"
+}
+
+append_raw() {
+  if [ "$first" -eq 1 ]; then first=0; else printf ',' >> "$tmp"; fi
+  printf '%s' "$1" >> "$tmp"
+}
+
+# Merge the existing trust store instead of resetting it: keep its keys,
+# rotation_seq and revoked list, add only new keys and never un-revoke a key
+# (S11-R13). --replace-trust is the explicit operator choice to discard it.
+write_trust_store() {
+  keys_file=$INSTALL_ROOT/trust/keys.json
+  tmp=$INSTALL_ROOT/trust/.keys.tmp.$$
+  existing=$keys_file
+  had_existing=0
+  rotation_seq=0
+  discarded_keys=0
+  discarded_revoked=0
+  if [ -f "$existing" ]; then
+    had_existing=1
+    rotation_seq=$(json_number "$existing" rotation_seq)
+    discarded_keys=$(trust_objects "$existing" | grep -c '"key_id"' || true)
+    discarded_revoked=$(store_revoked_ids "$existing" | grep -c . || true)
+  fi
+  replace=0
+  if [ "$had_existing" -eq 1 ] && [ "$REPLACE_TRUST" -eq 1 ]; then
+    replace=1
+    info "replacing the pinned trust store: discarded $discarded_keys key(s), rotation_seq $rotation_seq and $discarded_revoked revocation(s)"
+    rotation_seq=0
+  fi
+  printf '{"format_version":1,"rotation_seq":%s,"keys":[' "$rotation_seq" > "$tmp"
+  first=1
+  if [ "$had_existing" -eq 1 ] && [ "$replace" -eq 0 ]; then
+    trust_objects "$existing" > "$TMP_DIR/existing_keys"
+    while IFS= read -r object || [ -n "$object" ]; do
+      [ -n "$object" ] || continue
+      append_raw "$object"
+    done < "$TMP_DIR/existing_keys"
+  fi
+  if [ -n "$TRUST_KEY" ]; then
+    public=$(head -n 1 "$TRUST_KEY")
+    if [ "$replace" -eq 1 ] || ! store_has_key "$existing" "$key_id" 2>/dev/null; then
+      append_key "$key_id" "$public"
+    fi
+  else
+    embedded_allowed > "$TMP_DIR/embedded_allowed"
+    while IFS= read -r line || [ -n "$line" ]; do
+      case $line in
+        ''|'#'*) continue ;;
+      esac
+      id=$(printf '%s\n' "$line" | awk '{print $1}')
+      key=$(printf '%s\n' "$line" | awk '{$1=""; sub(/^ /,""); print}')
+      [ -n "$id" ] || continue
+      [ -n "$key" ] || continue
+      if [ "$replace" -eq 0 ] && store_has_key "$existing" "$id" 2>/dev/null; then
+        continue
+      fi
+      append_key "$id" "$key"
     done < "$TMP_DIR/embedded_allowed"
   fi
-  printf '],"revoked":[]}' >> "$tmp"
+  printf '],"revoked":[' >> "$tmp"
+  first_rev=1
+  if [ "$had_existing" -eq 1 ] && [ "$replace" -eq 0 ]; then
+    for revoked_id in $(store_revoked_ids "$existing"); do
+      if [ "$first_rev" -eq 1 ]; then first_rev=0; else printf ',' >> "$tmp"; fi
+      printf '"%s"' "$revoked_id" >> "$tmp"
+    done
+  fi
+  printf ']}' >> "$tmp"
   mv -f "$tmp" "$keys_file" || fail write_failed 4 "could not write the trust store"
 }
 
@@ -794,6 +942,63 @@ fallback_uninstall() {
   fi
 }
 
+# Stop a running daemon owned by this install before its executable is deleted,
+# using any installed release binary. The installer never starts a service.
+stop_owned_service() {
+  state=$(state_dir)
+  [ -n "$state" ] || return 0
+  stop_bin=
+  if [ -f "$INSTALL_ROOT/current/$PROGRAM" ] && [ -x "$INSTALL_ROOT/current/$PROGRAM" ]; then
+    stop_bin=$INSTALL_ROOT/current/$PROGRAM
+  else
+    for candidate in "$INSTALL_ROOT"/releases/*/$PROGRAM; do
+      if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+        stop_bin=$candidate
+        break
+      fi
+    done
+  fi
+  if [ -z "$stop_bin" ]; then
+    info "service: no installed binary remains; a running daemon cannot be stopped"
+    return 0
+  fi
+  status_output=$(POSTQUAY_HOME=$state "$stop_bin" service status 2>/dev/null || true)
+  case $status_output in
+    *'"state":"running"'*)
+      POSTQUAY_HOME=$state "$stop_bin" service stop >/dev/null 2>&1 || true
+      info "service: stopped a running daemon owned by this install" ;;
+    *)
+      info "service: not running" ;;
+  esac
+}
+
+# Remove only an owned login unit or plist that points at this install.
+remove_owned_login_unit() {
+  removed=0
+  if [ "$OS_KIND" = linux ]; then
+    config=${XDG_CONFIG_HOME:-${HOME:-}/.config}
+    unit=$config/systemd/user/postquay.service
+    wants=$config/systemd/user/default.target.wants/postquay.service
+    if [ -f "$unit" ] \
+      && head -n 1 "$unit" 2>/dev/null | grep -Fq "# Managed by Postquay" \
+      && grep -Fq "$INSTALL_ROOT" "$unit" 2>/dev/null; then
+      rm -f "$wants" "$unit" && removed=1
+    fi
+  elif [ "$OS_KIND" = macos ]; then
+    plist=${HOME:-}/Library/LaunchAgents/dev.postquay.service.plist
+    if [ -f "$plist" ] \
+      && grep -Fq "Managed by Postquay" "$plist" 2>/dev/null \
+      && grep -Fq "$INSTALL_ROOT" "$plist" 2>/dev/null; then
+      rm -f "$plist" && removed=1
+    fi
+  fi
+  if [ "$removed" -eq 1 ]; then
+    info "login registration: removed the owned unit for this install"
+  else
+    info "login registration: none owned by this install"
+  fi
+}
+
 do_uninstall() {
   if [ ! -d "$INSTALL_ROOT" ] || [ -L "$INSTALL_ROOT" ]; then
     fail uninstall_conflict 6 "no managed install was found at the install directory"
@@ -825,12 +1030,16 @@ do_uninstall() {
       exit "$status"
     fi
     if [ -f "$record" ]; then
+      stop_owned_service
+      remove_owned_login_unit
       fallback_uninstall
     fi
     remove_path_blocks
     info "Postquay uninstalled; local data was kept unless --purge-data was used."
     exit 0
   fi
+  stop_owned_service
+  remove_owned_login_unit
   fallback_uninstall
   remove_path_blocks
   info "Postquay uninstalled; local data was kept unless --purge-data was used."
@@ -856,6 +1065,8 @@ parse_args() {
       --no-path) DO_PATH=no; shift ;;
       --yes|--noninteractive) YES=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
+      --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
+      --replace-trust) REPLACE_TRUST=1; shift ;;
       --trust-key)
         [ $# -ge 2 ] || fail invalid_request 2 "--trust-key needs a value"
         TRUST_KEY=$2; shift 2 ;;
@@ -890,6 +1101,9 @@ parse_args() {
   fi
   if [ "$PURGE_DATA" -eq 1 ] && [ "$UNINSTALL" -eq 0 ]; then
     fail invalid_request 2 "--purge-data requires --uninstall"
+  fi
+  if [ "$REPLACE_TRUST" -eq 1 ] && [ "$UNINSTALL" -eq 1 ]; then
+    fail invalid_request 2 "--replace-trust cannot be combined with --uninstall"
   fi
   [ -n "$BASE_URL" ] || fail invalid_request 2 "--base-url needs a value"
   case $BASE_URL in
@@ -941,6 +1155,8 @@ main() {
   archive_path=$TMP_DIR/$archive
   fetch "$archive_url" "$archive_path" 0
   verify_archive "$archive_path"
+  check_release_order
+  validate_trust
   existing=no
   existing_version=
   if [ -f "$INSTALL_ROOT/install.json" ]; then

@@ -158,6 +158,14 @@ fn start_client(home: &Path) -> ChildGuard {
     }
 }
 
+struct TempRoot(PathBuf);
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn fresh_local_deployment_serve_and_client() {
     let started = Instant::now();
@@ -166,6 +174,7 @@ fn fresh_local_deployment_serve_and_client() {
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
+    let _cleanup = TempRoot(root.clone());
     let data = root.join("data");
     let state = root.join("state");
     private_dir(&data);

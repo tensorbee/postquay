@@ -267,7 +267,7 @@ curl --fail --silent http://127.0.0.1:8787/readyz</pre>
 
 <h3>3.1 The POSIX installer</h3>
 
-<p>The installer is <code>packaging/install.sh</code>, a POSIX <code>sh</code> script. It fetches the signed manifest and detached signature from <code>&lt;base&gt;/&lt;target&gt;/stable/</code>, verifies the OpenSSH <code>sshsig</code> signature with the pinned key block or an operator-supplied trust key, checks the archive size and SHA-256, and only then extracts. Missing <code>ssh-keygen -Y</code> or a SHA-256 tool refuses <code>release_unverified</code> (exit 8) before writing anything. It never executes a downloaded candidate binary to verify itself.</p>
+<p>The installer is <code>packaging/install.sh</code>, a POSIX <code>sh</code> script. It fetches the signed manifest and detached signature from <code>&lt;base&gt;/&lt;target&gt;/stable/</code>, verifies the OpenSSH <code>sshsig</code> signature with the pinned key block or an operator-supplied trust key, checks the archive size and SHA-256, and only then extracts. Missing <code>ssh-keygen -Y</code> or a SHA-256 tool refuses <code>release_unverified</code> (exit 8) before writing anything. It never executes a downloaded candidate binary to verify itself. A rerun over an existing install merges <code>trust/keys.json</code> instead of resetting it: keys, <code>rotation_seq</code> and revocations are kept, a revoked or conflicting key is refused with <code>release_unverified</code> (exit 8), and a supplied key that is not already pinned needs the explicit <code>--replace-trust</code> flag, which prints what it discards. A lower <code>release_seq</code> than the installed record is <code>downgrade_refused</code> (exit 2) unless <code>--allow-downgrade</code> is given; an equal sequence with a different version is <code>release_replay</code> (exit 6).</p>
 
 <pre class="cmd">sh packaging/install.sh --base-url https://get.postquay.dev --yes --path</pre>
 
@@ -333,7 +333,7 @@ postquay doctor --require-service</pre>
 postquay uninstall --yes --purge-data
 sh packaging/install.sh --uninstall --yes</pre>
 
-<p>Uninstall removes only the paths recorded as owned by <code>install.json</code>, the <code>current</code> link, the bin symlink, empty release/trust/update directories and the marked PATH block. A digest mismatch or unmanaged target refuses <code>uninstall_conflict</code> (exit 6) and writes nothing. Local data stays unless <code>--purge-data</code> is explicit and confirmed with the exact <code>DELETE</code> phrase on a terminal or <code>--yes</code> noninteractively.</p>
+<p>Uninstall removes only the paths recorded as owned by <code>install.json</code>, the <code>current</code> link, the bin symlink, empty release/trust/update directories and the marked PATH block. It first stops a running daemon owned by this install and removes the owned systemd user unit or launchd plist only when it carries the Postquay marker and points at this install; an unrelated or user-edited unit is left in place. A digest mismatch or unmanaged target refuses <code>uninstall_conflict</code> (exit 6) and writes nothing. Local data stays unless <code>--purge-data</code> is explicit and confirmed with the exact <code>DELETE</code> phrase on a terminal or <code>--yes</code> noninteractively.</p>
 </section>
 
 <section id="startup">
@@ -726,7 +726,10 @@ postquay coordination duty create --profile engineering --channel cleanroom --na
 postquay self update --check --json
 postquay self update --yes
 postquay self update --version 0.1.0 --allow-downgrade --yes
+postquay self update status --json
 postquay self rollback --yes</pre>
+
+<p><code>self update status</code> is local-only: it reports the current and previous release, the pending phase, queued and held counts and the persisted trust rotation sequence without contacting a release host.</p>
 
 <p>A pinned older release needs an explicit <code>--allow-downgrade</code>; without it the updater refuses <code>downgrade_refused</code> (exit 2). A replay of an equal or lower <code>release_seq</code> is <code>release_replay</code> (exit 6). A tampered archive is <code>release_unverified</code> (exit 8), expired metadata is <code>release_expired</code> (exit 8), and a package-managed install is <code>package_managed</code> (exit 2) with the package manager's upgrade command. This release does not build a deb or rpm.</p>
 
@@ -741,7 +744,7 @@ postquay self verify --manifest manifest.json --signature manifest.json.sig --ar
 
 <h3>8.3 Interrupted updates and failed health checks</h3>
 
-<p>Update state is files, not a local migration. The restart journal records the phase, versions, target, archive hash, snapshot, prior service state and channel switches only. Phases are <code>requested</code>, <code>locked</code>, <code>staged</code>, <code>verified</code>, <code>snapshot_taken</code>, <code>replaced</code>, <code>service_started</code>, <code>health_checked</code>, <code>committed</code>, <code>rolled_back</code> and <code>failed</code>. <code>postquay self update</code> or <code>postquay service start</code> recovers a non-terminal journal before doing anything else. A crash never leaves the queue running against an unverified binary.</p>
+<p>Update state is files, not a local migration. The restart journal records the phase, versions, target, archive hash, snapshot, prior service state, channel switches and the applied trust rotation sequence only. Phases are <code>requested</code>, <code>locked</code>, <code>staged</code>, <code>verified</code>, <code>snapshot_taken</code>, <code>replaced</code>, <code>service_started</code>, <code>health_checked</code>, <code>committed</code>, <code>rolled_back</code> and <code>failed</code>. <code>postquay self update</code> or <code>postquay service start</code> recovers a non-terminal journal before doing anything else. The lock never deletes the staging tree named by a non-terminal journal; an early phase resumes from the staged manifest, signature and archive, re-verifies them from disk without re-downloading, and a later phase finishes the health check and commits or restores the previous release. Every recovery path ends terminal. A crash never leaves the queue running against an unverified binary.</p>
 
 <p>A failed health check restores the previous verified binary and snapshot before accepting writes and exits <code>update_health_failed</code> (exit 8). A second updater is <code>update_in_progress</code> (exit 6). Rollback refuses <code>rollback_would_lose_writes</code> (exit 6) when the content-free journal fingerprint shows newer writes and prints recovery steps. It never lowers <code>last_release_seq</code>, so a later replay is still refused. Only a previously running service restarts; a paused service stays paused, a manual stop stays a manual stop and a stopped channel stays stopped.</p>
 

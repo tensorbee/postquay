@@ -20,7 +20,7 @@ The user-facing guide is [docs/guide/index.html](../guide/index.html). It is one
 | macOS Apple Silicon, macOS 12+ | `postquay-0.1.0-aarch64-apple-darwin.tar.gz` | POSIX `sh` | yes | yes | yes | yes | **pending** F-065 CI |
 | Windows x64 and arm64 | not built | not provided | not provided | not provided | not provided | not provided | **deferred** by S11-O1 |
 
-Linux x86-64 is built and tested natively here. Linux arm64 and macOS archives use the same reproducible `scripts/release.py` path with those targets; native macOS evidence comes from F-065's `macos-native` CI job (`macos-13` and `macos-14`) and remains pending until the operator runs it (S11-O4). Windows native support is deferred by S11-O1 and is never presented as a supported target; the portable code still compiles for the Windows target and strict cross-Clippy is green. There is no deb or rpm package: the client is per-user and self-updating.
+Linux x86-64 is built and tested natively here. Linux arm64 and macOS archives use the same reproducible `scripts/release.py` path with those targets; native macOS evidence comes from F-065's `macos-native` CI job (`macos-13` and `macos-14`) and remains pending until the operator runs it (S11-O4). The F-065 plan named a `tests/macos_drill.rs`; the job instead runs `native_macos`, `release`, `installer`, `self_update` and `exit_s11`, as `docs/native-macos.md` records. Windows native support is deferred by S11-O1 and is never presented as a supported target; the portable code still compiles for the Windows target and strict cross-Clippy is green. There is no deb or rpm package: the client is per-user and self-updating.
 
 ## Residual risks
 

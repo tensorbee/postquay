@@ -412,20 +412,25 @@ pub fn verify_release(options: &VerifyOptions) -> Result<VerificationReport, Err
     verify_with_archive(options, true)
 }
 
-/// Verify metadata already held in memory against the pinned trust store,
-/// without reading or hashing an archive. Used by `self update --check` so the
-/// check writes nothing and downloads no archive.
-pub fn verify_metadata_bytes(
+/// Verify metadata already held in memory, applying an optional signed rotation
+/// to the pinned store first. Used by the updater's pre-check and by
+/// `self update --check` so a release signed by a newly rotated key is accepted
+/// without staging or downloading the archive.
+pub fn verify_metadata_bytes_with_rotation(
     manifest_bytes: &[u8],
     signature_bytes: &[u8],
     trust_store: &Path,
     install_root: Option<&Path>,
     allow_downgrade: bool,
+    rotation: Option<(&[u8], &[u8])>,
 ) -> Result<VerificationReport, ErrorBody> {
     let manifest = parse_manifest(manifest_bytes)?;
     let signature =
         SshSig::from_pem(signature_bytes).map_err(|_| ErrorBody::release_unverified())?;
-    let store = parse_trust_store(&read_bytes(trust_store)?)?;
+    let mut store = parse_trust_store(&read_bytes(trust_store)?)?;
+    if let Some((rotation_bytes, rotation_signature)) = rotation {
+        apply_rotation(&mut store, rotation_bytes, rotation_signature)?;
+    }
     let options = VerifyOptions {
         install_root: install_root.map(Path::to_path_buf),
         allow_downgrade,
@@ -947,12 +952,13 @@ mod tests {
     fn metadata_only_verification_refuses_bad_bytes_without_an_archive() {
         // The check path has no archive argument at all: malformed metadata is
         // refused before a trust store or archive could be read.
-        let error = verify_metadata_bytes(
+        let error = verify_metadata_bytes_with_rotation(
             b"{}",
             b"not-an-ssh-signature",
             Path::new("/nonexistent/postquay-trust.json"),
             None,
             false,
+            None,
         )
         .expect_err("malformed metadata must be refused");
         assert_eq!(error.code, "release_unverified");

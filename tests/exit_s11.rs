@@ -28,12 +28,42 @@ fn target() -> &'static str {
     env!("POSTQUAY_TARGET")
 }
 
-fn temp_home() -> PathBuf {
-    let id = Uuid::new_v4().to_string();
-    let home =
-        std::env::temp_dir().join(format!("pq-exit-s11-{}-{}", std::process::id(), &id[..8]));
-    fs::create_dir_all(&home).expect("temp home");
-    home
+fn temp_home() -> TempHome {
+    TempHome::new()
+}
+
+/// Removes the disposable home, mirror and key on success and failure.
+struct TempHome {
+    path: PathBuf,
+}
+
+impl TempHome {
+    fn new() -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path =
+            std::env::temp_dir().join(format!("pq-exit-s11-{}-{}", std::process::id(), &id[..8]));
+        fs::create_dir_all(&path).expect("temp home");
+        Self { path }
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
 }
 
 fn install_script() -> PathBuf {
@@ -173,6 +203,41 @@ fn run_installed(home: &Path, args: &[&str]) -> Output {
         .stderr(Stdio::piped())
         .output()
         .expect("run installed postquay")
+}
+
+/// Run with a disposable `HOME` so login registration and uninstall inspect the
+/// test home rather than the developer's real one.
+fn run_installed_with_home(home: &Path, args: &[&str]) -> Output {
+    Command::new(current_binary(home))
+        .args(args)
+        .env("HOME", home)
+        .env("POSTQUAY_HOME", state_dir(home))
+        .env_remove("XDG_CONFIG_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run installed postquay with HOME")
+}
+
+fn wait_phase(pending: &Path, phase: &str, child: &mut Child) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(bytes) = fs::read(pending)
+            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(observed) = value["phase"].as_str()
+            && observed == phase
+        {
+            return Some(observed.to_owned());
+        }
+        if child.try_wait().expect("try_wait").is_some() {
+            return None;
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        sleep(Duration::from_millis(1));
+    }
 }
 
 fn envelope(output: &Output) -> Value {
@@ -407,8 +472,8 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
     );
     assert_eq!(queued_count(&home), 1, "the queued row must be preserved");
 
-    // Interrupt the next update between its restart-journal phases, then let
-    // the next command recover it.
+    // Kill the updater after the `staged` write, then let the next command
+    // resume from the staged files without re-downloading (S11-R12).
     build_release(&mirror, "0.1.2", 3, &binary, &key, "2099-01-01T00:00:00Z");
     let pending = install_root(&home).join("updates/pending.json");
     let mut child = Command::new(&active)
@@ -419,38 +484,27 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn the updater");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut observed_phase = None;
-    loop {
-        if pending.is_file()
-            && let Ok(bytes) = fs::read(&pending)
-            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(phase) = value["phase"].as_str()
-        {
-            observed_phase = Some(phase.to_owned());
-            break;
-        }
-        if child.try_wait().expect("try_wait").is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        sleep(Duration::from_millis(1));
-    }
+    let observed_phase = wait_phase(&pending, "staged", &mut child);
     let _ = child.kill();
     let _ = child.wait();
+    assert_eq!(
+        observed_phase.as_deref(),
+        Some("staged"),
+        "the updater must be killed after the staged write"
+    );
+    let pending_value = read_json(&pending);
+    let staging = pending_value["staging"].as_str().expect("staging name");
     assert!(
-        observed_phase.is_some(),
-        "the updater must write a restart journal before it is interrupted"
+        install_root(&home).join("updates").join(staging).is_dir(),
+        "the lock must not delete the staging tree named by pending.json"
     );
     let recovered = run_installed(&home, &["self", "update", "--yes", "--json"]);
     assert_eq!(recovered.status.code(), Some(0), "{recovered:?}");
     let value = envelope(&recovered);
     assert_eq!(
         value["data"]["outcome"].as_str(),
-        Some("updated"),
-        "{value}"
+        Some("current"),
+        "the resumed update must already be committed: {value}"
     );
     assert!(
         value["data"]["recovered"].is_string(),
@@ -463,6 +517,58 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
     wait_service(&home, "running");
     assert_eq!(channel_state(&home, "stopped").0, "stopped");
     assert_eq!(queued_count(&home), 1);
+    let later = run_installed(&home, &["self", "update", "--yes", "--json"]);
+    assert_eq!(later.status.code(), Some(0), "{later:?}");
+    assert_eq!(
+        envelope(&later)["data"]["outcome"].as_str(),
+        Some("current"),
+        "a later update must succeed after recovery"
+    );
+
+    // Kill the updater after the `replaced` write. The daemon is already
+    // stopped and the new release is active; `service start` finishes the
+    // health check and commits.
+    build_release(&mirror, "0.1.3", 4, &binary, &key, "2099-01-01T00:00:00Z");
+    let mut child = Command::new(&active)
+        .args(["self", "update", "--yes", "--json"])
+        .env("POSTQUAY_HOME", state_dir(&home))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the updater");
+    let observed_phase = wait_phase(&pending, "replaced", &mut child);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        observed_phase.as_deref(),
+        Some("replaced"),
+        "the updater must be killed after the replaced write"
+    );
+    assert_eq!(
+        fs::read_link(install_root(&home).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.3")
+    );
+    let recovery_guard = start_service(&home);
+    assert_eq!(
+        read_json(&pending)["phase"].as_str(),
+        Some("committed"),
+        "service start must finish the interrupted update"
+    );
+    assert_eq!(
+        fs::read_link(install_root(&home).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.3")
+    );
+    assert_eq!(channel_state(&home, "stopped").0, "stopped");
+    assert_eq!(queued_count(&home), 1);
+    let later = run_installed(&home, &["self", "update", "--yes", "--json"]);
+    assert_eq!(later.status.code(), Some(0), "{later:?}");
+    assert_eq!(
+        envelope(&later)["data"]["outcome"].as_str(),
+        Some("current"),
+        "a later update must succeed after the replaced recovery"
+    );
+    stop_service(&home, recovery_guard);
 
     // Rollback from a settled stopped daemon so the content-free fingerprint is
     // stable; the queue and channel switches must survive.
@@ -471,15 +577,15 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
     assert_eq!(rollback.status.code(), Some(0), "{rollback:?}");
     let value = envelope(&rollback);
     assert_eq!(value["data"]["outcome"].as_str(), Some("rolled_back"));
-    assert_eq!(value["data"]["to_version"].as_str(), Some("0.1.1"));
+    assert_eq!(value["data"]["to_version"].as_str(), Some("0.1.2"));
     assert_eq!(
         fs::read_link(install_root(&home).join("current")).expect("current link"),
-        PathBuf::from("releases/0.1.1")
+        PathBuf::from("releases/0.1.2")
     );
     let state = read_json(&install_root(&home).join("updates/state.json"));
     assert_eq!(
         state["last_release_seq"].as_u64(),
-        Some(3),
+        Some(4),
         "rollback must not lower the replay floor"
     );
     assert_eq!(queued_count(&home), 1);
@@ -488,7 +594,7 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
     // Refuse a tampered artefact and expired metadata without changing current.
     // A newer sequence is used so replay protection cannot preempt the archive
     // check; the tampered bytes must be refused by signature/hash first.
-    build_release(&mirror, "0.1.4", 4, &binary, &key, "2099-01-01T00:00:00Z");
+    build_release(&mirror, "0.1.4", 5, &binary, &key, "2099-01-01T00:00:00Z");
     let archive = mirror
         .join(target())
         .join("stable")
@@ -499,24 +605,24 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
     assert_error(&tampered, "release_unverified", 8);
     assert_eq!(
         fs::read_link(install_root(&home).join("current")).expect("current link"),
-        PathBuf::from("releases/0.1.1")
+        PathBuf::from("releases/0.1.2")
     );
-    build_release(&mirror, "0.1.5", 5, &binary, &key, "2000-01-01T00:00:00Z");
+    build_release(&mirror, "0.1.5", 6, &binary, &key, "2000-01-01T00:00:00Z");
     let expired = run_installed(&home, &["self", "update", "--yes", "--json"]);
     assert_error(&expired, "release_expired", 8);
     assert_eq!(
         fs::read_link(install_root(&home).join("current")).expect("current link"),
-        PathBuf::from("releases/0.1.1")
+        PathBuf::from("releases/0.1.2")
     );
 
     // Rerun the installer at a verified release and keep the journal bytes.
     let journal_before = sha256_file(&state_dir(&home).join("journal.sqlite"));
-    build_release(&mirror, "0.1.4", 4, &binary, &key, "2099-01-01T00:00:00Z");
+    build_release(&mirror, "0.1.4", 5, &binary, &key, "2099-01-01T00:00:00Z");
     let rerun = run_install(&home, &mirror, &public, &[]);
     assert_eq!(rerun.status.code(), Some(0), "{rerun:?}");
     let record = read_json(&install_root(&home).join("install.json"));
     assert_eq!(record["release_version"].as_str(), Some("0.1.4"));
-    assert_eq!(record["previous_release"].as_str(), Some("0.1.1"));
+    assert_eq!(record["previous_release"].as_str(), Some("0.1.2"));
     assert_eq!(
         sha256_file(&state_dir(&home).join("journal.sqlite")),
         journal_before,
@@ -524,9 +630,30 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
     );
     assert_eq!(queued_count(&home), 1);
 
-    // Uninstall removes only the managed install and keeps local data.
-    let uninstall = run_installed(&home, &["uninstall", "--yes", "--json"]);
+    // Uninstall stops a running daemon and removes the owned login unit first,
+    // then removes only the managed install and keeps local data.
+    let _uninstall_guard = start_service(&home);
+    let login = run_installed_with_home(&home, &["service", "install-at-login"]);
+    assert_eq!(login.status.code(), Some(0), "{login:?}");
+    let unit = home.join(".config/systemd/user/postquay.service");
+    assert!(
+        unit.is_file(),
+        "the test login unit must be written under HOME"
+    );
+    let uninstall = run_installed_with_home(&home, &["uninstall", "--yes", "--json"]);
     assert_eq!(uninstall.status.code(), Some(0), "{uninstall:?}");
+    let value = envelope(&uninstall);
+    assert_eq!(
+        value["data"]["stopped_service"].as_bool(),
+        Some(true),
+        "{value}"
+    );
+    assert_eq!(
+        value["data"]["login_unit_removed"].as_bool(),
+        Some(true),
+        "{value}"
+    );
+    assert!(!unit.exists(), "uninstall must remove the owned login unit");
     assert!(
         !install_root(&home).join("install.json").exists(),
         "uninstall must remove the install record"

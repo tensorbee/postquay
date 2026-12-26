@@ -21,9 +21,41 @@ const PROFILE_NAME_MARKER: &str = "PQ-DOCTOR-PROFILE-MARKER-33aa";
 const CHANNEL_NAME_MARKER: &str = "PQ-DOCTOR-CHANNEL-MARKER-58ce";
 const AGENT_NAME_MARKER: &str = "PQ-DOCTOR-AGENT-MARKER-6b91";
 
-fn home() -> PathBuf {
-    let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-doctor-{}-{}", std::process::id(), &id[..8]))
+fn home() -> TempHome {
+    TempHome::new()
+}
+
+/// Removes the disposable home, journal and bundles on success and failure.
+struct TempHome {
+    path: PathBuf,
+}
+
+impl TempHome {
+    fn new() -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path =
+            std::env::temp_dir().join(format!("pq-doctor-{}-{}", std::process::id(), &id[..8]));
+        Self { path }
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
 }
 
 fn private_home(home: &Path) {
