@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Postquay guide</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%20-10%2060%2060%22%3E%3Crect%20x%3D%220%22%20y%3D%220%22%20width%3D%2240%22%20height%3D%2220%22%20fill%3D%22%23ff5f5f%22/%3E%3Crect%20x%3D%2240%22%20y%3D%220%22%20width%3D%2220%22%20height%3D%2220%22%20fill%3D%22%23ffaf00%22/%3E%3Crect%20x%3D%220%22%20y%3D%2220%22%20width%3D%2220%22%20height%3D%2220%22%20fill%3D%22%230087ff%22/%3E%3Crect%20x%3D%2220%22%20y%3D%2220%22%20width%3D%2240%22%20height%3D%2220%22%20fill%3D%22%2300af87%22/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%22-5%20-10%2060%2060%22%3E%3Crect%20x%3D%22-5%22%20y%3D%22-10%22%20width%3D%2260%22%20height%3D%2260%22%20rx%3D%2210%22%20fill%3D%22%23e4e4e4%22/%3E%3Cpath%20fill%3D%22%234c4648%22%20shape-rendering%3D%22crispEdges%22%20d%3D%22M0%200h50v10h-50zM0%2010h10v10h-10zM20%2010h10v10h-10zM40%2010h10v10h-10zM0%2020h50v10h-50zM0%2030h10v10h-10zM40%2030h10v10h-10z%22/%3E%3C/svg%3E">
 <style>
 :root{color-scheme:light;--blue:#0b3f94;--yellow:#ffcb1f;--ink:#0f1c2e;--soft:#4b5b70;--fog:#e8eef6;--line:#c3d0e0;--term:#0b121f;--termink:#dfe8f7}
 *{box-sizing:border-box}
@@ -54,7 +54,7 @@ kbd{font:600 .9em Menlo,Consolas,monospace;border:1px solid var(--line);border-b
 <a class="skip" href="#why">Skip to the guide</a>
 <div class="page">
 <nav class="toc" id="toc" aria-label="Contents">
-<svg class="logo" viewBox="0 0 280 48" role="img" aria-label="Postquay"><g transform="translate(0 4)"><rect x="0" y="0" width="40" height="20" fill="#ff5f5f"/><rect x="40" y="0" width="20" height="20" fill="#ffaf00"/><rect x="0" y="20" width="20" height="20" fill="#0087ff"/><rect x="20" y="20" width="40" height="20" fill="#00af87"/></g><text x="76" y="39" fill="currentColor" font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="44" font-weight="700" letter-spacing="-1">Postquay</text></svg>
+<svg class="logo" viewBox="0 0 250 46" role="img" aria-label="Postquay"><path fill="#4c4648" shape-rendering="crispEdges" d="M0 0h50v10h-50zM0 10h10v10h-10zM20 10h10v10h-10zM40 10h10v10h-10zM0 20h50v10h-50zM0 30h10v10h-10zM40 30h10v10h-10z"/><text x="66" y="33" fill="#4c4648" font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="40" font-weight="700" letter-spacing="-1">postquay</text></svg>
 <ul>
 <li><a href="#why">Why it exists</a></li>
 <li><a href="#ideas">Five ideas to know</a></li>
@@ -76,22 +76,17 @@ kbd{font:600 .9em Menlo,Consolas,monospace;border:1px solid var(--line);border-b
 <figure><svg viewBox="0 0 1111 831" role="img" aria-label="The live Postquay screen with one thread in the checkout channel" font-family="Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="15.6">
 <title>The live Postquay screen with one thread in the checkout channel</title><rect width="1111" height="831" rx="9" fill="#0b121f"/><path d="M0 28V9a9 9 0 0 1 9-9H1102a9 9 0 0 1 9 9V28z" fill="#1a2b43"/>
 <circle cx="18" cy="14" r="5" fill="#4a5f80"/><circle cx="35" cy="14" r="5" fill="#4a5f80"/><circle cx="52" cy="14" r="5" fill="#4a5f80"/>
-<rect x="18.0" y="39" width="19.5" height="21" fill="#1a2b43"/>
-<rect x="37.2" y="39" width="38.7" height="21" fill="#ff5f5f"/>
-<rect x="75.6" y="39" width="19.5" height="21" fill="#ffaf00"/>
-<rect x="94.8" y="39" width="182.7" height="21" fill="#1a2b43"/>
-<text x="114.0" y="55" textLength="124.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">POSTQUAY LIVE</text>
-<rect x="277.2" y="39" width="115.5" height="21" fill="#1a2b43"/>
-<text x="277.2" y="55" textLength="115.2" lengthAdjust="spacingAndGlyphs" fill="#91bcff" font-weight="700">LOCAL DAEMON</text>
-<rect x="392.4" y="39" width="211.5" height="21" fill="#1a2b43"/>
-<text x="430.8" y="55" textLength="172.8" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">live operator view</text>
-<rect x="603.6" y="39" width="489.9" height="21" fill="#1a2b43"/>
-<rect x="37.2" y="60" width="19.5" height="21" fill="#0087ff"/>
-<rect x="56.4" y="60" width="38.7" height="21" fill="#00af87"/>
-<text x="114.0" y="76" textLength="57.6" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">● Live</text>
-<text x="200.4" y="76" textLength="96.0" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">1 channels</text>
-<text x="325.2" y="76" textLength="134.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">updated 1s ago</text>
-<text x="488.4" y="76" textLength="134.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">profile: local</text>
+<rect x="18.0" y="39" width="182.7" height="21" fill="#1a2b43"/>
+<text x="37.2" y="55" textLength="124.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">POSTQUAY LIVE</text>
+<rect x="200.4" y="39" width="115.5" height="21" fill="#1a2b43"/>
+<text x="200.4" y="55" textLength="115.2" lengthAdjust="spacingAndGlyphs" fill="#91bcff" font-weight="700">LOCAL DAEMON</text>
+<rect x="315.6" y="39" width="211.5" height="21" fill="#1a2b43"/>
+<text x="354.0" y="55" textLength="172.8" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">live operator view</text>
+<rect x="526.8" y="39" width="566.7" height="21" fill="#1a2b43"/>
+<text x="18.0" y="76" textLength="57.6" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">● Live</text>
+<text x="104.4" y="76" textLength="96.0" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">1 channels</text>
+<text x="229.2" y="76" textLength="134.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">updated 1s ago</text>
+<text x="392.4" y="76" textLength="134.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">profile: local</text>
 <rect x="27.6" y="81" width="9.9" height="21" fill="#111d2f"/>
 <text x="27.6" y="97" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#1a2b43">╭</text>
 <rect x="37.2" y="81" width="144.3" height="21" fill="#111d2f"/>
@@ -371,7 +366,7 @@ kbd{font:600 .9em Menlo,Consolas,monospace;border:1px solid var(--line);border-b
 <rect x="642.0" y="522" width="105.9" height="21" fill="#111d2f"/>
 <text x="670.8" y="538" textLength="76.8" lengthAdjust="spacingAndGlyphs" fill="#ffcf85">question</text>
 <rect x="747.6" y="522" width="259.5" height="21" fill="#111d2f"/>
-<text x="776.4" y="538" textLength="230.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">2026-12-26T22:43:24.614Z</text>
+<text x="776.4" y="538" textLength="230.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">2026-12-26T23:10:33.964Z</text>
 <rect x="1006.8" y="522" width="67.5" height="21" fill="#111d2f"/>
 <rect x="1074.0" y="522" width="9.9" height="21" fill="#111d2f"/>
 <text x="1074.0" y="538" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#1a2b43">│</text>
@@ -437,7 +432,7 @@ kbd{font:600 .9em Menlo,Consolas,monospace;border:1px solid var(--line);border-b
 <rect x="642.0" y="627" width="86.7" height="21" fill="#111d2f"/>
 <text x="670.8" y="643" textLength="57.6" lengthAdjust="spacingAndGlyphs" fill="#ffcf85">answer</text>
 <rect x="728.4" y="627" width="259.5" height="21" fill="#111d2f"/>
-<text x="757.2" y="643" textLength="230.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">2026-12-26T22:43:34.222Z</text>
+<text x="757.2" y="643" textLength="230.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">2026-12-26T23:10:43.585Z</text>
 <rect x="987.6" y="627" width="86.7" height="21" fill="#111d2f"/>
 <rect x="1074.0" y="627" width="9.9" height="21" fill="#111d2f"/>
 <text x="1074.0" y="643" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#1a2b43">│</text>
@@ -633,26 +628,20 @@ kbd{font:600 .9em Menlo,Consolas,monospace;border:1px solid var(--line);border-b
 <figure><svg viewBox="0 0 1111 726" role="img" aria-label="The Postquay demo with sample channels and messages" font-family="Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="15.6">
 <title>The Postquay demo with sample channels and messages</title><rect width="1111" height="726" rx="9" fill="#0b121f"/><path d="M0 28V9a9 9 0 0 1 9-9H1102a9 9 0 0 1 9 9V28z" fill="#1a2b43"/>
 <circle cx="18" cy="14" r="5" fill="#4a5f80"/><circle cx="35" cy="14" r="5" fill="#4a5f80"/><circle cx="52" cy="14" r="5" fill="#4a5f80"/>
-<rect x="18.0" y="39" width="19.5" height="21" fill="#1a2b43"/>
-<rect x="37.2" y="39" width="38.7" height="21" fill="#ff5f5f"/>
-<rect x="75.6" y="39" width="19.5" height="21" fill="#ffaf00"/>
-<rect x="94.8" y="39" width="134.7" height="21" fill="#1a2b43"/>
-<text x="114.0" y="55" textLength="76.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">POSTQUAY</text>
-<rect x="229.2" y="39" width="105.9" height="21" fill="#1a2b43"/>
-<text x="229.2" y="55" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#91bcff" font-weight="700">SANDBOX</text>
-<rect x="334.8" y="39" width="77.1" height="21" fill="#1a2b43"/>
-<text x="334.8" y="55" textLength="76.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">● Online</text>
-<rect x="411.6" y="39" width="365.1" height="21" fill="#1a2b43"/>
-<text x="469.2" y="55" textLength="115.2" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">DigitalOcean</text>
-<text x="603.6" y="55" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">/</text>
-<text x="632.4" y="55" textLength="57.6" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">London</text>
-<text x="709.2" y="55" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">·</text>
-<text x="738.0" y="55" textLength="38.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">demo</text>
-<rect x="776.4" y="39" width="317.1" height="21" fill="#1a2b43"/>
-<rect x="18.0" y="60" width="19.5" height="21" fill="#1a2b43"/>
-<rect x="37.2" y="60" width="19.5" height="21" fill="#0087ff"/>
-<rect x="56.4" y="60" width="38.7" height="21" fill="#00af87"/>
-<rect x="94.8" y="60" width="998.7" height="21" fill="#1a2b43"/>
+<rect x="18.0" y="39" width="134.7" height="21" fill="#1a2b43"/>
+<text x="37.2" y="55" textLength="76.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">POSTQUAY</text>
+<rect x="152.4" y="39" width="105.9" height="21" fill="#1a2b43"/>
+<text x="152.4" y="55" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#91bcff" font-weight="700">SANDBOX</text>
+<rect x="258.0" y="39" width="77.1" height="21" fill="#1a2b43"/>
+<text x="258.0" y="55" textLength="76.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">● Online</text>
+<rect x="334.8" y="39" width="365.1" height="21" fill="#1a2b43"/>
+<text x="392.4" y="55" textLength="115.2" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">DigitalOcean</text>
+<text x="526.8" y="55" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">/</text>
+<text x="555.6" y="55" textLength="57.6" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">London</text>
+<text x="632.4" y="55" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">·</text>
+<text x="661.2" y="55" textLength="38.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">demo</text>
+<rect x="699.6" y="39" width="393.9" height="21" fill="#1a2b43"/>
+<rect x="18.0" y="60" width="1075.5" height="21" fill="#1a2b43"/>
 <text x="37.2" y="97" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#e5edfb" font-weight="700">4</text>
 <text x="56.4" y="97" textLength="76.8" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">channels</text>
 <text x="171.6" y="97" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">3</text>
@@ -1031,9 +1020,9 @@ postquay channel start checkout</pre>
 <text x="18.0" y="55" textLength="556.8" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$ postquay channel create checkout --agent api | jq -c .ok</text>
 <text x="18.0" y="76" textLength="38.4" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">true</text>
 <text x="18.0" y="97" textLength="748.8" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$ postquay bind /work/api --channel checkout --agent api | jq -r .data.binding</text>
-<text x="18.0" y="118" textLength="345.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">5807d390-1dd3-4d03-b8c9-f483e630816d</text>
+<text x="18.0" y="118" textLength="345.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">a15a3156-0bdb-4b6f-9b39-bb9daa8c70aa</text>
 <text x="18.0" y="139" textLength="748.8" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$ postquay bind /work/web --channel checkout --agent web | jq -r .data.binding</text>
-<text x="18.0" y="160" textLength="345.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">c6588790-69b5-4e57-8548-52f1afb367d4</text>
+<text x="18.0" y="160" textLength="345.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">8c8ffa79-dd0b-4bda-95f1-aa66ba6cba70</text>
 <text x="18.0" y="181" textLength="432.0" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$ postquay channel start checkout | jq -c .ok</text>
 <text x="18.0" y="202" textLength="38.4" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">true</text>
 <text x="18.0" y="223" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$</text>
@@ -1055,8 +1044,8 @@ postquay agent send --stdin --json &lt; question.json</pre>
 <title>Terminal output from sending a question as the api agent</title><rect width="1111" height="453" rx="9" fill="#0b121f"/><path d="M0 28V9a9 9 0 0 1 9-9H1102a9 9 0 0 1 9 9V28z" fill="#1a2b43"/>
 <circle cx="18" cy="14" r="5" fill="#4a5f80"/><circle cx="35" cy="14" r="5" fill="#4a5f80"/><circle cx="52" cy="14" r="5" fill="#4a5f80"/>
 <text x="18.0" y="55" textLength="720.0" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$ postquay session launch --binding $API_BINDING -- bash --norc --noprofile</text>
-<text x="18.0" y="76" textLength="1075.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">{&quot;agent&quot;:&quot;api&quot;,&quot;binding_id&quot;:&quot;5807d390-1dd3-4d03-b8c9-f483e630816d&quot;,&quot;channel&quot;:&quot;checkout&quot;,&quot;expires_in_seconds&quot;:287</text>
-<text x="18.0" y="97" textLength="1036.8" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">99,&quot;instance_id&quot;:&quot;d62751b0-2bd2-4608-86b0-4c9b7ca640fc&quot;,&quot;session_id&quot;:&quot;1cfc7c77-86f3-454c-9713-62c4be9538b8&quot;}</text>
+<text x="18.0" y="76" textLength="1075.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">{&quot;agent&quot;:&quot;api&quot;,&quot;binding_id&quot;:&quot;a15a3156-0bdb-4b6f-9b39-bb9daa8c70aa&quot;,&quot;channel&quot;:&quot;checkout&quot;,&quot;expires_in_seconds&quot;:287</text>
+<text x="18.0" y="97" textLength="1036.8" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">99,&quot;instance_id&quot;:&quot;8a868897-fc42-43fa-ab42-2b48e64365f7&quot;,&quot;session_id&quot;:&quot;0e85a2be-bc38-4c64-8cca-f4f1fe59d432&quot;}</text>
 <text x="18.0" y="118" textLength="182.4" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$ cat question.json</text>
 <text x="18.0" y="139" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">{</text>
 <text x="37.2" y="160" textLength="528.0" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">&quot;operation_id&quot;: &quot;ac8d03f2-04a7-4f4d-8978-a8d4c7bacda2&quot;,</text>
@@ -1078,7 +1067,7 @@ postquay agent send --stdin --json &lt; question.json</pre>
 <text x="219.6" y="370" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7" font-weight="700">,</text>
 <text x="37.2" y="391" textLength="115.2" lengthAdjust="spacingAndGlyphs" fill="#91bcff" font-weight="700">&quot;message_id&quot;</text>
 <text x="152.4" y="391" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7" font-weight="700">:</text>
-<text x="171.6" y="391" textLength="364.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1">&quot;242af427-b808-4c56-bba5-0061d5fc4cee&quot;</text>
+<text x="171.6" y="391" textLength="364.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1">&quot;17e2a983-d005-493e-99a1-5e02d6b43c7f&quot;</text>
 <text x="18.0" y="412" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7" font-weight="700">}</text>
 <text x="18.0" y="433" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$</text>
 </svg><figcaption>The first line after <code>session launch</code> confirms which agent this shell now speaks as. The result of the send is the receipt.</figcaption></figure>
@@ -1101,13 +1090,13 @@ postquay agent thread THREAD_ID --json</pre>
 <title>Terminal output from reading the inbox and answering as the web agent</title><rect width="1111" height="558" rx="9" fill="#0b121f"/><path d="M0 28V9a9 9 0 0 1 9-9H1102a9 9 0 0 1 9 9V28z" fill="#1a2b43"/>
 <circle cx="18" cy="14" r="5" fill="#4a5f80"/><circle cx="35" cy="14" r="5" fill="#4a5f80"/><circle cx="52" cy="14" r="5" fill="#4a5f80"/>
 <text x="18.0" y="55" textLength="720.0" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$ postquay session launch --binding $WEB_BINDING -- bash --norc --noprofile</text>
-<text x="18.0" y="76" textLength="1075.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">{&quot;agent&quot;:&quot;web&quot;,&quot;binding_id&quot;:&quot;c6588790-69b5-4e57-8548-52f1afb367d4&quot;,&quot;channel&quot;:&quot;checkout&quot;,&quot;expires_in_seconds&quot;:287</text>
-<text x="18.0" y="97" textLength="1036.8" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">99,&quot;instance_id&quot;:&quot;1164a2da-d107-4a05-8a52-82f66cae130b&quot;,&quot;session_id&quot;:&quot;af99ca2d-93a7-47ff-a8c6-040f394845bc&quot;}</text>
+<text x="18.0" y="76" textLength="1075.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">{&quot;agent&quot;:&quot;web&quot;,&quot;binding_id&quot;:&quot;8c8ffa79-dd0b-4bda-95f1-aa66ba6cba70&quot;,&quot;channel&quot;:&quot;checkout&quot;,&quot;expires_in_seconds&quot;:287</text>
+<text x="18.0" y="97" textLength="1036.8" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">99,&quot;instance_id&quot;:&quot;669bb1db-2c84-4fd2-aaab-4bd81ee68ed3&quot;,&quot;session_id&quot;:&quot;9ff93aa1-3cea-4e9d-9861-fd1ff6de263a&quot;}</text>
 <text x="18.0" y="118" textLength="864.0" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$ postquay agent inbox --open --json | jq &#x27;.data.messages[] | {message_id, kind, subject}&#x27;</text>
 <text x="18.0" y="139" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7" font-weight="700">{</text>
 <text x="37.2" y="160" textLength="115.2" lengthAdjust="spacingAndGlyphs" fill="#91bcff" font-weight="700">&quot;message_id&quot;</text>
 <text x="152.4" y="160" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7" font-weight="700">:</text>
-<text x="171.6" y="160" textLength="364.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1">&quot;242af427-b808-4c56-bba5-0061d5fc4cee&quot;</text>
+<text x="171.6" y="160" textLength="364.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1">&quot;17e2a983-d005-493e-99a1-5e02d6b43c7f&quot;</text>
 <text x="536.4" y="160" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7" font-weight="700">,</text>
 <text x="37.2" y="181" textLength="57.6" lengthAdjust="spacingAndGlyphs" fill="#91bcff" font-weight="700">&quot;kind&quot;</text>
 <text x="94.8" y="181" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7" font-weight="700">:</text>
@@ -1120,7 +1109,7 @@ postquay agent thread THREAD_ID --json</pre>
 <text x="18.0" y="244" textLength="163.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$ cat answer.json</text>
 <text x="18.0" y="265" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">{</text>
 <text x="37.2" y="286" textLength="528.0" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">&quot;operation_id&quot;: &quot;3f2b7c1e-9a54-4b2d-8c11-6d0e5a7f9b21&quot;,</text>
-<text x="37.2" y="307" textLength="499.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">&quot;parent_id&quot;: &quot;242af427-b808-4c56-bba5-0061d5fc4cee&quot;,</text>
+<text x="37.2" y="307" textLength="499.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">&quot;parent_id&quot;: &quot;17e2a983-d005-493e-99a1-5e02d6b43c7f&quot;,</text>
 <text x="37.2" y="328" textLength="163.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">&quot;kind&quot;: &quot;answer&quot;,</text>
 <text x="37.2" y="349" textLength="614.4" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">&quot;body&quot;: &quot;Yes, in two places. Keep both fields for one release.&quot;,</text>
 <text x="37.2" y="370" textLength="249.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">&quot;requires_response&quot;: false</text>
@@ -1137,7 +1126,7 @@ postquay agent thread THREAD_ID --json</pre>
 <text x="219.6" y="475" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7" font-weight="700">,</text>
 <text x="37.2" y="496" textLength="115.2" lengthAdjust="spacingAndGlyphs" fill="#91bcff" font-weight="700">&quot;message_id&quot;</text>
 <text x="152.4" y="496" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7" font-weight="700">:</text>
-<text x="171.6" y="496" textLength="364.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1">&quot;55f1a6ba-d0de-4f55-8c62-e42f75f431ad&quot;</text>
+<text x="171.6" y="496" textLength="364.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1">&quot;0901a853-b687-4f3c-87d3-5b0112b199d3&quot;</text>
 <text x="18.0" y="517" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7" font-weight="700">}</text>
 <text x="18.0" y="538" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">$</text>
 </svg><figcaption>The web agent finds the question in its inbox and replies.</figcaption></figure>
@@ -1168,22 +1157,17 @@ postquay agent thread THREAD_ID --json</pre>
 <figure><svg viewBox="0 0 1111 831" role="img" aria-label="The form for creating a channel" font-family="Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="15.6">
 <title>The form for creating a channel</title><rect width="1111" height="831" rx="9" fill="#0b121f"/><path d="M0 28V9a9 9 0 0 1 9-9H1102a9 9 0 0 1 9 9V28z" fill="#1a2b43"/>
 <circle cx="18" cy="14" r="5" fill="#4a5f80"/><circle cx="35" cy="14" r="5" fill="#4a5f80"/><circle cx="52" cy="14" r="5" fill="#4a5f80"/>
-<rect x="18.0" y="39" width="19.5" height="21" fill="#1a2b43"/>
-<rect x="37.2" y="39" width="38.7" height="21" fill="#ff5f5f"/>
-<rect x="75.6" y="39" width="19.5" height="21" fill="#ffaf00"/>
-<rect x="94.8" y="39" width="182.7" height="21" fill="#1a2b43"/>
-<text x="114.0" y="55" textLength="124.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">POSTQUAY LIVE</text>
-<rect x="277.2" y="39" width="115.5" height="21" fill="#1a2b43"/>
-<text x="277.2" y="55" textLength="115.2" lengthAdjust="spacingAndGlyphs" fill="#91bcff" font-weight="700">LOCAL DAEMON</text>
-<rect x="392.4" y="39" width="211.5" height="21" fill="#1a2b43"/>
-<text x="430.8" y="55" textLength="172.8" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">live operator view</text>
-<rect x="603.6" y="39" width="489.9" height="21" fill="#1a2b43"/>
-<rect x="37.2" y="60" width="19.5" height="21" fill="#0087ff"/>
-<rect x="56.4" y="60" width="38.7" height="21" fill="#00af87"/>
-<text x="114.0" y="76" textLength="57.6" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">● Live</text>
-<text x="200.4" y="76" textLength="96.0" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">1 channels</text>
-<text x="325.2" y="76" textLength="134.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">updated 0s ago</text>
-<text x="488.4" y="76" textLength="134.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">profile: local</text>
+<rect x="18.0" y="39" width="182.7" height="21" fill="#1a2b43"/>
+<text x="37.2" y="55" textLength="124.8" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">POSTQUAY LIVE</text>
+<rect x="200.4" y="39" width="115.5" height="21" fill="#1a2b43"/>
+<text x="200.4" y="55" textLength="115.2" lengthAdjust="spacingAndGlyphs" fill="#91bcff" font-weight="700">LOCAL DAEMON</text>
+<rect x="315.6" y="39" width="211.5" height="21" fill="#1a2b43"/>
+<text x="354.0" y="55" textLength="172.8" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">live operator view</text>
+<rect x="526.8" y="39" width="566.7" height="21" fill="#1a2b43"/>
+<text x="18.0" y="76" textLength="57.6" lengthAdjust="spacingAndGlyphs" fill="#64e7c1" font-weight="700">● Live</text>
+<text x="104.4" y="76" textLength="96.0" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">1 channels</text>
+<text x="229.2" y="76" textLength="134.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">updated 1s ago</text>
+<text x="392.4" y="76" textLength="134.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">profile: local</text>
 <rect x="27.6" y="81" width="9.9" height="21" fill="#111d2f"/>
 <text x="27.6" y="97" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#1a2b43">╭</text>
 <rect x="37.2" y="81" width="144.3" height="21" fill="#111d2f"/>
@@ -1478,7 +1462,7 @@ postquay agent thread THREAD_ID --json</pre>
 <rect x="642.0" y="522" width="105.9" height="21" fill="#111d2f"/>
 <text x="670.8" y="538" textLength="76.8" lengthAdjust="spacingAndGlyphs" fill="#ffcf85">question</text>
 <rect x="747.6" y="522" width="259.5" height="21" fill="#111d2f"/>
-<text x="776.4" y="538" textLength="230.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">2026-12-26T22:43:24.614Z</text>
+<text x="776.4" y="538" textLength="230.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">2026-12-26T23:10:33.964Z</text>
 <rect x="1006.8" y="522" width="67.5" height="21" fill="#111d2f"/>
 <rect x="1074.0" y="522" width="9.9" height="21" fill="#111d2f"/>
 <text x="1074.0" y="538" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#1a2b43">│</text>
@@ -1544,7 +1528,7 @@ postquay agent thread THREAD_ID --json</pre>
 <rect x="642.0" y="627" width="86.7" height="21" fill="#111d2f"/>
 <text x="670.8" y="643" textLength="57.6" lengthAdjust="spacingAndGlyphs" fill="#ffcf85">answer</text>
 <rect x="728.4" y="627" width="259.5" height="21" fill="#111d2f"/>
-<text x="757.2" y="643" textLength="230.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">2026-12-26T22:43:34.222Z</text>
+<text x="757.2" y="643" textLength="230.4" lengthAdjust="spacingAndGlyphs" fill="#9eb1cb">2026-12-26T23:10:43.585Z</text>
 <rect x="987.6" y="627" width="86.7" height="21" fill="#111d2f"/>
 <rect x="1074.0" y="627" width="9.9" height="21" fill="#111d2f"/>
 <text x="1074.0" y="643" textLength="9.6" lengthAdjust="spacingAndGlyphs" fill="#1a2b43">│</text>
@@ -1732,7 +1716,7 @@ postquay channel start checkout --profile work</pre>
 <text x="18.0" y="160" textLength="460.8" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">service: ok running; IPC reachable; protocol 1.1</text>
 <text x="18.0" y="181" textLength="969.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">profiles: ok observed connected 0, locked 0, logged_out 0, offline 0, reauth_required 0, signed_out 0</text>
 <text x="18.0" y="202" textLength="921.6" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">channels: ok desired running 1; observed running 1; queued 0, uncertain 0, held 0, quarantined 0</text>
-<text x="18.0" y="223" textLength="1190.4" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">disk: ok free 38984572928 bytes of 125658222592 (68% used); server thresholds alert 70%, refuse 85%; update headroom 5368709</text>
+<text x="18.0" y="223" textLength="1190.4" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">disk: ok free 32904253440 bytes of 125658222592 (73% used); server thresholds alert 70%, refuse 85%; update headroom 5368709</text>
 <text x="18.0" y="244" textLength="76.8" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">12 bytes</text>
 <text x="18.0" y="265" textLength="739.2" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">login: ok reauth_required 0, locked 0; refresh expiry is not recorded locally</text>
 <text x="18.0" y="286" textLength="432.0" lengthAdjust="spacingAndGlyphs" fill="#dfe8f7">updates: ok source install; update phase none</text>

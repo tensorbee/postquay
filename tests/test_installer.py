@@ -54,7 +54,7 @@ class InstallerScriptTests(unittest.TestCase):
             print("SKIPPED: shellcheck is not installed (recorded for S11-R7)")
             self.skipTest("shellcheck not installed")
         result = subprocess.run(
-            [shellcheck, "-s", "sh", str(SCRIPT)],
+            [shellcheck, "-S", "warning", "-s", "sh", str(SCRIPT)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )

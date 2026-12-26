@@ -629,7 +629,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     }
 }
 
-/// The colour banner above `--help`, for a person at a wide enough terminal
+/// The logo above `--help`, for a person at a wide enough terminal
 /// only. Pipes, agents, `NO_COLOR` and dumb terminals get plain help.
 fn banner() -> String {
     let plain = !io::stdout().is_terminal()
@@ -643,13 +643,10 @@ fn banner() -> String {
     }
 }
 
-/// Turn each `{N}` marker into the 256-colour background N and `{}` into a reset.
+/// Fill the cells between braces with the terminal's own text colour.
 fn paint_banner(art: &str) -> String {
-    let painted = art
-        .replace("{}", "\x1b[0m")
-        .replace('{', "\x1b[48;5;")
-        .replace('}', "m");
-    format!("\n{painted}\x1b[0m\n")
+    let painted = art.replace('{', "\x1b[7m").replace('}', "\x1b[0m");
+    format!("\n{painted}\n")
 }
 
 fn route(args: &[String], has_session: bool) -> Route {

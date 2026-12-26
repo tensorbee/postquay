@@ -102,11 +102,11 @@ class PipeInstallTests(unittest.TestCase):
         command = f"cat '{self.installer}' | sh -s -- --yes --no-path"
         code, output = run_on_terminal(command, env, [])
         self.assertEqual(code, 0, output)
-        self.assertIn("\x1b[48;5;203m", output)
+        self.assertIn("\x1b[7m", output)
         self.assertNotIn("{", output)
         code, output = run_on_terminal(command, {**env, "NO_COLOR": "1"}, [])
         self.assertEqual(code, 0, output)
-        self.assertNotIn("\x1b[48;5;", output)
+        self.assertNotIn("\x1b[7m", output)
 
     def test_piped_install_asks_on_the_terminal(self):
         code, output = run_on_terminal(f"cat '{self.installer}' | sh", self.env, ["y", "y"])

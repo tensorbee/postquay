@@ -68,6 +68,7 @@ fn base_command(home: &Path) -> Command {
         .env("HOME", home)
         .env_remove("POSTQUAY_HOME")
         .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

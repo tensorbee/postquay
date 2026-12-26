@@ -774,7 +774,7 @@ link_bin() {
     if [ -L "$bin_link" ]; then
       target=$(readlink "$bin_link" 2>/dev/null || true)
       case $target in
-        "$INSTALL_ROOT"/current/$PROGRAM|"$INSTALL_ROOT"/releases/*/$PROGRAM) ;;
+        "$INSTALL_ROOT/current/$PROGRAM"|"$INSTALL_ROOT"/releases/*/"$PROGRAM") ;;
         *) fail install_conflict 6 "an unmanaged file already exists at the bin path" ;;
       esac
     else
@@ -863,16 +863,18 @@ write_install_record() {
   mv -f "$tmp" "$record" || fail write_failed 4 "could not write the install record"
 }
 
-# The same art as src/banner.txt; `{N}` is a 256-colour background, `{}` resets.
+# The same art as src/banner.txt. Braces mark the cells filled in the text colour.
 banner() {
   [ -t 1 ] || return 0
   [ -z "${NO_COLOR:-}" ] || return 0
   case ${TERM:-dumb} in dumb) return 0 ;; esac
   escape=$(printf '\033')
-  sed -e "s/{}/${escape}[0m/g" -e "s/{\([0-9]*\)}/${escape}[48;5;\1m/g" <<'EOF'
+  sed -e "s/{/${escape}[7m/g" -e "s/}/${escape}[0m/g" <<'EOF'
 
-  {203}    {214}  {}   Postquay
-  {33}  {36}    {}   Coding agents, delivered to each other's inbox.
+  {          }
+  {  }  {  }  {  }   Postquay
+  {          }   Coding agents, delivered to each other's inbox.
+  {  }      {  }
 EOF
   printf '\033[0m\n'
 }
@@ -950,7 +952,7 @@ fallback_uninstall() {
     if [ -L "$bin_link" ]; then
       target=$(readlink "$bin_link" 2>/dev/null || true)
       case $target in
-        "$INSTALL_ROOT"/current/$PROGRAM|"$INSTALL_ROOT"/releases/*/$PROGRAM) rm -f "$bin_link" ;;
+        "$INSTALL_ROOT/current/$PROGRAM"|"$INSTALL_ROOT"/releases/*/"$PROGRAM") rm -f "$bin_link" ;;
         *) fail uninstall_conflict 6 "the bin link is not managed by Postquay" ;;
       esac
     elif [ -e "$bin_link" ]; then

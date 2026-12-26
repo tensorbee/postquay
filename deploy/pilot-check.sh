@@ -133,7 +133,7 @@ wait_for_livez() {
 
 # 1. TLS chain and expiry. `-verify_return_error` makes a broken chain fail.
 tls_output="$(openssl s_client -connect "${DOMAIN}:443" -servername "$DOMAIN" -verify_return_error </dev/null 2>&1 || true)"
-if printf '%s' "$tls_output" | grep -q 'Verify return code: 0 (ok)'; then
+if grep -q 'Verify return code: 0 (ok)' <<<"$tls_output"; then
 	subject="$(printf '%s' "$tls_output" | openssl x509 -noout -subject 2>/dev/null || true)"
 	record PASS tls_chain "verified chain: ${subject}"
 else
@@ -161,12 +161,12 @@ fi
 
 # 4. Listener reachability: 8787 must be loopback-only.
 if listeners="$(ssh_host 'ss -ltn')"; then
-	if printf '%s' "$listeners" | grep -Eq '127\.0\.0\.1:8787|\[::1\]:8787'; then
+	if grep -Eq '127\.0\.0\.1:8787|\[::1\]:8787' <<<"$listeners"; then
 		record PASS listener_loopback "8787 is bound on loopback"
 	else
 		record FAIL listener_loopback "8787 is not bound on loopback"
 	fi
-	if printf '%s' "$listeners" | grep -Eq '0\.0\.0\.0:8787|\*:8787|\[::\]:8787'; then
+	if grep -Eq '0\.0\.0\.0:8787|\*:8787|\[::\]:8787' <<<"$listeners"; then
 		record FAIL listener_private "8787 is exposed beyond loopback"
 	else
 		record PASS listener_private "8787 is not exposed on a wildcard address"
@@ -216,7 +216,7 @@ record MANUAL websocket_reconnect "start a signed-in client, drop the link (or r
 
 # 8. Schema version from the server's readiness log.
 if journal="$(ssh_host 'journalctl -u postquay.service -n 200 --no-pager 2>/dev/null')"; then
-	if printf '%s' "$journal" | grep -q "schema_version=${EXPECTED_SCHEMA}"; then
+	if grep -q "schema_version=${EXPECTED_SCHEMA}" <<<"$journal"; then
 		record PASS schema_version "server reports schema_version=${EXPECTED_SCHEMA}"
 	else
 		record FAIL schema_version "server did not report schema_version=${EXPECTED_SCHEMA}"

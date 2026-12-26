@@ -129,6 +129,7 @@ class ReleaseScriptTests(unittest.TestCase):
                     self.assertNotIn("PRIVATE KEY", path.read_text(errors="ignore"))
                     self.assertNotIn(path.name, {"id_ed25519", "id_rsa", "signing.key"})
 
+    @unittest.skipIf(os.name == "nt", "Windows has no owner-only file mode")
     def test_signing_key_must_be_owner_only_and_signature_verifies(self):
         with tempfile.TemporaryDirectory() as temp:
             temp = pathlib.Path(temp)

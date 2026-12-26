@@ -1,5 +1,11 @@
 name: Terminal previews
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -17,7 +23,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus gnome-keyring
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
-      - run: cargo +stable test --locked
+      # Windows is not a supported target yet (S11-O1). Its tests run and are
+      # reported, but only Linux and macOS failures block a change.
+      - run: cargo +stable test --locked --no-fail-fast
+        continue-on-error: ${{ runner.os == 'Windows' }}
       - run: cargo +stable build --locked
   macos-native:
     strategy:
@@ -28,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      - run: cargo +stable test --locked
+      - run: cargo +stable test --locked --no-fail-fast
       - run: cargo +stable test --locked --test native_macos
       - run: cargo +stable test --locked --test release
       - run: sh -n packaging/install.sh

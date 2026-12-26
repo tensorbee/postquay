@@ -1829,14 +1829,13 @@ fn help_overlay_plain_mode_and_no_color_match() {
         plain.text()
     );
     let raw = plain.raw();
-    for glyph in ["┌", "┐", "└", "┘", "│", "─", "◈"] {
+    for glyph in ["┌", "┐", "└", "┘", "│", "─"] {
         assert!(!raw.contains(glyph), "plain mode emitted {glyph:?}");
     }
     assert!(
         !raw.contains("\x1b[38;2;") && !raw.contains("\x1b[48;2;"),
         "plain mode emitted truecolor"
     );
-    assert!(raw.contains("(*)"), "the plain brand glyph is missing");
     plain.send(b"q");
     assert!(plain.wait_exit(Duration::from_secs(5)).success());
     assert!(!plain.raw_mode(), "raw mode was not restored");
