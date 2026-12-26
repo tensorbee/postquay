@@ -24,7 +24,9 @@ mod model;
 mod names;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod profiles;
+mod release;
 mod retention;
+mod self_update;
 mod server;
 mod service;
 mod session;

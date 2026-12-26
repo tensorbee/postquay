@@ -728,6 +728,99 @@ impl ErrorBody {
         )
     }
 
+    /// An operator confirmation phrase is required (F-035/F-057).
+    pub fn confirmation_required() -> Self {
+        Self::new(
+            "confirmation_required",
+            false,
+            "An explicit confirmation phrase is required before this change.",
+        )
+    }
+
+    /// A release signature, archive size or SHA-256 did not verify (F-057).
+    pub fn release_unverified() -> Self {
+        Self::new(
+            "release_unverified",
+            false,
+            "The release signature, archive size or SHA-256 did not verify.",
+        )
+    }
+
+    /// Release metadata or its signing key has expired (F-057).
+    pub fn release_expired() -> Self {
+        Self::new(
+            "release_expired",
+            false,
+            "The release metadata or its signing key has expired.",
+        )
+    }
+
+    /// A release or key-rotation sequence is not newer than recorded state (F-057).
+    pub fn release_replay() -> Self {
+        Self::new(
+            "release_replay",
+            false,
+            "The release sequence or key rotation is not newer than the recorded state.",
+        )
+    }
+
+    /// A release targets another platform, version, schema or protocol (F-057).
+    pub fn release_incompatible() -> Self {
+        Self::new(
+            "release_incompatible",
+            false,
+            "The release targets another platform, version or schema.",
+        )
+    }
+
+    /// A requested release version is not available (F-057/F-062).
+    #[allow(dead_code)] // Documented for F-062's update check.
+    pub fn version_unavailable() -> Self {
+        Self::new(
+            "version_unavailable",
+            false,
+            "The requested release version is not available.",
+        )
+    }
+
+    /// An older release needs explicit downgrade approval (F-057/F-062).
+    #[allow(dead_code)] // Documented for F-062's pinned update.
+    pub fn downgrade_refused() -> Self {
+        Self::new(
+            "downgrade_refused",
+            false,
+            "An older release requires an explicit downgrade approval.",
+        )
+    }
+
+    /// An install destination conflicts with an existing managed install (F-057).
+    #[allow(dead_code)] // Documented for F-061's installer.
+    pub fn install_conflict() -> Self {
+        Self::new(
+            "install_conflict",
+            false,
+            "The install destination conflicts with an existing managed install.",
+        )
+    }
+
+    /// An unmanaged install or a digest mismatch refuses uninstall (F-057).
+    pub fn uninstall_conflict() -> Self {
+        Self::new(
+            "uninstall_conflict",
+            false,
+            "The managed install is unmanaged or has drifted from its recorded ownership.",
+        )
+    }
+
+    /// The local journal schema is newer than this build supports (F-057).
+    pub fn schema_newer() -> Self {
+        Self::new(
+            "schema_newer",
+            false,
+            "The local journal schema is newer than this build supports.",
+        )
+    }
+
     #[allow(dead_code)] // Used by the exit-code unit test and future callers.
     pub fn cursor_expired() -> Self {
         Self::new(
@@ -1243,6 +1336,12 @@ impl ErrorBody {
             "skill_conflict" => 6,
             "skill_unmanaged" | "unsupported_host" | "host_required" | "invalid_project"
             | "write_failed" => 2,
+            // F-057: a failed signature, hash or size is exit 8; expired
+            // metadata is also 8; replay and ownership conflicts are 6.
+            "release_unverified" | "release_expired" => 8,
+            "release_replay" | "install_conflict" | "uninstall_conflict" => 6,
+            "release_incompatible" | "downgrade_refused" | "schema_newer" => 2,
+            "version_unavailable" => 3,
             _ => 2,
         }
     }

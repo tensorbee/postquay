@@ -30,6 +30,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: cargo +stable test --locked
       - run: cargo +stable test --locked --test native_macos
+      - run: cargo +stable test --locked --test release
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
   python-reference:
     strategy:

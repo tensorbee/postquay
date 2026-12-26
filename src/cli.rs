@@ -4,6 +4,8 @@
 use crate::client::{self, ClientError};
 use crate::domain::{self, Envelope, ErrorBody};
 use crate::model::App;
+use crate::release;
+use crate::self_update;
 use crate::service;
 use crate::session::{self, HandleError};
 use crate::supervisor;
@@ -418,6 +420,15 @@ enum Route {
     QueueDiscard(String),
     QueueResubmit(String),
     Doctor(DoctorOptions),
+    Version {
+        json: bool,
+    },
+    SelfVerify {
+        options: release::VerifyOptions,
+        json: bool,
+    },
+    SelfSnapshot(SelfSnapshotOptions),
+    Uninstall(UninstallOptions),
     Failure(ErrorBody),
 }
 
@@ -433,6 +444,19 @@ struct LoginOptions {
     organisation_id: Option<String>,
     device_code: bool,
     yes: bool,
+}
+
+#[derive(Debug, Default)]
+struct SelfSnapshotOptions {
+    out: Option<String>,
+    json: bool,
+}
+
+#[derive(Debug, Default)]
+struct UninstallOptions {
+    yes: bool,
+    purge_data: bool,
+    json: bool,
 }
 
 pub fn run(args: Vec<String>) -> ExitCode {
@@ -576,6 +600,10 @@ pub fn run(args: Vec<String>) -> ExitCode {
             service_result(service::queue_resubmit(&operation_id))
         }
         Route::Doctor(options) => doctor_command(options),
+        Route::Version { json } => version_command(json),
+        Route::SelfVerify { options, json } => self_verify(options, json),
+        Route::SelfSnapshot(options) => self_snapshot(options),
+        Route::Uninstall(options) => uninstall_command(options),
         Route::Failure(error) => failure(error),
     }
 }
@@ -584,6 +612,10 @@ fn route(args: &[String], has_session: bool) -> Route {
     match args {
         [] => Route::Failure(ErrorBody::missing_command()),
         [arg] if arg == "--help" || arg == "-h" => Route::Help,
+        [arg] if arg == "--version" => Route::Version { json: false },
+        [first, second] if first == "--version" && second == "--json" => {
+            Route::Version { json: true }
+        }
         [first, ..]
             if has_session
                 && matches!(
@@ -608,6 +640,8 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "wake"
                         | "legacy"
                         | "doctor"
+                        | "self"
+                        | "uninstall"
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
@@ -634,6 +668,8 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "queue" => route_queue(rest),
         [first, rest @ ..] if first == "coordination" => route_coordination(rest),
         [first, rest @ ..] if first == "doctor" => route_doctor(rest),
+        [first, rest @ ..] if first == "self" => route_self(rest),
+        [first, rest @ ..] if first == "uninstall" => route_uninstall(rest),
         [_, ..] => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -761,6 +797,225 @@ fn route_doctor(args: &[String]) -> Route {
         }
     }
     Route::Doctor(options)
+}
+
+fn route_self(args: &[String]) -> Route {
+    match args {
+        [command, rest @ ..] if command == "verify" => route_self_verify(rest),
+        [command, rest @ ..] if command == "snapshot" => route_self_snapshot(rest),
+        [] => Route::Failure(ErrorBody::missing_command()),
+        _ => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn route_self_verify(args: &[String]) -> Route {
+    let mut manifest: Option<String> = None;
+    let mut signature: Option<String> = None;
+    let mut archive: Option<String> = None;
+    let mut trust_key: Option<String> = None;
+    let mut trust_store: Option<String> = None;
+    let mut rotation: Option<String> = None;
+    let mut rotation_signature: Option<String> = None;
+    let mut install_root: Option<String> = None;
+    let mut allow_downgrade = false;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--manifest" => {
+                if manifest.is_some() {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let Some(value) = path_value(args, index) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                manifest = Some(value);
+                index += 2;
+            }
+            "--signature" => {
+                if signature.is_some() {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let Some(value) = path_value(args, index) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                signature = Some(value);
+                index += 2;
+            }
+            "--archive" => {
+                if archive.is_some() {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let Some(value) = path_value(args, index) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                archive = Some(value);
+                index += 2;
+            }
+            "--trust-key" => {
+                if trust_key.is_some() {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let Some(value) = path_value(args, index) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                trust_key = Some(value);
+                index += 2;
+            }
+            "--trust-store" => {
+                if trust_store.is_some() {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let Some(value) = path_value(args, index) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                trust_store = Some(value);
+                index += 2;
+            }
+            "--rotation" => {
+                if rotation.is_some() {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let Some(value) = path_value(args, index) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                rotation = Some(value);
+                index += 2;
+            }
+            "--rotation-signature" => {
+                if rotation_signature.is_some() {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let Some(value) = path_value(args, index) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                rotation_signature = Some(value);
+                index += 2;
+            }
+            "--install-root" => {
+                if install_root.is_some() {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let Some(value) = path_value(args, index) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                install_root = Some(value);
+                index += 2;
+            }
+            "--allow-downgrade" => {
+                if allow_downgrade {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                allow_downgrade = true;
+                index += 1;
+            }
+            "--json" => {
+                if json {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                json = true;
+                index += 1;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    let (Some(manifest), Some(signature), Some(archive)) = (manifest, signature, archive) else {
+        return Route::Failure(ErrorBody::invalid_request());
+    };
+    if trust_key.is_some() && trust_store.is_some() {
+        return Route::Failure(ErrorBody::invalid_request());
+    }
+    if trust_key.is_none() == trust_store.is_none() {
+        return Route::Failure(ErrorBody::invalid_request());
+    }
+    if rotation.is_some() != rotation_signature.is_some() {
+        return Route::Failure(ErrorBody::invalid_request());
+    }
+    if rotation.is_some() && trust_store.is_none() {
+        return Route::Failure(ErrorBody::invalid_request());
+    }
+    Route::SelfVerify {
+        options: release::VerifyOptions {
+            manifest: PathBuf::from(manifest),
+            signature: PathBuf::from(signature),
+            archive: PathBuf::from(archive),
+            trust_key: trust_key.map(PathBuf::from),
+            trust_store: trust_store.map(PathBuf::from),
+            rotation: rotation.map(PathBuf::from),
+            rotation_signature: rotation_signature.map(PathBuf::from),
+            install_root: install_root.map(PathBuf::from),
+            allow_downgrade,
+        },
+        json,
+    }
+}
+
+fn path_value(args: &[String], index: usize) -> Option<String> {
+    let value = args.get(index + 1)?;
+    if value.is_empty() || value.starts_with('-') {
+        return None;
+    }
+    Some(value.clone())
+}
+
+fn route_self_snapshot(args: &[String]) -> Route {
+    let mut options = SelfSnapshotOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--out" => {
+                if options.out.is_some() {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                let Some(value) = path_value(args, index) else {
+                    return Route::Failure(ErrorBody::invalid_request());
+                };
+                options.out = Some(value);
+                index += 2;
+            }
+            "--json" => {
+                if options.json {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                options.json = true;
+                index += 1;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    Route::SelfSnapshot(options)
+}
+
+fn route_uninstall(args: &[String]) -> Route {
+    let mut options = UninstallOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--yes" => {
+                if options.yes {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                options.yes = true;
+                index += 1;
+            }
+            "--purge-data" => {
+                if options.purge_data {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                options.purge_data = true;
+                index += 1;
+            }
+            "--json" => {
+                if options.json {
+                    return Route::Failure(ErrorBody::invalid_request());
+                }
+                options.json = true;
+                index += 1;
+            }
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    Route::Uninstall(options)
 }
 
 fn route_coordination(args: &[String]) -> Route {
@@ -3499,6 +3754,96 @@ fn doctor_command(options: DoctorOptions) -> ExitCode {
     }
 }
 
+/// `postquay --version` prints the compiled binary version. `--version --json`
+/// adds the managed release label, sequence and target from `install.json`; it
+/// never presents the record's version as the binary version (S11-R4).
+fn version_command(json: bool) -> ExitCode {
+    if !json {
+        println!("postquay {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    match self_update::version_json() {
+        Ok(value) => {
+            println!("{value}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => failure(error),
+    }
+}
+
+fn self_verify(options: release::VerifyOptions, json: bool) -> ExitCode {
+    match release::verify_release(&options) {
+        Ok(report) => {
+            if json {
+                let envelope = Envelope::success(
+                    domain::request_id(),
+                    json!({"service": "operator"}),
+                    report.to_json(),
+                );
+                println!("{envelope}");
+            } else {
+                println!(
+                    "verified postquay {} for {} (release_seq {}{})",
+                    report.version,
+                    report.target,
+                    report.release_seq,
+                    if report.downgrade { ", downgrade" } else { "" }
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => failure(error),
+    }
+}
+
+fn self_snapshot(options: SelfSnapshotOptions) -> ExitCode {
+    let out = options.out.as_deref().map(PathBuf::from);
+    match self_update::snapshot(out.as_deref()) {
+        Ok(report) => {
+            if options.json {
+                let envelope = Envelope::success(
+                    domain::request_id(),
+                    json!({"service": "operator"}),
+                    report.to_json(),
+                );
+                println!("{envelope}");
+            } else {
+                println!(
+                    "snapshot {} schema {} {} bytes sha256 {}",
+                    report.snapshot_id, report.schema_version, report.size_bytes, report.sha256
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => failure(error),
+    }
+}
+
+fn uninstall_command(options: UninstallOptions) -> ExitCode {
+    match self_update::uninstall(options.yes, options.purge_data) {
+        Ok(report) => {
+            if options.json {
+                let envelope = Envelope::success(
+                    domain::request_id(),
+                    json!({"service": "operator"}),
+                    report.to_json(),
+                );
+                println!("{envelope}");
+            } else {
+                println!(
+                    "removed {} owned files; bin link {}; PATH block {}; data purged {}",
+                    report.removed_files,
+                    report.removed_bin_link,
+                    report.removed_path_block,
+                    report.data_purged
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => failure(error),
+    }
+}
+
 /// Operator commands print the versioned envelope; `ok`, the set path and the
 /// content-free counts and timings are the only fields (no bodies, names,
 /// lease paths or key material).
@@ -4602,6 +4947,10 @@ fn service_exit_code(code: &str) -> u8 {
         | "legacy_conflict" => 6,
         "legacy_manifest_mismatch" | "legacy_parity_failed" => 8,
         "legacy_export_failed" => 2,
+        "release_unverified" | "release_expired" => 8,
+        "release_replay" | "install_conflict" | "uninstall_conflict" => 6,
+        "release_incompatible" | "downgrade_refused" | "schema_newer" => 2,
+        "version_unavailable" => 3,
         "uncertain_outcome" => 7,
         "channel_not_open"
         | "invalid_recipient"
@@ -4821,6 +5170,37 @@ fn help() -> &'static str {
 Postquay 0.1.0
 
 Usage:
+  postquay --version [--json]
+                                Print the compiled binary version; --json adds
+                                the managed release label, sequence and target
+                                from install.json when present.
+  postquay self verify --manifest PATH --signature PATH --archive PATH
+                (--trust-key PATH | --trust-store PATH)
+                [--rotation PATH --rotation-signature PATH]
+                [--install-root PATH] [--allow-downgrade] [--json]
+                                Verify an OpenSSH sshsig release manifest in the
+                                postquay-release namespace, the archive size and
+                                SHA-256, the target, version, local schema range
+                                and protocol major. Missing files are not_found
+                                (3); a bad signature, size or hash is
+                                release_unverified (8); expired metadata is
+                                release_expired (8); replay is release_replay
+                                (6); a wrong target, version or schema is
+                                release_incompatible (2). It writes nothing.
+  postquay self snapshot [--out DIR] [--json]
+                                Take a consistent read-only SQLite online backup
+                                of journal.sqlite into an owner-only snapshot and
+                                append a content-free index entry. It never
+                                migrates or writes a journal row; a missing
+                                journal is not_found (3), a newer schema is
+                                schema_newer (2).
+  postquay uninstall [--yes] [--purge-data] [--json]
+                                Remove only the paths recorded as owned by
+                                install.json and the marked PATH block. A digest
+                                mismatch or unmanaged target is
+                                uninstall_conflict (6). --purge-data erases the
+                                state directory only after the exact DELETE
+                                phrase or --yes. Operator-only.
   postquay demo [--no-color] [--plain]
                                 Open the offline sandbox preview. --plain
                                 selects ASCII glyphs with no colour.
@@ -5605,6 +5985,184 @@ mod tests {
         assert_eq!(service_exit_code("legacy_conflict"), 6);
         assert_eq!(service_exit_code("legacy_role_map_conflict"), 2);
         assert_eq!(service_exit_code("legacy_not_isolated"), 2);
+    }
+
+    #[test]
+    fn maps_release_exit_codes() {
+        assert_eq!(service_exit_code("release_unverified"), 8);
+        assert_eq!(service_exit_code("release_expired"), 8);
+        assert_eq!(service_exit_code("release_replay"), 6);
+        assert_eq!(service_exit_code("release_incompatible"), 2);
+        assert_eq!(service_exit_code("version_unavailable"), 3);
+        assert_eq!(service_exit_code("downgrade_refused"), 2);
+        assert_eq!(service_exit_code("install_conflict"), 6);
+        assert_eq!(service_exit_code("uninstall_conflict"), 6);
+        assert_eq!(service_exit_code("schema_newer"), 2);
+        assert_eq!(ErrorBody::release_unverified().exit_code(), 8);
+        assert_eq!(ErrorBody::release_expired().exit_code(), 8);
+        assert_eq!(ErrorBody::release_replay().exit_code(), 6);
+        assert_eq!(ErrorBody::release_incompatible().exit_code(), 2);
+        assert_eq!(ErrorBody::version_unavailable().exit_code(), 3);
+        assert_eq!(ErrorBody::downgrade_refused().exit_code(), 2);
+        assert_eq!(ErrorBody::install_conflict().exit_code(), 6);
+        assert_eq!(ErrorBody::uninstall_conflict().exit_code(), 6);
+        assert_eq!(ErrorBody::schema_newer().exit_code(), 2);
+    }
+
+    #[test]
+    fn routes_version_self_verify_snapshot_and_uninstall() {
+        match route(&args(&["--version"]), false) {
+            Route::Version { json } => assert!(!json),
+            _ => panic!("expected the version route"),
+        }
+        match route(&args(&["--version", "--json"]), false) {
+            Route::Version { json } => assert!(json),
+            _ => panic!("expected the JSON version route"),
+        }
+        match route(
+            &args(&[
+                "self",
+                "verify",
+                "--manifest",
+                "manifest.json",
+                "--signature",
+                "manifest.json.sig",
+                "--archive",
+                "postquay.tar.gz",
+                "--trust-key",
+                "key.pub",
+                "--allow-downgrade",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::SelfVerify { options, json } => {
+                assert_eq!(options.manifest.as_os_str(), "manifest.json");
+                assert_eq!(options.signature.as_os_str(), "manifest.json.sig");
+                assert_eq!(options.archive.as_os_str(), "postquay.tar.gz");
+                assert_eq!(
+                    options.trust_key.as_deref().map(std::path::Path::as_os_str),
+                    Some(std::ffi::OsStr::new("key.pub"))
+                );
+                assert!(options.allow_downgrade);
+                assert!(json);
+            }
+            _ => panic!("expected the self verify route"),
+        }
+        match route(
+            &args(&["self", "snapshot", "--out", "/tmp/snaps", "--json"]),
+            false,
+        ) {
+            Route::SelfSnapshot(options) => {
+                assert_eq!(options.out.as_deref(), Some("/tmp/snaps"));
+                assert!(options.json);
+            }
+            _ => panic!("expected the self snapshot route"),
+        }
+        match route(
+            &args(&["uninstall", "--yes", "--purge-data", "--json"]),
+            false,
+        ) {
+            Route::Uninstall(options) => {
+                assert!(options.yes);
+                assert!(options.purge_data);
+                assert!(options.json);
+            }
+            _ => panic!("expected the uninstall route"),
+        }
+    }
+
+    #[test]
+    fn self_and_uninstall_refuse_invalid_shapes_and_agent_sessions() {
+        match route(&args(&["self"]), false) {
+            Route::Failure(error) => assert_eq!(error.code, "missing_command"),
+            _ => panic!("expected missing_command for a bare self"),
+        }
+        for values in [
+            &["self", "verify"][..],
+            &["self", "verify", "--manifest", "m"][..],
+            &[
+                "self",
+                "verify",
+                "--manifest",
+                "m",
+                "--signature",
+                "s",
+                "--archive",
+                "a",
+                "--trust-key",
+                "k",
+                "--trust-store",
+                "t",
+            ][..],
+            &[
+                "self",
+                "verify",
+                "--manifest",
+                "m",
+                "--signature",
+                "s",
+                "--archive",
+                "a",
+                "--rotation",
+                "r",
+            ][..],
+            &[
+                "self",
+                "verify",
+                "--manifest",
+                "m",
+                "--signature",
+                "s",
+                "--archive",
+                "a",
+                "--rotation",
+                "r",
+                "--rotation-signature",
+                "rs",
+                "--trust-key",
+                "k",
+            ][..],
+            &["self", "verify", "--manifest", "m", "--manifest", "n"][..],
+            &["self", "snapshot", "--out", "a", "--out", "b"][..],
+            &["self", "snapshot", "--out"][..],
+            &["uninstall", "--yes", "--yes"][..],
+            &["uninstall", "--purge-data", "--purge-data"][..],
+            &["uninstall", "--json", "--json"][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => assert_eq!(error.code, "invalid_request", "{values:?}"),
+                _ => panic!("expected invalid_request for {values:?}"),
+            }
+        }
+        for values in [
+            &["--version", "--bogus"][..],
+            &["self", "unknown"][..],
+            &["self", "verify", "--bogus"][..],
+            &["self", "snapshot", "--bogus"][..],
+            &["uninstall", "--bogus"][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => {
+                    assert_eq!(error.code, "unsupported_command", "{values:?}")
+                }
+                _ => panic!("expected unsupported_command for {values:?}"),
+            }
+        }
+        for values in [
+            &["self", "verify"][..],
+            &["self", "snapshot", "--json"][..],
+            &["uninstall", "--json"][..],
+        ] {
+            match route(&args(values), true) {
+                Route::Failure(error) => assert_eq!(error.code, "operator_forbidden", "{values:?}"),
+                _ => panic!("expected operator_forbidden for {values:?}"),
+            }
+        }
+        match route(&args(&["--version"]), true) {
+            Route::Version { json } => assert!(!json),
+            _ => panic!("version stays readable inside an agent session"),
+        }
     }
 
     fn args(values: &[&str]) -> Vec<String> {
