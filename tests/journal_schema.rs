@@ -1,7 +1,7 @@
-//! Local journal schema 18 migration through the real `postquay service start`
+//! Local journal schema 19 migration through the real `postquay service start`
 //! binary. The detailed migration unit tests live in `src/journal.rs`; this
-//! test proves the checked-in schema-1 fixture upgrades in place to schema 18,
-//! stays at version 18 across restarts and creates no plaintext profile sidecar.
+//! test proves the checked-in schema-1 fixture upgrades in place to schema 19,
+//! stays at version 19 across restarts and creates no plaintext profile sidecar.
 
 use serde_json::Value;
 use std::fs;
@@ -124,7 +124,7 @@ fn profiles_empty(database: &Path) -> bool {
 }
 
 #[test]
-fn upgrades_the_schema_one_fixture_and_keeps_version_eighteen_across_restarts() {
+fn upgrades_the_schema_one_fixture_and_keeps_version_nineteen_across_restarts() {
     let home = home();
     let database = home.join("journal.sqlite");
     fs::copy(fixture(), &database).expect("copy fixture");
@@ -134,7 +134,7 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_eighteen_across_restarts() 
     wait_ready(&home);
     stop(&home, guard);
 
-    assert_eq!(version(&database), 18);
+    assert_eq!(version(&database), 19);
     assert!(profiles_empty(&database));
     {
         let connection = rusqlite::Connection::open(&database).expect("open database");
@@ -623,11 +623,85 @@ fn upgrades_the_schema_one_fixture_and_keeps_version_eighteen_across_restarts() 
         );
     }
 
+    // Schema 19: the cutover state machine and its content-free quarantine.
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open database");
+        for table in ["legacy_cutovers", "legacy_quarantine"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("schema 19 table");
+            assert!(exists, "{table} must exist after the schema 19 upgrade");
+        }
+        let index: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index'
+                 AND name='legacy_cutover_one_open')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema 19 index");
+        assert!(index);
+        let cutover_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_cutovers')
+                 WHERE name IN ('cutover_id','channel_id','legacy_channel_id','share_root',
+                                'role','role_map_json','state','plan_at',
+                                'plan_message_count','plan_ordered_digest','freeze_at',
+                                'freeze_message_count','freeze_ordered_digest',
+                                'delta_batch_id','parity_at','parity_report_json',
+                                'activated_at','rolled_back_at','rollback_export_dir',
+                                'rollback_report_json','rollback_reason','updated_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_cutovers columns");
+        assert_eq!(cutover_columns, 22);
+        let quarantine_columns: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('legacy_quarantine')
+                 WHERE name IN ('cutover_id','item_id','item_kind','reason',
+                                'detail_json','recorded_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_quarantine columns");
+        assert_eq!(quarantine_columns, 6);
+        let cutover_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='legacy_cutovers'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_cutovers sql");
+        assert!(
+            cutover_sql.contains(
+                "state IN ('planned','frozen','delta_imported','parity_ok','active','rolled_back')"
+            ),
+            "schema 19 constrains the cutover state"
+        );
+        assert!(
+            cutover_sql.contains("REFERENCES legacy_import_batches(batch_id) ON DELETE RESTRICT"),
+            "schema 19 keeps a delta batch referenced"
+        );
+        let index_sql: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='legacy_cutover_one_open'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy_cutover_one_open sql");
+        assert!(index_sql.contains("WHERE state <> 'rolled_back'"));
+    }
+
     for _ in 0..2 {
         let guard = start(&home);
         wait_ready(&home);
         stop(&home, guard);
-        assert_eq!(version(&database), 18);
+        assert_eq!(version(&database), 19);
         assert!(profiles_empty(&database));
     }
 
@@ -661,7 +735,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     {
         let connection = rusqlite::Connection::open(&database).expect("open");
         connection
-            .execute_batch("PRAGMA user_version = 19;")
+            .execute_batch("PRAGMA user_version = 20;")
             .expect("version");
     }
     let output = run(&newer, &["service", "start"]);
@@ -672,7 +746,7 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     );
     assert_eq!(
         version(&database),
-        19,
+        20,
         "the refusal must not modify the database"
     );
     let _ = fs::remove_dir_all(&newer);

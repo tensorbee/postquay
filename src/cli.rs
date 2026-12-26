@@ -210,6 +210,11 @@ enum LegacyCommand {
         map: String,
         dry_run: bool,
     },
+    Cutover {
+        action: String,
+        channel: String,
+        out: Option<String>,
+    },
 }
 
 enum HistoryCommand {
@@ -2179,6 +2184,51 @@ fn route_legacy(args: &[String]) -> Route {
             }
             Route::Legacy(LegacyCommand::Inventory { share, channel_id })
         }
+        "cutover" => {
+            let Some(action) = args.get(1) else {
+                return Route::Failure(ErrorBody::missing_command());
+            };
+            let parsed = match parse_legacy_flags(&args[2..]) {
+                Ok(parsed) => parsed,
+                Err(error) => return Route::Failure(error),
+            };
+            if !parsed.json {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            if parsed.share.is_some()
+                || parsed.role.is_some()
+                || parsed.map.is_some()
+                || parsed.dry_run
+            {
+                return Route::Failure(ErrorBody::unsupported());
+            }
+            let Some(channel) = parsed.channel else {
+                return Route::Failure(ErrorBody::invalid_request());
+            };
+            match action.as_str() {
+                "plan" | "freeze" | "import-delta" | "parity" | "activate" | "status" => {
+                    if parsed.out.is_some() {
+                        return Route::Failure(ErrorBody::unsupported());
+                    }
+                    Route::Legacy(LegacyCommand::Cutover {
+                        action: action.clone(),
+                        channel,
+                        out: None,
+                    })
+                }
+                "rollback-export" => {
+                    let Some(out) = parsed.out else {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    };
+                    Route::Legacy(LegacyCommand::Cutover {
+                        action: "rollback-export".into(),
+                        channel,
+                        out: Some(out),
+                    })
+                }
+                _ => Route::Failure(ErrorBody::unsupported()),
+            }
+        }
         "attach" | "detach" | "status" | "import" => {
             let parsed = match parse_legacy_flags(&args[1..]) {
                 Ok(parsed) => parsed,
@@ -2260,6 +2310,7 @@ struct LegacyFlags {
     role: Option<String>,
     channel: Option<String>,
     map: Option<String>,
+    out: Option<String>,
     dry_run: bool,
     json: bool,
 }
@@ -2296,6 +2347,13 @@ fn parse_legacy_flags(args: &[String]) -> Result<LegacyFlags, ErrorBody> {
                     return Err(ErrorBody::unsupported());
                 }
                 flags.map = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
+                index += 2;
+            }
+            "--out" => {
+                if flags.out.is_some() {
+                    return Err(ErrorBody::unsupported());
+                }
+                flags.out = Some(value.cloned().ok_or_else(ErrorBody::invalid_request)?);
                 index += 2;
             }
             "--dry-run" => {
@@ -2350,6 +2408,25 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
             map,
             dry_run,
         } => service_result(service::legacy_import(&share, &channel, &map, dry_run)),
+        LegacyCommand::Cutover {
+            action,
+            channel,
+            out,
+        } => match action.as_str() {
+            "plan" => service_result(service::legacy_cutover_plan(&channel)),
+            "freeze" => service_result(service::legacy_cutover_freeze(&channel)),
+            "import-delta" => service_result(service::legacy_cutover_import_delta(&channel)),
+            "parity" => service_result(service::legacy_cutover_parity(&channel)),
+            "activate" => service_result(service::legacy_cutover_activate(&channel)),
+            "rollback-export" => {
+                let Some(out) = out else {
+                    return failure(ErrorBody::invalid_request());
+                };
+                service_result(service::legacy_cutover_rollback_export(&channel, &out))
+            }
+            "status" => service_result(service::legacy_cutover_status(&channel)),
+            _ => failure(ErrorBody::unsupported()),
+        },
     }
 }
 
@@ -4365,7 +4442,8 @@ fn service_exit_code(code: &str) -> u8 {
         | "lifecycle_conflict"
         | "legacy_writer_conflict"
         | "legacy_conflict" => 6,
-        "legacy_manifest_mismatch" => 8,
+        "legacy_manifest_mismatch" | "legacy_parity_failed" => 8,
+        "legacy_export_failed" => 2,
         "uncertain_outcome" => 7,
         "channel_not_open"
         | "invalid_recipient"
@@ -4841,6 +4919,45 @@ Usage:
                                 --dry-run runs every preflight and writes
                                 nothing. It never writes to the share and emits
                                 no wake, receipt, claim or notification.
+  postquay legacy cutover plan --channel NAME --json
+                                Read the attached share read-only and record
+                                the cutover watermark as one `planned` row.
+                                Re-running on a planned cutover is idempotent.
+                                A second open cutover is legacy_conflict
+                                (exit 6). It leaves the adapter running.
+  postquay legacy cutover freeze --channel NAME --json
+                                Stop this device's adapter, mark every pending
+                                legacy publication held and record the freeze
+                                watermark, CASing planned -> frozen. It never
+                                locks or writes the peer role or the share;
+                                status reports whether the peer's .lock exists.
+  postquay legacy cutover import-delta --channel NAME --json
+                                Reuse F-055's bounded, idempotent import on the
+                                frozen channel and CAS frozen -> delta_imported
+                                only when the run is complete with no more.
+  postquay legacy cutover parity --channel NAME --json
+                                Compare counts, ordered IDs, per-message and
+                                ordered manifest digests, attachment digests and
+                                unresolved threads without any body. A mismatch
+                                is legacy_parity_failed (exit 8) and leaves the
+                                state at delta_imported.
+  postquay legacy cutover activate --channel NAME --json
+                                CAS parity_ok -> active and retire the
+                                attachment, leaving a plain local channel that
+                                starts with no role lock. Held publications
+                                stay held.
+  postquay legacy cutover rollback-export --channel NAME --out DIR --json
+                                Write a legacy-layout bundle plus
+                                quarantine.json into DIR, verify every manifest
+                                and CAS to rolled_back, then re-enable the
+                                legacy writer and return held publications to
+                                pending. DIR must be empty, outside the share
+                                and never contain it; a refusal is
+                                legacy_export_failed (exit 2).
+  postquay legacy cutover status --channel NAME --json
+                                Content-free read of the persisted state,
+                                watermarks, parity report, quarantine counts and
+                                export directory.
   postquay channel list --all   List local and remote channels by profile.
   postquay channel start NAME [--profile NAME]
                                 Mark a channel running.
@@ -5817,6 +5934,114 @@ mod tests {
             ][..],
             &["legacy", "status", "--share", "a", "--json"][..],
             &["legacy"][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => assert!(
+                    matches!(
+                        error.code,
+                        "json_required"
+                            | "invalid_request"
+                            | "unsupported_command"
+                            | "missing_command"
+                    ),
+                    "unexpected code {} for {values:?}",
+                    error.code
+                ),
+                _ => panic!("expected a refusal for {values:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn routes_legacy_cutover_actions_and_requires_out_for_export() {
+        for action in [
+            "plan",
+            "freeze",
+            "import-delta",
+            "parity",
+            "activate",
+            "status",
+        ] {
+            match route(
+                &args(&[
+                    "legacy",
+                    "cutover",
+                    action,
+                    "--channel",
+                    "cleanroom",
+                    "--json",
+                ]),
+                false,
+            ) {
+                Route::Legacy(LegacyCommand::Cutover {
+                    action: got,
+                    channel,
+                    out,
+                }) => {
+                    assert_eq!(got, action);
+                    assert_eq!(channel, "cleanroom");
+                    assert!(out.is_none());
+                }
+                _ => panic!("expected cutover {action}"),
+            }
+        }
+        match route(
+            &args(&[
+                "legacy",
+                "cutover",
+                "rollback-export",
+                "--channel",
+                "cleanroom",
+                "--out",
+                "/tmp/synthetic-bundle",
+                "--json",
+            ]),
+            false,
+        ) {
+            Route::Legacy(LegacyCommand::Cutover {
+                action,
+                channel,
+                out,
+            }) => {
+                assert_eq!(action, "rollback-export");
+                assert_eq!(channel, "cleanroom");
+                assert_eq!(out.as_deref(), Some("/tmp/synthetic-bundle"));
+            }
+            _ => panic!("expected rollback-export"),
+        }
+        for values in [
+            &["legacy", "cutover", "plan", "--channel", "c"][..],
+            &["legacy", "cutover", "plan", "--json"][..],
+            &[
+                "legacy",
+                "cutover",
+                "plan",
+                "--channel",
+                "c",
+                "--share",
+                "s",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "plan",
+                "--channel",
+                "c",
+                "--out",
+                "o",
+                "--json",
+            ][..],
+            &[
+                "legacy",
+                "cutover",
+                "rollback-export",
+                "--channel",
+                "c",
+                "--json",
+            ][..],
+            &["legacy", "cutover", "bogus", "--channel", "c", "--json"][..],
+            &["legacy", "cutover"][..],
         ] {
             match route(&args(values), false) {
                 Route::Failure(error) => assert!(

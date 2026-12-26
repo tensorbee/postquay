@@ -52,3 +52,31 @@ The supplied [workflow](../.github/workflows/preview.yml) checks Rust formatting
 3. Import into an isolated test channel with all notifications, claims and action execution disabled. First use synthetic data. Require project approval for any real remote transfer. Run an idempotent import twice and compare counts, ordered IDs, digests, attachments, unresolved questions and processed-state reconciliation. Flag gaps for a human decision. Never replay a historical request just because a state file is incomplete. The import target is an existing stopped local channel: a profile or remote channel, a running channel or one with queued, uncertain, held or pending work is `legacy_not_isolated` (exit 2) with a content-free reason and counts, and an absent channel is `unknown_channel` (exit 3). The import writes no wake record, notification, receipt, claim, held draft or outbox row, makes no server call and leaves the channel stopped. It is parent-first: a reply whose parent is absent is skipped, reported as IDs and a reason, and imported on a later run once the parent exists, never orphaned. A second run inserts nothing, writes no batch row and reports the same ordered digest; a changed message under the same ID is `legacy_conflict {reason:"content_changed"}` (exit 6) and is never overwritten; a message already present from F-054's live ingest counts as present. An evicted placeholder from an earlier trim or retirement is honoured and never rehydrated (`honoured_retirements`). A run is bounded to 500 messages or 256 MiB with `has_more`, so re-run until `complete:true`. While an import is in flight, `channel start`, `legacy attach`/`detach`, a local `history apply` trim and a scheduled local trim are refused with `legacy_conflict {reason:"import_running"}` (exit 6); each chunk commit re-checks under `BEGIN IMMEDIATE` and ends the batch `partial` without writing if the channel is no longer stopped and idle. Each role's `state.json` is read but never trusted: the report carries `state:[{role,present,processed,unknown,missing}]` and a `state_incomplete`/`state_unknown` problem, yet every eligible message is imported, so an incomplete state file can never replay a historical request.
 4. At cutover pause both old pollers, freeze writes, import the delta, rerun parity and record a final watermark. Enable the new channel and exchange a new test question, attachment, answer and resolution. Keep the old share read-only. Avoid a bidirectional bridge with two authorities. F-054's adapter is the single writer on this side of that cutover: `postquay legacy attach --share PATH --role OWNER|INFRA --channel NAME --map OWNER=AGENT,INFRA=AGENT --json` binds one stopped local channel, and `postquay channel start` takes the role's advisory `<role>/.lock` (`flock` on Unix, `LockFileEx` on Windows) before it polls or publishes. A second process that tries the same role is `legacy_writer_conflict` (exit 6), so no two writers can share one role directory. Publication is a temporary directory plus rename inside the role directory with every file fsynced, and the writer never writes to the peer role or the share root. Pausing the old pollers and starting the adapter is therefore the freeze: the lock and the missing-mount/channel-mismatch freeze keep the share from being written by two authorities. `postquay legacy detach --channel NAME --json` stops the adapter and releases the lock without deleting any share content; rollback re-enables the old writer only after the adapter is detached.
 5. For rollback, stop new writes and export post-cutover events. Verify which events can be represented in v1. Reconcile the delta and compare IDs before re-enabling legacy workers. Hold unrepresentable multi-agent events separately. Never delete the source share during migration.
+
+F-056 makes steps 4 and 5 a persisted state machine:
+`postquay legacy cutover plan --channel NAME --json` records a read-only
+watermark; `legacy cutover freeze --channel NAME --json` stops this device's
+writer, holds pending publications and records the freeze watermark (the
+operator must pause the other poller; `legacy cutover status` reports whether
+the peer role's `.lock` exists); `legacy cutover import-delta --channel NAME
+--json` runs F-055's bounded import and CASes `frozen -> delta_imported`;
+`legacy cutover parity --channel NAME --json` compares counts, ordered IDs,
+manifest digests, attachment digests and unresolved threads without any body
+and CASes `delta_imported -> parity_ok` only when every field is equal, else
+`legacy_parity_failed` (exit 8); `legacy cutover activate --channel NAME --json`
+re-scans the share and refuses `share_changed` if the peer wrote after parity
+(run `import-delta` and `parity` again) or `peer_writer_active` while the peer
+role's `.lock` exists, then retires the attachment and leaves a plain local
+channel. For step 5, `legacy cutover rollback-export --channel NAME --out DIR
+--json` validates the target before stopping the channel (a refused target
+leaves a running channel running), writes a legacy-layout bundle plus
+`quarantine.json` to a separate empty directory outside the share, verifies
+every manifest, CASes to `rolled_back`, re-enables the legacy writer and returns
+held publications to `pending`. A write failure after validation leaves the
+channel stopped and the error tells the operator to run `postquay channel start
+NAME` before retrying. Unrepresentable events (claims, handovers, coordinator
+changes, membership and every non-`message_published` event) are quarantined by
+ID and reason for the operator's decision; they are never invented as v1
+messages. A crash leaves the last committed state and the next command
+continues; no step is replayed implicitly at start. The source share is never
+written, locked or deleted by any cutover or rollback step.

@@ -59,3 +59,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S10 · [F-053 Read-only legacy inventory](as-built/S10/F-053.md) · 2026-12-25
 - S10 · [F-054 Legacy share adapter](as-built/S10/F-054.md) · 2026-12-25
 - S10 · [F-055 Idempotent history import](as-built/S10/F-055.md) · 2026-12-25
+- S10 · [F-056 Cutover and rollback rehearsal](as-built/S10/F-056.md) · 2026-12-26

@@ -204,6 +204,47 @@ Windows x64 and macOS ARM64 cross Clippy need the C cross-compilers
 (`x86_64-w64-mingw32-gcc`, an Apple-targeting `cc`/SDK), which this host does
 not provide, and native acceptance on both is deferred to F-065.
 
+### Cutover and rollback rehearsal (F-056)
+
+```console
+postquay legacy cutover plan --channel NAME --json
+postquay legacy cutover freeze --channel NAME --json
+postquay legacy cutover import-delta --channel NAME --json
+postquay legacy cutover parity --channel NAME --json
+postquay legacy cutover activate --channel NAME --json
+postquay legacy cutover rollback-export --channel NAME --out DIR --json
+postquay legacy cutover status --channel NAME --json
+```
+
+The cutover is one persisted state machine
+`planned -> frozen -> delta_imported -> parity_ok -> active`, plus
+`rolled_back`, with every transition a durable compare-and-set. `plan` reads the
+attached share read-only and records a watermark; `freeze` stops this device's
+writer, marks pending legacy publications `held`, freezes the attachment with
+`freeze_reason='cutover'` and records the freeze watermark; it never locks or
+writes a peer role or the share. The operator must pause the other poller and
+`status` reports whether the peer role's `.lock` exists. `import-delta` reuses
+F-055's bounded, idempotent import; `parity` compares counts, ordered IDs, every
+per-message legacy manifest digest and the attachment subset digest, attachment
+digests and unresolved-thread IDs digests, never a body, and exits 8 with
+`legacy_parity_failed` on a mismatch while leaving the state unchanged.
+`activate` retires the attachment and leaves a plain local channel with no role
+lock; held publications stay held. `rollback-export --out DIR` writes a
+legacy-layout bundle (`channel.json`, role directories with `state.json`,
+message directories with verified manifests, `quarantine.json`) to a separate
+empty directory that is never the share, inside it or containing it, then
+CASes to `rolled_back`, re-enables the legacy writer and returns held
+publications to `pending`. Claims, handovers, coordinator changes, membership
+and every other non-`message_published` event are quarantined by ID and reason
+for the operator's decision; they are never invented as v1 messages. A crash
+leaves the last committed state and the next command continues; no step is
+replayed implicitly at start. A cutover step never writes, locks or renames
+anything in the source share, and a rollback never deletes it. The adapter adds
+local migration 19 only: server 001-015 and local 001-018 stay byte-identical
+(S10-R1). `tests/exit_s10.rs` is Linux-only with no skip path and proves the
+whole demonstration under 120 s without a server, Secret Service or OIDC
+issuer; native macOS and Windows acceptance is deferred to F-065.
+
 ### Native acceptance checklist
 
 Use disposable state only: a fresh private `POSTQUAY_HOME`, synthetic JSON payloads, no live channels, no installed services and no real accounts. This is a procedure, not a claim that every row has been executed.

@@ -248,6 +248,40 @@ impl ErrorBody {
         }))
     }
 
+    /// A cutover parity comparison found a mismatch (F-056). The details carry
+    /// the mismatched field names and content-free counts only.
+    pub fn legacy_parity_failed(fields: Vec<&str>, counts: Value) -> Self {
+        Self::new(
+            "legacy_parity_failed",
+            false,
+            "The legacy share and the imported channel differ; the cutover is not ready to activate.",
+        )
+        .with_details(json!({"fields": fields, "counts": counts}))
+    }
+
+    /// A rollback bundle could not be written (F-056). The state and the
+    /// attachment are unchanged and the operator retries into a fresh target.
+    pub fn legacy_export_failed(reason: &str) -> Self {
+        Self::new(
+            "legacy_export_failed",
+            false,
+            "The rollback bundle could not be written; nothing was changed.",
+        )
+        .with_details(json!({"reason": reason}))
+    }
+
+    /// A rollback bundle could not be written after the target was validated
+    /// and the channel was stopped (F-056). The channel stays stopped and the
+    /// operator must start it again before retrying.
+    pub fn legacy_export_failed_after_stop(reason: &str) -> Self {
+        Self::new(
+            "legacy_export_failed",
+            false,
+            "The rollback bundle could not be written after the channel was stopped; the channel stays stopped. Run `postquay channel start NAME` to resume, then retry into a fresh target.",
+        )
+        .with_details(json!({"reason": reason, "channel_stopped": true}))
+    }
+
     pub fn input_too_large() -> Self {
         Self::new(
             "input_too_large",
@@ -1200,6 +1234,10 @@ impl ErrorBody {
             // F-055: a verified share whose bytes no longer match the manifest is
             // exit 8, distinct from a usage refusal or a conflict.
             "legacy_manifest_mismatch" => 8,
+            // F-056: a parity mismatch is exit 8; a refused rollback target is
+            // a usage refusal.
+            "legacy_parity_failed" => 8,
+            "legacy_export_failed" => 2,
             // F-050: a target that drifted from the manifest is a conflict, not
             // a usage error; the remaining local refusals are exit 2.
             "skill_conflict" => 6,
@@ -1311,6 +1349,11 @@ mod tests {
                 .expect("details")["supported"],
             json!([1])
         );
+        assert_eq!(
+            ErrorBody::legacy_parity_failed(vec!["counts"], json!({"share": 2})).exit_code(),
+            8
+        );
+        assert_eq!(ErrorBody::legacy_export_failed("not_empty").exit_code(), 2);
     }
 
     #[test]

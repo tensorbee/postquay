@@ -256,5 +256,77 @@ The import writes no `wake_records`, no wake settings, no outbox row, no claim, 
 5. Continue with F-054/F-055 only after the operator accepts the gaps. Never
    delete or modify the source share during migration.
 
+## Cutover and rollback (F-056)
+
+A cutover is one persisted state machine per local channel:
+`planned -> frozen -> delta_imported -> parity_ok -> active`, plus
+`rolled_back`. Every transition is one `BEGIN IMMEDIATE` compare-and-set on
+`legacy_cutovers.state`, so a crash leaves the last committed state and the next
+command continues from it; no step is replayed implicitly at service start.
+`legacy_cutover_one_open` allows one non-terminal cutover per channel, and a
+second one is `legacy_conflict {reason:"cutover_exists"}` (exit 6).
+
+| Command | Effect |
+| --- | --- |
+| `postquay legacy cutover plan --channel NAME --json` | Reads the attached share read-only and records `plan_at`, `plan_message_count` and `plan_ordered_digest` as `planned`. Idempotent for a planned row; leaves the adapter running. |
+| `postquay legacy cutover freeze --channel NAME --json` | Stops this device's adapter, marks every `legacy_publish` row `held`, sets the attachment `frozen` with `freeze_reason='cutover'` and records the freeze watermark, CASing `planned -> frozen`. It never locks or writes a peer role directory or the share. |
+| `postquay legacy cutover import-delta --channel NAME --json` | Reuses F-055's bounded, idempotent import on the frozen channel and CASes `frozen -> delta_imported` only when the run is `complete` with `has_more:false` and no content conflict. It also accepts `parity_ok` so a peer write after parity can be imported and parity re-run. A re-run after a crash is safe. |
+| `postquay legacy cutover parity --channel NAME --json` | Compares counts (total, per role, per kind), ordered IDs by the same `ordered_digest` rule, every per-message legacy manifest digest and the attachment subset digest, attachment digests and unresolved-thread IDs digests. It writes a content-free report and CASes `delta_imported -> parity_ok` only when every field is equal; otherwise `legacy_parity_failed` (exit 8) with the mismatched field names and counts, state unchanged. It never compares a body. |
+| `postquay legacy cutover activate --channel NAME --json` | Re-scans the share read-only off the service thread and refuses with `legacy_conflict {reason:"share_changed"}` (exit 6) when the ordered digest or message count differs from the parity report, and with `reason:"peer_writer_active"` while the peer role's `.lock` exists; both leave the state at `parity_ok`. Otherwise CASes `parity_ok -> active`, retires the attachment (`state='retired'`, `freeze_reason=NULL`) and leaves the channel stopped as a plain local channel with no role lock. Held publications stay held. |
+| `postquay legacy cutover rollback-export --channel NAME --out DIR --json` | Validates `DIR` off the service thread before stopping anything, then stops the channel, selects every post-cutover message not present in `legacy_import_messages`, writes a legacy-layout bundle to `DIR` and CASes to `rolled_back`, then sets the attachment `idle` and returns `held` publications to `pending`. The channel stays stopped. A refused target leaves a running channel running; a write failure after validation leaves it stopped and the error says so. |
+| `postquay legacy cutover status --channel NAME --json` | Content-free read of the persisted state, watermarks, parity report, quarantine counts, export directory and whether the peer role's `.lock` exists. |
+
+The rollback bundle is a separate operator-named directory, never the source
+share: `channel.json` with the original `channel_id`, `protocol_version:1`,
+`roles` and `poll_interval_ms`; one role directory per mapped role with
+`state.json`; one message directory per representable message with
+`message.json`, `body.txt`, attachments and a verified F-028 `manifest.json`;
+and `quarantine.json`. The target must be absent or empty, must not be the
+share, inside it or contain it (canonical paths, symlinks refused), and every
+file is written under a temporary directory inside the target and renamed into
+place. The target is validated before the channel is stopped, so a refusal
+(`not_empty`, `inside_share`, `write_failed`) leaves a running channel running.
+Once the target is validated the channel is stopped; a later write failure
+leaves it stopped and returns `legacy_export_failed` with
+`details.channel_stopped:true` and a message telling the operator to run
+`postquay channel start NAME` before retrying into a fresh target.
+
+A post-cutover message is representable when its kind is one of the six, its
+sender maps to a role, its parent is exported or absent and its ID does not
+collide with a share message. Everything else is quarantined with
+`unmapped_sender`, `unrepresentable_kind`, `unrepresentable_event`
+(`work_transferred`, `coordinator_changed`, claims, handovers, membership and
+every other non-`message_published` event), `id_collision`, `missing_parent` or
+`outside_thread`. Quarantine rows and `quarantine.json` carry IDs, kinds and
+reasons only; they never carry a body, subject, name or path.
+
+A `legacy detach` closes any non-terminal cutover `rolled_back` with no export:
+`rollback_reason='detached_before_freeze'` for `planned`/`frozen` and
+`detached_after_activation` for `delta_imported`/`parity_ok`/`active`. On daemon
+start every non-terminal cutover keeps the adapter frozen (`cutover`), and an
+`active` one keeps the attachment retired, so a crash between freeze and
+activation cannot resume publishing and a crash after activation cannot restart
+the adapter.
+
+### Cutover runbook
+
+1. Stop both old pollers. This command can stop only this device's writer;
+   `legacy cutover status` reports whether the peer role's `.lock` exists, and
+   the operator must confirm the other poller is paused before freezing.
+2. `legacy cutover plan`, then `legacy cutover freeze`.
+3. Let the legacy side finish its writes, then `legacy cutover import-delta`
+   until `has_more:false`.
+4. `legacy cutover parity`; investigate every mismatched field before
+   continuing.
+5. `legacy cutover activate`. It re-scans the share and refuses
+   `share_changed` if the peer wrote after parity (run `import-delta` and
+   `parity` again) or `peer_writer_active` while the peer role's `.lock`
+   exists; then `channel start` as a plain local channel.
+6. Exchange a new test question, attachment, answer and resolution. Keep the
+   old share read-only and avoid a bidirectional bridge.
+7. To roll back, stop new writes, `legacy cutover rollback-export --out DIR`,
+   review `quarantine.json`, reconcile the delta and compare IDs before
+   re-enabling the legacy workers. Never delete the source share.
+
 No migration is added by F-053: server 001-015 and local 001-016 stay
 byte-identical (S10-R1). F-054 owns local 17, F-055 local 18 and F-056 local 19.

@@ -495,6 +495,9 @@ fn run_daemon(
     // F-055: a batch left `running` by a crash is abandoned before serving so a
     // resumed import skips the already-committed IDs and never duplicates one.
     let _ = crate::legacy::import::abandon_running_batches(journal.connection());
+    // F-056: keep the writer frozen for every non-terminal cutover and the
+    // attachment retired after activation, so a crash cannot resume publishing.
+    let _ = crate::legacy::cutover::reconcile_startup(journal.connection());
     // One dedicated supervisor thread owns every fixed launcher spawn.
     let wake_supervisor = crate::wake::WakeSupervisor::start();
     // F-054: one supervisor thread owns every legacy share read and write. It
@@ -591,6 +594,7 @@ fn daemon_loop(
     let mut pending_waits: Vec<PendingWait> = Vec::new();
     let mut pending_legacy_ingests: Vec<PendingIngest> = Vec::new();
     let mut pending_imports: Vec<PendingImport> = Vec::new();
+    let mut pending_cutovers: Vec<PendingCutover> = Vec::new();
     // Channels with an import in flight, including the read-only preflight scan
     // before any batch row exists. Other channel mutations are refused while an
     // entry is present (F-055, S5-R3).
@@ -665,6 +669,40 @@ fn daemon_loop(
                 }
             } else {
                 import_index += 1;
+            }
+        }
+        // F-056: one cutover step. The read-only share scan runs on a worker
+        // thread; the short journal transition runs here. A rollback bundle is
+        // written on a worker thread.
+        let mut cutover_index = 0;
+        while cutover_index < pending_cutovers.len() {
+            let done = pending_cutovers[cutover_index].poll(journal, spool_dir, Some(legacy));
+            if done {
+                let entry = pending_cutovers.remove(cutover_index);
+                active_imports.remove(&entry.channel_id);
+                if let Some(mut connection) = entry.connection
+                    && let Some(outcome) = entry.outcome
+                {
+                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
+                    let _ = connection.flush();
+                }
+            } else if !pending_cutovers[cutover_index].timed_out
+                && Instant::now() >= pending_cutovers[cutover_index].deadline
+            {
+                pending_cutovers[cutover_index].timed_out = true;
+                pending_cutovers[cutover_index].fail(ErrorBody::new(
+                    "service_busy",
+                    true,
+                    "The legacy cutover step did not finish in time; re-run it; the next run continues from the persisted state.",
+                ));
+                if let Some(mut connection) = pending_cutovers[cutover_index].connection.take()
+                    && let Some(outcome) = pending_cutovers[cutover_index].outcome.take()
+                {
+                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
+                    let _ = connection.flush();
+                }
+            } else {
+                cutover_index += 1;
             }
         }
         // Hints and stream state changes are process-local; the service thread
@@ -1035,6 +1073,19 @@ fn daemon_loop(
                             import.connection = Some(connection);
                             active_imports.insert(import.channel_id.clone());
                             pending_imports.push(import);
+                        }
+                    }
+                    DispatchResult::DeferredCutover(cutover) => {
+                        if pending_cutovers.len() >= MAX_PENDING_ATTACHMENTS {
+                            let envelope = failure(cutover.request_id.clone(), service_busy());
+                            let _ =
+                                connection.send(limit_response(envelope).to_string().as_bytes());
+                            let _ = connection.flush();
+                        } else {
+                            let mut cutover = *cutover;
+                            cutover.connection = Some(connection);
+                            active_imports.insert(cutover.channel_id.clone());
+                            pending_cutovers.push(cutover);
                         }
                     }
                     DispatchResult::ReplyThenBackground(envelope, stop, background) => {
@@ -1866,6 +1917,60 @@ pub fn legacy_import(
     )
 }
 
+/// `postquay legacy cutover plan` (F-056). Reads the attached share
+/// read-only, records the watermark and inserts one `planned` row.
+pub fn legacy_cutover_plan(channel: &str) -> Result<Value, ServiceError> {
+    request_with("legacy_cutover_plan", json!({"channel": channel}), false)
+}
+
+/// `postquay legacy cutover freeze` (F-056). Stops this device's adapter,
+/// holds pending publications and records the freeze watermark.
+pub fn legacy_cutover_freeze(channel: &str) -> Result<Value, ServiceError> {
+    request_with("legacy_cutover_freeze", json!({"channel": channel}), false)
+}
+
+/// `postquay legacy cutover import-delta` (F-056). Reuses F-055's bounded,
+/// idempotent import against the frozen channel.
+pub fn legacy_cutover_import_delta(channel: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "legacy_cutover_import_delta",
+        json!({"channel": channel}),
+        false,
+    )
+}
+
+/// `postquay legacy cutover parity` (F-056). Content-free comparison of the
+/// share and the imported channel.
+pub fn legacy_cutover_parity(channel: &str) -> Result<Value, ServiceError> {
+    request_with("legacy_cutover_parity", json!({"channel": channel}), false)
+}
+
+/// `postquay legacy cutover activate` (F-056). Retires the attachment after a
+/// clean parity and leaves the channel stopped as a plain local channel.
+pub fn legacy_cutover_activate(channel: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "legacy_cutover_activate",
+        json!({"channel": channel}),
+        false,
+    )
+}
+
+/// `postquay legacy cutover rollback-export` (F-056). Writes a legacy-layout
+/// bundle to a separate operator-named directory and re-enables the writer.
+pub fn legacy_cutover_rollback_export(channel: &str, out: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "legacy_cutover_rollback_export",
+        json!({"channel": channel, "out": out}),
+        false,
+    )
+}
+
+/// `postquay legacy cutover status` (F-056). Content-free read of the persisted
+/// state, watermark, parity report and quarantine counts.
+pub fn legacy_cutover_status(channel: &str) -> Result<Value, ServiceError> {
+    request_with("legacy_cutover_status", json!({"channel": channel}), false)
+}
+
 pub fn bind(
     path: &str,
     channel: &str,
@@ -2426,7 +2531,12 @@ fn client_read_timeout(command: &str) -> Duration {
         | "coordination_duty_create"
         | "coordination_override"
         | "queue_resubmit"
-        | "legacy_import" => ipc::DEFERRED_READ_TIMEOUT,
+        | "legacy_import"
+        | "legacy_cutover_plan"
+        | "legacy_cutover_freeze"
+        | "legacy_cutover_import_delta"
+        | "legacy_cutover_parity"
+        | "legacy_cutover_rollback_export" => ipc::DEFERRED_READ_TIMEOUT,
         _ => ipc::IO_TIMEOUT,
     }
 }
@@ -5127,6 +5237,10 @@ enum DispatchResult {
     /// A bounded legacy history import (F-055): the file pool copies while the
     /// service thread keeps answering; each chunk commits in one transaction.
     DeferredImport(Box<PendingImport>),
+    /// A legacy cutover step (F-056): the read-only share scan runs on a worker
+    /// thread, the short journal transition stays on the service thread and a
+    /// rollback bundle is written off the service thread.
+    DeferredCutover(Box<PendingCutover>),
     /// Answer the local command now, then poll background session jobs.
     ReplyThenBackground(Envelope, bool, Vec<DeferredRemote>),
 }
@@ -5862,6 +5976,12 @@ fn dispatch_async(
                 else {
                     return Err(ErrorBody::legacy_conflict("not_attached"));
                 };
+                // F-056: detaching abandons a non-terminal cutover without an
+                // export and stops the writer; the share is never modified.
+                let _ = crate::legacy::cutover::close_on_detach(
+                    journal.connection(),
+                    &resolved.channel_id,
+                );
                 if let Some(runtime) = legacy {
                     let _ = runtime.stop_channel(&resolved.channel_id);
                 }
@@ -5972,6 +6092,7 @@ fn dispatch_async(
                     channel: resolved.name,
                     role_map,
                     dry_run,
+                    cutover_id: None,
                     scan: Some(receiver),
                     scan_handle: Some(scan_handle),
                     batch_id: None,
@@ -6000,6 +6121,455 @@ fn dispatch_async(
                     (success(domain::request_id(), Value::Null), false)
                 }
             }
+        }
+        "legacy_cutover_plan" => {
+            let result = (|| -> Result<Box<PendingCutover>, ErrorBody> {
+                reject_fields(value, &["version", "request_id", "command", "channel"])?;
+                let channel = field(value, "channel")?;
+                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let Some(attachment) =
+                    crate::legacy::adapter::attachment(journal.connection(), &resolved.channel_id)?
+                else {
+                    return Err(ErrorBody::legacy_conflict("not_attached"));
+                };
+                if active_imports.contains(&resolved.channel_id)
+                    || import_in_progress(
+                        active_imports,
+                        journal.connection(),
+                        &resolved.channel_id,
+                    )?
+                {
+                    return Err(service_busy());
+                }
+                let share_root = attachment.share_root.clone();
+                let (sender, receiver) = mpsc::channel();
+                let handle = thread::Builder::new()
+                    .name("postquay-legacy-cutover-scan".into())
+                    .spawn(move || {
+                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
+                    })
+                    .map_err(|_| service_busy())?;
+                Ok(Box::new(PendingCutover {
+                    request_id: request_id.clone(),
+                    connection: None,
+                    deadline: Instant::now() + IMPORT_TIMEOUT,
+                    timed_out: false,
+                    channel_id: resolved.channel_id,
+                    channel: resolved.name,
+                    action: CutoverAction::Plan,
+                    attachment: Some(attachment),
+                    cutover_id: None,
+                    out: None,
+                    scan: Some(receiver),
+                    scan_handle: Some(handle),
+                    validate: None,
+                    validate_handle: None,
+                    export_plan: None,
+                    export: None,
+                    export_handle: None,
+                    outcome: None,
+                    phase: CutoverPhase::Scan,
+                }))
+            })();
+            match result {
+                Ok(pending) => {
+                    pending_result = Some(DispatchResult::DeferredCutover(pending));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
+        }
+        "legacy_cutover_freeze" => {
+            let result = (|| -> Result<Box<PendingCutover>, ErrorBody> {
+                reject_fields(value, &["version", "request_id", "command", "channel"])?;
+                let channel = field(value, "channel")?;
+                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                if crate::legacy::adapter::attachment(journal.connection(), &resolved.channel_id)?
+                    .is_none()
+                {
+                    return Err(ErrorBody::legacy_conflict("not_attached"));
+                }
+                let Some(row) = crate::legacy::cutover::open_cutover(
+                    journal.connection(),
+                    &resolved.channel_id,
+                )?
+                else {
+                    return Err(ErrorBody::legacy_conflict("state"));
+                };
+                if row.state != crate::legacy::cutover::STATE_PLANNED {
+                    return Err(ErrorBody::legacy_conflict("state"));
+                }
+                if active_imports.contains(&resolved.channel_id)
+                    || import_in_progress(
+                        active_imports,
+                        journal.connection(),
+                        &resolved.channel_id,
+                    )?
+                {
+                    return Err(service_busy());
+                }
+                // Stop this device's writer before the watermark is read. The
+                // peer role is untouched (S10-R3).
+                if let Some(runtime) = legacy {
+                    let _ = runtime.stop_channel(&resolved.channel_id);
+                }
+                let _ = crate::wake::cancel_channel(
+                    journal.connection(),
+                    &resolved.channel_id,
+                    crate::wake::CLASS_CHANNEL_STOPPED,
+                );
+                let share_root = row.share_root.clone();
+                let (sender, receiver) = mpsc::channel();
+                let handle = thread::Builder::new()
+                    .name("postquay-legacy-cutover-scan".into())
+                    .spawn(move || {
+                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
+                    })
+                    .map_err(|_| service_busy())?;
+                Ok(Box::new(PendingCutover {
+                    request_id: request_id.clone(),
+                    connection: None,
+                    deadline: Instant::now() + IMPORT_TIMEOUT,
+                    timed_out: false,
+                    channel_id: resolved.channel_id,
+                    channel: resolved.name,
+                    action: CutoverAction::Freeze,
+                    attachment: None,
+                    cutover_id: Some(row.cutover_id),
+                    out: None,
+                    scan: Some(receiver),
+                    scan_handle: Some(handle),
+                    validate: None,
+                    validate_handle: None,
+                    export_plan: None,
+                    export: None,
+                    export_handle: None,
+                    outcome: None,
+                    phase: CutoverPhase::Scan,
+                }))
+            })();
+            match result {
+                Ok(pending) => {
+                    pending_result = Some(DispatchResult::DeferredCutover(pending));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
+        }
+        "legacy_cutover_import_delta" => {
+            let result = (|| -> Result<Box<PendingImport>, ErrorBody> {
+                reject_fields(value, &["version", "request_id", "command", "channel"])?;
+                let channel = field(value, "channel")?;
+                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                if crate::legacy::adapter::attachment(journal.connection(), &resolved.channel_id)?
+                    .is_none()
+                {
+                    return Err(ErrorBody::legacy_conflict("not_attached"));
+                }
+                let Some(row) = crate::legacy::cutover::open_cutover(
+                    journal.connection(),
+                    &resolved.channel_id,
+                )?
+                else {
+                    return Err(ErrorBody::legacy_conflict("state"));
+                };
+                if !matches!(
+                    row.state.as_str(),
+                    crate::legacy::cutover::STATE_FROZEN
+                        | crate::legacy::cutover::STATE_DELTA_IMPORTED
+                        | crate::legacy::cutover::STATE_PARITY_OK
+                ) {
+                    return Err(ErrorBody::legacy_conflict("state"));
+                }
+                if active_imports.contains(&resolved.channel_id)
+                    || crate::legacy::import::running_batch(
+                        journal.connection(),
+                        &resolved.channel_id,
+                    )?
+                {
+                    return Err(service_busy());
+                }
+                if resolved.desired != "stopped" {
+                    return Err(ErrorBody::legacy_not_isolated("running", None));
+                }
+                // Held legacy publications are expected after freeze; local
+                // drafts and queued work are still refused.
+                let counts = legacy_pending_counts(journal.connection(), &resolved.channel_id)?;
+                if counts["queued"].as_i64().unwrap_or(0) > 0
+                    || counts["uncertain"].as_i64().unwrap_or(0) > 0
+                    || counts["held"].as_i64().unwrap_or(0) > 0
+                {
+                    return Err(ErrorBody::legacy_not_isolated("pending_work", Some(counts)));
+                }
+                let share_root = row.share_root.clone();
+                let (sender, receiver) = mpsc::channel();
+                let scan_handle = thread::Builder::new()
+                    .name("postquay-legacy-cutover-scan".into())
+                    .spawn(move || {
+                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
+                    })
+                    .map_err(|_| service_busy())?;
+                Ok(Box::new(PendingImport {
+                    request_id: request_id.clone(),
+                    connection: None,
+                    deadline: Instant::now() + IMPORT_TIMEOUT,
+                    timed_out: false,
+                    channel_id: resolved.channel_id,
+                    channel: resolved.name,
+                    role_map: row.role_map,
+                    dry_run: false,
+                    cutover_id: Some(row.cutover_id),
+                    scan: Some(receiver),
+                    scan_handle: Some(scan_handle),
+                    batch_id: None,
+                    plan: None,
+                    next_index: 0,
+                    phase: ImportPhase::Reserve,
+                    chunk: Vec::new(),
+                    chunk_end: 0,
+                    spool_ids: Vec::new(),
+                    attachment_refs: Vec::new(),
+                    inserted: 0,
+                    attachments: 0,
+                    bytes: 0,
+                    skipped_extra: 0,
+                    honoured_extra: 0,
+                    outcome: None,
+                }))
+            })();
+            match result {
+                Ok(pending) => {
+                    pending_result = Some(DispatchResult::DeferredImport(pending));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
+        }
+        "legacy_cutover_parity" => {
+            let result = (|| -> Result<Box<PendingCutover>, ErrorBody> {
+                reject_fields(value, &["version", "request_id", "command", "channel"])?;
+                let channel = field(value, "channel")?;
+                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let Some(row) = crate::legacy::cutover::open_cutover(
+                    journal.connection(),
+                    &resolved.channel_id,
+                )?
+                else {
+                    return Err(ErrorBody::legacy_conflict("state"));
+                };
+                if !matches!(
+                    row.state.as_str(),
+                    crate::legacy::cutover::STATE_DELTA_IMPORTED
+                        | crate::legacy::cutover::STATE_PARITY_OK
+                ) {
+                    return Err(ErrorBody::legacy_conflict("state"));
+                }
+                let share_root = row.share_root.clone();
+                let (sender, receiver) = mpsc::channel();
+                let handle = thread::Builder::new()
+                    .name("postquay-legacy-cutover-scan".into())
+                    .spawn(move || {
+                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
+                    })
+                    .map_err(|_| service_busy())?;
+                Ok(Box::new(PendingCutover {
+                    request_id: request_id.clone(),
+                    connection: None,
+                    deadline: Instant::now() + IMPORT_TIMEOUT,
+                    timed_out: false,
+                    channel_id: resolved.channel_id,
+                    channel: resolved.name,
+                    action: CutoverAction::Parity,
+                    attachment: None,
+                    cutover_id: Some(row.cutover_id),
+                    out: None,
+                    scan: Some(receiver),
+                    scan_handle: Some(handle),
+                    validate: None,
+                    validate_handle: None,
+                    export_plan: None,
+                    export: None,
+                    export_handle: None,
+                    outcome: None,
+                    phase: CutoverPhase::Scan,
+                }))
+            })();
+            match result {
+                Ok(pending) => {
+                    pending_result = Some(DispatchResult::DeferredCutover(pending));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
+        }
+        "legacy_cutover_activate" => {
+            let result = (|| -> Result<Box<PendingCutover>, ErrorBody> {
+                reject_fields(value, &["version", "request_id", "command", "channel"])?;
+                let channel = field(value, "channel")?;
+                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let Some(row) = crate::legacy::cutover::open_cutover(
+                    journal.connection(),
+                    &resolved.channel_id,
+                )?
+                else {
+                    return Err(ErrorBody::legacy_conflict("state"));
+                };
+                if row.state != crate::legacy::cutover::STATE_PARITY_OK {
+                    return Err(ErrorBody::legacy_conflict("state"));
+                }
+                // Re-scan the share off the service thread and refuse a late
+                // peer write or a still-running peer poller before activating
+                // (S10-R2, S10-R3). The scan only reads the share.
+                let share_root = row.share_root.clone();
+                let (sender, receiver) = mpsc::channel();
+                let handle = thread::Builder::new()
+                    .name("postquay-legacy-cutover-scan".into())
+                    .spawn(move || {
+                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
+                    })
+                    .map_err(|_| service_busy())?;
+                Ok(Box::new(PendingCutover {
+                    request_id: request_id.clone(),
+                    connection: None,
+                    deadline: Instant::now() + IMPORT_TIMEOUT,
+                    timed_out: false,
+                    channel_id: resolved.channel_id,
+                    channel: resolved.name,
+                    action: CutoverAction::Activate,
+                    attachment: None,
+                    cutover_id: Some(row.cutover_id),
+                    out: None,
+                    scan: Some(receiver),
+                    scan_handle: Some(handle),
+                    validate: None,
+                    validate_handle: None,
+                    export_plan: None,
+                    export: None,
+                    export_handle: None,
+                    outcome: None,
+                    phase: CutoverPhase::Scan,
+                }))
+            })();
+            match result {
+                Ok(pending) => {
+                    pending_result = Some(DispatchResult::DeferredCutover(pending));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
+        }
+        "legacy_cutover_rollback_export" => {
+            let result = (|| -> Result<Box<PendingCutover>, ErrorBody> {
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "channel", "out"],
+                )?;
+                let channel = field(value, "channel")?;
+                let out = field(value, "out")?;
+                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let Some(row) = crate::legacy::cutover::open_cutover(
+                    journal.connection(),
+                    &resolved.channel_id,
+                )?
+                else {
+                    return Err(ErrorBody::legacy_conflict("state"));
+                };
+                if !matches!(
+                    row.state.as_str(),
+                    crate::legacy::cutover::STATE_FROZEN
+                        | crate::legacy::cutover::STATE_DELTA_IMPORTED
+                        | crate::legacy::cutover::STATE_PARITY_OK
+                        | crate::legacy::cutover::STATE_ACTIVE
+                ) {
+                    return Err(ErrorBody::legacy_conflict("state"));
+                }
+                if active_imports.contains(&resolved.channel_id)
+                    || import_in_progress(
+                        active_imports,
+                        journal.connection(),
+                        &resolved.channel_id,
+                    )?
+                {
+                    return Err(service_busy());
+                }
+                // Validate the operator-named target off the service thread
+                // before stopping anything. A refused target therefore leaves a
+                // running channel running (S5-R3, S10-R4).
+                let share_root = row.share_root.clone();
+                let target = PathBuf::from(out);
+                let (validate_sender, validate_receiver) = mpsc::channel();
+                let validate_handle = thread::Builder::new()
+                    .name("postquay-legacy-cutover-validate".into())
+                    .spawn(move || {
+                        let _ = validate_sender.send(crate::legacy::cutover::validate_target(
+                            &share_root,
+                            &target,
+                        ));
+                    })
+                    .map_err(|_| service_busy())?;
+                let share_root = row.share_root.clone();
+                let (sender, receiver) = mpsc::channel();
+                let handle = thread::Builder::new()
+                    .name("postquay-legacy-cutover-scan".into())
+                    .spawn(move || {
+                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
+                    })
+                    .map_err(|_| service_busy())?;
+                Ok(Box::new(PendingCutover {
+                    request_id: request_id.clone(),
+                    connection: None,
+                    deadline: Instant::now() + IMPORT_TIMEOUT,
+                    timed_out: false,
+                    channel_id: resolved.channel_id,
+                    channel: resolved.name,
+                    action: CutoverAction::RollbackExport,
+                    attachment: None,
+                    cutover_id: Some(row.cutover_id),
+                    out: Some(out.to_owned()),
+                    scan: Some(receiver),
+                    scan_handle: Some(handle),
+                    validate: Some(validate_receiver),
+                    validate_handle: Some(validate_handle),
+                    export_plan: None,
+                    export: None,
+                    export_handle: None,
+                    outcome: None,
+                    phase: CutoverPhase::Validate,
+                }))
+            })();
+            match result {
+                Ok(pending) => {
+                    pending_result = Some(DispatchResult::DeferredCutover(pending));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+                Err(error) => {
+                    pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
+                    (success(domain::request_id(), Value::Null), false)
+                }
+            }
+        }
+        "legacy_cutover_status" => {
+            let result = (|| {
+                reject_fields(value, &["version", "request_id", "command", "channel"])?;
+                let channel = field(value, "channel")?;
+                crate::legacy::cutover::status_value(journal.connection(), channel)
+            })();
+            (command_result(request_id, result), false)
         }
         "channel_start" => {
             let result = (|| {
@@ -7951,6 +8521,9 @@ struct PendingImport {
     channel: String,
     role_map: crate::legacy::adapter::RoleMap,
     dry_run: bool,
+    /// Set by `legacy cutover import-delta`; the completion CAS to
+    /// `delta_imported` runs only when the import is complete and has no more.
+    cutover_id: Option<String>,
     /// The read-only share scan in flight before any batch row exists.
     scan: Option<Receiver<Result<crate::legacy::import::ShareScan, ErrorBody>>>,
     scan_handle: Option<thread::JoinHandle<()>>,
@@ -8033,6 +8606,13 @@ impl PendingImport {
                     }
                 };
                 if self.dry_run || plan.new_messages.is_empty() {
+                    if let Some(cutover_id) = &self.cutover_id {
+                        let _ = crate::legacy::cutover::complete_delta(
+                            journal.connection(),
+                            cutover_id,
+                            None,
+                        );
+                    }
                     self.outcome = Some(Envelope::success(
                         self.request_id.clone(),
                         json!({"service": "local"}),
@@ -8293,6 +8873,15 @@ impl PendingImport {
                             } else {
                                 "partial"
                             };
+                            if let Some(cutover_id) = &self.cutover_id
+                                && state == "complete"
+                            {
+                                let _ = crate::legacy::cutover::complete_delta(
+                                    journal.connection(),
+                                    cutover_id,
+                                    Some(&batch_id),
+                                );
+                            }
                             let _ = crate::legacy::import::finish_batch(
                                 journal.connection(),
                                 &batch_id,
@@ -8381,6 +8970,440 @@ impl PendingImport {
         }
         self.outcome = Some(failure(self.request_id.clone(), error));
         self.phase = ImportPhase::Done;
+    }
+}
+
+/// A rollback export error after the target was validated and the channel was
+/// stopped. The error says so and how to restart it (S10-R4).
+fn channel_stopped_error(mut error: ErrorBody) -> ErrorBody {
+    let reason = error
+        .details
+        .as_ref()
+        .and_then(|details| details["reason"].as_str())
+        .unwrap_or("write_failed");
+    if error.code == "legacy_export_failed" {
+        return ErrorBody::legacy_export_failed_after_stop(reason);
+    }
+    let mut details = error.details.take().unwrap_or_else(|| json!({}));
+    if let Some(object) = details.as_object_mut() {
+        object.insert("channel_stopped".into(), json!(true));
+    }
+    error.details = Some(details);
+    error.description = format!(
+        "{} The channel stays stopped; run `postquay channel start NAME` to resume.",
+        error.description
+    );
+    error
+}
+
+/// One legacy cutover step in progress (F-056). The read-only share scan runs
+/// on a worker thread; the short journal transition stays on the service
+/// thread. A rollback bundle is built on the service thread from journal reads
+/// and then written on a worker thread (S5-R3). Every transition is a durable
+/// compare-and-set, so a crash leaves the last committed state and the next
+/// command continues from it.
+struct PendingCutover {
+    request_id: String,
+    connection: Option<Connection>,
+    deadline: Instant,
+    timed_out: bool,
+    channel_id: String,
+    channel: String,
+    action: CutoverAction,
+    /// The attachment carried by `plan` so the row is inserted with the same
+    /// role, role map and share root the adapter uses.
+    attachment: Option<crate::legacy::adapter::AttachmentRow>,
+    cutover_id: Option<String>,
+    out: Option<String>,
+    scan: Option<Receiver<Result<crate::legacy::import::ShareScan, ErrorBody>>>,
+    scan_handle: Option<thread::JoinHandle<()>>,
+    /// A rollback target validation that runs before the channel is stopped.
+    validate: Option<Receiver<Result<(), ErrorBody>>>,
+    validate_handle: Option<thread::JoinHandle<()>>,
+    export_plan: Option<crate::legacy::cutover::ExportPlan>,
+    export: Option<Receiver<Result<Value, ErrorBody>>>,
+    export_handle: Option<thread::JoinHandle<()>>,
+    outcome: Option<Envelope>,
+    phase: CutoverPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutoverAction {
+    Plan,
+    Freeze,
+    Parity,
+    Activate,
+    RollbackExport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutoverPhase {
+    Validate,
+    Scan,
+    Export,
+    Done,
+}
+
+impl PendingCutover {
+    /// Advance the cutover step by one stage. Returns true when the final
+    /// envelope is ready. A failed step leaves the last committed state.
+    fn poll(
+        &mut self,
+        journal: &mut Journal,
+        spool_dir: &Spool,
+        legacy: Option<&crate::legacy::LegacyRuntime>,
+    ) -> bool {
+        if self.outcome.is_some() || self.phase == CutoverPhase::Done {
+            return true;
+        }
+        loop {
+            match self.phase {
+                CutoverPhase::Validate => {
+                    let received = match self.validate.as_ref() {
+                        Some(receiver) => match receiver.try_recv() {
+                            Ok(result) => Some(result),
+                            Err(TryRecvError::Empty) => None,
+                            Err(TryRecvError::Disconnected) => Some(Err(service_busy())),
+                        },
+                        None => Some(Err(service_busy())),
+                    };
+                    let Some(result) = received else {
+                        return false;
+                    };
+                    self.validate = None;
+                    if let Some(handle) = self.validate_handle.take() {
+                        let _ = handle.join();
+                    }
+                    if let Err(error) = result {
+                        // The target was refused before anything was stopped, so
+                        // a running channel keeps running (S10-R4).
+                        self.outcome = Some(failure(self.request_id.clone(), error));
+                        self.phase = CutoverPhase::Done;
+                        return true;
+                    }
+                    // The target is acceptable; now stop the channel so the
+                    // exported set cannot grow while the bundle is built.
+                    if let Some(runtime) = legacy {
+                        let _ = runtime.stop_channel(&self.channel_id);
+                    }
+                    let stopped = bindings::set_channel_state(
+                        journal.connection(),
+                        &self.channel,
+                        None,
+                        "stopped",
+                    );
+                    let _ = crate::wake::cancel_channel(
+                        journal.connection(),
+                        &self.channel_id,
+                        crate::wake::CLASS_CHANNEL_STOPPED,
+                    );
+                    if let Err(error) = stopped {
+                        let error = ErrorBody::legacy_export_failed_after_stop(
+                            error
+                                .details
+                                .as_ref()
+                                .and_then(|details| details["reason"].as_str())
+                                .unwrap_or("write_failed"),
+                        );
+                        self.outcome = Some(failure(self.request_id.clone(), error));
+                        self.phase = CutoverPhase::Done;
+                        return true;
+                    }
+                    self.phase = CutoverPhase::Scan;
+                    continue;
+                }
+                CutoverPhase::Scan => {
+                    let received = match self.scan.as_ref() {
+                        Some(receiver) => match receiver.try_recv() {
+                            Ok(result) => Some(result),
+                            Err(TryRecvError::Empty) => None,
+                            Err(TryRecvError::Disconnected) => Some(Err(service_busy())),
+                        },
+                        None => Some(Err(service_busy())),
+                    };
+                    let Some(result) = received else {
+                        return false;
+                    };
+                    self.scan = None;
+                    if let Some(handle) = self.scan_handle.take() {
+                        let _ = handle.join();
+                    }
+                    let scan = match result {
+                        Ok(scan) => scan,
+                        Err(error) => {
+                            self.outcome = Some(failure(self.request_id.clone(), error));
+                            self.phase = CutoverPhase::Done;
+                            return true;
+                        }
+                    };
+                    match self.action {
+                        CutoverAction::Plan => {
+                            let attachment = self.attachment.take().expect("attachment");
+                            let result = (|| -> Result<Value, ErrorBody> {
+                                let transaction = journal
+                                    .connection_mut()
+                                    .transaction()
+                                    .map_err(|_| service_busy())?;
+                                let row = crate::legacy::cutover::insert_plan(
+                                    &transaction,
+                                    &self.channel_id,
+                                    &attachment,
+                                    &scan,
+                                )?;
+                                transaction.commit().map_err(|_| service_busy())?;
+                                crate::legacy::cutover::report_value(
+                                    journal.connection(),
+                                    &row.cutover_id,
+                                )
+                            })();
+                            match result {
+                                Ok(data) => {
+                                    self.outcome = Some(Envelope::success(
+                                        self.request_id.clone(),
+                                        json!({"service": "local"}),
+                                        data,
+                                    ));
+                                }
+                                Err(error) => {
+                                    self.outcome = Some(failure(self.request_id.clone(), error));
+                                }
+                            }
+                            self.phase = CutoverPhase::Done;
+                            return true;
+                        }
+                        CutoverAction::Freeze => {
+                            let cutover_id = self.cutover_id.clone().expect("cutover");
+                            let result = (|| -> Result<Value, ErrorBody> {
+                                let transaction = journal
+                                    .connection_mut()
+                                    .transaction()
+                                    .map_err(|_| service_busy())?;
+                                crate::legacy::cutover::freeze_attachment(
+                                    &transaction,
+                                    &self.channel_id,
+                                    &self.channel,
+                                )?;
+                                crate::legacy::cutover::freeze(&transaction, &cutover_id, &scan)?;
+                                transaction.commit().map_err(|_| service_busy())?;
+                                crate::legacy::cutover::report_value(
+                                    journal.connection(),
+                                    &cutover_id,
+                                )
+                            })();
+                            match result {
+                                Ok(data) => {
+                                    self.outcome = Some(Envelope::success(
+                                        self.request_id.clone(),
+                                        json!({"service": "local"}),
+                                        data,
+                                    ));
+                                }
+                                Err(error) => {
+                                    self.outcome = Some(failure(self.request_id.clone(), error));
+                                }
+                            }
+                            self.phase = CutoverPhase::Done;
+                            return true;
+                        }
+                        CutoverAction::Parity => {
+                            let cutover_id = self.cutover_id.clone().expect("cutover");
+                            let result = (|| -> Result<Value, ErrorBody> {
+                                let (report, equal) = crate::legacy::cutover::compare(
+                                    journal.connection(),
+                                    &self.channel_id,
+                                    &scan,
+                                )?;
+                                let transaction = journal
+                                    .connection_mut()
+                                    .transaction()
+                                    .map_err(|_| service_busy())?;
+                                crate::legacy::cutover::record_parity(
+                                    &transaction,
+                                    &cutover_id,
+                                    &report,
+                                    equal,
+                                )?;
+                                transaction.commit().map_err(|_| service_busy())?;
+                                if equal {
+                                    Ok(report)
+                                } else {
+                                    let (fields, counts) =
+                                        crate::legacy::cutover::parity_failure_details(&report);
+                                    Err(ErrorBody::legacy_parity_failed(fields, counts))
+                                }
+                            })();
+                            match result {
+                                Ok(data) => {
+                                    self.outcome = Some(Envelope::success(
+                                        self.request_id.clone(),
+                                        json!({"service": "local"}),
+                                        data,
+                                    ));
+                                }
+                                Err(error) => {
+                                    self.outcome = Some(failure(self.request_id.clone(), error));
+                                }
+                            }
+                            self.phase = CutoverPhase::Done;
+                            return true;
+                        }
+                        CutoverAction::Activate => {
+                            let result = (|| -> Result<Value, ErrorBody> {
+                                let Some(row) = crate::legacy::cutover::open_cutover(
+                                    journal.connection(),
+                                    &self.channel_id,
+                                )?
+                                else {
+                                    return Err(ErrorBody::legacy_conflict("state"));
+                                };
+                                crate::legacy::cutover::activation_check(&row, &scan)?;
+                                let transaction = journal
+                                    .connection_mut()
+                                    .transaction()
+                                    .map_err(|_| service_busy())?;
+                                crate::legacy::cutover::activate(&transaction, &row.cutover_id)?;
+                                transaction.commit().map_err(|_| service_busy())?;
+                                crate::legacy::cutover::report_value(
+                                    journal.connection(),
+                                    &row.cutover_id,
+                                )
+                            })();
+                            match result {
+                                Ok(data) => {
+                                    self.outcome = Some(Envelope::success(
+                                        self.request_id.clone(),
+                                        json!({"service": "local"}),
+                                        data,
+                                    ));
+                                }
+                                Err(error) => {
+                                    self.outcome = Some(failure(self.request_id.clone(), error));
+                                }
+                            }
+                            self.phase = CutoverPhase::Done;
+                            return true;
+                        }
+                        CutoverAction::RollbackExport => {
+                            let cutover_id = self.cutover_id.clone().expect("cutover");
+                            let out = self.out.clone().expect("out");
+                            let result = (|| -> Result<(), ErrorBody> {
+                                let Some(row) = crate::legacy::cutover::latest_cutover(
+                                    journal.connection(),
+                                    &self.channel_id,
+                                )?
+                                else {
+                                    return Err(ErrorBody::legacy_conflict("state"));
+                                };
+                                let plan = crate::legacy::cutover::build_export(
+                                    journal.connection(),
+                                    &row,
+                                    &scan,
+                                    spool_dir.root(),
+                                )?;
+                                let share_root = row.share_root.clone();
+                                let worker_plan = plan.clone();
+                                let (sender, receiver) = mpsc::channel();
+                                let handle = thread::Builder::new()
+                                    .name("postquay-legacy-cutover-export".into())
+                                    .spawn(move || {
+                                        let _ = sender.send(crate::legacy::cutover::write_bundle(
+                                            &share_root,
+                                            Path::new(&out),
+                                            &worker_plan,
+                                        ));
+                                    })
+                                    .map_err(|_| service_busy())?;
+                                self.export_plan = Some(plan);
+                                self.export = Some(receiver);
+                                self.export_handle = Some(handle);
+                                let _ = cutover_id;
+                                Ok(())
+                            })();
+                            match result {
+                                Ok(()) => {
+                                    self.phase = CutoverPhase::Export;
+                                    continue;
+                                }
+                                Err(error) => {
+                                    self.outcome = Some(failure(
+                                        self.request_id.clone(),
+                                        channel_stopped_error(error),
+                                    ));
+                                    self.phase = CutoverPhase::Done;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                CutoverPhase::Export => {
+                    let received = match self.export.as_ref() {
+                        Some(receiver) => match receiver.try_recv() {
+                            Ok(result) => Some(result),
+                            Err(TryRecvError::Empty) => None,
+                            Err(TryRecvError::Disconnected) => Some(Err(service_busy())),
+                        },
+                        None => Some(Err(service_busy())),
+                    };
+                    let Some(result) = received else {
+                        return false;
+                    };
+                    self.export = None;
+                    if let Some(handle) = self.export_handle.take() {
+                        let _ = handle.join();
+                    }
+                    let report = match result {
+                        Ok(report) => report,
+                        Err(error) => {
+                            self.outcome = Some(failure(
+                                self.request_id.clone(),
+                                channel_stopped_error(error),
+                            ));
+                            self.phase = CutoverPhase::Done;
+                            return true;
+                        }
+                    };
+                    let cutover_id = self.cutover_id.clone().expect("cutover");
+                    let out = self.out.clone().expect("out");
+                    let plan = self.export_plan.as_ref().expect("export plan");
+                    let result = (|| -> Result<Value, ErrorBody> {
+                        let transaction = journal
+                            .connection_mut()
+                            .transaction()
+                            .map_err(|_| service_busy())?;
+                        crate::legacy::cutover::rollback(
+                            &transaction,
+                            &cutover_id,
+                            &out,
+                            &report,
+                            &plan.quarantined,
+                        )?;
+                        transaction.commit().map_err(|_| service_busy())?;
+                        crate::legacy::cutover::report_value(journal.connection(), &cutover_id)
+                    })();
+                    match result {
+                        Ok(data) => {
+                            self.outcome = Some(Envelope::success(
+                                self.request_id.clone(),
+                                json!({"service": "local"}),
+                                data,
+                            ));
+                        }
+                        Err(error) => {
+                            self.outcome = Some(failure(self.request_id.clone(), error));
+                        }
+                    }
+                    self.phase = CutoverPhase::Done;
+                    return true;
+                }
+                CutoverPhase::Done => return true,
+            }
+        }
+    }
+
+    fn fail(&mut self, error: ErrorBody) {
+        self.outcome = Some(failure(self.request_id.clone(), error));
+        self.phase = CutoverPhase::Done;
     }
 }
 
@@ -8780,6 +9803,24 @@ fn dispatch_with(
                     WaitPoll::Pending => thread::sleep(WORKER_POLL),
                 }
             }
+        }
+        DispatchResult::DeferredCutover(mut cutover) => {
+            let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
+            while !cutover.poll(journal, spool_dir, None) && Instant::now() < deadline {
+                thread::sleep(WORKER_POLL);
+            }
+            if cutover.outcome.is_none() {
+                cutover.fail(ErrorBody::new(
+                    "service_busy",
+                    true,
+                    "The legacy cutover step did not finish in time; re-run it; the next run continues from the persisted state.",
+                ));
+            }
+            let envelope = cutover
+                .outcome
+                .take()
+                .unwrap_or_else(|| failure(cutover.request_id.clone(), service_busy()));
+            (envelope, false)
         }
         DispatchResult::DeferredImport(mut import) => {
             let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;

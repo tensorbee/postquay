@@ -1182,6 +1182,17 @@ fn help_lists_the_read_only_legacy_inventory_surface() {
     assert!(help.contains("postquay legacy detach --channel NAME --json"));
     assert!(help.contains("postquay legacy status [--channel NAME] --json"));
     assert!(help.contains("postquay legacy import --share PATH --channel NAME"));
+    assert!(help.contains("postquay legacy cutover plan --channel NAME --json"));
+    assert!(help.contains("postquay legacy cutover freeze --channel NAME --json"));
+    assert!(help.contains("postquay legacy cutover import-delta --channel NAME --json"));
+    assert!(help.contains("postquay legacy cutover parity --channel NAME --json"));
+    assert!(help.contains("postquay legacy cutover activate --channel NAME --json"));
+    assert!(
+        help.contains("postquay legacy cutover rollback-export --channel NAME --out DIR --json")
+    );
+    assert!(help.contains("postquay legacy cutover status --channel NAME --json"));
+    assert!(help.contains("legacy_parity_failed"));
+    assert!(help.contains("legacy_export_failed"));
     assert!(help.contains("legacy_manifest_mismatch"));
     assert!(help.contains("legacy_share_unavailable"));
     assert!(help.contains("legacy_channel_invalid"));

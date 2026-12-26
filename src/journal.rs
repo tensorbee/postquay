@@ -24,7 +24,8 @@
 //! settings and the content-free wake stage records (F-051); schema 17 adds
 //! the legacy share attachment, ingest dedup map and publish queue (F-054);
 //! schema 18 adds the idempotent legacy history import batches and provenance
-//! records (F-055).
+//! records (F-055); schema 19 adds the cutover state machine and its
+//! content-free quarantine (F-056).
 //! Unknown future versions, nonempty unversioned databases and incomplete
 //! journals are refused before any migration runs. Each migration is one
 //! transaction, so a failure leaves the previous version intact.
@@ -33,7 +34,7 @@ use rusqlite::Connection;
 use std::fmt;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -54,6 +55,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (16, include_str!("schema_016.sql")),
     (17, include_str!("schema_017.sql")),
     (18, include_str!("schema_018.sql")),
+    (19, include_str!("schema_019.sql")),
 ];
 
 #[derive(Debug)]
@@ -385,6 +387,40 @@ const V18_MESSAGE_COLUMNS: &[&str] = &[
     "imported_at",
 ];
 const V18_INDEXES: &[&str] = &["legacy_import_messages_by_batch"];
+const V19_TABLES: &[&str] = &["legacy_cutovers", "legacy_quarantine"];
+const V19_CUTOVER_COLUMNS: &[&str] = &[
+    "cutover_id",
+    "channel_id",
+    "legacy_channel_id",
+    "share_root",
+    "role",
+    "role_map_json",
+    "state",
+    "plan_at",
+    "plan_message_count",
+    "plan_ordered_digest",
+    "freeze_at",
+    "freeze_message_count",
+    "freeze_ordered_digest",
+    "delta_batch_id",
+    "parity_at",
+    "parity_report_json",
+    "activated_at",
+    "rolled_back_at",
+    "rollback_export_dir",
+    "rollback_report_json",
+    "rollback_reason",
+    "updated_at",
+];
+const V19_QUARANTINE_COLUMNS: &[&str] = &[
+    "cutover_id",
+    "item_id",
+    "item_kind",
+    "reason",
+    "detail_json",
+    "recorded_at",
+];
+const V19_INDEXES: &[&str] = &["legacy_cutover_one_open"];
 
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
@@ -439,6 +475,9 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     }
     if version >= 18 {
         required.extend_from_slice(V18_TABLES);
+    }
+    if version >= 19 {
+        required.extend_from_slice(V19_TABLES);
     }
     let mut missing = missing_schema_objects(connection, &required)?;
     if version >= 3 {
@@ -637,6 +676,23 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             V18_MESSAGE_COLUMNS,
         )?);
         for index in V18_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
+        }
+    }
+    if version >= 19 {
+        missing.extend(missing_columns(
+            connection,
+            "legacy_cutovers",
+            V19_CUTOVER_COLUMNS,
+        )?);
+        missing.extend(missing_columns(
+            connection,
+            "legacy_quarantine",
+            V19_QUARANTINE_COLUMNS,
+        )?);
+        for index in V19_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(*index);
             }
@@ -907,12 +963,12 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(table_count(journal.connection()), 26);
+            assert_eq!(table_count(journal.connection()), 28);
         }
         for _ in 0..2 {
             let journal = Journal::open(&path).expect("reopen migrated database");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-            assert_eq!(table_count(journal.connection()), 26);
+            assert_eq!(table_count(journal.connection()), 28);
         }
         cleanup(&path);
     }
@@ -1324,7 +1380,7 @@ mod tests {
         }
         let journal = Journal::open(&path).expect("upgrade");
         assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(table_count(journal.connection()), 26);
+        assert_eq!(table_count(journal.connection()), 28);
         assert_eq!(count(journal.connection(), "profiles"), 0);
         assert!(object_exists(journal.connection(), "table", "profiles").unwrap());
         assert!(object_exists(journal.connection(), "index", "channels_scoped_name").unwrap());
@@ -1471,19 +1527,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_nineteen_journal() {
+    fn refuses_a_version_twenty_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 19).unwrap();
+            connection.pragma_update(None, "user_version", 20).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 19 must be refused"),
+            Ok(_) => panic!("schema 20 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 19);
+                assert_eq!(found, 20);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),
@@ -1729,6 +1785,131 @@ mod tests {
         assert!(
             messages_sql.contains("REFERENCES legacy_import_batches(batch_id) ON DELETE RESTRICT"),
             "schema 18 keeps a committed provenance row from losing its batch"
+        );
+        drop(journal);
+        for _ in 0..2 {
+            let journal = Journal::open(&path).expect("reopen");
+            assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_nineteen_migration_leaves_eighteen_intact() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..18] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            assert_eq!(read_schema_version(&connection).unwrap(), 18);
+            // A conflicting table makes schema 19 fail after its first table is
+            // created; the whole transaction rolls back.
+            connection
+                .execute_batch("CREATE TABLE legacy_quarantine (unrelated INTEGER);")
+                .unwrap();
+        }
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            assert!(
+                apply_migration(&mut connection, 19, MIGRATIONS[18].1).is_err(),
+                "the conflicting table fails schema 19"
+            );
+            assert_eq!(
+                read_schema_version(&connection).unwrap(),
+                18,
+                "a failed migration leaves the previous version intact"
+            );
+            assert!(
+                !object_exists(&connection, "table", "legacy_cutovers").unwrap(),
+                "no schema 19 cutover table survives a failed migration"
+            );
+            assert!(
+                !object_exists(&connection, "index", "legacy_cutover_one_open").unwrap(),
+                "no schema 19 index survives a failed migration"
+            );
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn upgrades_eighteen_to_nineteen_and_validates_the_new_objects() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..18] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            assert_eq!(read_schema_version(&connection).unwrap(), 18);
+        }
+        let journal = Journal::open(&path).expect("upgrade");
+        assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
+        for table in V19_TABLES {
+            assert!(
+                object_exists(journal.connection(), "table", table).unwrap(),
+                "{table} must exist after schema 19"
+            );
+        }
+        for index in V19_INDEXES {
+            assert!(
+                object_exists(journal.connection(), "index", index).unwrap(),
+                "{index} must exist after schema 19"
+            );
+        }
+        for (table, columns) in [
+            ("legacy_cutovers", V19_CUTOVER_COLUMNS),
+            ("legacy_quarantine", V19_QUARANTINE_COLUMNS),
+        ] {
+            assert!(
+                missing_columns(journal.connection(), table, columns)
+                    .unwrap()
+                    .is_empty(),
+                "{table} keeps its schema 19 columns"
+            );
+        }
+        let cutovers_sql: String = journal
+            .connection()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='legacy_cutovers'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            cutovers_sql.contains(
+                "state IN ('planned','frozen','delta_imported','parity_ok','active','rolled_back')"
+            ),
+            "schema 19 constrains the cutover state"
+        );
+        assert!(
+            cutovers_sql.contains("REFERENCES legacy_import_batches(batch_id) ON DELETE RESTRICT"),
+            "schema 19 keeps a delta batch referenced"
+        );
+        let quarantine_sql: String = journal
+            .connection()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='legacy_quarantine'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            quarantine_sql.contains(
+                "reason IN ('unmapped_sender','unrepresentable_kind','unrepresentable_event',"
+            ),
+            "schema 19 constrains the quarantine reason"
+        );
+        let index_sql: String = journal
+            .connection()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='legacy_cutover_one_open'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            index_sql.contains("WHERE state <> 'rolled_back'"),
+            "schema 19 allows only one open cutover per channel"
         );
         drop(journal);
         for _ in 0..2 {
