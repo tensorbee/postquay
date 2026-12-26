@@ -7,6 +7,7 @@ use crate::model::App;
 use crate::service;
 use crate::session::{self, HandleError};
 use crate::supervisor;
+use crate::terminal;
 use crate::ui;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use serde_json::{Map, Value, json};
@@ -14,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_STDIN: usize = crate::contract::STDIN_BYTES;
@@ -295,9 +297,18 @@ enum WakeCommand {
     },
 }
 
+/// Terminal flags for `tui` and `demo` (F-058). Repeated flags are an
+/// `invalid_request`; an unknown flag is `unsupported_command`.
+#[derive(Clone, Copy, Default)]
+struct TerminalFlags {
+    no_color: bool,
+    plain: bool,
+    no_alt_screen: bool,
+}
+
 enum Route {
-    Demo,
-    Tui,
+    Demo(TerminalFlags),
+    Tui(TerminalFlags),
     Help,
     AgentContext,
     AgentSend(Vec<String>),
@@ -420,8 +431,8 @@ struct LoginOptions {
 pub fn run(args: Vec<String>) -> ExitCode {
     let session = session::read_handle();
     match route(&args, session.is_some()) {
-        Route::Demo => demo(),
-        Route::Tui => tui(),
+        Route::Demo(flags) => demo(flags),
+        Route::Tui(flags) => tui(flags),
         Route::Help => {
             print!("{}", help());
             ExitCode::SUCCESS
@@ -592,8 +603,8 @@ fn route(args: &[String], has_session: bool) -> Route {
         {
             Route::Failure(ErrorBody::operator_forbidden())
         }
-        [arg] if arg == "demo" => Route::Demo,
-        [arg] if arg == "tui" => Route::Tui,
+        [first, rest @ ..] if first == "demo" => route_terminal(rest, false),
+        [first, rest @ ..] if first == "tui" => route_terminal(rest, true),
         [first, rest @ ..] if first == "agent" => route_agent(rest),
         [first, rest @ ..] if first == "service" => route_service(rest),
         [first, rest @ ..] if first == "serve" => route_serve(rest),
@@ -614,6 +625,29 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "queue" => route_queue(rest),
         [first, rest @ ..] if first == "coordination" => route_coordination(rest),
         [_, ..] => Route::Failure(ErrorBody::unsupported()),
+    }
+}
+
+fn route_terminal(args: &[String], live: bool) -> Route {
+    let mut flags = TerminalFlags::default();
+    for arg in args {
+        match arg.as_str() {
+            "--no-color" if flags.no_color => return Route::Failure(ErrorBody::invalid_request()),
+            "--no-color" => flags.no_color = true,
+            "--plain" if flags.plain => return Route::Failure(ErrorBody::invalid_request()),
+            "--plain" => flags.plain = true,
+            "--no-alt-screen" if !live => return Route::Failure(ErrorBody::unsupported()),
+            "--no-alt-screen" if flags.no_alt_screen => {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
+            "--no-alt-screen" => flags.no_alt_screen = true,
+            _ => return Route::Failure(ErrorBody::unsupported()),
+        }
+    }
+    if live {
+        Route::Tui(flags)
+    } else {
+        Route::Demo(flags)
     }
 }
 
@@ -4579,41 +4613,93 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
     }
 }
 
-fn demo() -> ExitCode {
+fn terminal_render_options(flags: TerminalFlags) -> ui::RenderOptions {
+    if flags.plain {
+        return ui::RenderOptions::plain();
+    }
+    let color = if flags.no_color {
+        false
+    } else {
+        std::env::var_os("NO_COLOR").is_none()
+    };
+    ui::RenderOptions::colored(color)
+}
+
+/// Whether `TERM` names a terminal that can answer the cursor-position query
+/// an inline viewport needs. An unset, empty or `dumb` TERM cannot.
+fn terminal_inline_query() -> bool {
+    std::env::var_os("TERM").is_some_and(|value| {
+        let term = value.to_string_lossy();
+        !term.is_empty() && !term.eq_ignore_ascii_case("dumb")
+    })
+}
+
+/// The alternate screen is used only when `--no-alt-screen` was not given and
+/// `TERM` names a real terminal. An unset or `dumb` TERM, and a failed enter
+/// sequence, fall back to inline rendering.
+fn terminal_alternate(flags: TerminalFlags) -> bool {
+    !flags.no_alt_screen && terminal_inline_query()
+}
+
+fn demo(flags: TerminalFlags) -> ExitCode {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         eprintln!("Open the preview in an interactive terminal.");
         return ExitCode::FAILURE;
     }
     let mut app = App::default();
-    let color = std::env::var_os("NO_COLOR").is_none();
-    match ratatui::run(|terminal| -> io::Result<()> {
-        loop {
-            terminal.draw(|frame| ui::draw(frame, &app, color))?;
-            if let Event::Key(k) = event::read()? {
-                if k.kind != KeyEventKind::Press {
-                    continue;
+    let render = terminal_render_options(flags);
+    let alternate = terminal_alternate(flags);
+    let outcome = terminal::run(
+        alternate,
+        terminal_inline_query(),
+        |terminal| -> io::Result<terminal::RunOutcome> {
+            loop {
+                if let Some(signal) = terminal::take_signal() {
+                    return Ok(terminal::RunOutcome::Signal(signal));
                 }
-                if k.modifiers.contains(KeyModifiers::CONTROL) {
-                    if k.code == KeyCode::Char('c') {
-                        return Ok(());
+                terminal.draw(|frame| ui::draw(frame, &app, render))?;
+                match event::poll(Duration::from_millis(100)) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+                let event = match event::read() {
+                    Ok(event) => event,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                };
+                if let Event::Key(key) = event {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
                     }
-                    continue;
-                }
-                if !app.handle(k.code) {
-                    return Ok(());
+                    if key.modifiers.contains(KeyModifiers::CONTROL) {
+                        if key.code == KeyCode::Char('c') {
+                            return Ok(terminal::RunOutcome::Quit);
+                        }
+                        continue;
+                    }
+                    if !app.handle(key.code) {
+                        return Ok(terminal::RunOutcome::Quit);
+                    }
                 }
             }
+        },
+    );
+    match outcome {
+        Ok(outcome) => ExitCode::from(outcome.exit_code()),
+        Err(terminal::Error::Required) => {
+            eprintln!("Open the preview in an interactive terminal.");
+            ExitCode::FAILURE
         }
-    }) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
+        Err(terminal::Error::Io(error)) => {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn tui() -> ExitCode {
+fn tui(flags: TerminalFlags) -> ExitCode {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return failure(ErrorBody::new(
             "tui_required",
@@ -4621,10 +4707,16 @@ fn tui() -> ExitCode {
             "The live terminal requires an interactive terminal.",
         ));
     }
-    let color = std::env::var_os("NO_COLOR").is_none();
-    match crate::tui::run(color) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
+    let render = terminal_render_options(flags);
+    let alternate = terminal_alternate(flags);
+    match crate::tui::run(render, alternate, terminal_inline_query()) {
+        Ok(outcome) => ExitCode::from(outcome.exit_code()),
+        Err(terminal::Error::Required) => failure(ErrorBody::new(
+            "tui_required",
+            false,
+            "The live terminal cannot enter raw mode.",
+        )),
+        Err(terminal::Error::Io(error)) => {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
@@ -4636,14 +4728,25 @@ fn help() -> &'static str {
 Postquay 0.1.0
 
 Usage:
-  postquay demo                 Open the offline sandbox preview.
-  postquay tui                  Open the live local operator view and controls;
+  postquay demo [--no-color] [--plain]
+                                Open the offline sandbox preview. --plain
+                                selects ASCII glyphs with no colour.
+  postquay tui [--no-color] [--plain] [--no-alt-screen]
+                                Open the live local operator view and controls;
                                 C H T J V L open coordination, handover,
                                 transfer, join, departure and detach; Y opens
                                 the channel lifecycle screen (A archive,
                                 O reopen, P purge, R re-read); Z opens
                                 retention; W opens the content-free wake
                                 activity view (D disable, R re-read).
+                                ? opens the key and phrase help, Esc closes it.
+                                --plain selects ASCII glyphs with no colour;
+                                --no-alt-screen keeps the session inline for
+                                SSH; TERM=dumb also uses inline rendering.
+                                Ctrl-C restores the terminal and exits 0;
+                                SIGTERM exits 143 and SIGHUP exits 129.
+                                Rendering and help need 64x20; mutations stay
+                                blocked below the unchanged 60x16 gate.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
@@ -5395,6 +5498,56 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn terminal_flags_are_parsed_and_conflicting_duplicates_are_refused() {
+        match route(&args(&["tui"]), false) {
+            Route::Tui(flags) => {
+                assert!(!flags.no_color && !flags.plain && !flags.no_alt_screen);
+            }
+            _ => panic!("expected the tui route"),
+        }
+        match route(&args(&["tui", "--plain", "--no-alt-screen"]), false) {
+            Route::Tui(flags) => {
+                assert!(flags.plain);
+                assert!(flags.no_alt_screen);
+            }
+            _ => panic!("expected the tui route"),
+        }
+        match route(&args(&["demo", "--plain", "--no-color"]), false) {
+            Route::Demo(flags) => {
+                assert!(flags.plain);
+                assert!(flags.no_color);
+            }
+            _ => panic!("expected the demo route"),
+        }
+        for values in [
+            &["tui", "--no-color", "--no-color"][..],
+            &["tui", "--plain", "--plain"][..],
+            &["tui", "--no-alt-screen", "--no-alt-screen"][..],
+            &["demo", "--no-color", "--no-color"][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => {
+                    assert_eq!(error.code, "invalid_request", "{values:?}");
+                }
+                _ => panic!("expected invalid_request for {values:?}"),
+            }
+        }
+        for values in [
+            &["tui", "--bogus"][..],
+            &["tui", "--json"][..],
+            &["demo", "--no-alt-screen"][..],
+            &["demo", "extra"][..],
+        ] {
+            match route(&args(values), false) {
+                Route::Failure(error) => {
+                    assert_eq!(error.code, "unsupported_command", "{values:?}");
+                }
+                _ => panic!("expected unsupported_command for {values:?}"),
+            }
+        }
     }
 
     #[test]

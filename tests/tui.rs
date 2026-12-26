@@ -312,6 +312,9 @@ fn prepare(home: &Path) -> (String, String) {
 
 struct Pty {
     master: File,
+    /// The slave side is kept so a test can prove raw mode was restored after
+    /// the child exits.
+    slave: File,
     output: Arc<Mutex<Vec<u8>>>,
     child: Child,
     cols: u16,
@@ -443,6 +446,17 @@ fn apply_csi(
 
 impl Pty {
     fn spawn(home: &Path, cols: u16, rows: u16, no_color: bool) -> Self {
+        Self::spawn_with(home, cols, rows, no_color, &[], "xterm-256color")
+    }
+
+    fn spawn_with(
+        home: &Path,
+        cols: u16,
+        rows: u16,
+        no_color: bool,
+        args: &[&str],
+        term: &str,
+    ) -> Self {
         let mut master_fd: libc::c_int = 0;
         let mut slave_fd: libc::c_int = 0;
         let ws = libc::winsize {
@@ -472,7 +486,11 @@ impl Pty {
         let slave = unsafe { File::from_raw_fd(slave_fd) };
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
-        command.arg("tui").env("POSTQUAY_HOME", home);
+        command
+            .arg("tui")
+            .args(args)
+            .env("POSTQUAY_HOME", home)
+            .env("TERM", term);
         if no_color {
             command.env("NO_COLOR", "1");
         } else {
@@ -494,20 +512,36 @@ impl Pty {
             });
         }
         let child = command.spawn().expect("spawn tui");
-        drop(slave);
 
         let output = Arc::new(Mutex::new(Vec::new()));
         let reader = Arc::clone(&output);
         let mut reader_fd = master.try_clone().unwrap();
+        let mut responder = master.try_clone().unwrap();
         thread::spawn(move || {
             let mut buffer = [0u8; 8192];
+            let mut pending: Vec<u8> = Vec::new();
             loop {
                 match reader_fd.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(count) => reader
-                        .lock()
-                        .expect("pty output")
-                        .extend_from_slice(&buffer[..count]),
+                    Ok(count) => {
+                        reader
+                            .lock()
+                            .expect("pty output")
+                            .extend_from_slice(&buffer[..count]);
+                        // An inline viewport asks the terminal for its cursor
+                        // position. A real terminal answers; this harness
+                        // answers so `--no-alt-screen` and `TERM=dumb` use the
+                        // same ratatui code path.
+                        pending.extend_from_slice(&buffer[..count]);
+                        if pending.windows(4).any(|window| window == b"\x1b[6n") {
+                            let _ = responder.write_all(b"\x1b[1;1R");
+                            let _ = responder.flush();
+                            pending.clear();
+                        } else if pending.len() > 8 {
+                            let keep = pending.len() - 4;
+                            pending.drain(..keep);
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
@@ -516,11 +550,37 @@ impl Pty {
 
         Self {
             master,
+            slave,
             output,
             child,
             cols,
             rows,
         }
+    }
+
+    /// Whether the slave terminal is still in raw mode. A restored session has
+    /// canonical input and echo enabled again.
+    fn raw_mode(&self) -> bool {
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let result = unsafe { libc::tcgetattr(self.slave.as_raw_fd(), termios.as_mut_ptr()) };
+        assert_eq!(
+            result,
+            0,
+            "tcgetattr failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let termios = unsafe { termios.assume_init() };
+        termios.c_lflag & libc::ICANON == 0
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        let result = unsafe { libc::kill(self.child.id() as libc::pid_t, signal) };
+        assert_eq!(
+            result,
+            0,
+            "kill failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -571,6 +631,19 @@ impl Pty {
         let deadline = Instant::now() + timeout;
         loop {
             if self.text().contains(needle) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_gone(&self, needle: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !self.text().contains(needle) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -1664,6 +1737,332 @@ fn migrate(home: &Path) {
     wait_ready(home);
     assert!(run(home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
+}
+
+#[test]
+fn help_overlay_plain_mode_and_no_color_match() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+
+    let mut plain = Pty::spawn_with(
+        &home,
+        64,
+        20,
+        false,
+        &["--plain", "--no-color"],
+        "xterm-256color",
+    );
+    assert!(
+        plain.wait_text("cleanroom", Duration::from_secs(5)),
+        "plain view did not start: {:?}",
+        plain.text()
+    );
+    plain.send(b"?");
+    assert!(
+        plain.wait_text("POSTQUAY HELP", Duration::from_secs(5)),
+        "help overlay did not open: {:?}",
+        plain.text()
+    );
+    let help = plain.text();
+    for needle in ["TRANSFER", "LEAVE", "DETACH", "ARCHIVE <name> <id8>"] {
+        assert!(help.contains(needle), "help missing {needle:?}:\n{help}");
+    }
+    assert!(
+        !help.contains("dry run"),
+        "the help overlay rendered content:\n{help}"
+    );
+    plain.send(b"\x1b");
+    assert!(
+        plain.wait_gone("POSTQUAY HELP", Duration::from_secs(5)),
+        "Esc did not close help: {:?}",
+        plain.text()
+    );
+    let raw = plain.raw();
+    for glyph in ["┌", "┐", "└", "┘", "│", "─", "◈"] {
+        assert!(!raw.contains(glyph), "plain mode emitted {glyph:?}");
+    }
+    assert!(
+        !raw.contains("\x1b[38;2;") && !raw.contains("\x1b[48;2;"),
+        "plain mode emitted truecolor"
+    );
+    assert!(raw.contains("(*)"), "the plain brand glyph is missing");
+    plain.send(b"q");
+    assert!(plain.wait_exit(Duration::from_secs(5)).success());
+    assert!(!plain.raw_mode(), "raw mode was not restored");
+    assert!(plain.raw().contains("\u{1b}[?1049l"));
+    assert!(plain.raw().contains("\u{1b}[?25h"));
+
+    let mut flag = Pty::spawn_with(&home, 100, 30, false, &["--no-color"], "xterm-256color");
+    assert!(flag.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(
+        !flag.raw().contains("\x1b[38;2;") && !flag.raw().contains("\x1b[48;2;"),
+        "--no-color emitted truecolor"
+    );
+    flag.send(b"q");
+    assert!(flag.wait_exit(Duration::from_secs(5)).success());
+    assert!(!flag.raw_mode());
+
+    let mut env = Pty::spawn(&home, 100, 30, true);
+    assert!(env.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(
+        !env.raw().contains("\x1b[38;2;") && !env.raw().contains("\x1b[48;2;"),
+        "NO_COLOR emitted truecolor"
+    );
+    env.send(b"q");
+    assert!(env.wait_exit(Duration::from_secs(5)).success());
+    assert!(!env.raw_mode());
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn ctrl_c_restores_the_terminal_and_keeps_the_service() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+
+    let mut view = Pty::spawn(&home, 100, 30, false);
+    assert!(
+        view.wait_text("cleanroom", Duration::from_secs(5)),
+        "live view did not start: {:?}",
+        view.text()
+    );
+    view.send(b"\x03");
+    let status = view.wait_exit(Duration::from_secs(5));
+    assert!(status.success(), "Ctrl-C exited with {status:?}");
+    assert!(!view.raw_mode(), "Ctrl-C left raw mode enabled");
+    let raw = view.raw();
+    assert!(raw.contains("\u{1b}[?1049l"), "alternate screen not left");
+    assert!(raw.contains("\u{1b}[?25h"), "cursor not shown");
+
+    assert!(
+        run(&home, &["service", "status"]).status.success(),
+        "the service died after Ctrl-C"
+    );
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn sigterm_and_sighup_restore_the_terminal() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+
+    let mut term = Pty::spawn(&home, 100, 30, false);
+    assert!(term.wait_text("cleanroom", Duration::from_secs(5)));
+    term.signal(libc::SIGTERM);
+    let status = term.wait_exit(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(143), "SIGTERM exited with {status:?}");
+    assert!(!term.raw_mode(), "SIGTERM left raw mode enabled");
+    assert!(term.raw().contains("\u{1b}[?1049l"));
+    assert!(term.raw().contains("\u{1b}[?25h"));
+
+    let mut hup = Pty::spawn(&home, 100, 30, false);
+    assert!(hup.wait_text("cleanroom", Duration::from_secs(5)));
+    hup.signal(libc::SIGHUP);
+    let status = hup.wait_exit(Duration::from_secs(5));
+    assert_eq!(status.code(), Some(129), "SIGHUP exited with {status:?}");
+    assert!(!hup.raw_mode(), "SIGHUP left raw mode enabled");
+    assert!(hup.raw().contains("\u{1b}[?1049l"));
+
+    assert!(run(&home, &["service", "status"]).status.success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn resize_across_the_floor_and_inline_ssh_sessions() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+
+    let mut inline = Pty::spawn_with(
+        &home,
+        100,
+        30,
+        false,
+        &["--no-alt-screen"],
+        "xterm-256color",
+    );
+    assert!(
+        inline.wait_text("cleanroom", Duration::from_secs(5)),
+        "inline view did not start: {:?}",
+        inline.text()
+    );
+    assert!(
+        !inline.raw().contains("\u{1b}[?1049h"),
+        "--no-alt-screen entered the alternate screen"
+    );
+
+    inline.resize(64, 20);
+    assert!(
+        inline.wait_text("Tab Pane", Duration::from_secs(3)),
+        "64x20 did not show the compact key bar: {:?}",
+        inline.text()
+    );
+    inline.send(b"?");
+    assert!(
+        inline.wait_text("POSTQUAY HELP", Duration::from_secs(3)),
+        "64x20 did not fit the help overlay: {:?}",
+        inline.text()
+    );
+    inline.send(b"\x1b");
+    assert!(inline.wait_gone("POSTQUAY HELP", Duration::from_secs(3)));
+
+    inline.resize(40, 12);
+    assert!(
+        inline.wait_text("Resize to 64x20+", Duration::from_secs(3)),
+        "40x12 did not show the resize hint: {:?}",
+        inline.text()
+    );
+    assert!(
+        inline.wait_text("Mutations stay blocked below 60x16", Duration::from_secs(3)),
+        "40x12 did not state the mutation gate: {:?}",
+        inline.text()
+    );
+    let before = snapshot(&home)["data"]["channel_count"].as_u64();
+    inline.send(b"nb");
+    sleep(Duration::from_millis(300));
+    assert_eq!(
+        snapshot(&home)["data"]["channel_count"].as_u64(),
+        before,
+        "a blind mutation ran below the floor"
+    );
+    assert!(!inline.text().contains("NEW CHANNEL"), "{}", inline.text());
+
+    inline.resize(100, 30);
+    assert!(
+        inline.wait_text("Channel", Duration::from_secs(3)),
+        "the full key bar did not return: {:?}",
+        inline.text()
+    );
+    inline.send(b"q");
+    assert!(inline.wait_exit(Duration::from_secs(5)).success());
+    assert!(!inline.raw_mode(), "inline view left raw mode enabled");
+
+    let mut dumb = Pty::spawn_with(&home, 100, 30, true, &[], "dumb");
+    assert!(dumb.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(
+        !dumb.raw().contains("\u{1b}[?1049h"),
+        "TERM=dumb entered the alternate screen"
+    );
+    assert!(
+        !dumb.raw().contains("\u{1b}[6n"),
+        "TERM=dumb asked for a cursor position it cannot answer"
+    );
+    dumb.send(b"q");
+    assert!(dumb.wait_exit(Duration::from_secs(5)).success());
+    assert!(!dumb.raw_mode());
+
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn unicode_and_ascii_widths_keep_the_action_bar_in_place() {
+    let home = home();
+    migrate(&home);
+    seed_remote_journal(&home);
+    {
+        let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+        database
+            .execute(
+                "UPDATE channels SET name = '東京e\u{301}' WHERE name = 'pilot'",
+                [],
+            )
+            .unwrap();
+    }
+    let mut service = start(&home);
+    wait_ready(&home);
+
+    let mut view = Pty::spawn(&home, 100, 30, true);
+    assert!(
+        view.wait_text("東", Duration::from_secs(5)),
+        "the wide channel name was not rendered: {:?}",
+        view.text()
+    );
+    let screen = view.text();
+    assert!(
+        screen.contains("京"),
+        "the wide channel name was not rendered: {screen}"
+    );
+    let bar = screen
+        .lines()
+        .find(|line| line.contains("Q Detach"))
+        .unwrap_or_else(|| panic!("no action bar:\n{screen}"));
+    assert!(
+        bar.starts_with("  "),
+        "wide or combining characters shifted the action bar: {bar:?}"
+    );
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(!view.raw_mode());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
+}
+
+#[test]
+fn bind_form_stays_pinned_to_the_channel_id_across_a_rename() {
+    let home = home();
+    let mut service = start(&home);
+    wait_ready(&home);
+    prepare(&home);
+    let before_bindings = snapshot(&home)["data"]["channels"][0]["binding_count"]
+        .as_u64()
+        .expect("binding count");
+
+    let mut view = Pty::spawn(&home, 100, 30, false);
+    assert!(view.wait_text("cleanroom", Duration::from_secs(5)));
+    view.send(b"b");
+    assert!(
+        view.wait_text("BIND WORKSPACE", Duration::from_secs(3)),
+        "the bind form did not open: {:?}",
+        view.text()
+    );
+    view.send(home.join("workspace").to_str().unwrap().as_bytes());
+    view.send(b"\t");
+    view.send(b"infra");
+
+    {
+        let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+        database
+            .execute(
+                "UPDATE channels SET name = 'renamed' WHERE name = 'cleanroom'",
+                [],
+            )
+            .unwrap();
+    }
+    sleep(Duration::from_millis(2_600));
+    view.send(b"\r");
+    assert!(
+        view.wait_text("Channel identity changed", Duration::from_secs(5)),
+        "the pinned bind form did not refuse the rename: {:?}",
+        view.text()
+    );
+    assert_eq!(
+        snapshot(&home)["data"]["channels"][0]["binding_count"].as_u64(),
+        Some(before_bindings),
+        "a refused pinned form wrote a binding"
+    );
+
+    view.send(b"q");
+    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut service);
+    cleanup(&home);
 }
 
 #[test]

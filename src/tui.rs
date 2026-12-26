@@ -10,6 +10,7 @@
 
 use crate::service;
 use crate::snapshot::COORDINATION_STALE_AFTER;
+use crate::terminal;
 use crate::ui;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use serde_json::{Value, json};
@@ -23,8 +24,12 @@ use uuid::Uuid;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// The unchanged mutation gate (S11-R5): mutations are blocked below 60×16.
 pub const MIN_WIDTH: u16 = 60;
 pub const MIN_HEIGHT: u16 = 16;
+/// The smallest fully supported layout for rendering and help (S11-R5).
+pub const SUPPORTED_WIDTH: u16 = 64;
+pub const SUPPORTED_HEIGHT: u16 = 20;
 const MAX_FIELD: usize = 240;
 const MAX_BODY: usize = 2000;
 const MAX_FORM_FIELD: usize = 4096;
@@ -656,6 +661,15 @@ impl From<String> for SnapshotError {
     fn from(message: String) -> Self {
         Self::Other(message)
     }
+}
+
+/// The active pane on a one-pane layout below 86 columns. `Tab` switches it;
+/// selection stays pinned by immutable IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pane {
+    List,
+    #[default]
+    Detail,
 }
 
 /// The live coordination views (F-038). Each is a mode of the operator terminal
@@ -2721,6 +2735,10 @@ pub struct LiveState {
     pub too_small: bool,
     pub paused: bool,
     pub show_roster: bool,
+    /// The active pane on a one-pane layout below 86 columns (F-058).
+    pub pane: Pane,
+    /// The text-only key and phrase help overlay opened with `?` (F-058).
+    pub show_help: bool,
     /// The active live coordination view (F-038).
     pub view: LiveView,
     pub coord: Option<CoordinationView>,
@@ -3234,11 +3252,13 @@ impl LiveState {
                 self.clear_join();
                 if outcome.ok {
                     self.view = LiveView::Channels;
+                    self.show_help = false;
                 }
             }
             OperatorAction::Leave { .. } if outcome.ok => {
                 self.departure = None;
                 self.view = LiveView::Channels;
+                self.show_help = false;
                 if let Some(channel_id) = outcome.channel_id.clone() {
                     self.hidden_channels.insert(channel_id);
                 }
@@ -3525,6 +3545,7 @@ impl LiveState {
             }
             OperatorAction::Detach { .. } if outcome.ok => {
                 self.view = LiveView::Channels;
+                self.show_help = false;
                 self.lifecycle = None;
                 self.lifecycle_preview = None;
                 self.lifecycle_job = None;
@@ -3753,6 +3774,7 @@ impl LiveState {
     }
 
     fn open_view(&mut self, view: LiveView) -> KeyAction {
+        self.show_help = false;
         match view {
             LiveView::Join => {
                 let Some(profile) = self
@@ -3929,10 +3951,15 @@ impl LiveState {
     }
 
     fn handle_view_key(&mut self, code: KeyCode) -> KeyAction {
+        if code == KeyCode::Char('?') {
+            self.show_help = true;
+            return KeyAction::Continue;
+        }
         match code {
             KeyCode::Char('q') | KeyCode::Char('Q') => KeyAction::Quit,
             KeyCode::Esc => {
                 self.view = LiveView::Channels;
+                self.show_help = false;
                 self.coord_form = None;
                 self.preview = None;
                 self.departure = None;
@@ -4777,6 +4804,7 @@ impl LiveState {
             return KeyAction::Continue;
         }
         self.view = LiveView::Wake;
+        self.show_help = false;
         self.selection = 0;
         self.action_notice = None;
         if !available {
@@ -4885,7 +4913,43 @@ impl LiveState {
         }
     }
 
+    /// The channel a confirmation was opened for is pinned by immutable ID.
+    /// A refresh may reorder rows, rename a channel or remove it, but the form
+    /// still submits that ID; a renamed or vanished target is refused here
+    /// before any IPC command is sent, so a reordered list cannot retarget it.
+    fn pinned_channel_error(&self, channel_id: &str, channel_name: &str) -> Option<&'static str> {
+        if channel_id.is_empty() {
+            return Some("The selected channel changed · reopen the view.");
+        }
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Some("The snapshot is unavailable · refresh before confirming.");
+        };
+        match snapshot
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+        {
+            None => Some("The selected channel is no longer available · reopen the view."),
+            Some(channel)
+                if channel.name != channel_name
+                    && !self.coord.as_ref().is_some_and(|coord| {
+                        coord.channel_id == channel_id && coord.channel == channel_name
+                    }) =>
+            {
+                Some("Channel identity changed · reopen the view.")
+            }
+            Some(_) => None,
+        }
+    }
+
     fn submit_coord_form(&mut self, mut form: CoordForm) -> KeyAction {
+        if !form.channel_id.is_empty()
+            && let Some(reason) = self.pinned_channel_error(&form.channel_id, &form.channel_name)
+        {
+            form.error = reason.to_owned();
+            self.coord_form = Some(form);
+            return KeyAction::Continue;
+        }
         let phrase = form.phrase();
         if let Some(phrase) = phrase
             && form.fields.last().map(|field| field.value.trim()) != Some(phrase.as_str())
@@ -5237,10 +5301,29 @@ impl LiveState {
         if let Some(form) = self.coord_form.take() {
             return self.handle_coord_form_key(form, code);
         }
+        // Global shortcuts stay suppressed while the help overlay is open, so
+        // `?` and `Esc` are the only keys that close it.
+        if self.show_help {
+            if matches!(code, KeyCode::Esc | KeyCode::Char('?')) {
+                self.show_help = false;
+            }
+            return KeyAction::Continue;
+        }
         if self.view != LiveView::Channels {
             return self.handle_view_key(code);
         }
         match code {
+            KeyCode::Char('?') => {
+                self.show_help = true;
+                KeyAction::Continue
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.pane = match self.pane {
+                    Pane::List => Pane::Detail,
+                    Pane::Detail => Pane::List,
+                };
+                KeyAction::Continue
+            }
             KeyCode::Up => {
                 self.move_channel(-1);
                 KeyAction::Continue
@@ -5851,54 +5934,74 @@ fn outcome_from_error(error: service::ServiceError) -> ActionOutcome {
     }
 }
 
-/// Run the live terminal until the operator detaches with Q.
-pub fn run(color: bool) -> std::io::Result<()> {
+/// Run the live terminal until the operator detaches with Q, presses Ctrl-C
+/// (exit 0) or an outside signal asks it to stop (SIGTERM 143, SIGHUP 129).
+pub fn run(
+    render: ui::RenderOptions,
+    alternate: bool,
+    inline_query: bool,
+) -> Result<terminal::RunOutcome, terminal::Error> {
     let mut state = LiveState::default();
     let worker = Worker::start();
     let actions = ActionWorker::start();
     worker.request();
-    let result = ratatui::run(|terminal| -> std::io::Result<()> {
-        loop {
-            let size = terminal.size()?;
-            state.too_small = size.width < MIN_WIDTH || size.height < MIN_HEIGHT;
-            while let Some((sequence, result)) = worker.try_result() {
-                match result {
-                    Ok(snapshot) => state.apply_reconciled(sequence, snapshot),
-                    Err(SnapshotError::Overflow(reason)) => state.overflow(reason),
-                    Err(error) => state.stale(error.message().to_owned()),
+    let result = terminal::run(
+        alternate,
+        inline_query,
+        |terminal| -> std::io::Result<terminal::RunOutcome> {
+            loop {
+                if let Some(signal) = terminal::take_signal() {
+                    return Ok(terminal::RunOutcome::Signal(signal));
                 }
-            }
-            if let Some((action, outcome)) = actions.try_result() {
-                state.action_pending = false;
-                state.apply_action(&action, outcome);
-                if state.action_uncertain {
-                    state.reconcile_required = true;
-                    state.reconcile_after = worker.current_sequence() + 1;
-                }
-                worker.request();
-                if let Some(next) = state.pending_action.take() {
-                    if actions.submit(next).is_err() {
-                        state.action_busy();
-                    } else {
-                        state.action_pending = true;
+                let size = terminal.size()?;
+                state.too_small = size.width < MIN_WIDTH || size.height < MIN_HEIGHT;
+                while let Some((sequence, result)) = worker.try_result() {
+                    match result {
+                        Ok(snapshot) => state.apply_reconciled(sequence, snapshot),
+                        Err(SnapshotError::Overflow(reason)) => state.overflow(reason),
+                        Err(error) => state.stale(error.message().to_owned()),
                     }
                 }
-            }
-            terminal.draw(|frame| ui::draw_live(frame, &state, color))?;
-            if event::poll(POLL_INTERVAL)? {
-                let event = event::read()?;
+                if let Some((action, outcome)) = actions.try_result() {
+                    state.action_pending = false;
+                    state.apply_action(&action, outcome);
+                    if state.action_uncertain {
+                        state.reconcile_required = true;
+                        state.reconcile_after = worker.current_sequence() + 1;
+                    }
+                    worker.request();
+                    if let Some(next) = state.pending_action.take() {
+                        if actions.submit(next).is_err() {
+                            state.action_busy();
+                        } else {
+                            state.action_pending = true;
+                        }
+                    }
+                }
+                terminal.draw(|frame| ui::draw_live(frame, &state, render))?;
+                match event::poll(POLL_INTERVAL) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+                let event = match event::read() {
+                    Ok(event) => event,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                };
                 if let Event::Key(key) = event {
                     if key.kind != KeyEventKind::Press {
                         continue;
                     }
                     if key.modifiers.contains(KeyModifiers::CONTROL) {
                         if key.code == KeyCode::Char('c') {
-                            return Ok(());
+                            return Ok(terminal::RunOutcome::Quit);
                         }
                         continue;
                     }
                     match state.handle_key(key.code) {
-                        KeyAction::Quit => return Ok(()),
+                        KeyAction::Quit => return Ok(terminal::RunOutcome::Quit),
                         KeyAction::Refresh => {
                             worker.request();
                         }
@@ -5919,8 +6022,8 @@ pub fn run(color: bool) -> std::io::Result<()> {
                     }
                 }
             }
-        }
-    });
+        },
+    );
     worker.stop();
     result
 }
@@ -6029,9 +6132,18 @@ mod tests {
     }
 
     fn render(state: &LiveState, width: u16, height: u16, color: bool) -> Buffer {
+        render_with(state, width, height, ui::RenderOptions::colored(color))
+    }
+
+    fn render_with(
+        state: &LiveState,
+        width: u16,
+        height: u16,
+        options: ui::RenderOptions,
+    ) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| ui::draw_live(frame, state, color))
+            .draw(|frame| ui::draw_live(frame, state, options))
             .unwrap();
         terminal.backend().buffer().clone()
     }
@@ -6488,7 +6600,7 @@ mod tests {
 
         state.scroll_messages(12);
         let screen = text(&render(&state, 80, 24, true));
-        assert!(screen.contains("message-body-03"), "{screen}");
+        assert!(screen.contains("message-body-04"), "{screen}");
         assert_eq!(state.message_scroll, 12);
 
         state.apply(snapshot(vec![channel]));
@@ -7061,7 +7173,10 @@ mod tests {
     #[test]
     fn a_server_policy_form_shows_the_exact_phrase_and_updates_an_existing_grant() {
         let mut state = LiveState::default();
-        state.apply(snapshot(vec![remote_channel(false)]));
+        let mut channel = remote_channel(false);
+        channel.id = "00000000-0000-4000-8000-0000000000c1".to_owned();
+        channel.name = "pilot".to_owned();
+        state.apply(snapshot(vec![channel]));
         state.view = LiveView::History;
         state.history_scope = "server".to_owned();
         state.history_target = Some((
@@ -8150,5 +8265,198 @@ mod tests {
         );
         assert_eq!(state.view, LiveView::Channels);
         assert!(state.hidden_channels.contains("c1"));
+    }
+
+    #[test]
+    fn help_overlay_is_text_only_and_suppresses_global_keys_in_forms() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel(
+            "c1",
+            "cleanroom",
+            vec![thread("t1", "one")],
+        )]));
+        assert_eq!(state.handle_key(KeyCode::Char('?')), KeyAction::Continue);
+        assert!(state.show_help);
+        // Q is a global shortcut; it stays suppressed while help is open.
+        assert_eq!(state.handle_key(KeyCode::Char('q')), KeyAction::Continue);
+        assert!(state.show_help);
+        let screen = text(&render(&state, 64, 20, true));
+        for needle in [
+            "POSTQUAY HELP",
+            "TRANSFER",
+            "LEAVE",
+            "DETACH",
+            "ARCHIVE <name> <id8>",
+            "TRIM <name> <id8> <count>",
+        ] {
+            assert!(
+                screen.contains(needle),
+                "help missing {needle:?}:\n{screen}"
+            );
+        }
+        assert!(
+            !screen.contains("synthetic body"),
+            "the help overlay rendered content:\n{screen}"
+        );
+        assert_eq!(state.handle_key(KeyCode::Esc), KeyAction::Continue);
+        assert!(!state.show_help);
+
+        // `?` inside a form is a typed character, never the help key.
+        assert_eq!(state.handle_key(KeyCode::Char('n')), KeyAction::Continue);
+        assert!(state.form.is_some());
+        assert_eq!(state.handle_key(KeyCode::Char('?')), KeyAction::Continue);
+        assert!(!state.show_help);
+        assert_eq!(state.form.as_ref().expect("form").first, "?");
+        assert_eq!(state.handle_key(KeyCode::Esc), KeyAction::Continue);
+        assert!(state.form.is_none());
+    }
+
+    #[test]
+    fn confirmation_pinned_across_refresh() {
+        let cleanroom = channel("c1", "cleanroom", vec![thread("t1", "one")]);
+        let other = channel("c2", "other", vec![]);
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![cleanroom.clone(), other.clone()]));
+
+        let form = || CoordForm {
+            kind: CoordFormKind::DetachConfirm,
+            fields: vec![CoordField {
+                label: "Type DETACH",
+                value: "DETACH".to_owned(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: "c1".to_owned(),
+            channel_name: "cleanroom".to_owned(),
+            profile: "ops".to_owned(),
+            error: String::new(),
+        };
+        state.coord_form = Some(form());
+
+        // A refresh reorders rows and renames the pinned channel. The form
+        // keeps its immutable ID, its typed phrase and its original name.
+        let mut renamed = cleanroom.clone();
+        renamed.name = "renamed".to_owned();
+        state.apply(snapshot(vec![other.clone(), renamed.clone()]));
+        let pinned = state.coord_form.as_ref().expect("form");
+        assert_eq!(pinned.channel_id, "c1");
+        assert_eq!(pinned.channel_name, "cleanroom");
+        assert_eq!(pinned.fields[0].value, "DETACH");
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .expect("form")
+                .error
+                .contains("identity changed"),
+            "a renamed target was not refused"
+        );
+
+        // A vanished target is refused before any IPC command is sent.
+        state.apply(snapshot(vec![other.clone()]));
+        state.coord_form = Some(form());
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(
+            state
+                .coord_form
+                .as_ref()
+                .expect("form")
+                .error
+                .contains("no longer available"),
+            "a vanished target was not refused"
+        );
+
+        // The unchanged channel still submits its pinned immutable ID.
+        state.apply(snapshot(vec![cleanroom.clone()]));
+        state.coord_form = Some(form());
+        match state.handle_key(KeyCode::Enter) {
+            KeyAction::Submit(OperatorAction::Detach { channel, profile }) => {
+                assert_eq!(channel, "cleanroom");
+                assert_eq!(profile, "ops");
+            }
+            other => panic!("the pinned confirmation did not submit: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_server_named_confirmation_stays_pinned_to_the_local_id() {
+        let mut channel = remote_channel(false);
+        channel.name = "local-binding".to_owned();
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel]));
+        state.coord = CoordinationView::from_value(&coordination_value());
+        state.coord_form = Some(CoordForm {
+            kind: CoordFormKind::Grant,
+            fields: vec![CoordField {
+                label: "Target agent",
+                value: "00000000-0000-4000-8000-0000000000a1".to_owned(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: "c1".to_owned(),
+            channel_name: "remote".to_owned(),
+            profile: "ops".to_owned(),
+            error: String::new(),
+        });
+        match state.handle_key(KeyCode::Enter) {
+            KeyAction::Submit(OperatorAction::CoordinationGrant {
+                channel, profile, ..
+            }) => {
+                assert_eq!(channel, "remote");
+                assert_eq!(profile, "ops");
+            }
+            other => panic!("the server-named confirmation did not submit: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_mode_and_one_pane_layout_keep_widths_and_key_bars_distinct() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel(
+            "c1",
+            "東京e\u{301}",
+            vec![thread("t1", "one")],
+        )]));
+
+        let compact = text(&render_with(&state, 64, 20, ui::RenderOptions::plain()));
+        assert!(compact.contains("東"), "{compact}");
+        assert!(compact.contains("京"), "{compact}");
+        assert!(
+            compact.contains("(*)"),
+            "plain brand glyph missing:\n{compact}"
+        );
+        assert!(!compact.contains('◈'), "plain mode kept the brand glyph");
+        for glyph in ['┌', '┐', '└', '┘', '│', '─', '▸', '▏'] {
+            assert!(
+                !compact.contains(glyph),
+                "plain mode kept box glyph {glyph:?}"
+            );
+        }
+        let compact_bar = compact
+            .lines()
+            .find(|line| line.contains("Q Detach"))
+            .expect("compact action bar");
+        assert!(
+            compact_bar.starts_with("  "),
+            "wide characters shifted the compact action bar: {compact_bar:?}"
+        );
+        assert!(compact_bar.contains("Tab Pane"), "{compact_bar}");
+        assert!(
+            !compact.contains("^v Channel"),
+            "the compact bar was not compact:\n{compact}"
+        );
+
+        let narrow = text(&render_with(&state, 80, 24, ui::RenderOptions::plain()));
+        assert!(narrow.contains("Tab Pane"), "{narrow}");
+        assert!(
+            !narrow.contains("^v Channel"),
+            "the 80x24 bar was not compact:\n{narrow}"
+        );
+
+        let full = text(&render_with(&state, 100, 30, ui::RenderOptions::plain()));
+        assert!(full.contains("^v Channel"), "{full}");
+        assert!(full.contains("U Resume"), "{full}");
+        assert!(full.contains("Q Detach"), "{full}");
     }
 }

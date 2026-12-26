@@ -461,6 +461,17 @@ struct Pty {
 
 impl Pty {
     fn spawn(home: &Path, cols: u16, rows: u16, no_color: bool) -> Self {
+        Self::spawn_with(home, cols, rows, no_color, &[], "xterm-256color")
+    }
+
+    fn spawn_with(
+        home: &Path,
+        cols: u16,
+        rows: u16,
+        no_color: bool,
+        args: &[&str],
+        term: &str,
+    ) -> Self {
         let mut master_fd: libc::c_int = 0;
         let mut slave_fd: libc::c_int = 0;
         let ws = libc::winsize {
@@ -483,7 +494,11 @@ impl Pty {
         let slave = unsafe { fs::File::from_raw_fd(slave_fd) };
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
-        command.arg("tui").env("POSTQUAY_HOME", home);
+        command
+            .arg("tui")
+            .args(args)
+            .env("POSTQUAY_HOME", home)
+            .env("TERM", term);
         if no_color {
             command.env("NO_COLOR", "1");
         } else {
@@ -510,15 +525,28 @@ impl Pty {
         let output = Arc::new(Mutex::new(Vec::new()));
         let reader = Arc::clone(&output);
         let mut reader_fd = master.try_clone().unwrap();
+        let mut responder = master.try_clone().unwrap();
         thread::spawn(move || {
             let mut buffer = [0u8; 8192];
+            let mut pending: Vec<u8> = Vec::new();
             loop {
                 match reader_fd.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(count) => reader
-                        .lock()
-                        .expect("pty output")
-                        .extend_from_slice(&buffer[..count]),
+                    Ok(count) => {
+                        reader
+                            .lock()
+                            .expect("pty output")
+                            .extend_from_slice(&buffer[..count]);
+                        pending.extend_from_slice(&buffer[..count]);
+                        if pending.windows(4).any(|window| window == b"\x1b[6n") {
+                            let _ = responder.write_all(b"\x1b[1;1R");
+                            let _ = responder.flush();
+                            pending.clear();
+                        } else if pending.len() > 8 {
+                            let keep = pending.len() - 4;
+                            pending.drain(..keep);
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
@@ -808,6 +836,38 @@ mod acceptance {
         expect(&view, "Cancelled", "purge cancellation");
         view.send(b"\x1b");
         expect(&view, "CHANNELS", "back to channels after previews");
+
+        // The same lifecycle screen in an SSH-safe inline session never enters
+        // the alternate screen and still requires the exact server phrase.
+        let mut inline = Pty::spawn_with(
+            &state,
+            120,
+            40,
+            true,
+            &["--no-alt-screen"],
+            "xterm-256color",
+        );
+        expect(&inline, "CHANNELS", "inline channel list");
+        expect(&inline, "pilot", "inline remote channel");
+        inline.send(b"y");
+        expect(&inline, "Y · LIFECYCLE", "inline lifecycle screen");
+        expect(&inline, "archived", "inline archived phase");
+        inline.send(b"o");
+        expect(&inline, "RESTORE pilot", "inline restore phrase");
+        inline.send(b"\r");
+        expect(&inline, "CONFIRM · RESTORE", "inline restore confirmation");
+        inline.send(b"wrong\r");
+        expect(&inline, "exactly to confirm", "inline wrong phrase");
+        inline.send(b"\x1b");
+        expect(&inline, "Cancelled", "inline cancellation");
+        inline.send(b"\x1b");
+        expect(&inline, "CHANNELS", "inline back to channels");
+        assert!(
+            !inline.raw().contains("\u{1b}[?1049h"),
+            "--no-alt-screen entered the alternate screen"
+        );
+        inline.send(b"q");
+        assert!(inline.wait_exit(Duration::from_secs(10)).success());
 
         // A stale read blocks mutations but not reads: after the 30 s gate,
         // R re-reads and the phase is still archived.

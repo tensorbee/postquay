@@ -33,6 +33,7 @@ mod spool;
 mod supervisor;
 mod sync;
 mod sync_quarantine;
+mod terminal;
 mod threads;
 mod tui;
 mod ui;
