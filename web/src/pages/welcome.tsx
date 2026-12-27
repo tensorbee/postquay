@@ -1,0 +1,321 @@
+import { useEffect, useRef, useState } from 'react'
+import { Copy } from '@/components/copy'
+import { Welcome } from '@/components/layout'
+import { Button } from '@/components/ui/button'
+import { Field, Problem } from '@/components/ui/field'
+import { api, messageOf, useAction, type Invite, type ServerState } from '@/lib/api'
+import { createPasskey, deviceName, signWithPasskey, type CreateOptions } from '@/lib/passkeys'
+import { go } from '@/lib/router'
+import { day } from '@/lib/utils'
+
+/** The secret after `#` is read once and then removed from the address bar. */
+function takeFragment(): string {
+  const value = location.hash.slice(1)
+  if (value) history.replaceState(null, '', location.pathname)
+  return value
+}
+
+export function Setup({ state }: { state: ServerState }) {
+  const [code, setCode] = useState(takeFragment)
+  const [organisation, setOrganisation] = useState('')
+  const [name, setName] = useState('')
+  const [address, setAddress] = useState(state.address_is_set ? state.address : location.origin)
+  const { busy, error, run } = useAction()
+  const [step, setStep] = useState(code ? 0 : -1)
+  const questions = [
+    {
+      label: 'What is your organisation called?',
+      value: organisation,
+      set: setOrganisation,
+      hint: 'Your team sees this name.',
+      maxLength: 128,
+    },
+    {
+      label: 'What is your name?',
+      value: name,
+      set: setName,
+      hint: 'You become the first administrator.',
+      maxLength: 64,
+    },
+    {
+      label: 'What address will people use?',
+      value: address,
+      set: setAddress,
+      hint: 'Links and passkeys belong to this address, so use the final one.',
+      maxLength: 200,
+    },
+  ].slice(0, state.address_is_set ? 2 : 3)
+  const question = questions[step]
+
+  if (!question) {
+    return (
+      <Welcome title="Set up this server">
+        <p>
+          Paste the setup code from the terminal where the server started, or run{' '}
+          <code className="font-mono">postquay server setup</code> there instead.
+        </p>
+        <form
+          className="grid gap-5"
+          onSubmit={(event) => {
+            event.preventDefault()
+            setCode(code.trim().split('#').pop() ?? '')
+            setStep(0)
+          }}
+        >
+          <Field
+            label="Setup code"
+            required
+            value={code}
+            onChange={(event) => setCode(event.target.value)}
+          />
+          <Button type="submit" className="justify-self-start">
+            Continue
+          </Button>
+        </form>
+      </Welcome>
+    )
+  }
+  const last = step === questions.length - 1
+  return (
+    <Welcome title="Set up this server">
+      <form
+        className="grid gap-5"
+        onSubmit={(event) => {
+          event.preventDefault()
+          if (!last) {
+            setStep(step + 1)
+            return
+          }
+          void run(async () => {
+            const made = await api<{ link: string }>('POST', '/setup', {
+              code,
+              organisation,
+              name,
+              address,
+            })
+            location.assign(made.link)
+          })
+        }}
+      >
+        <Field
+          key={step}
+          label={question.label}
+          hint={question.hint}
+          maxLength={question.maxLength}
+          value={question.value}
+          onChange={(event) => question.set(event.target.value)}
+          required
+          autoFocus
+        />
+        <Problem>{error}</Problem>
+        <div className="flex items-center gap-3">
+          <Button type="submit" disabled={busy}>
+            {last ? 'Finish setup' : 'Next'}
+          </Button>
+          {step > 0 ? (
+            <Button variant="quiet" onClick={() => setStep(step - 1)}>
+              Back
+            </Button>
+          ) : null}
+          <span className="ml-auto text-sm text-quiet">
+            Question {step + 1} of {questions.length}
+          </span>
+        </div>
+      </form>
+    </Welcome>
+  )
+}
+
+function CannotUsePasskeys({ state }: { state: ServerState }) {
+  const elsewhere = location.origin !== state.address
+  return (
+    <Problem>
+      {elsewhere ? (
+        <>
+          Open this page at{' '}
+          <a className="font-semibold underline" href={state.address + location.pathname}>
+            {state.address}
+          </a>
+          . Passkeys work only there.
+        </>
+      ) : (
+        'Passkeys need an https:// address with a name, not a number. You can still connect a computer.'
+      )}
+    </Problem>
+  )
+}
+
+/** An invite link. It can connect a computer and create a passkey, each once. */
+export function Join({
+  code,
+  state,
+  onSignedIn,
+}: {
+  code: string
+  state: ServerState
+  onSignedIn: () => Promise<void>
+}) {
+  const [invite, setInvite] = useState<Invite>()
+  const [problem, setProblem] = useState<string>()
+  const { busy, error, run } = useAction()
+  useEffect(() => {
+    api<Invite>('POST', '/invite', { invite: code }).then(setInvite, (cause) =>
+      setProblem(messageOf(cause)),
+    )
+  }, [code])
+  if (problem) {
+    return (
+      <Welcome title="This link does not work">
+        <Problem>{problem}</Problem>
+      </Welcome>
+    )
+  }
+  if (!invite) return null
+  const link = `${state.address}/join/${code}`
+  const passkeysHere = state.passkeys_work && location.origin === state.address
+  const titles = {
+    person: `${invite.name}, join ${invite.organisation}`,
+    computer: 'Connect another computer',
+    passkey: 'Create a new passkey',
+  }
+  return (
+    <Welcome title={titles[invite.purpose]}>
+      {invite.purpose !== 'passkey' ? (
+        <section className="grid gap-3">
+          <h2 className="text-xl font-bold">Connect your computer</h2>
+          {invite.connects ? (
+            <>
+              <p>
+                Paste this into a terminal. It installs Postquay if needed and asks how to set up
+                the folder you are in.
+              </p>
+              <Copy value={`curl -fsSL ${link} | sh`} label="Copy the install command" />
+              <p>Already installed? Use this instead:</p>
+              <Copy value={`postquay connect ${link}`} label="Copy the connect command" />
+            </>
+          ) : (
+            <p>
+              This link can no longer connect a computer. To connect one, sign in, open Computers
+              and choose Connect a computer.
+            </p>
+          )}
+        </section>
+      ) : null}
+      {invite.purpose !== 'computer' ? (
+        <section className="grid gap-3">
+          {invite.purpose === 'person' ? (
+            <h2 className="text-xl font-bold">Create your passkey</h2>
+          ) : null}
+          {invite.adds_passkey ? (
+            <>
+              <p>
+                You sign in here with your fingerprint, face or device PIN. There is no password.
+                {invite.purpose === 'passkey'
+                  ? ' Your old passkeys stop working.'
+                  : ' Do this and connect your computer within 15 minutes of each other.'}
+              </p>
+              <Problem>{error}</Problem>
+              {passkeysHere ? (
+                <Button
+                  className="justify-self-start"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => {
+                      const options = await api<CreateOptions>('POST', '/join/start', { code })
+                      await api('POST', '/join', {
+                        code,
+                        label: deviceName(),
+                        passkey: await createPasskey(options),
+                      })
+                      await onSignedIn()
+                      go('/', true)
+                    })
+                  }
+                >
+                  Create passkey
+                </Button>
+              ) : (
+                <CannotUsePasskeys state={state} />
+              )}
+            </>
+          ) : (
+            <p>
+              This link can no longer create a passkey. If you have one,{' '}
+              <a className="font-semibold underline" href="/sign-in">
+                sign in
+              </a>
+              . If not, ask whoever runs the server for a passkey link.
+            </p>
+          )}
+        </section>
+      ) : null}
+      <p className="text-sm text-quiet">This link stops working on {day(invite.expires_at)}.</p>
+    </Welcome>
+  )
+}
+
+export function SignIn({
+  state,
+  onSignedIn,
+}: {
+  state: ServerState
+  onSignedIn: () => Promise<void>
+}) {
+  const { busy, error, run } = useAction()
+  const started = useRef(false)
+  const [opening, setOpening] = useState(false)
+  const next = () => {
+    // Only this app's own pages, so a crafted link cannot send anyone elsewhere.
+    const wanted = new URLSearchParams(location.search).get('next') ?? ''
+    const own = /^\/[a-z0-9]/.test(wanted) ? wanted : '/'
+    go(location.pathname === '/sign-in' ? own : location.pathname, true)
+  }
+  useEffect(() => {
+    if (started.current) return
+    started.current = true
+    const code = takeFragment()
+    if (!code) return
+    setOpening(true)
+    void run(async () => {
+      await api('POST', '/link', { code })
+      await onSignedIn()
+      next()
+    }).finally(() => setOpening(false))
+  })
+  const passkeysHere = state.passkeys_work && location.origin === state.address
+  return (
+    <Welcome title={opening ? 'Opening' : 'Sign in'}>
+      <Problem>{error}</Problem>
+      {opening ? null : (
+        <>
+          {passkeysHere ? (
+            <Button
+              className="justify-self-start"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  const options = await api<{
+                    challenge: string
+                    site: string
+                  }>('POST', '/sign-in/start')
+                  await api('POST', '/sign-in', await signWithPasskey(options))
+                  await onSignedIn()
+                  next()
+                })
+              }
+            >
+              Sign in with passkey
+            </Button>
+          ) : (
+            <CannotUsePasskeys state={state} />
+          )}
+          <p className="text-quiet">
+            On a connected computer you can also run{' '}
+            <code className="font-mono text-ink">postquay web</code>. If you lost your passkey, ask
+            an administrator for a reset link.
+          </p>
+        </>
+      )}
+    </Welcome>
+  )
+}

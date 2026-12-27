@@ -124,7 +124,9 @@ pub enum Revocation {
 pub struct AuditEntry {
     pub audit_id: String,
     pub org_id: String,
-    pub actor_account_id: String,
+    /// Absent when the operator acted on the server itself.
+    #[serde(default)]
+    pub actor_account_id: Option<String>,
     pub action: String,
     #[serde(default)]
     pub target_account_id: Option<String>,
@@ -1274,6 +1276,24 @@ fn restore_into(
                 }
             }
         }
+    }
+    // Browsers, links and approvals may have ended or been spent after the
+    // backup was taken, so none of them comes back. People sign in again.
+    if table_exists(&transaction, "web_sessions") {
+        transaction
+            .execute_batch(
+                "DELETE FROM web_sessions;
+                 DELETE FROM web_links;
+                 DELETE FROM passkey_challenges;
+                 DELETE FROM approvals;",
+            )
+            .map_err(|_| BackupError::restore_failed())?;
+        transaction
+            .execute(
+                "UPDATE invites SET revoked_at = ?1 WHERE revoked_at IS NULL",
+                params![now_text],
+            )
+            .map_err(|_| BackupError::restore_failed())?;
     }
     if table_exists(&transaction, "agent_sessions") {
         transaction
@@ -2661,7 +2681,7 @@ mod tests {
     fn config_text(data_dir: &Path) -> String {
         format!(
             "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"https://id.example.test\"\nclient_id = \"postquay-client\"\n",
+             [auth]\naccess_token_ttl_seconds = 900\n",
             data_dir.display()
         )
     }
@@ -2964,6 +2984,40 @@ mod tests {
                 )
                 .unwrap();
         }
+        // An unused link and a signed-in browser from before the backup.
+        {
+            let connection =
+                Connection::open(fixture.data_dir.join(server_fs::DATABASE_FILE)).unwrap();
+            let account_id: String = connection
+                .query_row("SELECT account_id FROM devices LIMIT 1", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let (now, later) = ("2026-01-01T00:00:00.000Z", "2027-01-01T00:00:00.000Z");
+            connection
+                .execute(
+                    "INSERT INTO invites (invite_id, org_id, account_id, purpose, code_hash,
+                                          created_at, expires_at)
+                     VALUES (?1, ?2, ?3, 'person', zeroblob(32), ?4, ?5)",
+                    params![
+                        uuid::Uuid::new_v4().to_string(),
+                        fixture.org_id,
+                        account_id,
+                        now,
+                        later
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO web_sessions (session_hash, csrf_hash, org_id, account_id,
+                                               device_id, strong, created_at, last_seen_at,
+                                               expires_at)
+                     VALUES (zeroblob(32), zeroblob(32), ?1, ?2, ?3, 1, ?4, ?4, ?5)",
+                    params![fixture.org_id, account_id, fixture.device_id, now, later],
+                )
+                .unwrap();
+        }
         let (_, set, _) = create_set(&fixture);
         let restored_dir = fixture.root.path().join("restored-data");
         let config = restored_config(fixture.root.path(), &restored_dir);
@@ -3032,6 +3086,18 @@ mod tests {
             0,
             "every open session is ended"
         );
+        for open in [
+            "SELECT count(*) FROM web_sessions",
+            "SELECT count(*) FROM invites WHERE revoked_at IS NULL",
+        ] {
+            assert_eq!(
+                connection
+                    .query_row(open, [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                0,
+                "{open}"
+            );
+        }
         assert_eq!(
             connection
                 .query_row(

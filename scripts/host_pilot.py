@@ -201,7 +201,7 @@ def prepare_project(project, *, profile, channel, agent, home):
     ]
     if not signed_in:
         raise PilotError(
-            "no signed-in profile %r; run `postquay login --profile %s --origin URL` "
+            "no signed-in profile %r; run `postquay connect LINK --profile %s` "
             "against the disposable server first" % (profile, profile)
         )
     if signed_in[0].get("observed_state") in ("reauth_required", "locked", "logged_out"):

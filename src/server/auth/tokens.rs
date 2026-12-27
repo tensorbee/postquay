@@ -9,14 +9,14 @@
 //! returns. A lost refresh response is not retryable: retrying the consumed
 //! secret is treated as reuse.
 
-use crate::server::auth::config::MAX_CLOCK_SKEW_SECONDS;
 use crate::server::context::{AuthContext, OrgContext, OrgKind, OrgRole};
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
-use crate::server::tenancy;
+use crate::server::people::Lifetimes;
 use base64::Engine;
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
@@ -26,22 +26,6 @@ pub const ACCESS_TOKEN_PREFIX: &str = "pqa_";
 pub const REFRESH_TOKEN_PREFIX: &str = "pqr_";
 pub const TOKEN_RANDOM_BYTES: usize = 32;
 pub const MAX_TOKEN_LENGTH: usize = 128;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExchangeInput {
-    pub issuer: String,
-    pub subject: String,
-    pub username: Option<String>,
-    pub id_token_hash: [u8; 32],
-    pub id_token_expires_at: i64,
-    pub requested_device_id: Option<String>,
-    pub hostname_label: String,
-    pub platform: Option<String>,
-    pub organisation_id: Option<String>,
-    pub now: SystemTime,
-    pub access_ttl: Duration,
-    pub refresh_ttl: Duration,
-}
 
 pub struct IssuedCredentials {
     pub account_id: String,
@@ -86,7 +70,7 @@ pub fn new_secret(prefix: &str) -> Zeroizing<String> {
 
 /// SHA-256 of the presented token. Only this value is persisted.
 pub fn hash_secret(secret: &str) -> [u8; 32] {
-    crate::server::auth::oidc::hash_bytes(secret.as_bytes())
+    Sha256::digest(secret.as_bytes()).into()
 }
 
 pub fn is_well_formed(secret: &str, prefix: &str) -> bool {
@@ -96,100 +80,6 @@ pub fn is_well_formed(secret: &str, prefix: &str) -> bool {
         && secret[prefix.len()..]
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-}
-
-/// Issue the account, device, refresh credential and access token for a
-/// verified identity token. Replay refusal shares this transaction, so a
-/// duplicate ID token writes nothing.
-pub fn exchange(
-    connection: &mut Connection,
-    input: &ExchangeInput,
-) -> Result<IssuedCredentials, AuthError> {
-    let now_text = rfc3339_utc(input.now);
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| AuthError::Internal)?;
-
-    // Drop replay rows only once no accepted clock skew could still validate
-    // the token. Deleting at `exp` alone would reopen a replay window for a
-    // token presented inside the configured skew.
-    let replay_floor = input
-        .now
-        .checked_sub(Duration::from_secs(MAX_CLOCK_SKEW_SECONDS))
-        .unwrap_or(std::time::UNIX_EPOCH);
-    transaction
-        .execute(
-            "DELETE FROM exchanged_id_tokens WHERE expires_at < ?1",
-            params![rfc3339_utc(replay_floor)],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let replayed: bool = transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM exchanged_id_tokens WHERE token_hash = ?1)",
-            params![input.id_token_hash.as_slice()],
-            |row| row.get(0),
-        )
-        .map_err(|_| AuthError::Internal)?;
-    if replayed {
-        return Err(AuthError::IdTokenReplayed);
-    }
-    transaction
-        .execute(
-            "INSERT INTO exchanged_id_tokens (token_hash, expires_at) VALUES (?1, ?2)",
-            params![
-                input.id_token_hash.as_slice(),
-                rfc3339_utc(unix_to_system(input.id_token_expires_at))
-            ],
-        )
-        .map_err(|_| AuthError::Internal)?;
-
-    let account_id = upsert_account(
-        &transaction,
-        &input.issuer,
-        &input.subject,
-        input.username.as_deref(),
-        &now_text,
-    )?;
-
-    let device_id = resolve_device(
-        &transaction,
-        &account_id,
-        input.requested_device_id.as_deref(),
-        &input.hostname_label,
-        input.platform.as_deref(),
-        &now_text,
-    )?;
-
-    // F-020: the exchange pins exactly one organisation. No membership is
-    // `org_membership_required`; several without a selection is
-    // `organisation_required`. The grant and credentials are issued in the
-    // same transaction as replay refusal.
-    let org = tenancy::resolve_exchange_org(
-        &transaction,
-        &account_id,
-        input.organisation_id.as_deref(),
-        &input.issuer,
-        &input.subject,
-    )?;
-    tenancy::ensure_device_grant(&transaction, &device_id, &account_id, &org, &now_text)?;
-
-    let credentials = issue_credentials(
-        &transaction,
-        &account_id,
-        &input.issuer,
-        &input.subject,
-        input.username.clone(),
-        &device_id,
-        &input.hostname_label,
-        &org,
-        input.now,
-        input.access_ttl,
-        input.refresh_ttl,
-        &now_text,
-    )?;
-
-    transaction.commit().map_err(|_| AuthError::Internal)?;
-    Ok(credentials)
 }
 
 /// Rotate a refresh secret. A consumed or revoked secret revokes every active
@@ -212,8 +102,10 @@ pub fn refresh(
             "SELECT r.grant_id, r.device_id, r.account_id, r.org_id, r.consumed_at,
                     r.revoked_at, r.expires_at, r.authenticated_at, a.username, a.issuer, a.subject,
                     d.hostname_label, d.revoked_at, o.name, g.state,
-                    g.revoked_by_account_id, m.role, m.kind, m.state
+                    g.revoked_by_account_id, m.role, m.kind, m.state,
+                    r.key_id, k.expires_at, k.revoked_at
              FROM refresh_credentials r
+             LEFT JOIN script_keys k ON k.key_id = r.key_id
              JOIN accounts a ON a.account_id = r.account_id
              JOIN devices d ON d.device_id = r.device_id
              JOIN organisations o ON o.org_id = r.org_id
@@ -244,6 +136,9 @@ pub fn refresh(
                     membership_role: row.get(16)?,
                     membership_kind: row.get(17)?,
                     membership_state: row.get(18)?,
+                    key_id: row.get(19)?,
+                    key_expires_at: row.get(20)?,
+                    key_revoked_at: row.get(21)?,
                 })
             },
         )
@@ -251,6 +146,10 @@ pub fn refresh(
         .map_err(|_| AuthError::Internal)?
         .ok_or(AuthError::InvalidToken)?;
 
+    // Removal also revokes every grant, so report the account's state first.
+    if row.membership_state.as_deref() != Some("active") {
+        return Err(AuthError::AccountDisabled);
+    }
     // A revoked organisation grant never mints a token. An administrator
     // revocation is `device_revoked`; a grant revoked by reuse detection keeps
     // F-019's `grant_revoked` contract.
@@ -275,11 +174,16 @@ pub fn refresh(
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Err(AuthError::GrantRevoked);
     }
-    if row.expires_at <= now_text {
-        return Err(AuthError::TokenExpired);
+    if row.key_revoked_at.is_some() {
+        return Err(AuthError::DeviceRevoked);
     }
-    if row.membership_state.as_deref() != Some("active") {
-        return Err(AuthError::AccountDisabled);
+    if row.expires_at <= now_text
+        || row
+            .key_expires_at
+            .as_ref()
+            .is_some_and(|expires_at| *expires_at <= now_text)
+    {
+        return Err(AuthError::TokenExpired);
     }
 
     let new_grant_id = Uuid::new_v4().to_string();
@@ -336,6 +240,7 @@ pub fn refresh(
         access_ttl,
         refresh_ttl,
         &row.authenticated_at,
+        row.key_id.as_deref().zip(row.key_expires_at.as_deref()),
     )?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(credentials)
@@ -420,6 +325,9 @@ pub fn lookup_context(
     let Some(row) = row else {
         return Ok(None);
     };
+    if row.membership_state.as_deref() != Some("active") {
+        return Err(AuthError::AccountDisabled);
+    }
     if row.device_revoked_at.is_some() {
         return Err(AuthError::DeviceRevoked);
     }
@@ -440,9 +348,6 @@ pub fn lookup_context(
     }
     if row.expires_at <= now_text {
         return Err(AuthError::TokenExpired);
-    }
-    if row.membership_state.as_deref() != Some("active") {
-        return Err(AuthError::AccountDisabled);
     }
     let role = row
         .role
@@ -512,7 +417,7 @@ pub(crate) fn upsert_account(
     }
 }
 
-fn resolve_device(
+pub(crate) fn resolve_device(
     transaction: &rusqlite::Transaction<'_>,
     account_id: &str,
     requested_device_id: Option<&str>,
@@ -556,6 +461,43 @@ fn resolve_device(
     Ok(device_id)
 }
 
+/// Issue the first credential for one connected device. `key` carries the
+/// script key's ID and expiry, which every credential from it inherits.
+#[allow(clippy::too_many_arguments)] // Explicit inputs keep the single credential transaction readable.
+pub(crate) fn issue_for_account(
+    transaction: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    device_id: &str,
+    hostname_label: &str,
+    org: &OrgContext,
+    key: Option<(&str, &str)>,
+    lifetimes: Lifetimes,
+    now: SystemTime,
+) -> Result<IssuedCredentials, AuthError> {
+    let (issuer, subject, username): (String, String, Option<String>) = transaction
+        .query_row(
+            "SELECT issuer, subject, username FROM accounts WHERE account_id = ?1",
+            params![account_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    issue_credentials(
+        transaction,
+        account_id,
+        &issuer,
+        &subject,
+        username,
+        device_id,
+        hostname_label,
+        org,
+        now,
+        lifetimes.access,
+        lifetimes.refresh,
+        &rfc3339_utc(now),
+        key,
+    )
+}
+
 #[allow(clippy::too_many_arguments)] // Explicit inputs keep the single credential transaction readable.
 fn issue_credentials(
     transaction: &rusqlite::Transaction<'_>,
@@ -570,10 +512,16 @@ fn issue_credentials(
     access_ttl: Duration,
     refresh_ttl: Duration,
     authenticated_at: &str,
+    key: Option<(&str, &str)>,
 ) -> Result<IssuedCredentials, AuthError> {
     let now_text = rfc3339_utc(now);
-    let access_expires_at = rfc3339_utc(now + access_ttl);
-    let refresh_expires_at = rfc3339_utc(now + refresh_ttl);
+    // RFC 3339 UTC text in one fixed format sorts in time order.
+    let within_key = |expires_at: String| match key {
+        Some((_, key_expires_at)) => expires_at.min(key_expires_at.to_owned()),
+        None => expires_at,
+    };
+    let access_expires_at = within_key(rfc3339_utc(now + access_ttl));
+    let refresh_expires_at = within_key(rfc3339_utc(now + refresh_ttl));
 
     let grant_id = Uuid::new_v4().to_string();
     let refresh_secret = new_secret(REFRESH_TOKEN_PREFIX);
@@ -582,8 +530,8 @@ fn issue_credentials(
         .execute(
             "INSERT INTO refresh_credentials
              (grant_id, device_id, account_id, org_id, refresh_hash, issued_at, expires_at,
-              authenticated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+              authenticated_at, key_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 grant_id,
                 device_id,
@@ -592,7 +540,8 @@ fn issue_credentials(
                 refresh_hash.as_slice(),
                 now_text,
                 refresh_expires_at,
-                authenticated_at
+                authenticated_at,
+                key.map(|(key_id, _)| key_id)
             ],
         )
         .map_err(|_| AuthError::Internal)?;
@@ -646,14 +595,39 @@ fn revoke_device_credentials(
             params![now_text, device_id, org_id],
         )
         .map_err(|_| AuthError::Internal)?;
+    // A browser opened from this computer ends with it.
+    for table in ["access_tokens", "web_sessions"] {
+        transaction
+            .execute(
+                &format!(
+                    "UPDATE {table} SET revoked_at = ?1
+                     WHERE device_id = ?2 AND org_id = ?3 AND revoked_at IS NULL"
+                ),
+                params![now_text, device_id, org_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
     transaction
         .execute(
-            "UPDATE access_tokens SET revoked_at = ?1
-             WHERE device_id = ?2 AND org_id = ?3 AND revoked_at IS NULL",
-            params![now_text, device_id, org_id],
+            "DELETE FROM web_links WHERE device_id = ?1 AND org_id = ?2",
+            params![device_id, org_id],
         )
         .map_err(|_| AuthError::Internal)?;
     Ok(())
+}
+
+/// True for the device entry behind a script key.
+pub(crate) fn is_script_device(
+    connection: &Connection,
+    device_id: &str,
+) -> Result<bool, AuthError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM script_keys WHERE device_id = ?1)",
+            params![device_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)
 }
 
 /// Reuse detection revokes the device's organisation grant. `revoked_by` stays
@@ -676,14 +650,6 @@ fn revoke_grant(
     Ok(())
 }
 
-fn unix_to_system(seconds: i64) -> SystemTime {
-    if seconds >= 0 {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64)
-    } else {
-        SystemTime::UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs())
-    }
-}
-
 struct RefreshRow {
     grant_id: String,
     device_id: String,
@@ -704,6 +670,9 @@ struct RefreshRow {
     membership_role: Option<String>,
     membership_kind: Option<String>,
     membership_state: Option<String>,
+    key_id: Option<String>,
+    key_expires_at: Option<String>,
+    key_revoked_at: Option<String>,
 }
 
 struct SessionRow {
@@ -726,7 +695,7 @@ struct SessionRow {
 mod tests {
     use super::*;
     use crate::server::Clock;
-    use crate::server::test_support::{FixedClock, migrated_connection};
+    use crate::server::test_support::{self, FixedClock, migrated_connection};
     use rusqlite::params;
 
     const ISSUER: &str = "https://id.example.test";
@@ -784,21 +753,33 @@ mod tests {
         org_id
     }
 
-    fn input(now: u64, device_id: Option<String>) -> ExchangeInput {
-        ExchangeInput {
-            issuer: ISSUER.to_owned(),
-            subject: "subject-1".to_owned(),
-            username: Some("synthetic-user".to_owned()),
-            id_token_hash: [7u8; 32],
-            id_token_expires_at: (now + 600) as i64,
-            requested_device_id: device_id,
-            hostname_label: "synthetic-host".to_owned(),
-            platform: Some("linux".to_owned()),
-            organisation_id: None,
-            now: std::time::UNIX_EPOCH + Duration::from_secs(now),
-            access_ttl: Duration::from_secs(900),
-            refresh_ttl: Duration::from_secs(2_592_000),
-        }
+    /// Connect subject-1 to the only organisation it belongs to.
+    fn connect(
+        connection: &mut Connection,
+        now: u64,
+        device_id: Option<String>,
+    ) -> Result<IssuedCredentials, AuthError> {
+        let (org_id, account_id): (String, String) = connection
+            .query_row(
+                "SELECT m.org_id, m.account_id FROM org_memberships m
+                 JOIN accounts a ON a.account_id = m.account_id
+                 WHERE a.subject = 'subject-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("one membership");
+        connect_as(connection, &org_id, &account_id, now, device_id)
+    }
+
+    fn connect_as(
+        connection: &mut Connection,
+        org_id: &str,
+        account_id: &str,
+        now: u64,
+        device_id: Option<String>,
+    ) -> Result<IssuedCredentials, AuthError> {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(now);
+        test_support::connect(connection, org_id, account_id, device_id, now)
     }
 
     #[test]
@@ -836,15 +817,14 @@ mod tests {
     }
 
     #[test]
-    fn exchange_creates_account_device_and_hashed_credentials_for_the_resolved_org() {
+    fn connecting_creates_a_device_and_hashed_credentials_for_the_resolved_org() {
         let mut connection = migrated_connection();
         let org_id = seed(&connection);
         let clock = FixedClock::at(1_000);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
 
         assert!(issued.access_token.starts_with(ACCESS_TOKEN_PREFIX));
         assert!(issued.refresh_secret.starts_with(REFRESH_TOKEN_PREFIX));
-        assert_eq!(issued.username.as_deref(), Some("synthetic-user"));
         assert_eq!(issued.subject, "subject-1");
         assert_eq!(issued.issuer, ISSUER);
         assert_eq!(issued.organisation_id.as_deref(), Some(org_id.as_str()));
@@ -898,153 +878,22 @@ mod tests {
     }
 
     #[test]
-    fn exchange_resolves_none_one_and_several_memberships() {
-        let mut connection = migrated_connection();
-        let first = seed_org(&connection);
-        let second = seed_org(&connection);
-        let account_id = seed_membership(&connection, &first, "subject-1");
-
-        // One membership resolves automatically.
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("one membership");
-        assert_eq!(issued.organisation_id.as_deref(), Some(first.as_str()));
-
-        // A second membership makes an explicit selection mandatory.
-        seed_membership(&connection, &second, "subject-1");
-        let error = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [8u8; 32],
-                ..input(1_100, None)
-            },
-        )
-        .expect_err("several memberships");
-        match error {
-            AuthError::OrganisationRequired { organisations } => {
-                assert_eq!(organisations.len(), 2);
-                let ids: Vec<&str> = organisations
-                    .iter()
-                    .map(|(org_id, _)| org_id.as_str())
-                    .collect();
-                assert!(ids.contains(&first.as_str()));
-                assert!(ids.contains(&second.as_str()));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-
-        // A selection that is not an active membership is refused like none.
-        let error = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [9u8; 32],
-                organisation_id: Some(Uuid::new_v4().to_string()),
-                ..input(1_200, None)
-            },
-        )
-        .expect_err("foreign selection");
-        assert!(matches!(error, AuthError::OrgMembershipRequired { .. }));
-
-        // An explicit selection pins that organisation.
-        let issued = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [10u8; 32],
-                organisation_id: Some(second.clone()),
-                ..input(1_300, None)
-            },
-        )
-        .expect("selected membership");
-        assert_eq!(issued.organisation_id.as_deref(), Some(second.as_str()));
-
-        // No membership at all carries the verified issuer and subject.
-        let error = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [11u8; 32],
-                subject: "subject-unprovisioned".to_owned(),
-                ..input(1_400, None)
-            },
-        )
-        .expect_err("no membership");
-        assert_eq!(
-            error,
-            AuthError::OrgMembershipRequired {
-                issuer: ISSUER.to_owned(),
-                subject: "subject-unprovisioned".to_owned(),
-            }
-        );
-        assert!(!account_id.is_empty());
-    }
-
-    #[test]
-    fn refuses_a_replay_inside_the_clock_skew_window() {
-        let mut connection = migrated_connection();
-        seed(&connection);
-        let mut first = input(1_000, None);
-        first.id_token_expires_at = 1_000;
-        exchange(&mut connection, &first).expect("first");
-
-        // The token is still accepted by the validator at exp + skew, so its
-        // replay row must survive the cleanup and refuse the second exchange.
-        let mut replay = input(1_030, None);
-        replay.id_token_expires_at = 1_000;
-        assert_eq!(
-            exchange(&mut connection, &replay).unwrap_err(),
-            AuthError::IdTokenReplayed
-        );
-    }
-
-    #[test]
-    fn refuses_a_replayed_id_token_before_writing_credentials() {
-        let mut connection = migrated_connection();
-        seed(&connection);
-        exchange(&mut connection, &input(1_000, None)).expect("first");
-        let error = exchange(&mut connection, &input(1_000, None)).expect_err("replay");
-        assert_eq!(error, AuthError::IdTokenReplayed);
-
-        let refresh_count: i64 = connection
-            .query_row("SELECT count(*) FROM refresh_credentials", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(refresh_count, 1);
-        let account_count: i64 = connection
-            .query_row("SELECT count(*) FROM accounts", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(account_count, 1);
-        let audit_count: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM org_audit WHERE action = 'device_grant'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(audit_count, 1);
-    }
-
-    #[test]
     fn reuses_a_presented_device_only_for_the_same_account_and_not_when_revoked() {
         let mut connection = migrated_connection();
         let org_id = seed(&connection);
-        seed_membership(&connection, &org_id, "subject-2");
-        let first = exchange(&mut connection, &input(1_000, None)).expect("first");
+        let other_account = seed_membership(&connection, &org_id, "subject-2");
+        let first = connect(&mut connection, 1_000, None).expect("first");
 
-        let second = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [8u8; 32],
-                ..input(1_100, Some(first.device_id.clone()))
-            },
-        )
-        .expect("second");
+        let second =
+            connect(&mut connection, 1_100, Some(first.device_id.clone())).expect("second");
         assert_eq!(second.device_id, first.device_id, "same account reuses");
 
-        let other = exchange(
+        let other = connect_as(
             &mut connection,
-            &ExchangeInput {
-                id_token_hash: [9u8; 32],
-                subject: "subject-2".to_owned(),
-                ..input(1_200, Some(first.device_id.clone()))
-            },
+            &org_id,
+            &other_account,
+            1_200,
+            Some(first.device_id.clone()),
         )
         .expect("other account");
         assert_ne!(
@@ -1058,14 +907,7 @@ mod tests {
                 params![first.device_id],
             )
             .unwrap();
-        let third = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [10u8; 32],
-                ..input(1_300, Some(first.device_id.clone()))
-            },
-        )
-        .expect("third");
+        let third = connect(&mut connection, 1_300, Some(first.device_id.clone())).expect("third");
         assert_ne!(
             third.device_id, first.device_id,
             "revoked device is replaced"
@@ -1076,7 +918,7 @@ mod tests {
     fn refresh_rotates_and_preserves_the_pinned_organisation() {
         let mut connection = migrated_connection();
         let org_id = seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let now = std::time::UNIX_EPOCH + Duration::from_secs(1_100);
 
         let rotated = refresh(
@@ -1169,7 +1011,7 @@ mod tests {
                 params![org_id],
             )
             .unwrap();
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let now = std::time::UNIX_EPOCH + Duration::from_secs(1_100);
         let rotated = refresh(
             &mut connection,
@@ -1191,7 +1033,7 @@ mod tests {
     fn refresh_rejects_an_expired_grant() {
         let mut connection = migrated_connection();
         seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let later = std::time::UNIX_EPOCH + Duration::from_secs(1_000 + 2_592_000 + 1);
         let error = refresh(
             &mut connection,
@@ -1209,23 +1051,16 @@ mod tests {
         let mut connection = migrated_connection();
         let first = seed_org(&connection);
         let second = seed_org(&connection);
-        seed_membership(&connection, &first, "subject-1");
+        let account_id = seed_membership(&connection, &first, "subject-1");
         seed_membership(&connection, &second, "subject-1");
-        let issued = exchange(
+        let issued =
+            connect_as(&mut connection, &first, &account_id, 1_000, None).expect("first org");
+        let other = connect_as(
             &mut connection,
-            &ExchangeInput {
-                organisation_id: Some(first.clone()),
-                ..input(1_000, None)
-            },
-        )
-        .expect("exchange");
-        let other = exchange(
-            &mut connection,
-            &ExchangeInput {
-                id_token_hash: [8u8; 32],
-                organisation_id: Some(second.clone()),
-                ..input(1_000, None)
-            },
+            &second,
+            &account_id,
+            1_000,
+            Some(issued.device_id.clone()),
         )
         .expect("second org");
 
@@ -1266,7 +1101,7 @@ mod tests {
     fn an_administrator_device_revocation_fails_the_next_request_and_refresh() {
         let mut connection = migrated_connection();
         let org_id = seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let now = std::time::UNIX_EPOCH + Duration::from_secs(1_100);
         connection
             .execute(
@@ -1300,7 +1135,7 @@ mod tests {
     fn a_disabled_or_removed_membership_is_account_disabled() {
         let mut connection = migrated_connection();
         let org_id = seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         connection
             .execute(
                 "UPDATE org_memberships SET state = 'disabled' WHERE org_id = ?1 AND account_id = ?2",
@@ -1333,7 +1168,7 @@ mod tests {
     fn lookup_reports_unknown_and_expired_access_tokens() {
         let mut connection = migrated_connection();
         seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let hash = hash_secret(&issued.access_token);
 
         assert!(
@@ -1353,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_exchange_leaves_no_partial_state() {
+    fn a_failed_connection_leaves_no_partial_state() {
         let mut connection = migrated_connection();
         seed(&connection);
         connection
@@ -1362,16 +1197,14 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
             )
             .unwrap();
-        let error = exchange(&mut connection, &input(1_000, None)).expect_err("failed");
+        let error = connect(&mut connection, 1_000, None).expect_err("failed");
         assert_eq!(error, AuthError::Internal);
         for table in [
             "accounts",
             "devices",
             "refresh_credentials",
             "access_tokens",
-            "exchanged_id_tokens",
             "device_org_grants",
-            "org_audit",
         ] {
             let count: i64 = connection
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
@@ -1381,13 +1214,19 @@ mod tests {
             let expected = if table == "accounts" { 1 } else { 0 };
             assert_eq!(count, expected, "{table} after rollback");
         }
+        let unused: bool = connection
+            .query_row("SELECT connected_at IS NULL FROM invites", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(unused, "the link still works after a failure");
     }
 
     #[test]
     fn debug_output_redacts_tokens() {
         let mut connection = migrated_connection();
         seed(&connection);
-        let issued = exchange(&mut connection, &input(1_000, None)).expect("exchange");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
         let debug = format!("{issued:?}");
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains(&*issued.access_token));

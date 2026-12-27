@@ -10,6 +10,7 @@
 
 pub mod account_leave;
 pub mod agents;
+pub mod approvals;
 pub mod auth;
 pub mod check;
 pub mod claims;
@@ -24,9 +25,11 @@ pub mod fs;
 pub mod http;
 pub mod invitations;
 pub mod lifecycle;
+pub mod limiter;
 pub mod membership;
 pub mod messages;
 pub mod migrate;
+pub mod people;
 pub mod purge;
 pub mod retention;
 pub mod roster;
@@ -38,11 +41,11 @@ pub mod sync;
 pub mod tenancy;
 pub mod transitions;
 pub mod uploads;
+pub mod web;
 pub mod work;
 
 use crate::domain::{self, Envelope, ErrorBody};
 use crate::server::auth::config::AuthConfig;
-use crate::server::auth::jwks::{JwksCache, UreqFetcher};
 use crate::server::auth::{AccessTokenReader, DbAccessTokenReader};
 use crate::server::db::WriterClient;
 use std::collections::HashMap;
@@ -88,10 +91,9 @@ impl Readiness {
 }
 
 /// Runtime authentication dependencies. The clock is shared with server state
-/// so token expiry and JWKS cache freshness use the injected time source.
+/// so credential expiry uses the injected time source.
 pub struct AuthRuntime {
     pub config: AuthConfig,
-    pub jwks: Arc<JwksCache>,
     pub writer: WriterClient,
     pub reader: Arc<dyn AccessTokenReader>,
     /// Read-only tenant queries (organisation, member, channel and roster
@@ -99,9 +101,41 @@ pub struct AuthRuntime {
     pub database: std::path::PathBuf,
     /// The lifecycle settings needed by read-only policy estimates.
     pub lifecycle: crate::server::config::LifecycleConfig,
-    /// Public origin used in invitation links. Required for invite creation
-    /// and preview; unset is reported as `unavailable`.
+    /// The configured address people use. Without one, the address given at
+    /// setup is read from the database; see `AuthRuntime::public_origin`.
     pub public_origin: Option<String>,
+}
+
+impl AuthRuntime {
+    /// The address used in links. The configuration wins over the one saved at
+    /// setup, which another process may have written since this one started.
+    pub async fn public_origin(&self) -> Option<String> {
+        if self.public_origin.is_some() {
+            return self.public_origin.clone();
+        }
+        self.read(people::public_origin).await.ok().flatten()
+    }
+
+    /// Run one read on its own read-only connection off the async threads.
+    pub async fn read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&rusqlite::Connection) -> Result<T, error::AuthError> + Send + 'static,
+    ) -> Result<T, error::AuthError> {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            let connection = db::open_reader(&database).map_err(|_| error::AuthError::Internal)?;
+            work(&connection)
+        })
+        .await
+        .map_err(|_| error::AuthError::Internal)?
+    }
+
+    pub fn lifetimes(&self) -> people::Lifetimes {
+        people::Lifetimes {
+            access: self.config.access_token_ttl,
+            refresh: self.config.refresh_token_ttl,
+        }
+    }
 }
 
 /// Per-channel count of open download streams. It is process state, never
@@ -175,6 +209,10 @@ struct StateInner {
     purge_notify: Arc<Notify>,
     /// Wakes the trim worker after a committed trim request or at startup.
     trim_notify: Arc<Notify>,
+    /// Wrong codes and keys per source address.
+    limiter: limiter::Limiter,
+    /// Present only while the server waits to be set up in a browser.
+    setup: Mutex<Option<web::SetupCode>>,
 }
 
 impl AppState {
@@ -192,6 +230,8 @@ impl AppState {
                 downloads: Arc::new(DownloadTracker::default()),
                 purge_notify: Arc::new(Notify::new()),
                 trim_notify: Arc::new(Notify::new()),
+                limiter: limiter::Limiter::default(),
+                setup: Mutex::new(None),
             }),
         }
     }
@@ -272,6 +312,31 @@ impl AppState {
         Arc::clone(&self.inner.trim_notify)
     }
 
+    pub fn limiter(&self) -> &limiter::Limiter {
+        &self.inner.limiter
+    }
+
+    pub fn set_setup_code(&self, code: web::SetupCode) {
+        *self.setup() = Some(code);
+    }
+
+    pub(crate) fn check_setup_code(&self, code: &str) -> bool {
+        self.setup()
+            .as_ref()
+            .is_some_and(|setup| setup.matches(code))
+    }
+
+    pub(crate) fn clear_setup_code(&self) {
+        *self.setup() = None;
+    }
+
+    fn setup(&self) -> std::sync::MutexGuard<'_, Option<web::SetupCode>> {
+        self.inner
+            .setup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn schema_version(&self) -> i64 {
         self.inner.schema_version
     }
@@ -307,7 +372,7 @@ impl ServeError {
 
 /// Entry point for `postquay serve --config PATH`. Prints exactly one JSON
 /// readiness line on success, or the structured error envelope on failure.
-pub fn serve(config_path: &str) -> ExitCode {
+pub fn serve(config_path: Option<&str>) -> ExitCode {
     match serve_result(config_path) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -327,8 +392,8 @@ pub fn check_config(config_path: &str) -> ExitCode {
     check::run(config_path)
 }
 
-fn serve_result(config_path: &str) -> Result<(), ServeError> {
-    let config = config::load(Path::new(config_path))
+fn serve_result(config_path: Option<&str>) -> Result<(), ServeError> {
+    let config = config::load_or_default(config_path.map(Path::new))
         .map_err(|error| ServeError::usage(error.code(), error.description()))?;
     init_logging(config.log_level);
 
@@ -395,6 +460,23 @@ fn init_logging(level: tracing::Level) {
         .try_init();
 }
 
+/// Tell the person starting a new server how to set it up. The link is a
+/// secret, so it is shown only on a terminal and never reaches a log file.
+fn announce_setup(state: &AppState, public_origin: Option<&str>) {
+    use std::io::IsTerminal;
+    if !std::io::stderr().is_terminal() {
+        tracing::info!("this server is not set up yet; run `postquay server setup`");
+        return;
+    }
+    let setup = web::SetupCode::new();
+    let address = public_origin.map_or_else(|| web::local_address(state.listen()), str::to_owned);
+    eprintln!(
+        "\nThis server is not set up yet. Open this link within an hour:\n\n  {address}/setup#{}\n",
+        setup.code()
+    );
+    state.set_setup_code(setup);
+}
+
 async fn serve_async(
     config: config::ValidatedConfig,
     database: std::path::PathBuf,
@@ -442,6 +524,8 @@ async fn serve_async(
     let deletions_applied = reconcile_pending_deletions(&mut connection, &config.data_dir)
         .map_err(|error| ServeError::runtime(error.code, error.description))?;
 
+    let needs_setup = people::needs_setup(&connection)
+        .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
     let state = AppState::new(listen, schema_version, clock.clone());
     let writer = db::Writer::start(
         connection,
@@ -452,14 +536,8 @@ async fn serve_async(
         Some(state.stream()),
     )
     .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
-    let jwks = Arc::new(JwksCache::new(
-        Arc::new(UreqFetcher::new()),
-        state.clock(),
-        config.auth.jwks_cache,
-    ));
     state.set_auth(AuthRuntime {
         config: config.auth.clone(),
-        jwks,
         writer: writer.client(),
         reader: Arc::new(DbAccessTokenReader::new(database.clone())),
         database: database.clone(),
@@ -531,6 +609,10 @@ async fn serve_async(
                 "The readiness line could not be written.",
             )
         })?;
+    }
+
+    if needs_setup {
+        announce_setup(&state, config.public_origin.as_deref());
     }
 
     // The maintenance sweep runs immediately at start and then hourly. It
@@ -608,11 +690,14 @@ async fn serve_async(
     let app = http::router(state.clone());
     let notify = Arc::new(Notify::new());
     let shutdown_notify = Arc::clone(&notify);
-    let server = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_notify.notified().await;
-        })
-        .into_future();
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_notify.notified().await;
+    })
+    .into_future();
     let mut server_task = tokio::spawn(server);
 
     let mut completed = None;
@@ -727,6 +812,42 @@ pub(crate) mod test_support {
         let mut connection = super::db::open_writer(&path).expect("open writer");
         super::migrate::run(&mut connection).expect("migrate");
         (directory, path, connection)
+    }
+
+    /// Connect one synthetic computer for an existing member through a one-use
+    /// invite, as a real one connects.
+    pub fn connect(
+        connection: &mut Connection,
+        org_id: &str,
+        account_id: &str,
+        device_id: Option<String>,
+        now: SystemTime,
+    ) -> Result<super::auth::tokens::IssuedCredentials, super::error::AuthError> {
+        use super::people::{self, DeviceInput, InvitePurpose, Lifetimes};
+        let transaction = connection.transaction().expect("transaction");
+        let code = people::create_invite(
+            &transaction,
+            org_id,
+            account_id,
+            InvitePurpose::Computer,
+            None,
+            now,
+        )?;
+        transaction.commit().expect("commit");
+        people::redeem_invite(
+            connection,
+            &code,
+            &DeviceInput {
+                requested_device_id: device_id,
+                hostname_label: "synthetic-host".to_owned(),
+                platform: Some("linux".to_owned()),
+            },
+            Lifetimes {
+                access: Duration::from_secs(900),
+                refresh: Duration::from_secs(2_592_000),
+            },
+            now,
+        )
     }
 
     /// Insert one synthetic organisation and channel. Returns the channel ID.

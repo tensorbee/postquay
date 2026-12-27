@@ -7,11 +7,11 @@
 //! `org_audit` row. The last active human administrator guard counts inside the
 //! same transaction, so two concurrent demotions leave exactly one admin.
 
-use crate::server::auth::tokens;
 use crate::server::context::{AuthContext, MembershipState, OrgContext, OrgKind, OrgRole};
 use crate::server::coordination;
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
+use crate::server::people;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::time::SystemTime;
 use uuid::Uuid;
@@ -24,8 +24,8 @@ pub const MAX_ORG_NAME: usize = 128;
 pub struct OrganisationSeed {
     pub id: String,
     pub name: String,
-    pub bootstrap_issuer: String,
-    pub bootstrap_subject: String,
+    /// The administrator's name, used only while no administrator exists.
+    pub admin: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +40,10 @@ pub struct MemberRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddMemberTarget {
     AccountId(String),
-    Identity { issuer: String, subject: String },
+    Name {
+        name: String,
+        returning: people::Returning,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,27 +88,16 @@ pub fn bootstrap(
             continue;
         }
 
-        let account_id = tokens::upsert_account(
+        let account_id = people::bootstrap_admin(
             &transaction,
-            &organisation.bootstrap_issuer,
-            &organisation.bootstrap_subject,
-            None,
+            &organisation.id,
+            &organisation.admin,
             &now_text,
         )?;
-        transaction
-            .execute(
-                "INSERT INTO org_memberships
-                 (org_id, account_id, role, kind, state, created_at, updated_at)
-                 VALUES (?1, ?2, 'admin', 'human', 'active', ?3, ?3)
-                 ON CONFLICT(org_id, account_id) DO UPDATE SET
-                     role = 'admin', kind = 'human', state = 'active', updated_at = ?3",
-                params![organisation.id, account_id, now_text],
-            )
-            .map_err(|_| AuthError::Internal)?;
         write_audit(
             &transaction,
             &organisation.id,
-            &account_id,
+            Some(&account_id),
             "bootstrap_admin",
             Some(&account_id),
             None,
@@ -118,77 +110,6 @@ pub fn bootstrap(
 
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(())
-}
-
-/// Resolve the single organisation an exchange pins. The caller must already
-/// have an account row. Exactly one active membership resolves automatically;
-/// none, or a selection that is not an active membership, is
-/// `org_membership_required`; several without a selection is
-/// `organisation_required` with the eligible organisations.
-pub(crate) fn resolve_exchange_org(
-    transaction: &rusqlite::Transaction<'_>,
-    account_id: &str,
-    requested: Option<&str>,
-    issuer: &str,
-    subject: &str,
-) -> Result<OrgContext, AuthError> {
-    let mut statement = transaction
-        .prepare(
-            "SELECT o.org_id, o.name, m.role, m.kind
-             FROM org_memberships m
-             JOIN organisations o ON o.org_id = m.org_id
-             WHERE m.account_id = ?1 AND m.state = 'active'
-             ORDER BY o.name, o.org_id",
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let rows = statement
-        .query_map(params![account_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })
-        .map_err(|_| AuthError::Internal)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| AuthError::Internal)?;
-
-    let mut memberships = Vec::with_capacity(rows.len());
-    for (org_id, name, role, kind) in rows {
-        let role = OrgRole::parse(&role).ok_or(AuthError::Internal)?;
-        let kind = OrgKind::parse(&kind).ok_or(AuthError::Internal)?;
-        memberships.push(OrgContext {
-            org_id,
-            name,
-            role,
-            kind,
-        });
-    }
-
-    if let Some(requested) = requested {
-        return memberships
-            .into_iter()
-            .find(|membership| membership.org_id == requested)
-            .ok_or_else(|| AuthError::OrgMembershipRequired {
-                issuer: issuer.to_owned(),
-                subject: subject.to_owned(),
-            });
-    }
-
-    match memberships.len() {
-        1 => Ok(memberships.remove(0)),
-        0 => Err(AuthError::OrgMembershipRequired {
-            issuer: issuer.to_owned(),
-            subject: subject.to_owned(),
-        }),
-        _ => Err(AuthError::OrganisationRequired {
-            organisations: memberships
-                .into_iter()
-                .map(|membership| (membership.org_id, membership.name))
-                .collect(),
-        }),
-    }
 }
 
 /// Create or reactivate the active device grant for one organisation. The
@@ -225,7 +146,7 @@ pub(crate) fn ensure_device_grant(
             write_audit(
                 transaction,
                 &org.org_id,
-                account_id,
+                Some(account_id),
                 "device_grant",
                 Some(account_id),
                 Some(device_id),
@@ -245,7 +166,7 @@ pub(crate) fn ensure_device_grant(
             write_audit(
                 transaction,
                 &org.org_id,
-                account_id,
+                Some(account_id),
                 "device_grant",
                 Some(account_id),
                 Some(device_id),
@@ -302,8 +223,7 @@ pub fn list_members(
 }
 
 /// Add a member to the caller's organisation. An `{account_id}` target must
-/// exist; an `{issuer, subject}` target creates the account row before its
-/// first sign-in. A second membership for the same account is
+/// exist; a `{name}` target creates the person. A second membership for the same account is
 /// `member_exists`.
 pub fn add_member(
     connection: &mut Connection,
@@ -333,8 +253,28 @@ pub fn add_member(
             }
             account_id.clone()
         }
-        AddMemberTarget::Identity { issuer, subject } => {
-            tokens::upsert_account(&transaction, issuer, subject, None, &now_text)?
+        AddMemberTarget::Name { name, returning } => {
+            let account_id = people::add_person(
+                &transaction,
+                &context.org.org_id,
+                &people::NewPerson {
+                    name,
+                    role: input.role,
+                    kind: input.kind,
+                    returning: *returning,
+                },
+                Some(&context.account_id),
+                "member_add",
+                &now_text,
+            )?;
+            transaction.commit().map_err(|_| AuthError::Internal)?;
+            return Ok(MemberRecord {
+                account_id,
+                role: input.role,
+                kind: input.kind,
+                state: MembershipState::Active,
+                created_at: now_text,
+            });
         }
     };
 
@@ -366,7 +306,7 @@ pub fn add_member(
     write_audit(
         &transaction,
         &context.org.org_id,
-        &context.account_id,
+        Some(&context.account_id),
         "member_add",
         Some(&account_id),
         None,
@@ -462,7 +402,7 @@ pub fn patch_member(
         match new_state {
             MembershipState::Removed => "member_remove",
             MembershipState::Disabled => "member_disable",
-            MembershipState::Active => "member_add",
+            MembershipState::Active => "member_enable",
         }
     } else {
         "role_change"
@@ -470,7 +410,7 @@ pub fn patch_member(
     write_audit(
         &transaction,
         &context.org.org_id,
-        &context.account_id,
+        Some(&context.account_id),
         action,
         Some(target_account_id),
         None,
@@ -534,26 +474,11 @@ pub fn delete_member(
         return Err(AuthError::Forbidden);
     }
 
-    transaction
-        .execute(
-            "UPDATE org_memberships SET state = 'removed', updated_at = ?1
-             WHERE org_id = ?2 AND account_id = ?3",
-            params![now_text, context.org.org_id, target_account_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    end_account_sessions(
+    remove_member(
         &transaction,
         &context.org.org_id,
         target_account_id,
-        &now_text,
-    )?;
-    write_audit(
-        &transaction,
-        &context.org.org_id,
-        &context.account_id,
-        "member_remove",
-        Some(target_account_id),
-        None,
+        Some(&context.account_id),
         &now_text,
     )?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
@@ -616,57 +541,167 @@ pub fn revoke_device(
     if require_admin_transaction(&transaction, context)? {
         return Err(AuthError::Forbidden);
     }
-
-    let existing: Option<(String, String)> = transaction
-        .query_row(
-            "SELECT grant_id, state FROM device_org_grants
-             WHERE device_id = ?1 AND org_id = ?2",
-            params![device_id, context.org.org_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| AuthError::Internal)?;
-    let Some((_, state)) = existing else {
-        return Err(AuthError::NotFound);
-    };
-    if state == "revoked" {
-        transaction.commit().map_err(|_| AuthError::Internal)?;
-        return Ok(());
-    }
-
-    transaction
-        .execute(
-            "UPDATE device_org_grants
-             SET state = 'revoked', revoked_at = ?1, revoked_by_account_id = ?2
-             WHERE device_id = ?3 AND org_id = ?4 AND state = 'active'",
-            params![now_text, context.account_id, device_id, context.org.org_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    transaction
-        .execute(
-            "UPDATE refresh_credentials SET revoked_at = ?1
-             WHERE device_id = ?2 AND org_id = ?3 AND revoked_at IS NULL",
-            params![now_text, device_id, context.org.org_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    transaction
-        .execute(
-            "UPDATE access_tokens SET revoked_at = ?1
-             WHERE device_id = ?2 AND org_id = ?3 AND revoked_at IS NULL",
-            params![now_text, device_id, context.org.org_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    end_device_sessions(&transaction, &context.org.org_id, device_id, &now_text)?;
-    write_audit(
+    revoke_device_transaction(
         &transaction,
         &context.org.org_id,
-        &context.account_id,
-        "device_revoke",
-        None,
-        Some(device_id),
+        device_id,
+        Some(&context.account_id),
         &now_text,
     )?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
+/// Revoke a device inside the caller's transaction: its grant, credentials,
+/// script key, browser sessions and agent sessions all end together.
+pub(crate) fn revoke_device_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    org_id: &str,
+    device_id: &str,
+    actor: Option<&str>,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    let state: Option<String> = transaction
+        .query_row(
+            "SELECT state FROM device_org_grants WHERE device_id = ?1 AND org_id = ?2",
+            params![device_id, org_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    match state.as_deref() {
+        None => return Err(AuthError::NotFound),
+        Some("revoked") => return Ok(()),
+        Some(_) => {}
+    }
+    transaction
+        .execute(
+            "UPDATE device_org_grants
+             SET state = 'revoked', revoked_at = ?1,
+                 revoked_by_account_id = COALESCE(?2, account_id)
+             WHERE device_id = ?3 AND org_id = ?4 AND state = 'active'",
+            params![now_text, actor, device_id, org_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    for table in [
+        "refresh_credentials",
+        "access_tokens",
+        "script_keys",
+        "web_sessions",
+    ] {
+        transaction
+            .execute(
+                &format!(
+                    "UPDATE {table} SET revoked_at = ?1
+                     WHERE device_id = ?2 AND org_id = ?3 AND revoked_at IS NULL"
+                ),
+                params![now_text, device_id, org_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
+    transaction
+        .execute(
+            "DELETE FROM web_links WHERE device_id = ?1 AND org_id = ?2",
+            params![device_id, org_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    end_device_sessions(transaction, org_id, device_id, now_text)?;
+    let owner: String = transaction
+        .query_row(
+            "SELECT account_id FROM devices WHERE device_id = ?1",
+            params![device_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    write_audit(
+        transaction,
+        org_id,
+        actor,
+        "device_revoke",
+        Some(&owner),
+        Some(device_id),
+        now_text,
+    )
+}
+
+/// Remove an active or disabled member inside the caller's transaction. The
+/// last administrator can never be removed, from the web app or the server.
+pub(crate) fn remove_member(
+    transaction: &rusqlite::Transaction<'_>,
+    org_id: &str,
+    account_id: &str,
+    actor: Option<&str>,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    guard_last_admin(transaction, org_id, account_id)?;
+    transaction
+        .execute(
+            "UPDATE org_memberships SET state = 'removed', updated_at = ?1
+             WHERE org_id = ?2 AND account_id = ?3",
+            params![now_text, org_id, account_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    end_account_sessions(transaction, org_id, account_id, now_text)?;
+    revoke_account(transaction, org_id, account_id, actor, now_text)?;
+    write_audit(
+        transaction,
+        org_id,
+        actor,
+        "member_remove",
+        Some(account_id),
+        None,
+        now_text,
+    )
+}
+
+/// Removing a person also ends every computer, key and link they had, so
+/// adding them back later does not silently reconnect an old computer.
+fn revoke_account(
+    transaction: &rusqlite::Transaction<'_>,
+    org_id: &str,
+    account_id: &str,
+    actor: Option<&str>,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    transaction
+        .execute(
+            "UPDATE device_org_grants
+             SET state = 'revoked', revoked_at = ?1,
+                 revoked_by_account_id = COALESCE(?2, account_id)
+             WHERE account_id = ?3 AND org_id = ?4 AND state = 'active'",
+            params![now_text, actor, account_id, org_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    for table in [
+        "refresh_credentials",
+        "access_tokens",
+        "script_keys",
+        "web_sessions",
+        "invites",
+    ] {
+        transaction
+            .execute(
+                &format!(
+                    "UPDATE {table} SET revoked_at = ?1
+                     WHERE account_id = ?2 AND org_id = ?3 AND revoked_at IS NULL"
+                ),
+                params![now_text, account_id, org_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
+    transaction
+        .execute(
+            "DELETE FROM web_links WHERE account_id = ?1 AND org_id = ?2",
+            params![account_id, org_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    // A person added again later starts with a new passkey.
+    transaction
+        .execute(
+            "DELETE FROM passkeys WHERE account_id = ?1 AND org_id = ?2",
+            params![account_id, org_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
     Ok(())
 }
 
@@ -742,10 +777,10 @@ fn require_admin_transaction(
 }
 
 #[allow(clippy::too_many_arguments)] // Content-free audit columns stay explicit.
-fn write_audit(
+pub(crate) fn write_audit(
     transaction: &rusqlite::Transaction<'_>,
     org_id: &str,
-    actor_account_id: &str,
+    actor_account_id: Option<&str>,
     action: &str,
     target_account_id: Option<&str>,
     target_device_id: Option<&str>,
@@ -781,7 +816,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    const ISSUER: &str = "https://id.example.test";
+    const ISSUER: &str = "local";
 
     fn account(connection: &Connection, subject: &str) -> String {
         let account_id = Uuid::new_v4().to_string();
@@ -1056,8 +1091,7 @@ mod tests {
         let seed_org = OrganisationSeed {
             id: Uuid::new_v4().to_string(),
             name: "Synthetic A".to_owned(),
-            bootstrap_issuer: ISSUER.to_owned(),
-            bootstrap_subject: "subject-1".to_owned(),
+            admin: "subject-1".to_owned(),
         };
         bootstrap(&mut connection, std::slice::from_ref(&seed_org), now(1_000)).expect("bootstrap");
         let account_id: String = connection
@@ -1113,8 +1147,7 @@ mod tests {
         let seed_org = OrganisationSeed {
             id: org_id.clone(),
             name: "Synthetic A".to_owned(),
-            bootstrap_issuer: ISSUER.to_owned(),
-            bootstrap_subject: "subject-1".to_owned(),
+            admin: "subject-1".to_owned(),
         };
         bootstrap(&mut connection, std::slice::from_ref(&seed_org), now(1_000)).expect("bootstrap");
         let (state, role): (String, String) = connection
@@ -1224,7 +1257,6 @@ mod tests {
     fn a_second_human_admin_allows_the_change_and_writes_audit() {
         let mut connection = migrated_connection();
         let (org_id, account_id) = seed(&connection);
-        let second = account(&connection, "subject-2");
         let admin_ctx = admin(&org_id, &account_id);
         let added = add_member(
             &mut connection,
@@ -1232,15 +1264,14 @@ mod tests {
             &AddMemberInput {
                 role: OrgRole::Admin,
                 kind: OrgKind::Human,
-                target: AddMemberTarget::Identity {
-                    issuer: ISSUER.to_owned(),
-                    subject: "subject-2".to_owned(),
+                target: AddMemberTarget::Name {
+                    name: "subject-2".to_owned(),
+                    returning: people::Returning::Ask,
                 },
             },
             now(1_200),
         )
         .expect("add admin");
-        assert_eq!(added.account_id, second);
         assert_eq!(added.state, MembershipState::Active);
         assert_eq!(audit_count(&connection, &org_id, "member_add"), 1);
 
@@ -1258,7 +1289,7 @@ mod tests {
     }
 
     #[test]
-    fn add_member_accepts_an_existing_account_or_creates_one_from_identity() {
+    fn add_member_accepts_an_existing_account_or_creates_one_from_a_name() {
         let mut connection = migrated_connection();
         let (org_id, account_id) = seed(&connection);
         let admin_ctx = admin(&org_id, &account_id);
@@ -1283,14 +1314,14 @@ mod tests {
             &AddMemberInput {
                 role: OrgRole::Member,
                 kind: OrgKind::Workload,
-                target: AddMemberTarget::Identity {
-                    issuer: ISSUER.to_owned(),
-                    subject: "subject-3".to_owned(),
+                target: AddMemberTarget::Name {
+                    name: "subject-3".to_owned(),
+                    returning: people::Returning::Ask,
                 },
             },
             now(1_300),
         )
-        .expect("by identity");
+        .expect("by name");
         let created_account: String = connection
             .query_row(
                 "SELECT account_id FROM accounts WHERE issuer = ?1 AND subject = 'subject-3'",
@@ -1524,6 +1555,18 @@ mod tests {
         assert!(revoked_at.is_some());
         assert_eq!(revoked_by.as_deref(), Some(account_id.as_str()));
         assert_eq!(audit_count(&connection, &org_id, "device_revoke"), 1);
+        let target: Option<String> = connection
+            .query_row(
+                "SELECT target_account_id FROM org_audit WHERE action = 'device_revoke'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("audit row");
+        assert_eq!(
+            target.as_deref(),
+            Some(account_id.as_str()),
+            "the owner sees it"
+        );
 
         // Revoking again is idempotent and writes no second audit row.
         revoke_device(&mut connection, &admin_ctx, &device_id, now(1_300)).expect("idempotent");

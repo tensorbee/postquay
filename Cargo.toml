@@ -30,7 +30,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
-jsonwebtoken = "9"
+ring = "0.17"
 rand = "0.8"
 base64 = "0.22"
 url = "2"

@@ -82,6 +82,7 @@ pub fn create_channel(
 }
 
 /// A resolved local channel row. `profile_id` is `None` for a local channel.
+#[derive(Clone)]
 pub struct ChannelRef {
     pub channel_id: String,
     pub name: String,
@@ -151,6 +152,31 @@ pub fn resolve_channel(
                 .map_err(|_| journal_error())?
         }
     };
+    only_channel(rows)
+}
+
+/// The channel with this name that exists only on this computer, even when a
+/// server has one with the same name.
+pub fn resolve_local_channel(connection: &Connection, name: &str) -> Result<ChannelRef, ErrorBody> {
+    if !crate::names::is_valid_lookup_name(name) {
+        return Err(invalid_name());
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT channel_id, name, generation, desired_state, observed_state, profile_id,
+                    NULL, remote_channel_id, detached_at, cache_cleared_at
+             FROM channels WHERE name = ?1 AND profile_id IS NULL ORDER BY channel_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![name], channel_ref_row)
+        .map_err(|_| journal_error())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())?;
+    only_channel(rows)
+}
+
+fn only_channel(rows: Vec<ChannelRef>) -> Result<ChannelRef, ErrorBody> {
     match rows.len() {
         0 => Err(unknown_channel()),
         1 => Ok(rows.into_iter().next().expect("one channel")),
@@ -180,6 +206,15 @@ pub fn set_channel_state(
     desired: &str,
 ) -> Result<Value, ErrorBody> {
     let resolved = resolve_channel(connection, channel, profile)?;
+    set_resolved_state(connection, resolved, desired)
+}
+
+/// The same for a channel that is already chosen.
+pub fn set_resolved_state(
+    connection: &Connection,
+    resolved: ChannelRef,
+    desired: &str,
+) -> Result<Value, ErrorBody> {
     if desired == "running" && resolved.detached_at.is_some() {
         return Err(ErrorBody::channel_detached());
     }
@@ -830,6 +865,7 @@ pub fn set_observed_lifecycle(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn bind_path(
     connection: &mut Connection,
     path: &str,
@@ -837,12 +873,24 @@ pub fn bind_path(
     agent: &str,
     profile: Option<&str>,
 ) -> Result<Value, ErrorBody> {
-    if !valid_name(channel) || !valid_name(agent) {
+    let resolved = resolve_channel(connection, channel, profile)?;
+    bind_resolved(connection, path, resolved, agent, false)
+}
+
+/// Bind a folder as one agent of an already chosen channel. With `replace` the
+/// folder keeps no other channel, so it is always clear which one it uses.
+pub fn bind_resolved(
+    connection: &mut Connection,
+    path: &str,
+    resolved: ChannelRef,
+    agent: &str,
+    replace: bool,
+) -> Result<Value, ErrorBody> {
+    if !valid_name(&resolved.name) || !valid_name(agent) {
         return Err(invalid_name());
     }
     let canonical = canonical_dir(path)?;
     let root = canonical.to_str().ok_or_else(invalid_path)?.to_owned();
-    let resolved = resolve_channel(connection, channel, profile)?;
 
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     let channel_id = resolved.channel_id;
@@ -918,6 +966,13 @@ pub fn bind_path(
             binding_id
         }
     };
+    transaction
+        .execute(
+            "UPDATE bindings SET enabled = (binding_id = ?1)
+             WHERE binding_id = ?1 OR (?3 AND canonical_root = ?2)",
+            params![&binding_id, &root, replace],
+        )
+        .map_err(|_| journal_error())?;
     transaction.commit().map_err(|_| journal_error())?;
 
     Ok(json!({
@@ -973,6 +1028,65 @@ impl Context {
 }
 
 /// Resolve an operator-selected binding for an approved session launch.
+/// The enabled binding whose folder is `path` or its nearest parent. Two
+/// bindings of one folder are ambiguous, so the caller must name one.
+pub fn for_folder(connection: &Connection, path: &std::path::Path) -> Result<Value, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT b.binding_id, c.name, m.display_name, p.name
+             FROM bindings b
+             JOIN channels c ON c.channel_id = b.channel_id
+             LEFT JOIN profiles p ON p.profile_id = c.profile_id
+             JOIN memberships m ON m.channel_id = b.channel_id AND m.agent_id = b.agent_id
+             WHERE b.canonical_root = ?1 AND b.enabled = 1
+             ORDER BY c.name, m.display_name LIMIT 8",
+        )
+        .map_err(|_| journal_error())?;
+    for folder in path.ancestors() {
+        let Some(folder) = folder.to_str() else {
+            continue;
+        };
+        let found = statement
+            .query_map([folder], |row| {
+                Ok(json!({
+                    "binding_id": row.get::<_, String>(0)?,
+                    "channel": row.get::<_, String>(1)?,
+                    "agent": row.get::<_, String>(2)?,
+                    "profile": row.get::<_, Option<String>>(3)?,
+                    "folder": folder,
+                }))
+            })
+            .map_err(|_| journal_error())?
+            .collect::<Result<Vec<Value>, _>>()
+            .map_err(|_| journal_error())?;
+        match found.as_slice() {
+            [] => {}
+            [binding] => return Ok(json!({ "binding": binding })),
+            _ => {
+                let names: Vec<String> = found
+                    .iter()
+                    .map(|binding| {
+                        format!(
+                            "{} (agent {})",
+                            binding["channel"].as_str().unwrap_or_default(),
+                            binding["agent"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                return Err(ErrorBody::new(
+                    "ambiguous_binding",
+                    false,
+                    format!(
+                        "This folder belongs to several channels: {}. Keep one with: postquay here --channel NAME --agent NAME",
+                        names.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(json!({ "binding": null }))
+}
+
 pub fn binding_context(connection: &Connection, binding_id: &str) -> Result<Context, ErrorBody> {
     let row = connection
         .query_row(
@@ -1709,6 +1823,24 @@ pub fn channel_profile(
         .map_err(|_| journal_error())
 }
 
+/// The local ID of a channel the server names by its own ID. A detached channel
+/// accepts no server result (F-039), so it is not found.
+pub fn local_channel(
+    connection: &Connection,
+    profile_id: &str,
+    remote_channel_id: &str,
+) -> Result<Option<String>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT channel_id FROM channels
+             WHERE profile_id = ?1 AND remote_channel_id = ?2 AND detached_at IS NULL",
+            params![profile_id, remote_channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
 /// True when the local channel carries a detach marker (F-039). A detached
 /// channel accepts no server result: its bindings are gone and its cache may
 /// have been cleared. The check is safe to run inside a writer transaction.
@@ -1955,6 +2087,22 @@ mod tests {
         )
         .expect("own membership binds");
         assert_eq!(own["agent"].as_str(), Some("infra"));
+
+        // Binding again turns a disabled binding back on.
+        let connection = journal.connection_mut();
+        connection
+            .execute("UPDATE bindings SET enabled = 0", [])
+            .unwrap();
+        let path = workspace.path().to_str().unwrap();
+        let again = bind_path(connection, path, "remote", "infra", Some("ops")).expect("again");
+        let enabled: bool = connection
+            .query_row(
+                "SELECT enabled FROM bindings WHERE binding_id = ?1",
+                params![again["binding_id"].as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(enabled);
     }
 
     #[test]

@@ -1,23 +1,24 @@
 //! Test-only harness for spawning the real `postquay serve` binary with a
-//! disposable data directory and a synthetic OIDC issuer. No real provider,
-//! keyring or user data is involved.
+//! disposable data directory. People join through one-use invites that the
+//! server's own command line prints. No real keyring or user data is involved.
 
 #![allow(dead_code)] // Shared test support; each integration target uses a subset.
 
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Output, Stdio};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 pub const WAIT: Duration = Duration::from_secs(15);
-pub const CLIENT_ID: &str = "postquay-client";
 
 pub struct OrganisationSeed<'a> {
     pub id: &'a str,
     pub name: &'a str,
-    pub bootstrap_subject: &'a str,
+    pub admin: &'a str,
 }
 
 pub fn private_tempdir() -> tempfile::TempDir {
@@ -34,10 +35,9 @@ pub fn private_tempdir() -> tempfile::TempDir {
 pub fn config_text(
     data_dir: &Path,
     listen: &str,
-    issuer: &str,
     organisations: &[OrganisationSeed<'_>],
 ) -> String {
-    config_text_with_access_ttl(data_dir, listen, issuer, organisations, 900)
+    config_text_with_access_ttl(data_dir, listen, organisations, 900)
 }
 
 /// The same configuration with a short access-token lifetime, so a real-binary
@@ -46,15 +46,13 @@ pub fn config_text(
 pub fn config_text_with_access_ttl(
     data_dir: &Path,
     listen: &str,
-    issuer: &str,
     organisations: &[OrganisationSeed<'_>],
     access_token_ttl_seconds: u64,
 ) -> String {
     let mut text = format!(
         "public_origin = \"https://comms.example.test\"\n\
          [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-         [auth]\nissuer = \"{issuer}\"\nclient_id = \"{CLIENT_ID}\"\n\
-         allow_loopback_issuer = true\ndevice_code = true\n\
+         [auth]\n\
          access_token_ttl_seconds = {access_token_ttl_seconds}\n\
          refresh_token_ttl_seconds = 2592000\n",
         data_dir.display()
@@ -62,8 +60,8 @@ pub fn config_text_with_access_ttl(
     for organisation in organisations {
         text.push_str(&format!(
             "[[organisations]]\nid = \"{}\"\nname = \"{}\"\n\
-             bootstrap_admin_issuer = \"{issuer}\"\nbootstrap_admin_subject = \"{}\"\n",
-            organisation.id, organisation.name, organisation.bootstrap_subject
+             admin = \"{}\"\n",
+            organisation.id, organisation.name, organisation.admin
         ));
     }
     text
@@ -192,7 +190,7 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr, Value) {
         Some(true),
         "unexpected readiness line: {line:?}"
     );
-    assert_eq!(readiness["schema_version"].as_u64(), Some(15));
+    assert_eq!(readiness["schema_version"].as_u64(), Some(16));
     assert!(
         readiness
             .get("deletions_applied")
@@ -210,7 +208,124 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr, Value) {
         .expect("listen string")
         .parse()
         .expect("socket address");
+    remember(address, config);
     (child, address, readiness)
+}
+
+/// The configuration of every server this test process started, by address.
+static CONFIGS: LazyLock<Mutex<HashMap<SocketAddr, PathBuf>>> = LazyLock::new(Mutex::default);
+
+/// Note where a running server's configuration is, so `invite` and `approve`
+/// can reach it. `TestServer` does this itself.
+pub fn remember(address: SocketAddr, config: &Path) {
+    CONFIGS
+        .lock()
+        .expect("server configurations")
+        .insert(address, config.to_owned());
+}
+
+fn config_at(address: SocketAddr) -> PathBuf {
+    CONFIGS
+        .lock()
+        .expect("server configurations")
+        .get(&address)
+        .cloned()
+        .unwrap_or_else(|| panic!("no test server at {address}"))
+}
+
+/// Run one `postquay server` command against a running test server, as its
+/// operator would.
+pub fn operator(address: SocketAddr, args: &[&str]) -> Value {
+    let config = config_at(address);
+    let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .arg("server")
+        .args(args)
+        .arg("--json")
+        .arg("--config")
+        .arg(config)
+        .output()
+        .expect("run the server command");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let value: Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|error| panic!("invalid envelope {text:?}: {error}"));
+    assert!(output.status.success(), "server {args:?} failed: {value}");
+    value["data"].clone()
+}
+
+/// A fresh one-use invite code for a member, who is added if they are new.
+/// With several organisations on the server, name the one meant or the person's
+/// own is used, else the first.
+pub fn invite<'a>(
+    address: SocketAddr,
+    name: &str,
+    organisation: impl Into<Option<&'a str>>,
+) -> String {
+    let mut args = vec!["invite", name];
+    let own;
+    match organisation.into() {
+        Some(organisation) => args.extend(["--organisation", organisation]),
+        None => {
+            own = organisation_of(address, name);
+            args.extend(["--organisation", &own]);
+        }
+    }
+    let data = operator(address, &args);
+    let link = data["link"].as_str().expect("invite link");
+    link.rsplit('/').next().expect("invite code").to_owned()
+}
+
+fn organisation_of(address: SocketAddr, name: &str) -> String {
+    let config = config_at(address);
+    let config: toml::Table = std::fs::read_to_string(config)
+        .expect("read the server configuration")
+        .parse()
+        .expect("server configuration");
+    let database =
+        Path::new(config["server"]["data_dir"].as_str().expect("data_dir")).join("server.sqlite3");
+    rusqlite::Connection::open(database)
+        .expect("server database")
+        .query_row(
+            "SELECT o.org_id FROM organisations o
+             LEFT JOIN org_memberships m ON m.org_id = o.org_id AND m.state = 'active'
+                  AND m.account_id = (SELECT account_id FROM accounts WHERE subject = ?1)
+             ORDER BY m.account_id IS NULL, o.rowid LIMIT 1",
+            [name],
+            |row| row.get(0),
+        )
+        .expect("an organisation")
+}
+
+/// The link `postquay connect` takes, for a server reached at its own address.
+pub fn invite_link(origin: &str, name: &str) -> String {
+    let address = origin
+        .rsplit('/')
+        .next()
+        .and_then(|host| host.parse().ok())
+        .expect("a loopback origin");
+    format!("{origin}/join/{}", invite(address, name, None))
+}
+
+/// Run a client command the way a person does: if it asks for an approval,
+/// approve what its link names and run the same command once more.
+pub fn approved_run(run: impl Fn() -> Output) -> Output {
+    let output = run();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    let Some(link) = value["error"]["details"]["approval_url"].as_str() else {
+        return output;
+    };
+    let port = link
+        .split('/')
+        .nth(2)
+        .and_then(|host| host.rsplit(':').next())
+        .and_then(|port| port.parse().ok())
+        .expect("a loopback approval link");
+    approve(SocketAddr::from(([127, 0, 0, 1], port)), link);
+    run()
+}
+
+/// Approve one refused action as the operator, given its approval link or ID.
+pub fn approve(address: SocketAddr, approval: &str) {
+    operator(address, &["approve", approval]);
 }
 
 fn wait_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
@@ -245,7 +360,7 @@ pub fn wait_until_ready(address: SocketAddr) {
     }
 }
 
-fn agent() -> ureq::Agent {
+pub fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(30))
         .build()
@@ -279,7 +394,28 @@ pub fn get(address: SocketAddr, path: &str, token: Option<&str>) -> (u16, Value)
     }
 }
 
+/// Send a request the way a person does: when the server asks for an approval,
+/// approve exactly that action and send the same request once more.
+fn approved(address: SocketAddr, send: impl Fn() -> (u16, Value)) -> (u16, Value) {
+    let (status, body) = send();
+    if body["error"]["code"].as_str() != Some("approval_required") {
+        return (status, body);
+    }
+    approve(address, body["approval_id"].as_str().expect("approval id"));
+    send()
+}
+
 pub fn post(address: SocketAddr, path: &str, body: &Value, token: Option<&str>) -> (u16, Value) {
+    approved(address, || post_once(address, path, body, token))
+}
+
+/// One request with no approval, to see the server's own first answer.
+pub fn post_once(
+    address: SocketAddr,
+    path: &str,
+    body: &Value,
+    token: Option<&str>,
+) -> (u16, Value) {
     let url = format!("http://{address}{path}");
     match authorized(agent().post(&url), token).send_json(body.clone()) {
         Ok(response) => (response.status(), read_json(response)),

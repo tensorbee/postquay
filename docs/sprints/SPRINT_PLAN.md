@@ -13,6 +13,7 @@ The [backlog](BACKLOG.md) owns state, assignments and dependencies. Read the [ac
 | Operations | S07–S08 | Channel removal and selective retention with recovery tests |
 | Agent integration | S09 | Host-by-host results for the five coding tools |
 | Release | S10–S11 | Migration rehearsal, native packages and operational sign-off |
+| Simple setup | S12 | One link to join, no identity provider, and a web app |
 
 ## Release boundaries
 
@@ -214,3 +215,18 @@ Design: [docs/delivery.md](../delivery.md) and [installation requirements](../in
 - F-061 · One-command installation from a stable URL (S)
 - F-062 · Verified client self-update and rollback (M)
 - F-060 · Release candidate and operator guide (M)
+
+## S12, Links, keys and the web app
+
+Milestone: Simple setup
+
+Goal: Let a team start and join a server without an identity provider or a configuration file.
+
+Exit: Set up a server in a browser, add a second person with one link, exchange a message, then approve an archive with a passkey.
+
+Design: [docs/hld/17-keys-and-web-app.md](../hld/17-keys-and-web-app.md)
+
+- F-066 · Invite links and keys replace OpenID (L)
+- F-067 · Passkeys and approval of deletions (L)
+- F-068 · One-command setup for people and folders (M)
+- F-069 · Server web app (L)

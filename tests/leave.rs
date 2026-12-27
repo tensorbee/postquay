@@ -3,7 +3,7 @@
 //! The local-channel test runs on every Linux host and proves the operator and
 //! agent paths fail closed without a remote membership. The acceptance test
 //! runs inside a disposable Secret Service against the real `postquay serve`
-//! binary and the synthetic OIDC issuer; it never touches a real provider,
+//! binary and one-use invites; it never touches a real provider,
 //! keyring or channel. It proves that a departure preview carries content-free
 //! local counts, that a queued row becomes a held draft with
 //! `membership_revoked` rather than `failed`, and that held drafts, their
@@ -23,8 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
-use support::server::{TestServer, private_tempdir, wait_until_ready};
+use support::server::{TestServer, invite, invite_link, private_tempdir, wait_until_ready};
 use uuid::Uuid;
 
 fn home() -> PathBuf {
@@ -196,19 +195,16 @@ fn free_port() -> u16 {
 
 const ORG: &str = "99999999-9999-4999-8999-999999999999";
 
-fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
     let config = directory.join("server.toml");
     let text = format!(
         "public_origin = \"{origin}\"\n\
          [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-         [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-         allow_loopback_issuer = true\ndevice_code = true\n\
+         [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-         bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+         admin = \"synthetic-subject\"\n",
         directory.display(),
-        issuer.issuer(),
-        issuer.issuer()
     );
     fs::write(&config, text).expect("write server config");
     config
@@ -393,16 +389,12 @@ mod acceptance {
         "2026-12-23T00:00:00Z".to_owned()
     }
 
-    fn exchange(server: &TestServer, issuer: &TestIssuer, subject: &str, nonce: &str) -> Value {
-        let token = issuer.browser_token(subject, nonce);
+    fn exchange(server: &TestServer, subject: &str) -> Value {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": nonce,
-                "organisation_id": ORG,
+                "invite": invite(server.address, subject, ORG),
                 "device": {"hostname_label": "synthetic-member", "platform": "linux"},
             }),
             None,
@@ -413,18 +405,8 @@ mod acceptance {
 
     /// Add one synthetic member and redeem an invitation for it, returning its
     /// agent ID. Raw HTTP only; no daemon or real account is involved.
-    fn join_second_agent(
-        server: &TestServer,
-        issuer: &TestIssuer,
-        remote_channel_id: &str,
-        agent_name: &str,
-    ) -> String {
-        let admin = exchange(
-            server,
-            issuer,
-            "synthetic-subject",
-            &Uuid::new_v4().to_string(),
-        );
+    fn join_second_agent(server: &TestServer, remote_channel_id: &str, agent_name: &str) -> String {
+        let admin = exchange(server, "synthetic-subject");
         let admin_token = admin["access_token"].as_str().expect("admin token");
         let (status, member) = post(
             server.address,
@@ -432,18 +414,12 @@ mod acceptance {
             &json!({
                 "role": "member",
                 "kind": "human",
-                "issuer": issuer.issuer(),
-                "subject": "synthetic-second",
+                "name": "synthetic-second",
             }),
             Some(admin_token),
         );
         assert_eq!(status, 201, "add member failed: {member}");
-        let second = exchange(
-            server,
-            issuer,
-            "synthetic-second",
-            &Uuid::new_v4().to_string(),
-        );
+        let second = exchange(server, "synthetic-second");
         let second_token = second["access_token"].as_str().expect("second token");
         let account_id = second["account"]["account_id"]
             .as_str()
@@ -522,16 +498,10 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let port = free_port();
         let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
 
@@ -540,13 +510,12 @@ mod acceptance {
         let login = run(
             state.path(),
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = envelope(&login);
@@ -888,7 +857,6 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         // Bind the proxy listener before the config is written so its
         // ephemeral port is known for the public origin, and hand the same
@@ -898,7 +866,7 @@ mod acceptance {
             "http://{}",
             proxy_listener.local_addr().expect("proxy address")
         );
-        let config = write_config(server_dir.path(), "127.0.0.1:0", &proxy_origin, &issuer);
+        let config = write_config(server_dir.path(), "127.0.0.1:0", &proxy_origin);
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
         let proxy = DroppingProxy::from_listener(proxy_listener, server.address);
@@ -908,13 +876,15 @@ mod acceptance {
         let login = run(
             state.path(),
             &[
-                "login",
+                "connect",
+                &format!(
+                    "{proxy_origin}/join/{}",
+                    invite(server.address, "synthetic-subject", None)
+                ),
                 "--profile",
                 "eng",
-                "--origin",
-                &proxy_origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = envelope(&login);
@@ -949,7 +919,7 @@ mod acceptance {
         );
         let workspace = private_tempdir();
         let binding = bind(state.path(), workspace.path(), "remote", "infra");
-        let agent_b = join_second_agent(&server, &issuer, &remote_channel_id, "builder");
+        let agent_b = join_second_agent(&server, &remote_channel_id, "builder");
 
         // A takes the vacant coordinator role through the daemon, then offers
         // it to B.

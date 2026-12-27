@@ -1,7 +1,7 @@
 //! F-029 resumable attachment transport integration tests.
 //!
-//! Real `postquay serve` binary, synthetic accounts and an in-process OIDC
-//! issuer only. The 150 MiB acceptance stream is generated deterministically at
+//! Real `postquay serve` binary, synthetic accounts and one-use
+//! invites only. The 150 MiB acceptance stream is generated deterministically at
 //! test time and never committed as a fixture. No paid host or live channel is
 //! contacted.
 
@@ -11,27 +11,27 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::time::Duration;
-use support::oidc::TestIssuer;
 use support::proxy::DroppingProxy;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, delete, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, delete, get, invite, post, private_tempdir,
+    wait_until_ready,
 };
 
 const ORG: &str = "55555555-5555-4555-8555-555555555555";
 const CHUNK: usize = 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -39,20 +39,9 @@ fn start(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": ORG,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, ORG),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -73,11 +62,11 @@ fn device_id(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) -> Value {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) -> Value {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -378,13 +367,12 @@ fn attachment_count(server: &TestServer, channel_id: &str, message_id: &str) -> 
 
 #[test]
 fn offset_checked_upload_publish_and_download() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
-    let member = add_member(&server, &issuer, &admin_token, "subject-b");
+    let member = add_member(&server, &admin_token, "subject-b");
     assert_eq!(member["role"].as_str(), Some("member"));
-    let member_login = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    let member_login = exchange(&server, "subject-b", "host-b");
     let member_token = access(&member_login);
 
     let channel = create_channel(&server, &admin_token);
@@ -881,9 +869,8 @@ fn offset_checked_upload_publish_and_download() {
 
 #[test]
 fn a_digest_mismatch_discards_the_stage_and_commits_no_blob() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
 
     let channel = create_channel(&server, &admin_token);
@@ -959,9 +946,8 @@ fn a_digest_mismatch_discards_the_stage_and_commits_no_blob() {
 
 #[test]
 fn a_150_mib_upload_resumes_over_a_broken_link_and_a_revoked_download_stops() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
     let device = device_id(&admin);
 
@@ -1098,16 +1084,15 @@ fn a_150_mib_upload_resumes_over_a_broken_link_and_a_revoked_download_stops() {
 
 #[test]
 fn evidence_resolution_accepts_only_committed_same_thread_attachments() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
-    let member = add_member(&server, &issuer, &admin_token, "subject-b");
+    let member = add_member(&server, &admin_token, "subject-b");
     let member_account = member["account_id"]
         .as_str()
         .expect("member account")
         .to_owned();
-    let member_login = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    let member_login = exchange(&server, "subject-b", "host-b");
     let member_token = access(&member_login);
 
     let channel = create_channel(&server, &admin_token);

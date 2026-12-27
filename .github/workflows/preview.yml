@@ -65,6 +65,23 @@ jobs:
       - run: cargo +stable test --locked --test self_update
       - run: cargo +stable test --locked --test exit_s11
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      # The server embeds the committed build, so it must match the source.
+      - run: git diff --exit-code -- dist && test -z "$(git status --porcelain -- dist)"
   python-reference:
     strategy:
       fail-fast: false

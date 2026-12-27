@@ -63,8 +63,6 @@ the sprint review, not a defect):
 - Caddy installed from the operator's package source, plus `nftables`.
 - A key-based SSH administration path and console recovery available before the
   firewall is applied.
-- A disposable identity provider or test tenant. Do not point the pilot at a
-  production identity provider until the operator approves it.
 
 ### 2. Provision
 
@@ -74,11 +72,6 @@ Copy this directory to the host, then run as root:
 deploy/provision.sh \
   --domain comms.example.invalid \
   --acme-email ops@example.invalid \
-  --issuer https://id.example.invalid \
-  --client-id postquay-client \
-  --org-id 11111111-1111-4111-8111-111111111111 \
-  --org-name Engineering \
-  --bootstrap-subject subject-alex \
   --admin-cidr 203.0.113.0/24 \
   --binary /root/postquay \
   --yes
@@ -91,6 +84,15 @@ reloads the unit, runs `caddy validate`, and runs
 service user. It enables `postquay.service` and `caddy` only after those checks
 pass. It never fetches a binary, never writes a secret and never applies the
 firewall.
+
+Then set up the server. It asks for your organisation's name and your own, and
+prints the link that connects your first computer:
+
+```console
+runuser -u postquay -- postquay server setup
+```
+
+Every `postquay server` command runs as the `postquay` user in the same way.
 
 ### 3. DNS, TLS and firewall
 
@@ -224,9 +226,11 @@ synthetic sign-in and a synthetic message. Never downgrade the schema in place.
 
 ## Security notes
 
-- The configuration file holds no secret. The OIDC client is public (PKCE) and
-  the server stores only hashes of its own opaque credentials.
-- Never pass a token, invitation code or key on the command line or in a URL.
+- The configuration file holds no secret. The server stores only
+  hashes of its links, keys and tokens.
+- An invite link works once and expires. Send it privately. Never pass a token or
+  script key on the command line; `postquay connect --key-stdin` reads it from
+  standard input.
 - The service writes only `/var/lib/postquay`; `/etc/postquay` is read-only to
   it. The unit runs unprivileged with `NoNewPrivileges`, `ProtectSystem=strict`,
   `ProtectHome` and `PrivateTmp`.

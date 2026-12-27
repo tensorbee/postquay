@@ -2,7 +2,7 @@
 //! process, one loopback `postquay serve` and a disposable Secret Service.
 //!
 //! Linux-only: native macOS and Windows keyboard acceptance is deferred to
-//! F-065. Synthetic accounts, an in-process OIDC issuer and disposable
+//! F-065. Synthetic accounts, one-use invites and disposable
 //! databases only. The purge deadline is moved only by editing a stopped
 //! server's SQLite fixture (S7-R11); no production clock hook exists.
 
@@ -23,8 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
-use support::server::{TestServer, private_tempdir, wait_until_ready};
+use support::server::{TestServer, invite, invite_link, private_tempdir, wait_until_ready};
 use uuid::Uuid;
 
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_TUI_LIFECYCLE";
@@ -115,7 +114,7 @@ fn envelope(output: &Output) -> Value {
 }
 
 fn ok(home: &Path, args: &[&str]) -> Value {
-    let output = run(home, args);
+    let output = crate::support::server::approved_run(|| run(home, args));
     let value = envelope(&output);
     assert!(
         output.status.success(),
@@ -194,15 +193,12 @@ fn stop(home: &Path, mut guard: ServiceGuard) {
     }
 }
 
-fn exchange_token(issuer: &TestIssuer, server: &TestServer, subject: &str, nonce: &str) -> String {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange_token(server: &TestServer, subject: &str) -> String {
     let (status, body) = support::server::post(
         server.address,
         "/v1/auth/exchange",
         &serde_json::json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": nonce,
+            "invite": invite(server.address, subject, None),
             "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
         }),
         None,
@@ -219,19 +215,16 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local address").port()
 }
 
-fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
     let config = directory.join("server.toml");
     let text = format!(
         "public_origin = \"{origin}\"\n\
          [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-         [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-         allow_loopback_issuer = true\ndevice_code = true\n\
+         [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-         bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+         admin = \"synthetic-subject\"\n",
         directory.display(),
-        issuer.issuer(),
-        issuer.issuer()
     );
     fs::write(&config, text).expect("write server config");
     config
@@ -635,32 +628,24 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let port = free_port();
         let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
         let mut server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
 
         let state = home();
         let guard = start(&state);
-        issuer.set_next_subject("synthetic-subject");
         ok(
             &state,
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let created = ok(
@@ -687,12 +672,7 @@ mod acceptance {
 
         // Publish one synthetic message directly to the server so the
         // lifecycle screen can be swept for content it must never render.
-        let admin = exchange_token(
-            &issuer,
-            &server,
-            "synthetic-subject",
-            &Uuid::new_v4().to_string(),
-        );
+        let admin = exchange_token(&server, "synthetic-subject");
         let (status, session) = support::server::post(
             server.address,
             "/v1/sessions",
@@ -936,7 +916,7 @@ mod acceptance {
         // No credential, invitation secret, token, body or subject in the
         // lifecycle screen or raw terminal stream.
         let raw = view.raw();
-        assert!(!raw.contains("issuer-access-token"), "token leaked");
+        assert!(!raw.contains("pqa_"), "token leaked");
         assert!(!raw.contains("synthetic-unlock"), "keyring secret leaked");
 
         view.send(b"q");

@@ -6,6 +6,7 @@
 //! timeout are set on every connection; the writer uses `synchronous=FULL`.
 
 use crate::server::agents::{self, AssignAgentInput, AssignResult, RenameAgentInput, RenameResult};
+use crate::server::approvals;
 use crate::server::auth::tokens::{self, IssuedCredentials};
 use crate::server::claims::{
     self, ClaimInput, ClaimOutcome, EffectRecordInput, EffectRecordOutcome, EffectResolveInput,
@@ -41,12 +42,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 pub const WRITER_QUEUE_CAPACITY: usize = 64;
 pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+
+/// A write that needs only the connection and the current time.
+pub type WriteJob = Box<dyn FnOnce(&mut Connection, SystemTime) + Send>;
 
 #[allow(clippy::large_enum_variant)] // Short-lived requests on a bounded channel; boxing adds no value.
 pub enum WriteRequest {
@@ -58,9 +62,10 @@ pub enum WriteRequest {
         attribution: Option<AttributionSnapshot>,
         reply: oneshot::Sender<Result<AppendedEvent, EventError>>,
     },
-    Exchange {
-        input: tokens::ExchangeInput,
-        reply: oneshot::Sender<Result<IssuedCredentials, AuthError>>,
+    /// One self-contained transaction, run in turn on the writer thread. The
+    /// caller's closure owns its own reply.
+    Run {
+        job: WriteJob,
     },
     Refresh {
         refresh_secret: Zeroizing<String>,
@@ -549,10 +554,7 @@ impl Writer {
                             );
                             let _ = reply.send(result);
                         }
-                        WriteRequest::Exchange { input, reply } => {
-                            let result = tokens::exchange(&mut connection, &input);
-                            let _ = reply.send(result);
-                        }
+                        WriteRequest::Run { job } => job(&mut connection, clock.now()),
                         WriteRequest::Refresh {
                             refresh_secret,
                             access_ttl,
@@ -1084,6 +1086,7 @@ impl Writer {
                                 clock.now(),
                                 &lifecycle,
                             );
+                            let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
                         }
                         WriteRequest::PolicyRun { channel_id, reply } => {
@@ -1109,6 +1112,7 @@ impl Writer {
                                 &lifecycle,
                                 hints.as_deref(),
                             );
+                            let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
                         }
                         WriteRequest::LifecycleRestore {
@@ -1136,6 +1140,7 @@ impl Writer {
                                 &input,
                                 clock.now(),
                             );
+                            let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
                         }
                         WriteRequest::PurgeRequest {
@@ -1151,6 +1156,7 @@ impl Writer {
                                 &lifecycle,
                                 hints.as_deref(),
                             );
+                            let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
                         }
                         WriteRequest::PurgeStep { job_id, reply } => {
@@ -1239,6 +1245,7 @@ impl Writer {
                                 &lifecycle,
                                 hints.as_deref(),
                             );
+                            let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
                         }
                         WriteRequest::TrimCancel {
@@ -1457,16 +1464,21 @@ impl WriterClient {
         self.up.load(Ordering::SeqCst)
     }
 
-    pub fn try_exchange(
+    /// Run one self-contained write on the writer thread and wait for its
+    /// result. The closure opens its own transaction.
+    pub async fn run<T: Send + 'static>(
         &self,
-        input: tokens::ExchangeInput,
-    ) -> Result<oneshot::Receiver<Result<IssuedCredentials, AuthError>>, WriterError> {
+        work: impl FnOnce(&mut Connection, SystemTime) -> Result<T, AuthError> + Send + 'static,
+    ) -> Result<Result<T, AuthError>, WriterError> {
         if !self.is_up() {
             return Err(WriterError::WriterDown);
         }
         let (reply, receiver) = oneshot::channel();
-        send_request(&self.sender, WriteRequest::Exchange { input, reply })?;
-        Ok(receiver)
+        let job: WriteJob = Box::new(move |connection, now| {
+            let _ = reply.send(work(connection, now));
+        });
+        send_request(&self.sender, WriteRequest::Run { job })?;
+        receiver.await.map_err(|_| WriterError::WriterDown)
     }
 
     pub fn try_refresh(

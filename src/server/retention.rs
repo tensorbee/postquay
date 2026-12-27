@@ -10,12 +10,13 @@ use crate::retention::{
     self, RetentionAttachment, RetentionFacts, RetentionInput, RetentionMessage, RetentionScope,
     RetentionThread,
 };
+use crate::server::approvals;
 use crate::server::config::LifecycleConfig;
 use crate::server::context::AuthContext;
 use crate::server::coordination::{digest as coordination_digest, stored_receipt, write_receipt};
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
-use crate::server::lifecycle::{load_phase, require_recent_sign_in};
+use crate::server::lifecycle::load_phase;
 use crate::server::membership::{
     require_active_member, require_channel_admin, require_human_member, resolve_channel_any,
 };
@@ -551,7 +552,6 @@ pub fn preview(
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
-    require_recent_sign_in(&transaction, context, now)?;
     let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
     if phase.phase != "open" {
         return Err(AuthError::ChannelNotOpen);
@@ -1257,7 +1257,6 @@ pub fn trim_request(
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
-    require_recent_sign_in(&transaction, context, now)?;
     let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
     if phase.phase != "open" {
         return Err(AuthError::ChannelNotOpen);
@@ -1317,6 +1316,21 @@ pub fn trim_request(
     if let Some(job_id) = active {
         return Err(AuthError::TrimInProgress { job_id });
     }
+    approvals::require(
+        &transaction,
+        context,
+        &channel.channel_id,
+        "trim",
+        Some(&input.preview_id),
+        &coordination_digest(&[&channel.channel_id, &input.preview_id, &input.confirm]),
+        json!({
+            "channel": channel.name,
+            "threads": result.counts.threads,
+            "messages": result.counts.messages,
+            "attachments": result.counts.attachments,
+        }),
+        now,
+    )?;
     let consumed = transaction
         .execute(
             "UPDATE retention_previews SET consumed_at = ?1
@@ -1520,7 +1534,6 @@ pub fn trim_cancel(
     require_active_member(&transaction, context)?;
     require_human_member(&transaction, context)?;
     require_channel_admin(&transaction, context, &channel_id)?;
-    require_recent_sign_in(&transaction, context, now)?;
     if matches!(phase.as_str(), "completed" | "failed" | "cancelled") {
         return Err(AuthError::JobNotCancellable);
     }
@@ -3392,7 +3405,6 @@ pub fn policy_change(
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
-    require_recent_sign_in(&transaction, context, now)?;
     let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
     if phase.phase != "open" {
         return Err(AuthError::ChannelNotOpen);
@@ -3526,6 +3538,35 @@ pub fn policy_change(
             (row, "policy_revoke")
         }
     };
+    // Revoking a standing policy stops deletions, so it needs no approval.
+    if audit_action != "policy_revoke" {
+        approvals::require(
+            &transaction,
+            context,
+            &channel.channel_id,
+            "retention_policy",
+            None,
+            &coordination_digest(&[
+                &channel.channel_id,
+                &input.action,
+                &row.min_age_seconds.to_string(),
+                &row.max_batch_threads.to_string(),
+                &row.max_batch_bytes.to_string(),
+                &row.interval_seconds.to_string(),
+                &format!("{:?}", input.expires_in_seconds),
+                &input.confirm,
+            ]),
+            json!({
+                "channel": channel.name,
+                "min_age_seconds": row.min_age_seconds,
+                "interval_seconds": row.interval_seconds,
+                "max_batch_threads": row.max_batch_threads,
+                "max_batch_bytes": row.max_batch_bytes,
+                "expires_at": row.expires_at,
+            }),
+            now,
+        )?;
+    }
     let detail = json!({
         "action": audit_action,
         "enabled": row.enabled,
@@ -5196,6 +5237,24 @@ mod tests {
             .expect("head");
     }
 
+    /// Change a policy the way a person does: ask, approve, then ask again.
+    fn approved_change(
+        connection: &mut Connection,
+        context: &AuthContext,
+        input: &PolicyInput,
+        now: SystemTime,
+    ) -> Result<PolicyOutcome, AuthError> {
+        let config = LifecycleConfig::default();
+        let asked = policy_change(connection, context, input, now, &config);
+        match approvals::record(connection, asked, now) {
+            Err(AuthError::ApprovalRequired(request)) => {
+                approvals::approve(connection, &request.approval_id, None, now).expect("approve");
+                policy_change(connection, context, input, now, &config)
+            }
+            other => other,
+        }
+    }
+
     fn granted_policy(
         connection: &mut Connection,
         channel_id: &str,
@@ -5210,29 +5269,23 @@ mod tests {
             )
             .expect("channel name");
         let phrase = policy_phrase(&name, channel_id, 86_400, "grant").expect("phrase");
-        policy_change(
-            connection,
-            context,
-            &PolicyInput {
-                channel_id: channel_id.to_owned(),
-                operation_id: Uuid::new_v4().to_string(),
-                action: "grant".to_owned(),
-                min_age_seconds: Some(86_400),
-                max_batch_threads: Some(10),
-                max_batch_bytes: Some(1_000_000),
-                interval_seconds: Some(3_600),
-                expires_in_seconds: Some(86_400),
-                confirm: phrase.clone(),
-            },
-            now,
-            &LifecycleConfig::default(),
-        )
-        .expect("grant");
+        let input = PolicyInput {
+            channel_id: channel_id.to_owned(),
+            operation_id: Uuid::new_v4().to_string(),
+            action: "grant".to_owned(),
+            min_age_seconds: Some(86_400),
+            max_batch_threads: Some(10),
+            max_batch_bytes: Some(1_000_000),
+            interval_seconds: Some(3_600),
+            expires_in_seconds: Some(86_400),
+            confirm: phrase.clone(),
+        };
+        approved_change(connection, context, &input, now).expect("grant");
         phrase
     }
 
     #[test]
-    fn a_policy_change_requires_a_fresh_sign_in() {
+    fn a_policy_grant_requires_an_approval() {
         let (mut connection, channel_id, _, context, now) = fixture();
         let name: String = connection
             .query_row(
@@ -5241,13 +5294,6 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("channel name");
-        connection
-            .execute(
-                "UPDATE refresh_credentials SET authenticated_at = ?1
-                 WHERE grant_id = ?2",
-                params![rfc3339_utc(now - Duration::from_secs(601)), GRANT],
-            )
-            .expect("stale sign-in");
         let phrase = policy_phrase(&name, &channel_id, 86_400, "grant").expect("phrase");
         let error = policy_change(
             &mut connection,
@@ -5266,8 +5312,8 @@ mod tests {
             now,
             &LifecycleConfig::default(),
         )
-        .expect_err("reauth required");
-        assert_eq!(error.code(), "reauth_required");
+        .expect_err("approval required");
+        assert_eq!(error.code(), "approval_required");
         let row: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM retention_policies WHERE channel_id = ?1",
@@ -5275,7 +5321,7 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("policy count");
-        assert_eq!(row, 0, "a stale sign-in writes no policy");
+        assert_eq!(row, 0, "a refused grant writes no policy");
     }
 
     #[test]
@@ -5566,7 +5612,7 @@ mod tests {
 
         // A grant from the second administrator resumes the policy and records
         // that administrator as the grantor.
-        let outcome = policy_change(
+        let outcome = approved_change(
             &mut connection,
             &second,
             &PolicyInput {
@@ -5581,7 +5627,6 @@ mod tests {
                 confirm: phrase,
             },
             now,
-            &LifecycleConfig::default(),
         )
         .expect("the new administrator grants");
         assert!(outcome.enabled);
@@ -5713,7 +5758,7 @@ mod tests {
             )
             .expect("channel name");
         let phrase = policy_phrase(&name, &channel_id, 86_400, "update").expect("phrase");
-        let outcome = policy_change(
+        let outcome = approved_change(
             &mut connection,
             &context,
             &PolicyInput {
@@ -5728,7 +5773,6 @@ mod tests {
                 confirm: phrase,
             },
             now,
-            &LifecycleConfig::default(),
         )
         .expect("update");
         assert!(outcome.enabled);

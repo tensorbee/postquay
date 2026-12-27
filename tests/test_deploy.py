@@ -156,11 +156,6 @@ class DeployPackageTests(unittest.TestCase):
         for flag in (
             "--domain",
             "--acme-email",
-            "--issuer",
-            "--client-id",
-            "--org-id",
-            "--org-name",
-            "--bootstrap-subject",
             "--admin-cidr",
             "--binary",
         ):

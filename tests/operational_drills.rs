@@ -4,7 +4,7 @@
 //! disk-limit record and a measured backup recovery.
 //!
 //! The drill runs the real `postquay` and `postquay serve` binaries against a
-//! loopback synthetic issuer and disposable homes. Every message, channel,
+//! loopback server and disposable homes. Every message, channel,
 //! profile and attachment is synthetic; no real provider, keyring, host, share
 //! or network is contacted. The drill is Linux-only; native macOS and Windows
 //! evidence is deferred to F-065. It re-execs itself inside `dbus-run-session`
@@ -27,8 +27,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
-use support::server::{TestServer, post, private_tempdir, wait_until_ready};
+use support::server::{TestServer, invite, invite_link, post, private_tempdir, wait_until_ready};
 use uuid::Uuid;
 
 const ENV_MARKER: &str = "POSTQUAY_DRILL_DISPOSABLE_SECRET_SERVICE";
@@ -325,13 +324,12 @@ fn login(home: &Path, profile: &str, origin: &str) -> Value {
     let output = run(
         home,
         &[
-            "login",
+            "connect",
+            &invite_link(origin, "synthetic-subject"),
             "--profile",
             profile,
-            "--origin",
-            origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let value = envelope(&output);
@@ -675,7 +673,6 @@ fn start_keyring() {
 fn run_drill() {
     start_keyring();
 
-    let issuer = TestIssuer::start();
     let server_dir = private_tempdir();
     let data_dir = server_dir.path().join("server-data");
     let config = server_dir.path().join("server.toml");
@@ -688,14 +685,11 @@ fn run_drill() {
     let text = format!(
         "public_origin = \"http://127.0.0.1:{port}\"\n\
          [server]\nlisten = \"127.0.0.1:{port}\"\ndata_dir = '{}'\n\
-         [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-         allow_loopback_issuer = true\ndevice_code = true\n\
+         [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-         bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"{BOOTSTRAP_SUBJECT}\"\n",
+         admin = \"{BOOTSTRAP_SUBJECT}\"\n",
         data_dir.display(),
-        issuer.issuer(),
-        issuer.issuer()
     );
     fs::write(&config, text).expect("write server config");
     let server = TestServer::start(&config, server_dir);
@@ -785,15 +779,11 @@ fn run_drill() {
     // address one. The other profile joins the same account as `builder`; this
     // is one remote channel with two members, not a new channel.
     let admin_token = {
-        let token = issuer.browser_token(BOOTSTRAP_SUBJECT, "drill-admin");
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "drill-admin",
-                "organisation_id": ORG,
+                "invite": invite(server.address, BOOTSTRAP_SUBJECT, ORG),
                 "device": {"hostname_label": "drill-admin", "platform": "linux"},
             }),
             None,
@@ -1284,7 +1274,6 @@ fn run_drill() {
         home.path().to_str().expect("home"),
         data_dir.to_str().expect("data dir"),
         &origin,
-        issuer.issuer(),
         &admin_token,
         AGENT,
         OTHER_AGENT,

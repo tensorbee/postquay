@@ -31,19 +31,12 @@ fn private_tempdir() -> tempfile::TempDir {
 }
 
 fn render_server_template(data_dir: &Path) -> String {
-    let mut rendered = SERVER_TEMPLATE
-        .replace("__POSTQUAY_ISSUER__", "https://id.example.test")
-        .replace("__POSTQUAY_CLIENT_ID__", "postquay-client")
+    SERVER_TEMPLATE
         .replace("__POSTQUAY_PUBLIC_ORIGIN__", "https://comms.example.test")
         .replace(
             "data_dir = \"/var/lib/postquay\"",
             &format!("data_dir = '{}'", data_dir.display()),
-        );
-    rendered.push_str(&format!(
-        "\n[[organisations]]\nid = \"{}\"\nname = \"Engineering\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"subject-alex\"\n",
-        uuid::Uuid::new_v4()
-    ));
-    rendered
+        )
 }
 
 fn check_config(config: &Path) -> Output {
@@ -152,13 +145,8 @@ fn the_server_template_carries_placeholders_and_the_exact_keys() {
         "allow_non_loopback = false",
         "shutdown_timeout_seconds = 30",
         "log_level = \"info\"",
-        "issuer = \"__POSTQUAY_ISSUER__\"",
-        "client_id = \"__POSTQUAY_CLIENT_ID__\"",
         "public_origin = \"__POSTQUAY_PUBLIC_ORIGIN__\"",
-        "# [[organisations]]",
-        "# id = \"__POSTQUAY_ORG_ID__\"",
-        "# name = \"__POSTQUAY_ORG_NAME__\"",
-        "# bootstrap_admin_subject = \"__POSTQUAY_BOOTSTRAP_SUBJECT__\"",
+        "postquay server setup",
     ] {
         assert!(
             SERVER_TEMPLATE.contains(directive),
@@ -217,17 +205,7 @@ fn the_provision_script_is_explicit_and_never_provisions_from_the_network() {
     assert!(PROVISION.contains("id -u"));
     assert!(PROVISION.contains("--yes"));
     assert!(PROVISION.contains("[ \"$YES\" -eq 1 ]"));
-    for flag in [
-        "--domain",
-        "--acme-email",
-        "--issuer",
-        "--client-id",
-        "--org-id",
-        "--org-name",
-        "--bootstrap-subject",
-        "--admin-cidr",
-        "--binary",
-    ] {
+    for flag in ["--domain", "--acme-email", "--admin-cidr", "--binary"] {
         assert!(PROVISION.contains(flag), "missing provision flag {flag}");
     }
     assert!(PROVISION.contains("install -d -m 0700 -o postquay -g postquay /var/lib/postquay"));
@@ -460,8 +438,11 @@ fn the_rendered_template_refuses_a_non_loopback_listener_without_opt_in() {
 fn the_rendered_template_refuses_a_blank_organisation_name() {
     let directory = private_tempdir();
     let config_path = directory.path().join("server.toml");
-    let rendered =
-        render_server_template(directory.path()).replace("name = \"Engineering\"", "name = \"  \"");
+    let mut rendered = render_server_template(directory.path());
+    rendered.push_str(&format!(
+        "\n[[organisations]]\nid = \"{}\"\nname = \"  \"\nadmin = \"Alex\"\n",
+        uuid::Uuid::new_v4()
+    ));
     std::fs::write(&config_path, rendered).expect("write config");
 
     let output = check_config(&config_path);

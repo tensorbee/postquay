@@ -12,6 +12,7 @@
 //! coordinator to vacant with revision + 1 and no new lease. Nothing deletes
 //! data; purge is F-041.
 
+use crate::server::approvals;
 use crate::server::config::LifecycleConfig;
 use crate::server::context::AuthContext;
 use crate::server::coordination::{self, digest, stored_receipt, write_receipt};
@@ -34,8 +35,6 @@ pub const PREVIEW_TTL_SECONDS: u64 = 300;
 /// document the F-040 default; the `[lifecycle]` setting carries the value.
 #[allow(dead_code)]
 pub const RESTORE_WINDOW_SECONDS: u64 = 604_800;
-/// A lifecycle admin action requires a sign-in within ten minutes (S7-R3).
-pub const RECENT_SIGN_IN_SECONDS: u64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleAction {
@@ -169,32 +168,6 @@ pub(crate) fn validate_lifecycle(input: &LifecycleInput) -> Result<(), AuthError
 
 pub(crate) fn lifecycle_digest(input: &LifecycleInput) -> String {
     digest(&[&input.channel_id, &input.ticket_id, &input.confirm])
-}
-
-/// Refuse a lifecycle admin action without a sign-in inside the window. The
-/// exchange time is read from the credential that issued this access token;
-/// refresh rotation copies it, so rotation is not a fresh sign-in (S7-R3).
-pub(crate) fn require_recent_sign_in(
-    transaction: &Transaction<'_>,
-    context: &AuthContext,
-    now: SystemTime,
-) -> Result<(), AuthError> {
-    let authenticated_at: Option<String> = transaction
-        .query_row(
-            "SELECT authenticated_at FROM refresh_credentials WHERE grant_id = ?1",
-            params![context.credential_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|_| AuthError::Internal)?;
-    let cutoff = rfc3339_utc(
-        now.checked_sub(Duration::from_secs(RECENT_SIGN_IN_SECONDS))
-            .unwrap_or(SystemTime::UNIX_EPOCH),
-    );
-    match authenticated_at {
-        Some(value) if !value.is_empty() && value >= cutoff => Ok(()),
-        _ => Err(AuthError::ReauthRequired),
-    }
 }
 
 type PhaseTuple = (String, Option<String>, Option<String>, Option<i64>, i64);
@@ -448,7 +421,6 @@ pub fn preview(
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
-    require_recent_sign_in(&transaction, context, now)?;
     let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
     if phase.phase != input.action.required_phase() {
         return Err(AuthError::LifecycleConflict { phase: phase.phase });
@@ -715,7 +687,6 @@ pub fn archive(
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
-    require_recent_sign_in(&transaction, context, now)?;
     let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
     if phase.phase != "open" {
         return Err(AuthError::LifecycleConflict { phase: phase.phase });
@@ -733,6 +704,16 @@ pub fn archive(
     if input.confirm != phrase {
         return Err(AuthError::ConfirmationRequired);
     }
+    approvals::require(
+        &transaction,
+        context,
+        &channel.channel_id,
+        "archive",
+        Some(&input.ticket_id),
+        &expected_digest,
+        json!({ "channel": channel.name }),
+        now,
+    )?;
     consume_ticket(&transaction, input, &now_text)?;
     let restore_deadline = rfc3339_utc(now + Duration::from_secs(settings.restore_window_seconds));
     let updated = transaction
@@ -872,7 +853,6 @@ pub fn restore(
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
-    require_recent_sign_in(&transaction, context, now)?;
     let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
     if phase.phase != "archived" {
         return Err(AuthError::LifecycleConflict { phase: phase.phase });

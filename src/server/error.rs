@@ -6,6 +6,7 @@
 //! resolution errors additionally carry non-secret identity data: the caller's
 //! verified issuer and subject, or the eligible organisation IDs and names.
 
+use crate::server::approvals::ApprovalRequest;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
@@ -16,24 +17,21 @@ pub enum AuthError {
     InvalidPayload,
     InvalidToken,
     TokenExpired,
-    NonceMismatch,
-    IdTokenReplayed,
     RefreshReuse,
     GrantRevoked,
-    PayloadTooLarge,
-    JwksUnavailable,
-    /// No active organisation membership could be resolved. The body carries
-    /// the caller's verified issuer and subject so an administrator can
-    /// pre-provision them.
-    OrgMembershipRequired {
-        issuer: String,
-        subject: String,
-    },
-    /// Several active memberships exist and the caller did not select one. The
-    /// body lists the eligible organisations.
-    OrganisationRequired {
-        organisations: Vec<(String, String)>,
-    },
+    /// The server already has an organisation; setup runs once.
+    AlreadySetUp,
+    /// No one has set the server up yet.
+    NotSetUp,
+    /// Too many wrong codes or keys arrived recently.
+    TooManyAttempts,
+    /// A browser request came without a matching session or change token.
+    SignInRequired,
+    /// The passkey response did not verify.
+    PasskeyRejected,
+    /// This browser session was opened from the command line; the action needs
+    /// one that signed in with a passkey.
+    PasskeyRequired,
     /// The device organisation grant was revoked; effective on the next request.
     DeviceRevoked,
     /// The account's organisation membership is disabled or removed.
@@ -46,6 +44,11 @@ pub enum AuthError {
     AccountNotFound,
     /// The account already has a membership in this organisation.
     MemberExists,
+    /// Someone with this name was removed. The caller must say whether this is
+    /// the same person coming back.
+    MemberRemoved,
+    /// Several removed people had this name.
+    MemberAmbiguous,
     /// The change would leave the organisation without an active human admin.
     LastAdmin,
     /// The change would leave the channel without an active channel admin
@@ -198,8 +201,8 @@ pub enum AuthError {
     SuccessorRevoked,
     /// The coordinator role is vacant; use a request or an admin grant.
     CoordinatorVacant,
-    /// The operator-only route requires a recent sign-in (S7-R3).
-    ReauthRequired,
+    /// A deletion waits for a passkey (F-069). The writer stores the request.
+    ApprovalRequired(Box<ApprovalRequest>),
     /// A lifecycle action does not fit the channel's current phase (F-040).
     LifecycleConflict {
         phase: String,
@@ -237,20 +240,16 @@ impl AuthError {
             Self::InvalidPayload => "invalid_payload",
             Self::InvalidToken => "invalid_token",
             Self::TokenExpired => "token_expired",
-            Self::NonceMismatch => "nonce_mismatch",
-            Self::IdTokenReplayed => "id_token_replayed",
             Self::RefreshReuse => "refresh_reuse",
             Self::GrantRevoked => "grant_revoked",
-            Self::PayloadTooLarge => "payload_too_large",
-            Self::JwksUnavailable => "jwks_unavailable",
-            Self::OrgMembershipRequired { .. } => "org_membership_required",
-            Self::OrganisationRequired { .. } => "organisation_required",
             Self::DeviceRevoked => "device_revoked",
             Self::AccountDisabled => "account_disabled",
             Self::Forbidden => "forbidden",
             Self::NotFound => "not_found",
             Self::AccountNotFound => "account_not_found",
             Self::MemberExists => "member_exists",
+            Self::MemberRemoved => "member_removed",
+            Self::MemberAmbiguous => "member_ambiguous",
             Self::LastAdmin | Self::LastChannelAdmin => "last_admin",
             Self::InvalidName => "invalid_name",
             Self::ChannelExists => "channel_exists",
@@ -311,7 +310,13 @@ impl AuthError {
             Self::SuccessorRevoked => "successor_revoked",
             Self::CoordinatorVacant => "coordinator_vacant",
             Self::InvalidDutyName => "invalid_name",
-            Self::ReauthRequired => "reauth_required",
+            Self::ApprovalRequired(_) => "approval_required",
+            Self::AlreadySetUp => "already_set_up",
+            Self::NotSetUp => "not_set_up",
+            Self::TooManyAttempts => "too_many_attempts",
+            Self::SignInRequired => "sign_in_required",
+            Self::PasskeyRejected => "passkey_rejected",
+            Self::PasskeyRequired => "passkey_required",
             Self::LifecycleConflict { .. } => "lifecycle_conflict",
             Self::PurgeBlocked { .. } => "purge_blocked",
             Self::RetentionBlocked { .. } => "retention_blocked",
@@ -331,17 +336,17 @@ impl AuthError {
             | Self::InvalidRecipient
             | Self::InvalidParent
             | Self::InvalidKind
-            | Self::MessageTooLarge
-            | Self::OrganisationRequired { .. } => StatusCode::BAD_REQUEST,
+            | Self::MessageTooLarge => StatusCode::BAD_REQUEST,
             Self::InvalidToken
             | Self::TokenExpired
-            | Self::NonceMismatch
-            | Self::IdTokenReplayed
             | Self::RefreshReuse
             | Self::GrantRevoked
-            | Self::ReauthRequired
+            | Self::SignInRequired
+            | Self::PasskeyRejected
             | Self::DeviceRevoked => StatusCode::UNAUTHORIZED,
-            Self::OrgMembershipRequired { .. }
+            Self::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
+            Self::ApprovalRequired(_)
+            | Self::PasskeyRequired
             | Self::AccountDisabled
             | Self::Forbidden
             | Self::InviteWrongAccount
@@ -351,6 +356,10 @@ impl AuthError {
             | Self::OperatorForbidden => StatusCode::FORBIDDEN,
             Self::NotFound | Self::AccountNotFound | Self::InviteNotFound => StatusCode::NOT_FOUND,
             Self::MemberExists
+            | Self::MemberRemoved
+            | Self::MemberAmbiguous
+            | Self::AlreadySetUp
+            | Self::NotSetUp
             | Self::LastAdmin
             | Self::LastChannelAdmin
             | Self::ChannelExists
@@ -404,20 +413,15 @@ impl AuthError {
             | Self::InviteConsumed
             | Self::ContentUnavailable
             | Self::CursorExpired { .. } => StatusCode::GONE,
-            Self::PayloadTooLarge | Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ConfirmationRequired | Self::InvalidDutyName => StatusCode::BAD_REQUEST,
-            Self::JwksUnavailable | Self::Unavailable | Self::InsufficientStorage => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::Unavailable | Self::InsufficientStorage => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
     pub fn retryable(&self) -> bool {
-        matches!(
-            self,
-            Self::JwksUnavailable | Self::CursorExpired { .. } | Self::InsufficientStorage
-        )
+        matches!(self, Self::CursorExpired { .. } | Self::InsufficientStorage)
     }
 
     pub fn description(&self) -> &'static str {
@@ -428,22 +432,16 @@ impl AuthError {
             }
             Self::InvalidToken => "The credential is invalid or unknown.",
             Self::TokenExpired => "The credential has expired.",
-            Self::NonceMismatch => "The identity token nonce does not match the sign-in request.",
-            Self::IdTokenReplayed => "The identity token has already been exchanged.",
             Self::RefreshReuse => {
                 "A consumed refresh secret was presented; device credentials were revoked."
             }
             Self::GrantRevoked => "The device credential has been revoked.",
-            Self::PayloadTooLarge => "The identity token exceeds the accepted size.",
-            Self::JwksUnavailable => {
-                "The identity provider keys could not be fetched or were invalid."
-            }
-            Self::OrgMembershipRequired { .. } => {
-                "The account has no active membership in an organisation; ask an administrator to add it."
-            }
-            Self::OrganisationRequired { .. } => {
-                "The account belongs to several organisations; select one with organisation_id."
-            }
+            Self::AlreadySetUp => "This server is already set up.",
+            Self::NotSetUp => "This server is not set up yet. Run: postquay server setup",
+            Self::TooManyAttempts => "Too many attempts. Wait a minute and try again.",
+            Self::SignInRequired => "Sign in to continue.",
+            Self::PasskeyRejected => "The passkey could not be verified. Try again.",
+            Self::PasskeyRequired => "Sign in with your passkey to do this.",
             Self::DeviceRevoked => "The device's organisation grant has been revoked.",
             Self::AccountDisabled => {
                 "The account's organisation membership is disabled or removed."
@@ -452,6 +450,12 @@ impl AuthError {
             Self::NotFound => "The requested resource was not found.",
             Self::AccountNotFound => "The requested account was not found.",
             Self::MemberExists => "The account already belongs to this organisation.",
+            Self::MemberRemoved => {
+                "Someone with that name was removed. Say whether to restore them or add a new person."
+            }
+            Self::MemberAmbiguous => {
+                "Several people with that name were removed. Use the exact name from the first column of: postquay server people"
+            }
             Self::LastAdmin => {
                 "The change would leave the organisation without an active human administrator."
             }
@@ -592,9 +596,7 @@ impl AuthError {
             Self::InvalidDutyName => {
                 "Duty names must be 1 to 64 characters without control characters."
             }
-            Self::ReauthRequired => {
-                "This action requires a sign-in within the last ten minutes; run `postquay login --profile NAME`."
-            }
+            Self::ApprovalRequired(_) => "This action needs your approval in the web app.",
             Self::LifecycleConflict { .. } => {
                 "The channel lifecycle phase does not allow this action."
             }
@@ -625,17 +627,8 @@ impl IntoResponse for AuthError {
             }
         });
         match &self {
-            Self::OrgMembershipRequired { issuer, subject } => {
-                body["issuer"] = json!(issuer);
-                body["subject"] = json!(subject);
-            }
-            Self::OrganisationRequired { organisations } => {
-                body["organisations"] = json!(
-                    organisations
-                        .iter()
-                        .map(|(org_id, name)| json!({"org_id": org_id, "name": name}))
-                        .collect::<Vec<_>>()
-                );
+            Self::ApprovalRequired(request) => {
+                body["approval_id"] = json!(request.approval_id);
             }
             Self::CursorExpired {
                 retained_from_seq,
@@ -714,11 +707,6 @@ mod tests {
         assert_eq!(AuthError::InvalidPayload.status(), StatusCode::BAD_REQUEST);
         assert_eq!(AuthError::InvalidToken.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(AuthError::TokenExpired.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(AuthError::NonceMismatch.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            AuthError::IdTokenReplayed.status(),
-            StatusCode::UNAUTHORIZED
-        );
         assert_eq!(AuthError::RefreshReuse.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(AuthError::GrantRevoked.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(AuthError::DeviceRevoked.status(), StatusCode::UNAUTHORIZED);
@@ -767,12 +755,8 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            AuthError::PayloadTooLarge.status(),
+            AuthError::RequestTooLarge.status(),
             StatusCode::PAYLOAD_TOO_LARGE
-        );
-        assert_eq!(
-            AuthError::JwksUnavailable.status(),
-            StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
             AuthError::Internal.status(),
@@ -859,7 +843,6 @@ mod tests {
         assert_eq!(AuthError::SuccessorRevoked.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::CoordinatorVacant.status(), StatusCode::CONFLICT);
         assert_eq!(AuthError::InvalidDutyName.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(AuthError::ReauthRequired.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             AuthError::LifecycleConflict {
                 phase: "archived".to_owned(),
@@ -892,7 +875,6 @@ mod tests {
         assert_eq!(AuthError::SuccessorRevoked.code(), "successor_revoked");
         assert_eq!(AuthError::CoordinatorVacant.code(), "coordinator_vacant");
         assert_eq!(AuthError::InvalidDutyName.code(), "invalid_name");
-        assert_eq!(AuthError::ReauthRequired.code(), "reauth_required");
         assert_eq!(
             AuthError::LifecycleConflict {
                 phase: "archived".to_owned(),
@@ -901,23 +883,7 @@ mod tests {
             "lifecycle_conflict"
         );
         assert!(AuthError::InsufficientStorage.retryable());
-        assert!(AuthError::JwksUnavailable.retryable());
         assert!(!AuthError::InvalidToken.retryable());
-        assert_eq!(
-            AuthError::OrgMembershipRequired {
-                issuer: "https://id.example.test".to_owned(),
-                subject: "subject-1".to_owned(),
-            }
-            .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            AuthError::OrganisationRequired {
-                organisations: vec![("org".to_owned(), "name".to_owned())],
-            }
-            .status(),
-            StatusCode::BAD_REQUEST
-        );
     }
 
     #[test]
@@ -927,25 +893,17 @@ mod tests {
             AuthError::InvalidPayload,
             AuthError::InvalidToken,
             AuthError::TokenExpired,
-            AuthError::NonceMismatch,
-            AuthError::IdTokenReplayed,
             AuthError::RefreshReuse,
             AuthError::GrantRevoked,
-            AuthError::PayloadTooLarge,
-            AuthError::JwksUnavailable,
-            AuthError::OrgMembershipRequired {
-                issuer: "https://id.example.test".to_owned(),
-                subject: "subject-1".to_owned(),
-            },
-            AuthError::OrganisationRequired {
-                organisations: vec![("org".to_owned(), "name".to_owned())],
-            },
+            AuthError::RequestTooLarge,
             AuthError::DeviceRevoked,
             AuthError::AccountDisabled,
             AuthError::Forbidden,
             AuthError::NotFound,
             AuthError::AccountNotFound,
             AuthError::MemberExists,
+            AuthError::MemberRemoved,
+            AuthError::MemberAmbiguous,
             AuthError::LastAdmin,
             AuthError::LastChannelAdmin,
             AuthError::InvalidName,
@@ -1011,7 +969,12 @@ mod tests {
             AuthError::SuccessorRevoked,
             AuthError::CoordinatorVacant,
             AuthError::InvalidDutyName,
-            AuthError::ReauthRequired,
+            AuthError::AlreadySetUp,
+            AuthError::NotSetUp,
+            AuthError::TooManyAttempts,
+            AuthError::SignInRequired,
+            AuthError::PasskeyRejected,
+            AuthError::PasskeyRequired,
             AuthError::LifecycleConflict {
                 phase: "archived".to_owned(),
             },

@@ -18,9 +18,8 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
 use support::proxy::DroppingProxy;
-use support::server::{TestServer, post, private_tempdir, wait_until_ready};
+use support::server::{TestServer, invite, post, private_tempdir, wait_until_ready};
 
 const ORG: &str = "33333333-3333-4333-8333-333333333333";
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE";
@@ -183,15 +182,12 @@ fn spawn_session_stdin(
     child
 }
 
-fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-    let token = issuer.browser_token("synthetic-subject", "nonce-queue-admin");
+fn admin_token(server: &TestServer) -> String {
     let (status, body) = post(
         server.address,
         "/v1/auth/exchange",
         &json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": "nonce-queue-admin",
+            "invite": invite(server.address, "synthetic-subject", None),
             "device": {"hostname_label": "synthetic-queue-admin", "platform": "linux"},
         }),
         None,
@@ -355,7 +351,6 @@ fn run_flow() {
     assert!(status.success(), "gnome-keyring-daemon failed to start");
     sleep(Duration::from_millis(500));
 
-    let issuer = TestIssuer::start();
     let server_dir = private_tempdir();
     let server_port = free_port();
     let proxy_port = free_port();
@@ -366,14 +361,11 @@ fn run_flow() {
         format!(
             "public_origin = \"{proxy_origin}\"\n\
              [server]\nlisten = \"127.0.0.1:{server_port}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             server_dir.path().display(),
-            issuer.issuer(),
-            issuer.issuer()
         ),
     )
     .expect("write server config");
@@ -386,13 +378,15 @@ fn run_flow() {
     let login = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &format!(
+                "{proxy_origin}/join/{}",
+                invite(server.address, "synthetic-subject", None)
+            ),
             "--profile",
             "eng",
-            "--origin",
-            &proxy_origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let login_value = envelope(&login);
@@ -408,13 +402,15 @@ fn run_flow() {
     let ops_login = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &format!(
+                "{proxy_origin}/join/{}",
+                invite(server.address, "synthetic-subject", None)
+            ),
             "--profile",
             "ops",
-            "--origin",
-            &proxy_origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let ops_value = envelope(&ops_login);
@@ -447,7 +443,7 @@ fn run_flow() {
         home.path(),
         &["channel", "start", "remote", "--profile", "eng"],
     );
-    let token = admin_token(&issuer, &server);
+    let token = admin_token(&server);
     let (status, invitation) = post(
         server.address,
         &format!("/v1/channels/{remote_channel_id}/invitations"),

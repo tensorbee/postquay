@@ -67,6 +67,14 @@ pub struct ProfileRow {
     pub last_error: Option<String>,
 }
 
+impl ProfileRow {
+    /// Signed in, and the server has not ended it. A profile whose credential
+    /// ended still wants to be signed in, but only a new link can do that.
+    pub fn is_connected(&self) -> bool {
+        self.desired_state == SIGNED_IN && self.observed_state != REAUTH_REQUIRED
+    }
+}
+
 /// The metadata written by `login_complete`.
 pub struct NewProfile<'a> {
     pub profile_id: &'a str,
@@ -129,7 +137,7 @@ pub fn list(connection: &Connection) -> Result<Vec<ProfileRow>, ProfileError> {
 }
 
 /// Insert a new signed-in profile, or replace the metadata of an existing
-/// signed-out row with the same name. A signed-in row with that name is a
+/// disconnected row with the same name. A connected row with that name is a
 /// conflict. One transaction.
 pub fn upsert_signed_in(
     connection: &mut Connection,
@@ -140,17 +148,18 @@ pub fn upsert_signed_in(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(ProfileError::from)?;
 
-    let existing: Option<(String, String)> = transaction
+    let existing: Option<(String, bool)> = transaction
         .query_row(
-            "SELECT profile_id, desired_state FROM profiles WHERE name = ?1",
-            params![profile.name],
+            "SELECT profile_id, desired_state = ?2 AND observed_state <> ?3
+             FROM profiles WHERE name = ?1",
+            params![profile.name, SIGNED_IN, REAUTH_REQUIRED],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(ProfileError::from)?;
 
     let profile_id = match existing {
-        Some((_, state)) if state == SIGNED_IN => return Err(ProfileError::Conflict),
+        Some((_, true)) => return Err(ProfileError::Conflict),
         Some((profile_id, _)) => {
             transaction
                 .execute(

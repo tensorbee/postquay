@@ -944,6 +944,7 @@ mod tests {
             connection,
             &admin,
             &CreateChannelInput {
+                join_existing: false,
                 name: "infra".to_owned(),
                 display_name: None,
                 visibility: ChannelVisibility::Private,
@@ -2786,6 +2787,7 @@ mod tests {
             &mut connection,
             &fixture.admin,
             &CreateChannelInput {
+                join_existing: false,
                 name: "other".to_owned(),
                 display_name: None,
                 visibility: ChannelVisibility::Private,

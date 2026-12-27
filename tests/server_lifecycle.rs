@@ -1,7 +1,7 @@
 //! F-040 archive, restore and generation fencing on the real `postquay serve`
 //! binary.
 //!
-//! Synthetic accounts, devices, an in-process OIDC issuer and a disposable
+//! Synthetic accounts, devices, one-use invites and a disposable
 //! temporary database only. No real identity provider, channel, message,
 //! backup or credential is contacted. The tests prove the preview/ticket/phrase
 //! flow, the archive freeze list, lease and notice handling, the restore
@@ -15,9 +15,9 @@ use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::time::Duration;
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, approve, config_text, get, post, post_once, private_tempdir,
+    wait_until_ready,
 };
 use tungstenite::WebSocket;
 use tungstenite::client::IntoClientRequest;
@@ -29,24 +29,24 @@ const ORG: &str = "66666666-6666-4666-8666-666666666666";
 const ORG_TWO: &str = "67676767-6767-4767-8767-676767676767";
 const MIB: u64 = 1024 * 1024;
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG,
             name: "Synthetic",
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_TWO,
             name: "Other",
-            bootstrap_subject: "subject-e",
+            admin: "subject-e",
         },
     ];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -54,20 +54,9 @@ fn start(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-    organisation: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str, organisation: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": organisation,
+        "invite": support::server::invite(server.address, subject, organisation),
         "device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
@@ -89,11 +78,11 @@ fn account(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -134,16 +123,14 @@ fn invite(
 #[allow(clippy::too_many_arguments)]
 fn join(
     server: &TestServer,
-    issuer: &TestIssuer,
     admin_token: &str,
     channel_id: &str,
     subject: &str,
     agent_name: &str,
-    nonce: &str,
     hostname: &str,
 ) -> (String, String, String) {
-    add_member(server, issuer, admin_token, subject);
-    let value = exchange(server, issuer, subject, nonce, hostname, ORG);
+    add_member(server, admin_token, subject);
+    let value = exchange(server, subject, hostname, ORG);
     let token = access(&value);
     let account_id = account(&value);
     let (invite_id, secret) = invite(server, admin_token, channel_id, &account_id, agent_name);
@@ -653,23 +640,7 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
     restarted
 }
 
-fn set_authenticated_at(server: TestServer, account_id: &str, value: &str) -> TestServer {
-    let account = account_id.to_owned();
-    let value = value.to_owned();
-    restart_with(server, move |connection| {
-        let updated = connection
-            .execute(
-                "UPDATE refresh_credentials SET authenticated_at = ?1
-                 WHERE account_id = ?2 AND consumed_at IS NULL AND revoked_at IS NULL",
-                rusqlite::params![value, account],
-            )
-            .expect("update authenticated_at");
-        assert_eq!(updated, 1, "one active credential");
-    })
-}
-
 struct World {
-    issuer: TestIssuer,
     server: TestServer,
     admin_token: String,
     admin_agent: String,
@@ -687,9 +658,8 @@ struct World {
 }
 
 fn world() -> World {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a", ORG);
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a", ORG);
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]
@@ -714,20 +684,18 @@ fn world() -> World {
 
     let (member_token, member_account, member_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-b",
         "builder",
-        "nonce-b",
         "host-b",
     );
     let member_session = create_session(&server, &member_token, &channel_id, &member_agent);
 
     // An organisation member who never joined holds a pending invitation that
     // restore must revoke.
-    add_member(&server, &issuer, &admin_token, "subject-c");
-    let pending = exchange(&server, &issuer, "subject-c", "nonce-c", "host-c", ORG);
+    add_member(&server, &admin_token, "subject-c");
+    let pending = exchange(&server, "subject-c", "host-c", ORG);
     let pending_account = account(&pending);
     let (pending_invite_id, pending_secret) = invite(
         &server,
@@ -737,11 +705,10 @@ fn world() -> World {
         "reviewer",
     );
 
-    let other_org = exchange(&server, &issuer, "subject-e", "nonce-e", "host-e", ORG_TWO);
+    let other_org = exchange(&server, "subject-e", "host-e", ORG_TWO);
     let other_org_token = access(&other_org);
 
     World {
-        issuer,
         server,
         admin_token,
         admin_agent,
@@ -1301,7 +1268,6 @@ impl World {
 #[test]
 fn tickets_are_one_use_expiring_and_bound_to_the_preview_revision() {
     let world = world();
-    let account = world.admin_token_account();
     let server = world.server;
     let channel_id = &world.channel_id;
     let (status, first) = preview(
@@ -1356,13 +1322,6 @@ fn tickets_are_one_use_expiring_and_bound_to_the_preview_revision() {
     // server is stopped before the stored rows are edited (S7-R11).
     let ticket = second_ticket.clone();
     let server = restart_with(server, move |connection| {
-        connection
-            .execute(
-                "UPDATE refresh_credentials SET authenticated_at = '2099-01-01T00:00:00Z'
-                 WHERE account_id = ?1 AND consumed_at IS NULL AND revoked_at IS NULL",
-                rusqlite::params![account],
-            )
-            .expect("keep the sign-in fresh");
         connection
             .execute(
                 "UPDATE lifecycle_tickets SET expires_at = '2000-01-01T00:00:00Z'
@@ -1609,86 +1568,66 @@ fn restore_revokes_invitations_vacates_the_coordinator_and_fences_old_generation
 }
 
 #[test]
-fn lifecycle_admin_requires_a_recent_sign_in() {
+fn archiving_needs_an_approval_for_exactly_that_action() {
     let world = world();
-    let account = world.admin_token_account();
-    let mut server = world.server;
+    let server = &world.server;
     let channel_id = &world.channel_id;
+    let token = &world.admin_token;
 
-    // A ticket minted while signed in cannot be used after the sign-in ages.
-    let (status, previewed) = preview(
-        &server,
-        &world.admin_token,
-        channel_id,
-        "archive",
-        json!({}),
-    );
+    // Looking needs no approval.
+    let (status, previewed) = preview(server, token, channel_id, "archive", json!({}));
     assert_eq!(status, 200, "{previewed}");
-    let ticket = previewed["ticket_id"].as_str().expect("ticket").to_owned();
-    let confirm = previewed["phrase"].as_str().expect("phrase").to_owned();
+    let ticket = previewed["ticket_id"].as_str().expect("ticket");
+    let confirm = previewed["phrase"].as_str().expect("phrase");
+    let path = format!("/v1/admin/channels/{channel_id}/archive");
+    let body = |operation: &str| json!({"operation_id": operation, "ticket_id": ticket, "confirm": confirm});
+    let operation = uuid::Uuid::new_v4().to_string();
 
-    server = set_authenticated_at(server, &account, "2026-01-01T00:00:00Z");
-    let (status, refused) = preview(
-        &server,
-        &world.admin_token,
-        channel_id,
-        "archive",
-        json!({}),
+    // A wrong phrase is refused as before and never asks anyone to approve it.
+    let (status, refused) = post_once(
+        server.address,
+        &path,
+        &json!({"operation_id": operation, "ticket_id": ticket, "confirm": "ARCHIVE"}),
+        Some(token),
     );
-    assert_eq!(status, 401, "{refused}");
-    assert_eq!(refused["error"]["code"].as_str(), Some("reauth_required"));
-    let (status, refused) = archive(
-        &server,
-        &world.admin_token,
-        channel_id,
-        &uuid::Uuid::new_v4().to_string(),
-        &ticket,
-        &confirm,
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(
+        refused["error"]["code"].as_str(),
+        Some("confirmation_required")
     );
-    assert_eq!(status, 401, "{refused}");
-    assert_eq!(refused["error"]["code"].as_str(), Some("reauth_required"));
-    assert_eq!(channel_state(&server, channel_id), ("open".to_owned(), 1));
 
-    // The status read does not require a fresh sign-in.
-    let (status, status_body) = lifecycle_status(&server, &world.admin_token, channel_id);
-    assert_eq!(status, 200, "{status_body}");
-    assert_eq!(status_body["phase"].as_str(), Some("open"));
+    // A saved credential alone cannot archive, however often it asks.
+    let (status, refused) = post_once(server.address, &path, &body(&operation), Some(token));
+    assert_eq!(status, 403, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("approval_required"));
+    let approval = refused["approval_id"].as_str().expect("approval");
+    let (status, again) = post_once(server.address, &path, &body(&operation), Some(token));
+    assert_eq!(status, 403, "{again}");
+    assert_eq!(again["approval_id"].as_str(), Some(approval));
+    assert_eq!(channel_state(server, channel_id), ("open".to_owned(), 1));
 
-    // A credential that predates schema 011 reads '' and must sign in again.
-    server = set_authenticated_at(server, &account, "");
-    let (status, refused) = preview(
-        &server,
-        &world.admin_token,
-        channel_id,
-        "archive",
-        json!({}),
-    );
-    assert_eq!(status, 401, "{refused}");
-    assert_eq!(refused["error"]["code"].as_str(), Some("reauth_required"));
-
-    // A fresh exchange records the sign-in time and works.
-    let fresh = exchange(
-        &server,
-        &world.issuer,
-        "subject-a",
-        "nonce-a2",
-        "host-a2",
-        ORG,
-    );
-    let fresh_token = access(&fresh);
-    let (status, previewed) = preview(&server, &fresh_token, channel_id, "archive", json!({}));
-    assert_eq!(status, 200, "{previewed}");
-    let ticket = previewed["ticket_id"].as_str().expect("ticket").to_owned();
-    let confirm = previewed["phrase"].as_str().expect("phrase").to_owned();
-    let (status, archived) = archive(
-        &server,
-        &fresh_token,
-        channel_id,
-        &uuid::Uuid::new_v4().to_string(),
-        &ticket,
-        &confirm,
-    );
+    approve(server.address, approval);
+    let (status, archived) = post_once(server.address, &path, &body(&operation), Some(token));
     assert_eq!(status, 200, "{archived}");
+    assert_eq!(channel_state(server, channel_id).0, "archived");
+
+    // The approval was spent: the other channel needs its own.
+    let other = &world.other_channel_id;
+    let (status, previewed) = preview(server, token, other, "archive", json!({}));
+    assert_eq!(status, 200, "{previewed}");
+    let (status, refused) = post_once(
+        server.address,
+        &format!("/v1/admin/channels/{other}/archive"),
+        &json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "ticket_id": previewed["ticket_id"],
+            "confirm": previewed["phrase"],
+        }),
+        Some(token),
+    );
+    assert_eq!(status, 403, "{refused}");
+    assert_ne!(refused["approval_id"].as_str(), Some(approval));
+    assert_eq!(channel_state(server, other).0, "open");
 }
 
 #[test]
@@ -1747,10 +1686,7 @@ fn no_local_migration_is_added_for_lifecycle() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(
-        version, 15,
-        "F-040 owns server 011; F-041 owns server 012; F-044 owns server 013; F-046 owns server 014; F-048 owns server 015"
-    );
+    assert_eq!(version, 16, "a new server migration must update this check");
     for table in [
         "channel_lifecycle",
         "lifecycle_tickets",

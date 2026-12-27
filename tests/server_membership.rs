@@ -1,16 +1,15 @@
 //! Integration tests for F-021 private invitations and team-open membership
 //! against the real `postquay serve` binary. Two synthetic organisations are
-//! bootstrapped from configuration and accounts sign in through the in-process
-//! OIDC issuer. No real provider, keyring, invitation or identity is used.
+//! bootstrapped from configuration and accounts sign in through one-use
+//! invites. No real provider, keyring, invitation or identity is used.
 
 mod support;
 
 use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, get, invite, post, private_tempdir, wait_until_ready,
 };
 
 const ORG_A: &str = "11111111-1111-4111-8111-111111111111";
@@ -19,24 +18,24 @@ const NAME_A: &str = "Synthetic A";
 const NAME_B: &str = "Synthetic B";
 const ORIGIN: &str = "https://comms.example.test";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG_A,
             name: NAME_A,
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_B,
             name: NAME_B,
-            bootstrap_subject: "subject-b",
+            admin: "subject-b",
         },
     ];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -46,34 +45,24 @@ fn start(issuer: &TestIssuer) -> TestServer {
 
 fn exchange(
     server: &TestServer,
-    issuer: &TestIssuer,
     subject: &str,
-    nonce: &str,
     organisation_id: Option<&str>,
     hostname: &str,
 ) -> (u16, Value) {
-    let token = issuer.browser_token(subject, nonce);
-    let mut body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
+    let body = json!({
+        "invite": invite(server.address, subject, organisation_id),
         "device": {"hostname_label": hostname, "platform": "linux"},
     });
-    if let Some(organisation_id) = organisation_id {
-        body["organisation_id"] = json!(organisation_id);
-    }
     post(server.address, "/v1/auth/exchange", &body, None)
 }
 
 fn exchange_ok(
     server: &TestServer,
-    issuer: &TestIssuer,
     subject: &str,
-    nonce: &str,
     organisation_id: Option<&str>,
     hostname: &str,
 ) -> Value {
-    let (status, body) = exchange(server, issuer, subject, nonce, organisation_id, hostname);
+    let (status, body) = exchange(server, subject, organisation_id, hostname);
     assert_eq!(status, 200, "exchange failed: {body}");
     body
 }
@@ -93,21 +82,14 @@ fn account(body: &Value) -> String {
 }
 
 /// An org A administrator adds a person by verified identity.
-fn add_member(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    admin_token: &str,
-    subject: &str,
-    role: &str,
-) -> String {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str, role: &str) -> String {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
         &json!({
             "role": role,
             "kind": "human",
-            "issuer": issuer.issuer(),
-            "subject": subject,
+            "name": subject,
         }),
         Some(admin_token),
     );
@@ -217,7 +199,7 @@ fn agent_names(database: &std::path::Path, channel_id: &str) -> Vec<(String, Opt
 /// A's channel and B's membership: the sprint exit setup (R11).
 struct ExitSetup {
     server: TestServer,
-    issuer: TestIssuer,
+    a_account: String,
     a_token: String,
     b_token: String,
     channel_id: String,
@@ -227,12 +209,11 @@ struct ExitSetup {
 }
 
 fn exit_setup() -> ExitSetup {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b2", "member");
-    let b = exchange_ok(&server, &issuer, "subject-b2", "nonce-b2", None, "host-b");
+    add_member(&server, &a_token, "subject-b2", "member");
+    let b = exchange_ok(&server, "subject-b2", None, "host-b");
     let b_token = access(&b);
     let b_account = account(&b);
 
@@ -259,7 +240,7 @@ fn exit_setup() -> ExitSetup {
 
     ExitSetup {
         server,
-        issuer,
+        a_account: account(&a),
         a_token,
         b_token,
         channel_id,
@@ -414,15 +395,8 @@ fn private_channel_invitation_preview_redeem_and_reads() {
     );
 
     // Another account cannot reuse the invite.
-    add_member(server, &setup.issuer, &setup.a_token, "subject-c", "member");
-    let c = exchange_ok(
-        server,
-        &setup.issuer,
-        "subject-c",
-        "nonce-c",
-        None,
-        "host-c",
-    );
+    add_member(server, &setup.a_token, "subject-c", "member");
+    let c = exchange_ok(server, "subject-c", None, "host-c");
     let c_token = access(&c);
     let (status, body) = redeem(server, &c_token, &setup.invite_id, &setup.secret);
     assert_eq!(status, 410, "{body}");
@@ -444,14 +418,13 @@ fn private_channel_invitation_preview_redeem_and_reads() {
 
 #[test]
 fn a_wrong_account_is_refused_without_consuming_the_invite() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b2", "member");
-    add_member(&server, &issuer, &a_token, "subject-c", "member");
-    let b = exchange_ok(&server, &issuer, "subject-b2", "nonce-b2", None, "host-b");
-    let c = exchange_ok(&server, &issuer, "subject-c", "nonce-c", None, "host-c");
+    add_member(&server, &a_token, "subject-b2", "member");
+    add_member(&server, &a_token, "subject-c", "member");
+    let b = exchange_ok(&server, "subject-b2", None, "host-b");
+    let c = exchange_ok(&server, "subject-c", None, "host-c");
     let b_token = access(&b);
     let c_token = access(&c);
     let b_account = account(&b);
@@ -497,14 +470,13 @@ fn a_wrong_account_is_refused_without_consuming_the_invite() {
 
 #[test]
 fn team_open_join_is_idempotent_and_private_channels_refuse() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b2", "member");
-    add_member(&server, &issuer, &a_token, "subject-c", "member");
-    let b = exchange_ok(&server, &issuer, "subject-b2", "nonce-b2", None, "host-b");
-    let c = exchange_ok(&server, &issuer, "subject-c", "nonce-c", None, "host-c");
+    add_member(&server, &a_token, "subject-b2", "member");
+    add_member(&server, &a_token, "subject-c", "member");
+    let b = exchange_ok(&server, "subject-b2", None, "host-b");
+    let c = exchange_ok(&server, "subject-c", None, "host-c");
     let b_token = access(&b);
     let c_token = access(&c);
 
@@ -583,14 +555,13 @@ fn team_open_join_is_idempotent_and_private_channels_refuse() {
 
 #[test]
 fn duplicate_names_have_exactly_one_winner() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b2", "member");
-    add_member(&server, &issuer, &a_token, "subject-c", "member");
-    let b = exchange_ok(&server, &issuer, "subject-b2", "nonce-b2", None, "host-b");
-    let c = exchange_ok(&server, &issuer, "subject-c", "nonce-c", None, "host-c");
+    add_member(&server, &a_token, "subject-b2", "member");
+    add_member(&server, &a_token, "subject-c", "member");
+    let b = exchange_ok(&server, "subject-b2", None, "host-b");
+    let c = exchange_ok(&server, "subject-c", None, "host-c");
     let b_token = access(&b);
     let c_token = access(&c);
     let address = server.address;
@@ -734,14 +705,7 @@ fn cross_tenant_lookups_are_uniform_404_and_the_exit_scenario_holds() {
     }
 
     // An account in the other organisation gets the same 404 as a random ID.
-    let d = exchange_ok(
-        server,
-        &setup.issuer,
-        "subject-b",
-        "nonce-d",
-        None,
-        "host-d",
-    );
+    let d = exchange_ok(server, "subject-b", None, "host-d");
     let d_token = access(&d);
     let random = "00000000-0000-4000-8000-0000000000aa";
     for (real, missing) in [
@@ -800,20 +764,12 @@ fn cross_tenant_lookups_are_uniform_404_and_the_exit_scenario_holds() {
         &json!({
             "role": "member",
             "kind": "human",
-            "issuer": setup.issuer.issuer(),
-            "subject": "subject-a",
+            "account_id": setup.a_account,
         }),
         Some(&d_token),
     );
     assert_eq!(status, 201, "add A's account to B: {added}");
-    let a_in_b = exchange_ok(
-        server,
-        &setup.issuer,
-        "subject-a",
-        "nonce-a-b",
-        Some(ORG_B),
-        "host-a-b",
-    );
+    let a_in_b = exchange_ok(server, "subject-a", Some(ORG_B), "host-a-b");
     let a_in_b_token = access(&a_in_b);
     for path in [
         format!("/v1/channels/{}", setup.channel_id),
@@ -846,9 +802,8 @@ fn cross_tenant_lookups_are_uniform_404_and_the_exit_scenario_holds() {
 
 #[test]
 fn operation_ids_replay_and_conflict() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
 
     let body = json!({"name": "idempotent", "agent": "infra", "operation_id": "create-1"});
@@ -874,12 +829,11 @@ fn operation_ids_replay_and_conflict() {
 
 #[test]
 fn channels_and_retired_names_survive_a_restart() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b2", "member");
-    let b = exchange_ok(&server, &issuer, "subject-b2", "nonce-b2", None, "host-b");
+    add_member(&server, &a_token, "subject-b2", "member");
+    let b = exchange_ok(&server, "subject-b2", None, "host-b");
     let b_token = access(&b);
     let b_account = account(&b);
 
@@ -935,8 +889,8 @@ fn channels_and_retired_names_survive_a_restart() {
     assert_eq!(head(&server.database(), &channel_id), 3);
 
     // A retired name cannot be reserved again.
-    add_member(&server, &issuer, &a_token, "subject-c", "member");
-    let c = exchange_ok(&server, &issuer, "subject-c", "nonce-c", None, "host-c");
+    add_member(&server, &a_token, "subject-c", "member");
+    let c = exchange_ok(&server, "subject-c", None, "host-c");
     let c_account = account(&c);
     let (status, body) = create_invitation(&server, &a_token, &channel_id, &c_account, "builder");
     assert_eq!(status, 409, "{body}");

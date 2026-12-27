@@ -585,7 +585,6 @@ fn login_ipc_contracts_reject_invalid_input_before_the_credential_store() {
     let mut request = base("login_complete");
     request["profile"] = json!("engineering");
     request["origin"] = json!("https://comms.example.test");
-    request["issuer"] = json!("https://id.example.test");
     request["account"] = json!({"account_id": "00000000-0000-4000-8000-000000000001"});
     request["device"] = json!({
         "device_id": "00000000-0000-4000-8000-000000000002",
@@ -602,7 +601,6 @@ fn login_ipc_contracts_reject_invalid_input_before_the_credential_store() {
     let mut request = base("login_complete");
     request["profile"] = json!("engineering");
     request["origin"] = json!("https://comms.example.test");
-    request["issuer"] = json!("https://id.example.test");
     request["account"] = json!({"account_id": "00000000-0000-4000-8000-000000000001"});
     request["device"] = json!({
         "device_id": "00000000-0000-4000-8000-000000000002",
@@ -619,7 +617,6 @@ fn login_ipc_contracts_reject_invalid_input_before_the_credential_store() {
     let mut request = base("login_complete");
     request["profile"] = json!("engineering");
     request["origin"] = json!("https://comms.example.test");
-    request["issuer"] = json!("https://id.example.test");
     request["account"] = json!({"account_id": "not-a-uuid"});
     request["device"] = json!({
         "device_id": "00000000-0000-4000-8000-000000000002",
@@ -1772,7 +1769,13 @@ fn delivers_responses_larger_than_4096_without_truncation() {
         &["agent", "send", "--stdin", "--json"],
         payload.to_string().as_bytes(),
     );
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "{:?} {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let value = envelope(&output);
     let thread_id = value["data"]["thread_id"].as_str().unwrap().to_owned();
 

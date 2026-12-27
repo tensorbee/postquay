@@ -1,8 +1,8 @@
 //! F-038 live coordination terminal acceptance across two devices.
 //!
 //! The whole file is Linux-only: it drives two real `postquay tui` processes
-//! through PTYs against one loopback `postquay serve` with the synthetic OIDC
-//! issuer and a disposable Secret Service. It never touches a real provider,
+//! through PTYs against one loopback `postquay serve` with one-use
+//! invites and a disposable Secret Service. It never touches a real provider,
 //! keyring, channel or message. Native macOS and Windows keyboard acceptance is
 //! deferred to F-065; this PTY evidence is Linux-only and is not a platform
 //! claim.
@@ -24,8 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
-use support::server::{TestServer, private_tempdir, wait_until_ready};
+use support::server::{TestServer, invite, invite_link, private_tempdir, wait_until_ready};
 use uuid::Uuid;
 
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_TUI_COORDINATION";
@@ -282,33 +281,27 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local address").port()
 }
 
-fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
     let config = directory.join("server.toml");
     let text = format!(
         "public_origin = \"{origin}\"\n\
          [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-         [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-         allow_loopback_issuer = true\ndevice_code = true\n\
+         [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-         bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+         admin = \"synthetic-subject\"\n",
         directory.display(),
-        issuer.issuer(),
-        issuer.issuer()
     );
     fs::write(&config, text).expect("write server config");
     config
 }
 
-fn exchange_token(issuer: &TestIssuer, server: &TestServer, subject: &str, nonce: &str) -> String {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange_token(server: &TestServer, subject: &str) -> String {
     let (status, body) = support::server::post(
         server.address,
         "/v1/auth/exchange",
         &serde_json::json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": nonce,
+            "invite": invite(server.address, subject, None),
             "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
         }),
         None,
@@ -320,19 +313,13 @@ fn exchange_token(issuer: &TestIssuer, server: &TestServer, subject: &str, nonce
         .to_owned()
 }
 
-fn invite(
-    issuer: &TestIssuer,
+fn channel_invite(
     server: &TestServer,
     remote_channel_id: &str,
     account_id: &str,
     agent: &str,
 ) -> String {
-    let admin = exchange_token(
-        issuer,
-        server,
-        "synthetic-subject",
-        &Uuid::new_v4().to_string(),
-    );
+    let admin = exchange_token(server, "synthetic-subject");
     let (status, body) = support::server::post(
         server.address,
         &format!("/v1/channels/{remote_channel_id}/invitations"),
@@ -642,16 +629,10 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let port = free_port();
         let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
 
@@ -660,18 +641,15 @@ mod acceptance {
         let home_b = home("device-b");
         let guard_a = start(&home_a);
         let guard_b = start(&home_b);
-
-        issuer.set_next_subject("synthetic-subject");
         let login_a = ok(
             &home_a,
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let account_a = login_a["data"]["account"]["account_id"]
@@ -680,36 +658,27 @@ mod acceptance {
             .to_owned();
 
         // The second device belongs to a different, non-admin account.
-        let admin_token = exchange_token(
-            &issuer,
-            &server,
-            "synthetic-subject",
-            &Uuid::new_v4().to_string(),
-        );
+        let admin_token = exchange_token(&server, "synthetic-subject");
         let (status, member) = support::server::post(
             server.address,
             "/v1/admin/members",
             &serde_json::json!({
                 "role": "member",
                 "kind": "human",
-                "issuer": issuer.issuer(),
-                "subject": "synthetic-second",
+                "name": "synthetic-second",
             }),
             Some(&admin_token),
         );
         assert_eq!(status, 201, "add member failed: {member}");
-
-        issuer.set_next_subject("synthetic-second");
         let login_b = ok(
             &home_b,
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-second"),
                 "--profile",
                 "ops",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let account_b = login_b["data"]["account"]["account_id"]
@@ -742,7 +711,7 @@ mod acceptance {
         let workspace_a = private_tempdir();
         let binding_a = bind(&home_a, workspace_a.path(), "remote", "infra");
 
-        let invitation = invite(&issuer, &server, &remote_channel_id, &account_b, "builder");
+        let invitation = channel_invite(&server, &remote_channel_id, &account_b, "builder");
         let secret = invitation
             .rsplit_once('#')
             .map(|(_, secret)| secret.to_owned())
@@ -965,7 +934,7 @@ mod acceptance {
             .expect("second channel id")
             .to_owned();
         ok(&home_a, &["channel", "start", "second", "--profile", "eng"]);
-        let second_invitation = invite(&issuer, &server, &second_remote_id, &account_b, "builder");
+        let second_invitation = channel_invite(&server, &second_remote_id, &account_b, "builder");
         let second_secret = second_invitation
             .rsplit_once('#')
             .map(|(_, secret)| secret.to_owned())
@@ -1025,7 +994,7 @@ mod acceptance {
             let raw = view.raw();
             assert!(!raw.contains(&secret), "invitation secret leaked");
             assert!(!raw.contains(&second_secret), "second invitation leaked");
-            assert!(!raw.contains("issuer-access-token"), "token leaked");
+            assert!(!raw.contains("pqa_"), "token leaked");
         }
 
         view_a.send(b"q");

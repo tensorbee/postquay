@@ -128,7 +128,7 @@ Commands:
 cargo test --locked --test exit_s09
 ```
 
-The drill starts one real `postquay serve`, a synthetic in-process OIDC issuer and two disposable homes (`requester` and `handler`) in one synthetic organisation and channel. It installs the bundled skill project-locally for each of the five documented host profiles, runs fixed POSIX shell drivers through the approved session path, asks and answers a question, completes a consented handover to the second agent, runs the four refusals and records the wake mode. It launches no real coding host and spends no model credits (S9-O1). It runs only inside a disposable Secret Service on Linux (S11-R6).
+The drill starts one real `postquay serve`, two disposable homes (`requester` and `handler`) in one synthetic organisation and channel. It installs the bundled skill project-locally for each of the five documented host profiles, runs fixed POSIX shell drivers through the approved session path, asks and answers a question, completes a consented handover to the second agent, runs the four refusals and records the wake mode. It launches no real coding host and spends no model credits (S9-O1). It runs only inside a disposable Secret Service on Linux (S11-R6).
 
 Latest local result: 1 passed, 0 failed; the inner test finished in 6.28 s (6.88 s wall including the disposable-session re-exec). No daemon survived the test.
 
@@ -140,7 +140,7 @@ Commands:
 cargo test --locked --test exit_s08
 ```
 
-The drill starts one real `postquay serve`, the synthetic OIDC issuer and two disposable homes (`desk` and `laptop`) in one channel holding old resolved threads, a recent open thread and new work. The laptop trims its local cache while offline; the desk trims the server with a fresh sign-in, preview ticket and `TRIM` phrase. A pre-trim backup is restored with the exported deletion log, and the returning laptop clears retired bodies, holds its queued reply as `thread_retired` and delivers a legitimate new message exactly once. Time moves only through a stopped server's SQLite fixture.
+The drill starts one real `postquay serve`, two disposable homes (`desk` and `laptop`) in one channel holding old resolved threads, a recent open thread and new work. The laptop trims its local cache while offline; the desk trims the server with a fresh sign-in, preview ticket and `TRIM` phrase. A pre-trim backup is restored with the exported deletion log, and the returning laptop clears retired bodies, holds its queued reply as `thread_retired` and delivers a legitimate new message exactly once. Time moves only through a stopped server's SQLite fixture.
 
 Latest local result: 1 passed, 0 failed; the inner test finished in 4.75 s (5.14 s wall). No daemon survived the test.
 

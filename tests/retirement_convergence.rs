@@ -3,7 +3,7 @@
 //! A laptop holds full bodies while the desk trims the server. On reconnect the
 //! laptop clears the retired bodies, keeps its events and cursor, holds its
 //! queued reply `thread_retired`, publishes nothing, and delivers a legitimate
-//! new message exactly once. Synthetic accounts, an in-process OIDC issuer, a
+//! new message exactly once. Synthetic accounts, a
 //! loopback server and disposable databases only. Time is never overridden; the
 //! disposable Secret Service is the F-024 pattern.
 
@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
-use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+use support::server::{
+    TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+};
 use uuid::Uuid;
 
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_RETIREMENT";
@@ -92,19 +93,16 @@ fn private_dir(path: &Path) {
     }
 }
 
-fn write_config(directory: &Path, origin: &str, issuer: &TestIssuer) -> PathBuf {
+fn write_config(directory: &Path, origin: &str) -> PathBuf {
     let config = directory.join("server.toml");
     let text = format!(
         "public_origin = \"{origin}\"\n\
          [server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
-         [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-         allow_loopback_issuer = true\ndevice_code = true\n\
+         [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-         bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+         admin = \"synthetic-subject\"\n",
         directory.display(),
-        issuer.issuer(),
-        issuer.issuer()
     );
     std::fs::write(&config, text).expect("write server config");
     config
@@ -208,16 +206,12 @@ fn start_gnome_keyring() {
     sleep(Duration::from_millis(500));
 }
 
-fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-    let token = issuer.browser_token("synthetic-subject", "nonce-admin");
+fn admin_token(server: &TestServer) -> String {
     let (status, body) = post(
         server.address,
         "/v1/auth/exchange",
         &json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": "nonce-admin",
-            "organisation_id": ORG,
+            "invite": invite(server.address, "synthetic-subject", ORG),
             "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
         }),
         None,
@@ -415,9 +409,8 @@ fn a_reconnected_client_clears_retired_bodies() {
         return;
     }
     start_gnome_keyring();
-    let issuer = TestIssuer::start();
     let server_dir = private_tempdir();
-    let config = write_config(server_dir.path(), "https://comms.example.test", &issuer);
+    let config = write_config(server_dir.path(), "https://comms.example.test");
     let server = TestServer::start(&config, server_dir);
     wait_until_ready(server.address);
     let origin = format!("http://{}", server.address);
@@ -427,13 +420,12 @@ fn a_reconnected_client_clears_retired_bodies() {
     let login = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &invite_link(&origin, "synthetic-subject"),
             "--profile",
             "eng",
-            "--origin",
-            &origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     assert!(login.status.success(), "login failed: {}", envelope(&login));
@@ -459,7 +451,7 @@ fn a_reconnected_client_clears_retired_bodies() {
         .to_owned();
 
     // The desk publishes one status thread and the laptop caches its body.
-    let admin = admin_token(&issuer, &server);
+    let admin = admin_token(&server);
     let generation = channel_generation(&server, &admin, &remote_channel_id);
     let session = create_session(&server, &admin, &remote_channel_id, &agent_id);
     let retired_id = publish_status(
@@ -668,9 +660,8 @@ fn a_large_trim_pages_the_feed_and_clears_every_retired_copy() {
         return;
     }
     start_gnome_keyring();
-    let issuer = TestIssuer::start();
     let server_dir = private_tempdir();
-    let config = write_config(server_dir.path(), "https://comms.example.test", &issuer);
+    let config = write_config(server_dir.path(), "https://comms.example.test");
     let server = TestServer::start(&config, server_dir);
     wait_until_ready(server.address);
     let origin = format!("http://{}", server.address);
@@ -680,13 +671,12 @@ fn a_large_trim_pages_the_feed_and_clears_every_retired_copy() {
     let login = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &invite_link(&origin, "synthetic-subject"),
             "--profile",
             "eng",
-            "--origin",
-            &origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     assert!(login.status.success(), "login failed: {}", envelope(&login));
@@ -711,7 +701,7 @@ fn a_large_trim_pages_the_feed_and_clears_every_retired_copy() {
         .expect("agent id")
         .to_owned();
 
-    let admin = admin_token(&issuer, &server);
+    let admin = admin_token(&server);
     let generation = channel_generation(&server, &admin, &remote_channel_id);
     let session = create_session(&server, &admin, &remote_channel_id, &agent_id);
 

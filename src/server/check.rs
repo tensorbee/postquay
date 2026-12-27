@@ -366,7 +366,7 @@ mod tests {
 
     fn config_text(data_dir: &Path) -> String {
         format!(
-            "[server]\nlisten = \"127.0.0.1:8787\"\ndata_dir = '{}'\n[auth]\nissuer = \"https://id.example.test\"\nclient_id = \"postquay-client\"\n",
+            "[server]\nlisten = \"127.0.0.1:8787\"\ndata_dir = '{}'\n[auth]\naccess_token_ttl_seconds = 900\n",
             data_dir.display()
         )
     }
@@ -554,7 +554,7 @@ mod wal_tests {
         std::fs::write(
             &config,
             format!(
-                "[server]\nlisten = \"127.0.0.1:8787\"\ndata_dir = '{}'\n[auth]\nissuer = \"https://id.example.test\"\nclient_id = \"postquay-client\"\n",
+                "[server]\nlisten = \"127.0.0.1:8787\"\ndata_dir = '{}'\n[auth]\naccess_token_ttl_seconds = 900\n",
                 directory.path().display()
             ),
         )

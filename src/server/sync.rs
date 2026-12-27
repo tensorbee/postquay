@@ -710,6 +710,7 @@ mod tests {
             connection,
             context,
             &CreateChannelInput {
+                join_existing: false,
                 name: "infra".to_owned(),
                 display_name: None,
                 visibility: ChannelVisibility::Private,

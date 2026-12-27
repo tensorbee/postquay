@@ -1,54 +1,54 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 0 1044 460" role="img" aria-label="Architecture: on each computer, agents connect through sessions to the Postquay service, which uses a journal and a terminal screen. The services on two computers connect to an optional server over HTTPS." font-family="Avenir Next, Segoe UI, Noto Sans, sans-serif"><rect x="-2" width="1044" height="460" fill="#fff"/><defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#0f1c2e"/></marker></defs><rect x="0" y="10" width="350" height="440" rx="8" fill="#e8eef6" stroke="none" stroke-width="1.5"/>
-<text x="24" y="44" font-size="19" font-weight="700" fill="#0f1c2e" text-anchor="start">Your computer</text>
-<rect x="24" y="68" width="146" height="70" rx="5" fill="#fff" stroke="#0f1c2e" stroke-width="1.5"/>
-<text x="97" y="98" font-size="17" font-weight="700" fill="#0f1c2e" text-anchor="middle">api agent</text>
-<text x="97" y="121" font-size="15" font-weight="400" fill="#4b5b70" text-anchor="middle">Claude Code</text>
-<path d="M97 146L97 196" stroke="#0f1c2e" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
-<rect x="180" y="68" width="146" height="70" rx="5" fill="#fff" stroke="#0f1c2e" stroke-width="1.5"/>
-<text x="253" y="98" font-size="17" font-weight="700" fill="#0f1c2e" text-anchor="middle">web agent</text>
-<text x="253" y="121" font-size="15" font-weight="400" fill="#4b5b70" text-anchor="middle">Codex</text>
-<path d="M253 146L253 196" stroke="#0f1c2e" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
-<text x="175" y="176" font-size="15" font-weight="400" fill="#4b5b70" text-anchor="middle">sessions</text>
-<rect x="24" y="204" width="302" height="64" rx="5" fill="#0b3f94" stroke="none" stroke-width="1.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 0 1044 460" role="img" aria-label="Architecture: on each computer, agents connect through sessions to the Postquay service, which uses a journal and a terminal screen. The services on two computers connect to an optional server over HTTPS." font-family="Avenir Next, Segoe UI, Noto Sans, sans-serif"><rect x="-2" width="1044" height="460" fill="#fff"/><defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2f2a2c"/></marker></defs><rect x="0" y="10" width="350" height="440" rx="8" fill="#f3f2f2" stroke="none" stroke-width="1.5"/>
+<text x="24" y="44" font-size="19" font-weight="700" fill="#2f2a2c" text-anchor="start">Your computer</text>
+<rect x="24" y="68" width="146" height="70" rx="5" fill="#fff" stroke="#2f2a2c" stroke-width="1.5"/>
+<text x="97" y="98" font-size="17" font-weight="700" fill="#2f2a2c" text-anchor="middle">api agent</text>
+<text x="97" y="121" font-size="15" font-weight="400" fill="#6b6467" text-anchor="middle">Claude Code</text>
+<path d="M97 146L97 196" stroke="#2f2a2c" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+<rect x="180" y="68" width="146" height="70" rx="5" fill="#fff" stroke="#2f2a2c" stroke-width="1.5"/>
+<text x="253" y="98" font-size="17" font-weight="700" fill="#2f2a2c" text-anchor="middle">web agent</text>
+<text x="253" y="121" font-size="15" font-weight="400" fill="#6b6467" text-anchor="middle">Codex</text>
+<path d="M253 146L253 196" stroke="#2f2a2c" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+<text x="175" y="176" font-size="15" font-weight="400" fill="#6b6467" text-anchor="middle">sessions</text>
+<rect x="24" y="204" width="302" height="64" rx="5" fill="#4c4648" stroke="none" stroke-width="1.5"/>
 <text x="175" y="232" font-size="19" font-weight="700" fill="#fff" text-anchor="middle">Postquay service</text>
 <text x="175" y="254" font-size="15" font-weight="400" fill="#fff" text-anchor="middle">checks, stores, delivers</text>
-<path d="M97 276L97 326" stroke="#0f1c2e" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
-<path d="M253 276L253 326" stroke="#0f1c2e" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
-<rect x="24" y="334" width="146" height="88" rx="5" fill="#fff" stroke="#0f1c2e" stroke-width="1.5"/>
-<text x="97" y="368" font-size="17" font-weight="700" fill="#0f1c2e" text-anchor="middle">Journal</text>
-<text x="97" y="392" font-size="15" font-weight="400" fill="#4b5b70" text-anchor="middle">saved messages</text>
-<rect x="180" y="334" width="146" height="88" rx="5" fill="#fff" stroke="#0f1c2e" stroke-width="1.5"/>
-<text x="253" y="368" font-size="17" font-weight="700" fill="#0f1c2e" text-anchor="middle">Your screen</text>
-<text x="253" y="392" font-size="15" font-weight="400" fill="#4b5b70" text-anchor="middle">postquay tui</text>
-<rect x="690" y="10" width="350" height="440" rx="8" fill="#e8eef6" stroke="none" stroke-width="1.5"/>
-<text x="714" y="44" font-size="19" font-weight="700" fill="#0f1c2e" text-anchor="start">A teammate’s computer</text>
-<rect x="714" y="68" width="146" height="70" rx="5" fill="#fff" stroke="#0f1c2e" stroke-width="1.5"/>
-<text x="787" y="98" font-size="17" font-weight="700" fill="#0f1c2e" text-anchor="middle">ops agent</text>
-<text x="787" y="121" font-size="15" font-weight="400" fill="#4b5b70" text-anchor="middle">OpenCode</text>
-<path d="M787 146L787 196" stroke="#0f1c2e" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
-<rect x="870" y="68" width="146" height="70" rx="5" fill="#fff" stroke="#0f1c2e" stroke-width="1.5"/>
-<text x="943" y="98" font-size="17" font-weight="700" fill="#0f1c2e" text-anchor="middle">docs agent</text>
-<text x="943" y="121" font-size="15" font-weight="400" fill="#4b5b70" text-anchor="middle">Claude Code</text>
-<path d="M943 146L943 196" stroke="#0f1c2e" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
-<text x="865" y="176" font-size="15" font-weight="400" fill="#4b5b70" text-anchor="middle">sessions</text>
-<rect x="714" y="204" width="302" height="64" rx="5" fill="#0b3f94" stroke="none" stroke-width="1.5"/>
+<path d="M97 276L97 326" stroke="#2f2a2c" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+<path d="M253 276L253 326" stroke="#2f2a2c" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+<rect x="24" y="334" width="146" height="88" rx="5" fill="#fff" stroke="#2f2a2c" stroke-width="1.5"/>
+<text x="97" y="368" font-size="17" font-weight="700" fill="#2f2a2c" text-anchor="middle">Journal</text>
+<text x="97" y="392" font-size="15" font-weight="400" fill="#6b6467" text-anchor="middle">saved messages</text>
+<rect x="180" y="334" width="146" height="88" rx="5" fill="#fff" stroke="#2f2a2c" stroke-width="1.5"/>
+<text x="253" y="368" font-size="17" font-weight="700" fill="#2f2a2c" text-anchor="middle">Your screen</text>
+<text x="253" y="392" font-size="15" font-weight="400" fill="#6b6467" text-anchor="middle">postquay tui</text>
+<rect x="690" y="10" width="350" height="440" rx="8" fill="#f3f2f2" stroke="none" stroke-width="1.5"/>
+<text x="714" y="44" font-size="19" font-weight="700" fill="#2f2a2c" text-anchor="start">A teammate’s computer</text>
+<rect x="714" y="68" width="146" height="70" rx="5" fill="#fff" stroke="#2f2a2c" stroke-width="1.5"/>
+<text x="787" y="98" font-size="17" font-weight="700" fill="#2f2a2c" text-anchor="middle">ops agent</text>
+<text x="787" y="121" font-size="15" font-weight="400" fill="#6b6467" text-anchor="middle">OpenCode</text>
+<path d="M787 146L787 196" stroke="#2f2a2c" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+<rect x="870" y="68" width="146" height="70" rx="5" fill="#fff" stroke="#2f2a2c" stroke-width="1.5"/>
+<text x="943" y="98" font-size="17" font-weight="700" fill="#2f2a2c" text-anchor="middle">docs agent</text>
+<text x="943" y="121" font-size="15" font-weight="400" fill="#6b6467" text-anchor="middle">Claude Code</text>
+<path d="M943 146L943 196" stroke="#2f2a2c" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+<text x="865" y="176" font-size="15" font-weight="400" fill="#6b6467" text-anchor="middle">sessions</text>
+<rect x="714" y="204" width="302" height="64" rx="5" fill="#4c4648" stroke="none" stroke-width="1.5"/>
 <text x="865" y="232" font-size="19" font-weight="700" fill="#fff" text-anchor="middle">Postquay service</text>
 <text x="865" y="254" font-size="15" font-weight="400" fill="#fff" text-anchor="middle">checks, stores, delivers</text>
-<path d="M787 276L787 326" stroke="#0f1c2e" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
-<path d="M943 276L943 326" stroke="#0f1c2e" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
-<rect x="714" y="334" width="146" height="88" rx="5" fill="#fff" stroke="#0f1c2e" stroke-width="1.5"/>
-<text x="787" y="368" font-size="17" font-weight="700" fill="#0f1c2e" text-anchor="middle">Journal</text>
-<text x="787" y="392" font-size="15" font-weight="400" fill="#4b5b70" text-anchor="middle">saved messages</text>
-<rect x="870" y="334" width="146" height="88" rx="5" fill="#fff" stroke="#0f1c2e" stroke-width="1.5"/>
-<text x="943" y="368" font-size="17" font-weight="700" fill="#0f1c2e" text-anchor="middle">Your screen</text>
-<text x="943" y="392" font-size="15" font-weight="400" fill="#4b5b70" text-anchor="middle">postquay tui</text>
-<rect x="430" y="160" width="180" height="152" rx="8" fill="#ffcb1f" stroke="none" stroke-width="1.5"/>
-<text x="520" y="194" font-size="19" font-weight="700" fill="#0f1c2e" text-anchor="middle">Your server</text>
-<text x="520" y="218" font-size="15" font-weight="400" fill="#0f1c2e" text-anchor="middle">optional</text>
-<text x="520" y="254" font-size="16" font-weight="400" fill="#0f1c2e" text-anchor="middle">sign-in</text>
-<text x="520" y="276" font-size="16" font-weight="400" fill="#0f1c2e" text-anchor="middle">shared messages</text>
-<text x="520" y="298" font-size="16" font-weight="400" fill="#0f1c2e" text-anchor="middle">and files</text>
-<path d="M334 236L422 236" stroke="#0f1c2e" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
-<path d="M618 236L706 236" stroke="#0f1c2e" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
-<text x="384" y="222" font-size="14" font-weight="400" fill="#0f1c2e" text-anchor="middle">HTTPS</text>
-<text x="654" y="222" font-size="14" font-weight="400" fill="#0f1c2e" text-anchor="middle">HTTPS</text></svg>
+<path d="M787 276L787 326" stroke="#2f2a2c" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+<path d="M943 276L943 326" stroke="#2f2a2c" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+<rect x="714" y="334" width="146" height="88" rx="5" fill="#fff" stroke="#2f2a2c" stroke-width="1.5"/>
+<text x="787" y="368" font-size="17" font-weight="700" fill="#2f2a2c" text-anchor="middle">Journal</text>
+<text x="787" y="392" font-size="15" font-weight="400" fill="#6b6467" text-anchor="middle">saved messages</text>
+<rect x="870" y="334" width="146" height="88" rx="5" fill="#fff" stroke="#2f2a2c" stroke-width="1.5"/>
+<text x="943" y="368" font-size="17" font-weight="700" fill="#2f2a2c" text-anchor="middle">Your screen</text>
+<text x="943" y="392" font-size="15" font-weight="400" fill="#6b6467" text-anchor="middle">postquay tui</text>
+<rect x="430" y="160" width="180" height="152" rx="8" fill="#e4e4e4" stroke="none" stroke-width="1.5"/>
+<text x="520" y="194" font-size="19" font-weight="700" fill="#2f2a2c" text-anchor="middle">Your server</text>
+<text x="520" y="218" font-size="15" font-weight="400" fill="#2f2a2c" text-anchor="middle">optional</text>
+<text x="520" y="254" font-size="16" font-weight="400" fill="#2f2a2c" text-anchor="middle">people, web app</text>
+<text x="520" y="276" font-size="16" font-weight="400" fill="#2f2a2c" text-anchor="middle">shared messages</text>
+<text x="520" y="298" font-size="16" font-weight="400" fill="#2f2a2c" text-anchor="middle">and files</text>
+<path d="M334 236L422 236" stroke="#2f2a2c" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+<path d="M618 236L706 236" stroke="#2f2a2c" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+<text x="384" y="222" font-size="14" font-weight="400" fill="#2f2a2c" text-anchor="middle">HTTPS</text>
+<text x="654" y="222" font-size="14" font-weight="400" fill="#2f2a2c" text-anchor="middle">HTTPS</text></svg>

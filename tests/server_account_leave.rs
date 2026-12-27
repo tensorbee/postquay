@@ -1,6 +1,6 @@
 //! F-039 human account leave on the real `postquay serve` binary.
 //!
-//! Synthetic accounts, devices, an in-process OIDC issuer and a disposable
+//! Synthetic accounts, devices, one-use invites and a disposable
 //! temporary database only. No real identity provider, channel, message or
 //! credential is contacted. The tests prove the account-keyed transaction, the
 //! last-channel-admin guard, the uniform 404, replay idempotency and that
@@ -9,25 +9,25 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, patch, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, invite, patch, post, private_tempdir,
+    wait_until_ready,
 };
 
 const ORG: &str = "88888888-8888-4888-8888-888888888888";
 const ORG_TWO: &str = "77777777-7777-4777-8777-777777777777";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -35,24 +35,24 @@ fn start(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn start_two_orgs(issuer: &TestIssuer) -> TestServer {
+fn start_two_orgs() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG,
             name: "Synthetic",
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_TWO,
             name: "Other",
-            bootstrap_subject: "subject-e",
+            admin: "subject-e",
         },
     ];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -60,21 +60,9 @@ fn start_two_orgs(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-    organisation: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str, organisation: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": organisation,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, organisation),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -102,11 +90,11 @@ fn device(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -126,16 +114,14 @@ fn create_channel(server: &TestServer, token: &str, name: &str, agent: &str) -> 
 #[allow(clippy::too_many_arguments)]
 fn join(
     server: &TestServer,
-    issuer: &TestIssuer,
     admin_token: &str,
     channel_id: &str,
     subject: &str,
     agent_name: &str,
-    nonce: &str,
     hostname: &str,
 ) -> (String, String, String, String) {
-    add_member(server, issuer, admin_token, subject);
-    let value = exchange(server, issuer, subject, nonce, hostname, ORG);
+    add_member(server, admin_token, subject);
+    let value = exchange(server, subject, hostname, ORG);
     let token = access(&value);
     let account_id = account(&value);
     let device_id = device(&value);
@@ -451,7 +437,6 @@ fn active_device_grants(server: &TestServer, account_id: &str) -> i64 {
 }
 
 struct World {
-    _issuer: TestIssuer,
     server: TestServer,
     admin_token: String,
     _admin_account: String,
@@ -469,9 +454,8 @@ struct World {
 }
 
 fn world() -> World {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a", ORG);
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a", ORG);
     let admin_token = access(&admin);
     let admin_account = account(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
@@ -487,29 +471,24 @@ fn world() -> World {
 
     let (member_token, member_account, member_device, member_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-b",
         "builder",
-        "nonce-b",
         "host-b",
     );
     let member_session = create_session(&server, &member_token, &channel_id, &member_agent);
     let (third_token, _third_account, _third_device, third_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-c",
         "reviewer",
-        "nonce-c",
         "host-c",
     );
     let third_session = create_session(&server, &third_token, &channel_id, &third_agent);
 
     World {
-        _issuer: issuer,
         server,
         admin_token,
         _admin_account: admin_account,
@@ -863,15 +842,8 @@ fn a_non_member_and_another_organisation_get_the_uniform_not_found() {
     let channel_id = &world.channel_id;
 
     // A subject in the organisation who never joined the channel.
-    add_member(server, &world._issuer, &world.admin_token, "subject-d");
-    let outsider = exchange(
-        server,
-        &world._issuer,
-        "subject-d",
-        "nonce-d",
-        "host-d",
-        ORG,
-    );
+    add_member(server, &world.admin_token, "subject-d");
+    let outsider = exchange(server, "subject-d", "host-d", ORG);
     let outsider_token = access(&outsider);
     let (status, refused) = account_leave(
         server,
@@ -882,9 +854,8 @@ fn a_non_member_and_another_organisation_get_the_uniform_not_found() {
     assert_eq!(status, 404, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("not_found"));
 
-    let issuer = TestIssuer::start();
-    let other = start_two_orgs(&issuer);
-    let other_admin = exchange(&other, &issuer, "subject-e", "nonce-e", "host-e", ORG_TWO);
+    let other = start_two_orgs();
+    let other_admin = exchange(&other, "subject-e", "host-e", ORG_TWO);
     let other_token = access(&other_admin);
     let (status, refused) = account_leave(
         &other,
@@ -903,10 +874,7 @@ fn account_leave_adds_no_server_migration() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(
-        version, 15,
-        "F-048 owns server schema 015; account leave adds no table"
-    );
+    assert_eq!(version, 16, "a new server migration must update this check");
     let tables: i64 = connection
         .query_row(
             "SELECT count(*) FROM sqlite_master

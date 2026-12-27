@@ -1,0 +1,75 @@
+import { Link } from '@/components/link'
+import { Page } from '@/components/layout'
+import { Button } from '@/components/ui/button'
+import { Problem } from '@/components/ui/field'
+import { api, useAction, useData, type Approval, type Me } from '@/lib/api'
+import { describe } from '@/lib/approvals'
+import { signWithPasskey } from '@/lib/passkeys'
+
+export function Approve({ id, me }: { id: string; me: Me }) {
+  const approval = useData<Approval>(`/approvals/${id}`)
+  const { busy, error, run } = useAction()
+  if (!approval.data) {
+    return approval.error ? (
+      <Page title="Nothing to approve">
+        <Problem>{approval.error}</Problem>
+      </Page>
+    ) : null
+  }
+  const { title, effect } = describe(approval.data)
+  const expired = new Date(approval.data.expires_at).getTime() < Date.now()
+  if (approval.data.used || expired) {
+    return (
+      <Page title={title}>
+        <p>
+          {approval.data.used
+            ? 'This was approved and has been done.'
+            : 'This request expired. Run the command again to ask again.'}
+        </p>
+      </Page>
+    )
+  }
+  if (approval.data.approved) {
+    return (
+      <Page title={title}>
+        <p className="text-lg font-semibold">Approved.</p>
+        <p>Run the same command again within 10 minutes to finish.</p>
+      </Page>
+    )
+  }
+  return (
+    <Page title={`${title}?`}>
+      <p className="max-w-xl text-lg">{effect}</p>
+      <p className="max-w-xl text-quiet">
+        A command on one of your computers asked for this. If it was not you, close this page and
+        nothing happens.
+      </p>
+      <Problem>{error}</Problem>
+      {me.can_change ? (
+        <Button
+          className="justify-self-start"
+          disabled={busy}
+          onClick={() =>
+            void run(async () => {
+              const options = await api<{ challenge: string; site: string }>(
+                'POST',
+                `/approvals/${id}/start`,
+              )
+              await api('POST', `/approvals/${id}`, await signWithPasskey(options))
+              await approval.reload()
+            })
+          }
+        >
+          Approve with passkey
+        </Button>
+      ) : (
+        <Problem>
+          Only a passkey can approve this.{' '}
+          <Link className="font-semibold underline" href={`/sign-in?next=/approve/${id}`}>
+            Sign in with your passkey
+          </Link>
+        </Problem>
+      )}
+    </Page>
+  )
+}

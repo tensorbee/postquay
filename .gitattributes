@@ -4,3 +4,5 @@
 *.rs text eol=lf
 *.yaml text eol=lf
 *.yml text eol=lf
+web/** text=auto eol=lf
+web/dist/** -text -whitespace

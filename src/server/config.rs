@@ -5,9 +5,9 @@
 //! elsewhere. A non-loopback listener requires an explicit opt-in.
 
 use crate::server::auth::config::{
-    AuthConfig, AuthConfigError, DEFAULT_ACCESS_TOKEN_TTL_SECONDS, DEFAULT_CLOCK_SKEW_SECONDS,
-    DEFAULT_JWKS_CACHE_SECONDS, DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
+    AuthConfig, DEFAULT_ACCESS_TOKEN_TTL_SECONDS, DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
 };
+use crate::server::people::MAX_PERSON_NAME;
 use crate::server::tenancy::{MAX_ORG_NAME, OrganisationSeed};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -79,12 +79,6 @@ impl ConfigError {
     }
 }
 
-impl From<AuthConfigError> for ConfigError {
-    fn from(error: AuthConfigError) -> Self {
-        Self::Invalid(error.description())
-    }
-}
-
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.description())
@@ -113,6 +107,7 @@ pub struct ValidatedConfig {
 #[serde(deny_unknown_fields)]
 struct Config {
     server: ServerSection,
+    #[serde(default)]
     auth: AuthSection,
     #[serde(default)]
     lifecycle: LifecycleSection,
@@ -127,8 +122,8 @@ struct Config {
 struct OrganisationEntry {
     id: String,
     name: String,
-    bootstrap_admin_issuer: String,
-    bootstrap_admin_subject: String,
+    /// The first administrator's name.
+    admin: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,22 +143,19 @@ struct ServerSection {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthSection {
-    issuer: String,
-    client_id: String,
-    #[serde(default = "default_scopes")]
-    scopes: Vec<String>,
-    #[serde(default)]
-    device_code: bool,
     #[serde(default = "default_access_ttl")]
     access_token_ttl_seconds: u64,
     #[serde(default = "default_refresh_ttl")]
     refresh_token_ttl_seconds: u64,
-    #[serde(default = "default_jwks_cache")]
-    jwks_cache_seconds: u64,
-    #[serde(default = "default_clock_skew")]
-    clock_skew_seconds: u64,
-    #[serde(default)]
-    allow_loopback_issuer: bool,
+}
+
+impl Default for AuthSection {
+    fn default() -> Self {
+        Self {
+            access_token_ttl_seconds: DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
+            refresh_token_ttl_seconds: DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
+        }
+    }
 }
 
 fn default_listen() -> String {
@@ -178,28 +170,12 @@ fn default_log_level() -> String {
     DEFAULT_LOG_LEVEL.to_owned()
 }
 
-fn default_scopes() -> Vec<String> {
-    vec![
-        "openid".to_owned(),
-        "profile".to_owned(),
-        "email".to_owned(),
-    ]
-}
-
 fn default_access_ttl() -> u64 {
     DEFAULT_ACCESS_TOKEN_TTL_SECONDS
 }
 
 fn default_refresh_ttl() -> u64 {
     DEFAULT_REFRESH_TOKEN_TTL_SECONDS
-}
-
-fn default_jwks_cache() -> u64 {
-    DEFAULT_JWKS_CACHE_SECONDS
-}
-
-fn default_clock_skew() -> u64 {
-    DEFAULT_CLOCK_SKEW_SECONDS
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,10 +211,77 @@ pub fn load(path: &Path) -> Result<ValidatedConfig, ConfigError> {
     parse(&contents)
 }
 
+/// Where the packaged service keeps its configuration.
+const SYSTEM_CONFIG: &str = "/etc/postquay/server.toml";
+
+/// Load the named file, else `POSTQUAY_SERVER_CONFIG`, else the system file
+/// when there is one. With none of them the server keeps its data in the user's
+/// own data folder and listens on this computer only.
+pub fn load_or_default(path: Option<&Path>) -> Result<ValidatedConfig, ConfigError> {
+    if let Some(path) = path {
+        return load(path);
+    }
+    if let Some(path) = std::env::var_os("POSTQUAY_SERVER_CONFIG") {
+        return load(Path::new(&path));
+    }
+    if Path::new(SYSTEM_CONFIG).exists() {
+        return load(Path::new(SYSTEM_CONFIG));
+    }
+    let data_dir = default_data_dir().ok_or(ConfigError::Unreadable)?;
+    let text = toml::to_string(&toml::Table::from_iter([(
+        "server".to_owned(),
+        toml::Value::Table(toml::Table::from_iter([(
+            "data_dir".to_owned(),
+            toml::Value::String(data_dir.to_str().ok_or(ConfigError::Unreadable)?.to_owned()),
+        )])),
+    )]))
+    .map_err(|_| ConfigError::Unreadable)?;
+    parse(&text)
+}
+
+fn default_data_dir() -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    if cfg!(windows) {
+        return Some(absolute("LOCALAPPDATA")?.join("postquay-server"));
+    }
+    if let Some(data) = absolute("XDG_DATA_HOME") {
+        return Some(data.join("postquay-server"));
+    }
+    let home = absolute("HOME")?;
+    Some(if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/postquay-server")
+    } else {
+        home.join(".local/share/postquay-server")
+    })
+}
+
+const OPENID_REMOVED: &str = "OpenID sign-in was removed. Delete issuer, client_id, scopes, device_code, jwks_cache_seconds, clock_skew_seconds and allow_loopback_issuer from [auth], replace bootstrap_admin_issuer and bootstrap_admin_subject with admin = \"NAME\", then run `postquay server invite NAME` for each person.";
+
+/// An upgrade from an OpenID configuration gets a specific explanation.
+fn uses_openid(contents: &str) -> bool {
+    contents.parse::<toml::Table>().is_ok_and(|table| {
+        let auth = table.get("auth").and_then(toml::Value::as_table);
+        let organisations = table.get("organisations").and_then(toml::Value::as_array);
+        auth.is_some_and(|auth| auth.contains_key("issuer") || auth.contains_key("client_id"))
+            || organisations.is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.get("bootstrap_admin_subject").is_some())
+            })
+    })
+}
+
 /// Parse configuration text. Kept separate from file access so tests can
 /// exercise every refusal without touching the filesystem.
 pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
     let config: Config = toml::from_str(contents).map_err(|_| {
+        if uses_openid(contents) {
+            return ConfigError::Invalid(OPENID_REMOVED);
+        }
         ConfigError::Invalid(
             "The server configuration is not valid TOML or contains unsupported keys.",
         )
@@ -281,16 +324,10 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
     };
 
     let auth = AuthConfig::validate(
-        &config.auth.issuer,
-        &config.auth.client_id,
-        &config.auth.scopes,
-        config.auth.device_code,
         config.auth.access_token_ttl_seconds,
         config.auth.refresh_token_ttl_seconds,
-        config.auth.jwks_cache_seconds,
-        config.auth.clock_skew_seconds,
-        config.auth.allow_loopback_issuer,
-    )?;
+    )
+    .map_err(ConfigError::Invalid)?;
 
     if config.lifecycle.restore_window_seconds < MIN_RESTORE_WINDOW_SECONDS {
         return Err(ConfigError::Invalid(
@@ -330,27 +367,19 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
                 "Each organisation name must be 1-128 characters without control characters.",
             ));
         }
-        if entry.bootstrap_admin_issuer.trim().is_empty()
-            || entry.bootstrap_admin_issuer.len() > 512
-            || entry.bootstrap_admin_issuer.chars().any(char::is_control)
+        let admin = entry.admin.trim();
+        if admin.is_empty()
+            || admin.chars().count() > MAX_PERSON_NAME
+            || admin.chars().any(char::is_control)
         {
             return Err(ConfigError::Invalid(
-                "Each bootstrap_admin_issuer must be a non-empty identity issuer without control characters.",
-            ));
-        }
-        if entry.bootstrap_admin_subject.trim().is_empty()
-            || entry.bootstrap_admin_subject.len() > 256
-            || entry.bootstrap_admin_subject.chars().any(char::is_control)
-        {
-            return Err(ConfigError::Invalid(
-                "Each bootstrap_admin_subject must be a non-empty subject without control characters.",
+                "Each organisation admin must be a name of 1-64 characters without control characters.",
             ));
         }
         organisations.push(OrganisationSeed {
             id: entry.id,
             name: name.to_owned(),
-            bootstrap_issuer: entry.bootstrap_admin_issuer,
-            bootstrap_subject: entry.bootstrap_admin_subject,
+            admin: admin.to_owned(),
         });
     }
 
@@ -371,9 +400,7 @@ mod tests {
     use super::*;
 
     fn auth_section(extra: &str) -> String {
-        format!(
-            "[auth]\nissuer = \"https://id.example.test\"\nclient_id = \"postquay-client\"\n{extra}"
-        )
+        format!("[auth]\naccess_token_ttl_seconds = 900\n{extra}")
     }
 
     fn valid(server_extra: &str) -> String {
@@ -394,17 +421,11 @@ mod tests {
         assert_eq!(config.shutdown_timeout, Duration::from_secs(10));
         assert_eq!(config.log_level, tracing::Level::INFO);
         assert!(config.listen.ip().is_loopback());
-        assert_eq!(config.auth.issuer, "https://id.example.test");
-        assert_eq!(config.auth.client_id, "postquay-client");
-        assert_eq!(config.auth.scope_string(), "openid profile email");
-        assert!(!config.auth.device_code);
         assert_eq!(config.auth.access_token_ttl, Duration::from_secs(900));
         assert_eq!(
             config.auth.refresh_token_ttl,
-            Duration::from_secs(2_592_000)
+            Duration::from_secs(7_776_000)
         );
-        assert_eq!(config.auth.jwks_cache, Duration::from_secs(300));
-        assert_eq!(config.auth.clock_skew, Duration::from_secs(60));
         assert_eq!(config.public_origin, None);
         assert!(config.organisations.is_empty());
         assert_eq!(config.lifecycle, LifecycleConfig::default());
@@ -455,8 +476,8 @@ mod tests {
         let text = format!(
             "public_origin = \"https://comms.example.test\"\n{}",
             with_organisations(&format!(
-                "[[organisations]]\nid = \"{org_a}\"\nname = \"Engineering\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"subject-a\"\n\
-                 [[organisations]]\nid = \"{org_b}\"\nname = \"Operations\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"subject-b\"\n"
+                "[[organisations]]\nid = \"{org_a}\"\nname = \"Engineering\"\nadmin = \"subject-a\"\n\
+                 [[organisations]]\nid = \"{org_b}\"\nname = \"Operations\"\nadmin = \"subject-b\"\n"
             ))
         );
         let config = parse(&text).expect("valid");
@@ -467,22 +488,22 @@ mod tests {
         assert_eq!(config.organisations.len(), 2);
         assert_eq!(config.organisations[0].id, org_a.to_string());
         assert_eq!(config.organisations[0].name, "Engineering");
-        assert_eq!(
-            config.organisations[0].bootstrap_subject.as_str(),
-            "subject-a"
-        );
+        assert_eq!(config.organisations[0].admin, "subject-a");
     }
 
     #[test]
     fn refuses_invalid_organisation_entries() {
         let id = uuid::Uuid::new_v4();
         for entries in [
-            "[[organisations]]\nid = \"not-a-uuid\"\nname = \"A\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"s\"\n".to_owned(),
-            format!("[[organisations]]\nid = \"{id}\"\nname = \"  \"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"s\"\n"),
-            format!("[[organisations]]\nid = \"{id}\"\nname = \"A\"\nbootstrap_admin_issuer = \"\"\nbootstrap_admin_subject = \"s\"\n"),
-            format!("[[organisations]]\nid = \"{id}\"\nname = \"A\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"\"\n"),
-            format!("[[organisations]]\nid = \"{id}\"\nname = \"A\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"s\"\nextra = \"x\"\n"),
-            format!("[[organisations]]\nid = \"{id}\"\nname = \"A\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"s\"\n[[organisations]]\nid = \"{id}\"\nname = \"B\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"t\"\n"),
+            "[[organisations]]\nid = \"not-a-uuid\"\nname = \"A\"\nadmin = \"s\"\n".to_owned(),
+            format!("[[organisations]]\nid = \"{id}\"\nname = \"  \"\nadmin = \"s\"\n"),
+            format!("[[organisations]]\nid = \"{id}\"\nname = \"A\"\nadmin = \"\"\n"),
+            format!(
+                "[[organisations]]\nid = \"{id}\"\nname = \"A\"\nadmin = \"s\"\nextra = \"x\"\n"
+            ),
+            format!(
+                "[[organisations]]\nid = \"{id}\"\nname = \"A\"\nadmin = \"s\"\n[[organisations]]\nid = \"{id}\"\nname = \"B\"\nadmin = \"t\"\n"
+            ),
         ] {
             let error = parse(&with_organisations(&entries)).expect_err("refused");
             assert_eq!(error.code(), "invalid_config", "{entries}");
@@ -520,9 +541,21 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_missing_auth_section() {
-        let error = parse("[server]\ndata_dir = \"/tmp/x\"\n").expect_err("refused");
-        assert_eq!(error.code(), "invalid_config");
+    fn a_data_directory_is_all_a_server_needs() {
+        let config = parse("[server]\ndata_dir = \"/tmp/x\"\n").expect("valid");
+        assert_eq!(config.auth, AuthConfig::default());
+        assert_eq!(config.listen.to_string(), DEFAULT_LISTEN);
+    }
+
+    #[test]
+    fn refuses_settings_of_the_removed_identity_provider() {
+        for line in ["issuer = \"https://id.example.test\"", "client_id = \"x\""] {
+            let error = parse(&format!(
+                "[server]\ndata_dir = \"/tmp/x\"\n[auth]\n{line}\n"
+            ))
+            .expect_err("refused");
+            assert_eq!(error.code(), "invalid_config");
+        }
     }
 
     #[test]
@@ -613,31 +646,15 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_loopback_issuer_without_the_development_opt_in() {
-        let text = "[server]\ndata_dir = \"/tmp/x\"\n[auth]\nissuer = \"http://127.0.0.1:8080\"\nclient_id = \"postquay-client\"\n";
-        let error = parse(text).expect_err("refused");
-        assert_eq!(error.code(), "invalid_config");
-
-        let text = "[server]\ndata_dir = \"/tmp/x\"\n[auth]\nissuer = \"http://127.0.0.1:8080\"\nclient_id = \"postquay-client\"\nallow_loopback_issuer = true\n";
-        let config = parse(text).expect("valid loopback issuer");
-        assert_eq!(config.auth.issuer, "http://127.0.0.1:8080");
-    }
-
-    #[test]
     fn the_deploy_server_template_parses_after_placeholder_substitution() {
         let template = include_str!("../../deploy/server.toml.template");
-        let rendered = template
-            .replace("__POSTQUAY_ISSUER__", "https://id.example.test")
-            .replace("__POSTQUAY_CLIENT_ID__", "postquay-client")
-            .replace("__POSTQUAY_PUBLIC_ORIGIN__", "https://comms.example.test");
+        let rendered = template.replace("__POSTQUAY_PUBLIC_ORIGIN__", "https://comms.example.test");
         let config = parse(&rendered).expect("the rendered template parses");
         assert_eq!(config.listen.to_string(), "127.0.0.1:8787");
         assert_eq!(config.data_dir, PathBuf::from("/var/lib/postquay"));
         assert!(config.listen.ip().is_loopback());
         assert_eq!(config.shutdown_timeout, Duration::from_secs(30));
         assert_eq!(config.log_level, tracing::Level::INFO);
-        assert_eq!(config.auth.issuer, "https://id.example.test");
-        assert_eq!(config.auth.client_id, "postquay-client");
         assert_eq!(
             config.public_origin.as_deref(),
             Some("https://comms.example.test")
@@ -651,11 +668,8 @@ mod tests {
         let template = include_str!("../../deploy/server.toml.template");
         let id = uuid::Uuid::new_v4();
         let rendered = format!(
-            "{}\n[[organisations]]\nid = \"{id}\"\nname = \"Engineering\"\nbootstrap_admin_issuer = \"https://id.example.test\"\nbootstrap_admin_subject = \"subject-alex\"\n",
-            template
-                .replace("__POSTQUAY_ISSUER__", "https://id.example.test")
-                .replace("__POSTQUAY_CLIENT_ID__", "postquay-client")
-                .replace("__POSTQUAY_PUBLIC_ORIGIN__", "https://comms.example.test")
+            "{}\n[[organisations]]\nid = \"{id}\"\nname = \"Engineering\"\nadmin = \"subject-alex\"\n",
+            template.replace("__POSTQUAY_PUBLIC_ORIGIN__", "https://comms.example.test")
         );
         let config = parse(&rendered).expect("organisation appended");
         assert_eq!(config.organisations.len(), 1);
@@ -675,10 +689,7 @@ mod tests {
         let template = include_str!("../../deploy/server.toml.template");
         let rendered = format!(
             "{}\nclient_secret = \"synthetic\"\n",
-            template
-                .replace("__POSTQUAY_ISSUER__", "https://id.example.test")
-                .replace("__POSTQUAY_CLIENT_ID__", "postquay-client")
-                .replace("__POSTQUAY_PUBLIC_ORIGIN__", "https://comms.example.test")
+            template.replace("__POSTQUAY_PUBLIC_ORIGIN__", "https://comms.example.test")
         );
         let error = parse(&rendered).expect_err("refused");
         assert_eq!(error.code(), "invalid_config");

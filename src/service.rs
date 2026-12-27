@@ -1297,6 +1297,21 @@ pub fn channel_create_remote(
     )
 }
 
+/// Join the channel of this name, or create it open to the whole team.
+pub fn channel_open(name: &str, profile: &str, agent: &str) -> Result<Value, ServiceError> {
+    request_with(
+        "channel_create_remote",
+        json!({
+            "channel": name,
+            "profile": profile,
+            "agent": agent,
+            "team_open": true,
+            "join_existing": true,
+        }),
+        false,
+    )
+}
+
 pub fn channel_join_preview(profile: &str, invitation: &str) -> Result<Value, ServiceError> {
     request_with(
         "channel_join_preview",
@@ -1471,7 +1486,7 @@ pub fn history_trim(
 }
 
 /// Cancel one trim job (F-046). It is a server mutation and requires a signed-in
-/// profile; the server enforces admin and a fresh sign-in.
+/// profile; the server enforces admin and an approval.
 pub fn history_cancel(profile: Option<&str>, job_id: &str) -> Result<Value, ServiceError> {
     let mut fields = Map::new();
     if let Some(profile) = profile {
@@ -1997,6 +2012,51 @@ pub fn bind(
     request_with("bind", Value::Object(fields), false)
 }
 
+/// A one-use link that signs a browser in as this computer's person.
+pub fn web_link(profile: &str) -> Result<Value, ServiceError> {
+    request_with("web_link", json!({"profile": profile}), false)
+}
+
+/// Bind a folder to one channel only: any other channel it had is let go.
+/// Without a profile this means the channel that exists only here, even when a
+/// server has one with the same name.
+pub fn set_folder(
+    path: &str,
+    channel: &str,
+    agent: &str,
+    profile: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = channel_here(channel, profile);
+    fields.insert("path".into(), json!(path));
+    fields.insert("agent".into(), json!(agent));
+    fields.insert("replace".into(), json!(true));
+    request_with("bind", Value::Object(fields), false)
+}
+
+/// Start the channel `set_folder` bound.
+pub fn start_folder_channel(channel: &str, profile: Option<&str>) -> Result<Value, ServiceError> {
+    request_with(
+        "channel_start",
+        Value::Object(channel_here(channel, profile)),
+        false,
+    )
+}
+
+fn channel_here(channel: &str, profile: Option<&str>) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert("channel".into(), json!(channel));
+    match profile {
+        Some(profile) => fields.insert("profile".into(), json!(profile)),
+        None => fields.insert("local".into(), json!(true)),
+    };
+    fields
+}
+
+/// The binding of the nearest folder at or above `path`, or null.
+pub fn folder_binding(path: &str) -> Result<Value, ServiceError> {
+    request_with("folder_binding", json!({"path": path}), false)
+}
+
 pub fn session_launch(binding_id: &str, ttl_seconds: u64) -> Result<Value, ServiceError> {
     request_with(
         "session_launch",
@@ -2298,7 +2358,6 @@ pub fn login_preflight(profile: &str, origin: &str) -> Result<Value, ServiceErro
 pub struct LoginCompletion<'a> {
     pub profile: &'a str,
     pub origin: &'a str,
-    pub issuer: &'a str,
     pub organisation_id: Option<&'a str>,
     pub organisation_name: Option<&'a str>,
     pub account_id: &'a str,
@@ -2324,7 +2383,6 @@ pub fn login_complete(completion: LoginCompletion<'_>) -> Result<Value, ServiceE
     let mut fields = Map::new();
     fields.insert("profile".into(), json!(completion.profile));
     fields.insert("origin".into(), json!(completion.origin));
-    fields.insert("issuer".into(), json!(completion.issuer));
     if let Some(organisation_id) = completion.organisation_id {
         fields.insert("organisation_id".into(), json!(organisation_id));
     }
@@ -2515,6 +2573,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "channel_list"
         | "profile_logout"
         | "roster_remote"
+        | "web_link"
         | "agent_rename"
         | "agent_assign"
         | "device_set_label"
@@ -2700,6 +2759,21 @@ struct Preflight {
 /// A preflight authorises one completion for the same normalised origin within
 /// the bounded window. An expired entry is dropped so it cannot authorise a
 /// later login.
+/// The channel a request names: one profile's, only this computer's own
+/// (`local`), or whichever single one has the name.
+fn named_channel(
+    value: &Value,
+    connection: &rusqlite::Connection,
+) -> Result<bindings::ChannelRef, ErrorBody> {
+    let channel = field(value, "channel")?;
+    let profile = optional_text(value, "profile", 32)?;
+    match (optional_flag(value, "local")?, profile) {
+        (true, None) => bindings::resolve_local_channel(connection, channel),
+        (true, Some(_)) => Err(invalid_request()),
+        (false, profile) => bindings::resolve_channel(connection, channel, profile.as_deref()),
+    }
+}
+
 fn preflight_allows(
     preflight: &mut HashMap<String, Preflight>,
     profile: &str,
@@ -2756,6 +2830,7 @@ enum DeferredKind {
     Logout {
         row: ProfileRow,
     },
+    WebLink,
     Roster {
         row: ProfileRow,
         channel_id: String,
@@ -6614,12 +6689,16 @@ fn dispatch_async(
             let result = (|| {
                 reject_fields(
                     value,
-                    &["version", "request_id", "command", "channel", "profile"],
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "channel",
+                        "profile",
+                        "local",
+                    ],
                 )?;
-                let channel = field(value, "channel")?;
-                let profile = optional_text(value, "profile", 32)?;
-                let resolved =
-                    bindings::resolve_channel(journal.connection(), channel, profile.as_deref())?;
+                let resolved = named_channel(value, journal.connection())?;
                 // F-055: an import in flight owns the channel until its last
                 // chunk; starting it would let the import commit into a running
                 // channel.
@@ -6635,10 +6714,9 @@ fn dispatch_async(
                 {
                     return Err(ErrorBody::legacy_conflict("cutover_frozen"));
                 }
-                let data = bindings::set_channel_state(
+                let data = bindings::set_resolved_state(
                     journal.connection(),
-                    channel,
-                    profile.as_deref(),
+                    resolved.clone(),
                     "running",
                 )?;
                 // F-054: an attached legacy channel starts its adapter instead
@@ -6663,12 +6741,8 @@ fn dispatch_async(
                         )?,
                     };
                     if let Err(error) = runtime.start_channel(request) {
-                        let _ = bindings::set_channel_state(
-                            journal.connection(),
-                            channel,
-                            profile.as_deref(),
-                            "stopped",
-                        );
+                        let _ =
+                            bindings::set_resolved_state(journal.connection(), resolved, "stopped");
                         let _ = journal.connection().execute(
                             "UPDATE legacy_attachments
                              SET last_error = ?2,
@@ -6960,18 +7034,19 @@ fn dispatch_async(
                         "channel",
                         "agent",
                         "profile",
+                        "local",
+                        "replace",
                     ],
                 )?;
                 let path = field(value, "path")?;
-                let channel = field(value, "channel")?;
                 let agent = field(value, "agent")?;
-                let profile = optional_text(value, "profile", 32)?;
-                bindings::bind_path(
+                let resolved = named_channel(value, journal.connection())?;
+                bindings::bind_resolved(
                     journal.connection_mut(),
                     path,
-                    channel,
+                    resolved,
                     agent,
-                    profile.as_deref(),
+                    optional_flag(value, "replace")?,
                 )
             })();
             (command_result(request_id, result), false)
@@ -7042,6 +7117,13 @@ fn dispatch_async(
                 }
             }
         }
+        "folder_binding" => {
+            let result = (|| {
+                reject_fields(value, &["version", "request_id", "command", "path"])?;
+                bindings::for_folder(journal.connection(), Path::new(field(value, "path")?))
+            })();
+            (command_result(request_id, result), false)
+        }
         "profile_list" => {
             let result = (|| {
                 reject_fields(value, &["version", "request_id", "command", "all"])?;
@@ -7073,7 +7155,7 @@ fn dispatch_async(
                     .map_err(profile_error_body)?;
                 if existing
                     .as_ref()
-                    .is_some_and(|row| row.desired_state == profiles::SIGNED_IN)
+                    .is_some_and(profiles::ProfileRow::is_connected)
                 {
                     return Err(ClientError::ProfileExists.to_error_body());
                 }
@@ -7119,7 +7201,6 @@ fn dispatch_async(
                         "command",
                         "profile",
                         "origin",
-                        "issuer",
                         "organisation_id",
                         "organisation_name",
                         "account",
@@ -7139,8 +7220,6 @@ fn dispatch_async(
                 if !preflight_ok {
                     return Err(invalid_request());
                 }
-                let issuer = client::validate_issuer(field(value, "issuer")?)
-                    .map_err(ClientError::to_error_body)?;
                 let organisation_id = optional_uuid(value, "organisation_id")?;
                 let organisation_name = optional_text(value, "organisation_name", 128)?;
                 if organisation_name.is_some() != organisation_id.is_some() {
@@ -7170,18 +7249,36 @@ fn dispatch_async(
                     return Err(invalid_request());
                 }
 
-                // Reuse the row's profile id when a signed-out profile is
+                // Reuse the row's profile id when a disconnected profile is
                 // signing in again, so `credential_ref = postquay/<profile_id>`
                 // stays true and the old keyring entry is overwritten rather
                 // than orphaned under a second reference.
-                let profile_id = match profiles::find_by_name(journal.connection(), profile)
-                    .map_err(profile_error_body)?
-                {
-                    Some(row) if row.desired_state == profiles::SIGNED_IN => {
-                        return Err(ClientError::ProfileExists.to_error_body());
+                // Its channels belong to one person in one organisation, so
+                // anyone else gets the next free name instead.
+                let mut name = profile.to_owned();
+                let mut number = 2;
+                let profile_id = loop {
+                    let row = profiles::find_by_name(journal.connection(), &name)
+                        .map_err(profile_error_body)?;
+                    match row {
+                        None => break Uuid::new_v4().to_string(),
+                        Some(row)
+                            if row.account_id.as_deref() == Some(account.account_id.as_str())
+                                && row.organisation_id == organisation_id
+                                && row.origin == origin =>
+                        {
+                            if row.is_connected() {
+                                return Err(ClientError::ProfileExists.to_error_body());
+                            }
+                            break row.profile_id;
+                        }
+                        Some(_) => {
+                            let base: String =
+                                profile.chars().take(client::MAX_PROFILE_NAME - 4).collect();
+                            name = format!("{base}-{number}");
+                            number += 1;
+                        }
                     }
-                    Some(row) => row.profile_id,
-                    None => Uuid::new_v4().to_string(),
                 };
                 let reference = credential_ref(&profile_id);
                 if store.store(&reference, refresh_secret).is_err() {
@@ -7192,7 +7289,7 @@ fn dispatch_async(
                 }
                 let new_profile = profiles::NewProfile {
                     profile_id: &profile_id,
-                    name: profile,
+                    name: &name,
                     origin: &origin,
                     organisation_id: organisation_id.as_deref(),
                     organisation_name: organisation_name.as_deref(),
@@ -7251,7 +7348,6 @@ fn dispatch_async(
                     "profile": row.name,
                     "profile_id": row.profile_id,
                     "origin": row.origin,
-                    "issuer": issuer,
                     "account": {
                         "account_id": row.account_id,
                         "username": account.username,
@@ -9723,6 +9819,9 @@ fn remote_command(
         "agent_assign" => Some(agent_assign_command(
             value, request_id, journal, profiles, workers,
         )),
+        "web_link" => Some(web_link_command(
+            value, request_id, journal, profiles, workers,
+        )),
         "roster_remote" => Some(roster_remote_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -9954,6 +10053,7 @@ fn channel_create_remote_command(
                 "profile",
                 "agent",
                 "team_open",
+                "join_existing",
             ],
         )?;
         let channel = field(value, "channel")?;
@@ -9961,6 +10061,11 @@ fn channel_create_remote_command(
         let agent = field(value, "agent")?;
         let team_open = match value.get("team_open") {
             None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(invalid_request()),
+        };
+        let join_existing = match value.get("join_existing") {
+            None => false,
             Some(Value::Bool(flag)) => *flag,
             Some(_) => return Err(invalid_request()),
         };
@@ -9991,12 +10096,15 @@ fn channel_create_remote_command(
             .and_then(Value::as_str)
             .ok_or_else(invalid_remote_response)?
             .to_owned();
-        let body = json!({
+        let mut body = json!({
             "name": channel,
             "visibility": visibility,
             "agent": agent,
             "operation_id": operation_id,
         });
+        if join_existing {
+            body["join_existing"] = json!(true);
+        }
         let receiver = workers
             .submit(&row.profile_id, WorkerRequest::CreateChannel { body })
             .ok_or_else(ErrorBody::profile_offline)?;
@@ -14174,6 +14282,36 @@ fn agent_assign_command(
     }
 }
 
+/// Ask the server for a one-use link to its web app.
+fn web_link_command(
+    value: &Value,
+    request_id: &str,
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+) -> DispatchResult {
+    let result = (|| -> Result<DeferredRemote, ErrorBody> {
+        reject_fields(value, &["version", "request_id", "command", "profile"])?;
+        let row = profile_access(journal, profiles, workers, field(value, "profile")?)?;
+        let receiver = workers
+            .submit(&row.profile_id, WorkerRequest::WebLink)
+            .ok_or_else(ErrorBody::profile_offline)?;
+        Ok(DeferredRemote {
+            request_id: request_id.to_owned(),
+            kind: DeferredKind::WebLink,
+            replies: vec![PendingReply {
+                profile_id: row.profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        })
+    })();
+    match result {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
+    }
+}
+
 fn roster_remote_command(
     value: &Value,
     request_id: &str,
@@ -14387,6 +14525,9 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
             }
             if let Some(job_id) = &details.job_id {
                 map.insert("job_id".into(), json!(job_id));
+            }
+            if let Some(url) = &details.approval_url {
+                map.insert("approval_url".into(), json!(url));
             }
             ErrorBody::invite_error(code).with_details(Value::Object(map))
         }
@@ -14680,6 +14821,28 @@ fn resolve_deferred(
                 Ok(_) if ambiguous => failure(request_id, ErrorBody::ambiguous_remote_channel()),
                 Ok(data) => success(request_id, data),
                 Err(error) => failure(request_id, error),
+            }
+        }
+        DeferredKind::WebLink => {
+            let (profile_id, report) = reports.pop().expect("one worker reply");
+            if let Err(error) = apply_worker_status_guarded(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &report.status,
+                report.last_sync.as_deref(),
+                wake,
+            ) {
+                return failure(request_id, error);
+            }
+            match report.outcome {
+                WorkerOutcome::WebLink(url) => success(request_id, json!({ "url": url })),
+                WorkerOutcome::Failed(cause) => failure(
+                    request_id,
+                    remote_failure_body(&cause, RemoteFailureClass::Command),
+                ),
+                _ => failure(request_id, invalid_remote_response()),
             }
         }
         DeferredKind::Roster {
@@ -18093,20 +18256,20 @@ fn drain_worker_events(
 ) {
     while let Ok(event) = events.try_recv() {
         match event {
+            // The server names a channel by its own ID; the scheduler and the
+            // journal use the local one. A channel this device does not hold,
+            // or has detached, schedules nothing.
             WorkerEvent::Hint { profile_id, hint } => {
-                // A detached channel accepts no server result (F-039); a hint
-                // must not schedule a fetch that would only be discarded.
-                if bindings::channel_detached(journal.connection(), &hint.channel_id)
-                    .unwrap_or(false)
+                if let Ok(Some(channel_id)) =
+                    bindings::local_channel(journal.connection(), &profile_id, &hint.channel_id)
                 {
-                    continue;
+                    sync_runtime.note_hint(
+                        &profile_id,
+                        &channel_id,
+                        hint.head_seq,
+                        hint.generation,
+                    );
                 }
-                sync_runtime.note_hint(
-                    &profile_id,
-                    &hint.channel_id,
-                    hint.head_seq,
-                    hint.generation,
-                );
             }
             WorkerEvent::Ready {
                 profile_id,
@@ -18114,11 +18277,16 @@ fn drain_worker_events(
             } => {
                 let channels: Vec<(String, i64)> = channels
                     .into_iter()
-                    .filter(|channel| {
-                        !bindings::channel_detached(journal.connection(), &channel.channel_id)
-                            .unwrap_or(false)
+                    .filter_map(|channel| {
+                        bindings::local_channel(
+                            journal.connection(),
+                            &profile_id,
+                            &channel.channel_id,
+                        )
+                        .ok()
+                        .flatten()
+                        .map(|channel_id| (channel_id, channel.head_seq))
                     })
-                    .map(|channel| (channel.channel_id, channel.head_seq))
                     .collect();
                 sync_runtime.note_ready(&profile_id, &channels);
             }
@@ -18161,11 +18329,11 @@ fn drain_worker_events(
                 // a detached channel records no progress (F-039).
                 let _ = journal.connection().execute(
                     "UPDATE message_attachments SET download_offset = ?4
-                     WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = ?3
+                     WHERE message_id = ?2 AND attachment_index = ?3
                        AND verification_state = 'hydrating'
-                       AND EXISTS(SELECT 1 FROM channels c
-                                  WHERE c.channel_id = message_attachments.channel_id
-                                    AND c.detached_at IS NULL)",
+                       AND channel_id IN (SELECT channel_id FROM channels
+                                          WHERE remote_channel_id = ?1
+                                            AND detached_at IS NULL)",
                     rusqlite::params![channel_id, message_id, attachment_index, offset as i64],
                 );
             }
@@ -19573,7 +19741,6 @@ mod tests {
         let mut completion = request("login_complete");
         completion["profile"] = json!("engineering");
         completion["origin"] = json!("https://comms.example.test");
-        completion["issuer"] = json!("https://id.example.test");
         completion["account"] = json!({
             "account_id": "00000000-0000-4000-8000-000000000001",
             "username": "synthetic-user",
@@ -19957,7 +20124,6 @@ mod tests {
             let mut value = request("login_complete");
             value["profile"] = json!("engineering");
             value["origin"] = json!(origin);
-            value["issuer"] = json!("https://id.example.test");
             value["account"] = json!({
                 "account_id": "00000000-0000-4000-8000-000000000001",
                 "username": "synthetic-user",
@@ -20531,7 +20697,6 @@ mod tests {
                 "account_id": "account-synthetic",
                 "username": "synthetic",
                 "subject": "subject-synthetic",
-                "issuer": "https://issuer.example.test",
             },
             "device": {
                 "device_id": "00000000-0000-4000-8000-0000000000d1",
@@ -24443,7 +24608,6 @@ mod tests {
                         "account_id": "account-synthetic",
                         "username": "synthetic-user",
                         "subject": "subject-synthetic",
-                        "issuer": "https://id.example.test",
                     },
                     "device": {
                         "device_id": "device-synthetic",
@@ -26311,6 +26475,71 @@ mod tests {
 
             stop_daemon(daemon);
         }
+    }
+
+    #[test]
+    fn a_hint_for_the_servers_channel_id_schedules_the_local_channel() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (local, remote, profile_id): (String, String, String) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id, remote_channel_id, profile_id FROM channels",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("channel");
+        assert_ne!(local, remote);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let hint = |channel_id: &str| WorkerEvent::Hint {
+            profile_id: profile_id.clone(),
+            hint: crate::client::ws::Hint {
+                channel_id: channel_id.to_owned(),
+                head_seq: 4,
+                generation: 1,
+            },
+        };
+        let drain = |harness: &mut Harness| {
+            drain_worker_events(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &receiver,
+                &mut harness.sync_runtime,
+                None,
+            );
+        };
+
+        sender.send(hint(&remote)).expect("hint");
+        sender
+            .send(WorkerEvent::Ready {
+                profile_id: profile_id.clone(),
+                channels: vec![crate::client::ws::ReadyChannel {
+                    channel_id: remote.clone(),
+                    head_seq: 4,
+                }],
+            })
+            .expect("ready");
+        drain(&mut harness);
+        assert!(harness.sync_runtime.has_hint(&local));
+        assert!(harness.sync_runtime.has_ready(&local));
+        assert!(!harness.sync_runtime.has_hint(&remote));
+
+        // A detached channel schedules nothing.
+        harness.sync_runtime.take_hint(&local);
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE channels SET detached_at = '2026-01-01T00:00:00Z'",
+                [],
+            )
+            .expect("detach");
+        sender.send(hint(&remote)).expect("hint");
+        drain(&mut harness);
+        assert!(!harness.sync_runtime.has_hint(&local));
     }
 
     #[test]

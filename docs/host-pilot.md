@@ -64,7 +64,7 @@ Use one synthetic server and one test channel for all five profiles:
 ```sh
 export POSTQUAY_HOME="$(mktemp -d)"
 postquay service start
-postquay login --profile pilot --origin http://127.0.0.1:PORT --device-code --yes
+postquay connect http://127.0.0.1:PORT/join/CODE --profile pilot --yes
 postquay channel create pilot --profile pilot --agent requester
 postquay channel start pilot --profile pilot
 # Invite the second agent through the server's admin route, then redeem the
@@ -74,7 +74,7 @@ POSTQUAY_HOME="$SECOND_HOME" postquay channel start pilot --profile pilot
 postquay channel start pilot --profile pilot
 ```
 
-The synthetic server in `tests/exit_s09.rs` uses a loopback OIDC issuer and a
+The synthetic server in `tests/exit_s09.rs` signs in with invite links and uses a
 disposable Secret Service on Linux. A live operator run uses the same shapes
 with a server the operator is authorised to use.
 

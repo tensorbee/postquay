@@ -1,0 +1,249 @@
+import { useState } from 'react'
+import { Copy } from '@/components/copy'
+import { Page, Row, Rows } from '@/components/layout'
+import { Button } from '@/components/ui/button'
+import { Dialog } from '@/components/ui/dialog'
+import { Field, Problem } from '@/components/ui/field'
+import { Menu, MenuItem } from '@/components/ui/menu'
+import { api, ApiError, useAction, useData, type Me } from '@/lib/api'
+
+interface Person {
+  account_id: string
+  handle: string
+  name: string
+  role: 'admin' | 'member'
+  state: 'active' | 'disabled'
+  has_computer: boolean
+  has_passkey: boolean
+  workload: boolean
+}
+
+type Open =
+  | { kind: 'add' }
+  | { kind: 'link'; title: string; description: string; link: string }
+  | { kind: 'returning' }
+  | { kind: 'remove'; person: Person }
+
+function detail(person: Person): string {
+  const parts = [
+    person.workload ? 'Workload' : person.role === 'admin' ? 'Administrator' : 'Member',
+  ]
+  if (person.state === 'disabled') parts.push('turned off')
+  else if (!person.has_computer && !person.has_passkey) parts.push('has not joined yet')
+  else if (!person.has_computer) parts.push('no computer connected')
+  return parts.join(', ')
+}
+
+export function People({ me }: { me: Me }) {
+  const people = useData<{ people: Person[] }>('/people')
+  const [open, setOpen] = useState<Open>()
+  const [name, setName] = useState('')
+  const [admin, setAdmin] = useState(false)
+  const { busy, error, run } = useAction()
+  const manage = me.admin && me.can_change
+  const act = (work: () => Promise<void>) =>
+    void run(async () => {
+      await work()
+      await people.reload()
+    })
+  const change = (person: Person, body: object) =>
+    act(() => api('PATCH', `/people/${person.account_id}`, body))
+  const link = (person: Person, purpose: 'person' | 'passkey') =>
+    act(async () => {
+      const made = await api<{ link: string }>('POST', `/people/${person.account_id}/link`, {
+        purpose,
+      })
+      setOpen({
+        kind: 'link',
+        title: `Send this link to ${person.name}`,
+        description:
+          purpose === 'passkey'
+            ? 'It creates a new passkey and removes the old ones. It works once and lasts 1 day.'
+            : 'It works once and lasts 7 days. Any earlier link stops working.',
+        link: made.link,
+      })
+    })
+  const add = (returning?: 'restore' | 'new') =>
+    act(async () => {
+      try {
+        const made = await api<{ link: string }>('POST', '/people', {
+          name,
+          admin,
+          returning,
+        })
+        setOpen({
+          kind: 'link',
+          title: `Send this link to ${name.trim()}`,
+          description: 'It works once and lasts 7 days.',
+          link: made.link,
+        })
+      } catch (cause) {
+        if (!(cause instanceof ApiError) || cause.code !== 'member_removed') throw cause
+        setOpen({ kind: 'returning' })
+      }
+    })
+
+  return (
+    <Page
+      title="People"
+      action={
+        manage ? (
+          <Button
+            onClick={() => {
+              setName('')
+              setAdmin(false)
+              setOpen({ kind: 'add' })
+            }}
+          >
+            Add person
+          </Button>
+        ) : null
+      }
+    >
+      <Problem>{open ? people.error : (error ?? people.error)}</Problem>
+      {people.data ? (
+        <Rows>
+          {people.data.people.map((person) => (
+            <Row
+              key={person.account_id}
+              title={person.name}
+              detail={detail(person)}
+              action={
+                manage ? (
+                  <Menu label={`Change ${person.name}`}>
+                    {person.workload || !(person.has_computer || person.has_passkey) ? (
+                      <MenuItem onSelect={() => link(person, 'person')}>
+                        Make a new join link
+                      </MenuItem>
+                    ) : null}
+                    {person.workload || person.has_passkey ? (
+                      <MenuItem onSelect={() => link(person, 'passkey')}>Reset passkey</MenuItem>
+                    ) : null}
+                    <MenuItem
+                      onSelect={() =>
+                        change(person, {
+                          role: person.role === 'admin' ? 'member' : 'admin',
+                        })
+                      }
+                    >
+                      {person.role === 'admin' ? 'Make a member' : 'Make an administrator'}
+                    </MenuItem>
+                    {person.account_id === me.account_id ? null : (
+                      <>
+                        <MenuItem
+                          onSelect={() =>
+                            change(person, {
+                              state: person.state === 'active' ? 'disabled' : 'active',
+                            })
+                          }
+                        >
+                          {person.state === 'active' ? 'Turn off' : 'Turn on'}
+                        </MenuItem>
+                        <MenuItem onSelect={() => setOpen({ kind: 'remove', person })}>
+                          Remove
+                        </MenuItem>
+                      </>
+                    )}
+                  </Menu>
+                ) : null
+              }
+            />
+          ))}
+        </Rows>
+      ) : null}
+
+      <Dialog
+        open={open?.kind === 'add'}
+        onClose={() => setOpen(undefined)}
+        title="Add person"
+        description="You get a link to send them."
+      >
+        <form
+          className="grid gap-5"
+          onSubmit={(event) => {
+            event.preventDefault()
+            add()
+          }}
+        >
+          <Field
+            label="Name"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            maxLength={64}
+            required
+            autoFocus
+          />
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              className="size-4 accent-ink"
+              checked={admin}
+              onChange={(event) => setAdmin(event.target.checked)}
+            />
+            Can manage people and settings
+          </label>
+          <Problem>{error}</Problem>
+          <Button type="submit" disabled={busy} className="justify-self-start">
+            Add person
+          </Button>
+        </form>
+      </Dialog>
+
+      <Dialog
+        open={open?.kind === 'link'}
+        onClose={() => setOpen(undefined)}
+        title={open?.kind === 'link' ? open.title : ''}
+        description={open?.kind === 'link' ? open.description : ''}
+      >
+        {open?.kind === 'link' ? <Copy value={open.link} label="Copy the link" /> : null}
+        <Button variant="outline" className="justify-self-start" onClick={() => setOpen(undefined)}>
+          Done
+        </Button>
+      </Dialog>
+
+      <Dialog
+        open={open?.kind === 'returning'}
+        onClose={() => setOpen(undefined)}
+        title={`Is this the same ${name.trim()}?`}
+        description="Someone with that name was removed from here. Bringing them back also gives back their history and their private channels."
+      >
+        <Problem>{error}</Problem>
+        <div className="flex flex-wrap gap-3">
+          <Button disabled={busy} onClick={() => add('new')}>
+            Someone new
+          </Button>
+          <Button variant="outline" disabled={busy} onClick={() => add('restore')}>
+            Bring them back
+          </Button>
+        </div>
+      </Dialog>
+
+      <Dialog
+        open={open?.kind === 'remove'}
+        onClose={() => setOpen(undefined)}
+        title={open?.kind === 'remove' ? `Remove ${open.person.name}?` : ''}
+        description="Their computers, keys and passkeys stop working now. Their messages stay."
+      >
+        <Problem>{error}</Problem>
+        <div className="flex gap-3">
+          <Button
+            disabled={busy}
+            onClick={() => {
+              if (open?.kind !== 'remove') return
+              const { person } = open
+              act(async () => {
+                await api('DELETE', `/people/${person.account_id}`)
+                setOpen(undefined)
+              })
+            }}
+          >
+            Remove
+          </Button>
+          <Button variant="outline" onClick={() => setOpen(undefined)}>
+            Keep
+          </Button>
+        </div>
+      </Dialog>
+    </Page>
+  )
+}

@@ -1,0 +1,1180 @@
+//! JSON routes for the web application.
+
+use super::passkeys::{self, Site};
+use super::sessions::{self, ChallengePurpose, NewSession, Registrant, WebSession};
+use super::{address, set_cookies};
+use crate::server::context::{AuthContext, OrgKind, OrgRole};
+use crate::server::error::AuthError;
+use crate::server::events::rfc3339_utc;
+use crate::server::http::{invite_view, writer_error_response};
+use crate::server::people::{self, InvitePurpose, SetupInput};
+use crate::server::{
+    AppState, AuthRuntime, Readiness, approvals, limiter, routes, stream, sync, tenancy,
+};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{Extensions, HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::broadcast::error::RecvError;
+use zeroize::Zeroizing;
+
+const DAY_SECONDS: u64 = 86_400;
+const MAX_ACTIVITY: i64 = 100;
+
+/// Routes that need no session.
+pub fn open_routes() -> Router<AppState> {
+    Router::new()
+        .route("/web/api/state", get(state))
+        .route("/web/api/setup", post(setup))
+        .route("/web/api/invite", post(invite_view))
+        .route("/web/api/link", post(open_link))
+        .route("/web/api/join/start", post(join_start))
+        .route("/web/api/join", post(join_finish))
+        .route("/web/api/sign-in/start", post(sign_in_start))
+        .route("/web/api/sign-in", post(sign_in))
+}
+
+pub fn session_routes() -> Router<AppState> {
+    Router::new()
+        .route("/web/api/sign-out", post(sign_out))
+        .route("/web/api/organisation", patch(rename))
+        .route("/web/api/activity", get(activity))
+        .route("/web/api/people", get(list_people).post(add_person))
+        .route(
+            "/web/api/people/{account_id}",
+            patch(routes::admin::patch_member).delete(routes::admin::delete_member),
+        )
+        .route("/web/api/people/{account_id}/link", post(person_link))
+        .route("/web/api/computers", get(list_computers).post(add_computer))
+        .route("/web/api/computers/{device_id}", delete(remove_computer))
+        .route("/web/api/keys", get(list_keys).post(add_key))
+        .route("/web/api/keys/{key_id}", delete(remove_key))
+        .route("/web/api/passkeys", get(list_passkeys).post(add_passkey))
+        .route("/web/api/passkeys/start", post(start_passkey))
+        .route("/web/api/passkeys/{passkey_id}", delete(remove_passkey))
+        .route("/web/api/channels", get(routes::channels::list_channels))
+        .route("/web/api/channels/{channel_id}", get(channel))
+        .route("/web/api/channels/{channel_id}/messages", get(messages))
+        .route(
+            "/web/api/channels/{channel_id}/messages/{message_id}/attachments/{attachment_index}",
+            get(routes::uploads::download_attachment),
+        )
+        .route("/web/api/approvals", get(list_approvals))
+        .route(
+            "/web/api/approvals/{approval_id}",
+            get(approval).post(approve),
+        )
+        .route(
+            "/web/api/approvals/{approval_id}/start",
+            post(start_approval),
+        )
+}
+
+pub fn live_routes() -> Router<AppState> {
+    Router::new().route("/web/api/live", get(live))
+}
+
+type Reply = Result<Response, AuthError>;
+
+fn runtime(state: &AppState) -> Result<Arc<AuthRuntime>, AuthError> {
+    state.auth().ok_or(AuthError::Internal)
+}
+
+/// Run one write on the writer thread and shape its result.
+async fn write<T: Send + 'static>(
+    state: &AppState,
+    work: impl FnOnce(&mut Connection, SystemTime) -> Result<T, AuthError> + Send + 'static,
+    reply: impl FnOnce(T) -> Response,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    match runtime.writer.run(work).await {
+        Ok(Ok(value)) => reply(value),
+        Ok(Err(error)) => error.into_response(),
+        Err(error) => writer_error_response(error),
+    }
+}
+
+fn in_transaction<T>(
+    connection: &mut Connection,
+    work: impl FnOnce(&Transaction<'_>) -> Result<T, AuthError>,
+) -> Result<T, AuthError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
+    let value = work(&transaction)?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(value)
+}
+
+fn json_reply(value: Value) -> Response {
+    Json(value).into_response()
+}
+
+fn done() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Admin routes re-read the role inside their own transaction.
+fn require_admin(transaction: &Transaction<'_>, context: &AuthContext) -> Result<(), AuthError> {
+    if people::org_context(transaction, &context.org.org_id, &context.account_id)?
+        .role
+        .is_admin()
+    {
+        Ok(())
+    } else {
+        Err(AuthError::Forbidden)
+    }
+}
+
+async fn site(state: &AppState) -> Result<Site, AuthError> {
+    let runtime = runtime(state)?;
+    Site::new(&address(state, &runtime).await).ok_or(AuthError::PasskeyRejected)
+}
+
+/// Count a wrong code or passkey against its source and refuse a noisy one.
+struct Guard {
+    source: std::net::IpAddr,
+}
+
+impl Guard {
+    fn check(
+        state: &AppState,
+        extensions: &Extensions,
+        headers: &HeaderMap,
+    ) -> Result<Self, AuthError> {
+        let source = limiter::source(extensions, headers);
+        if state.limiter().is_blocked(source) {
+            return Err(AuthError::TooManyAttempts);
+        }
+        Ok(Self { source })
+    }
+
+    fn note(&self, state: &AppState, error: &AuthError) {
+        if matches!(
+            error,
+            AuthError::InviteNotFound | AuthError::PasskeyRejected | AuthError::InvalidToken
+        ) {
+            state.limiter().failed(self.source);
+        }
+    }
+}
+
+/// Start a browser session from an unauthenticated write.
+async fn begin_session<S: Into<Option<NewSession>> + Send + 'static>(
+    state: &AppState,
+    guard: Guard,
+    work: impl FnOnce(&mut Connection, SystemTime) -> Result<S, AuthError> + Send + 'static,
+) -> Reply {
+    let runtime = runtime(state)?;
+    let secure = address(state, &runtime).await.starts_with("https://");
+    Ok(match runtime.writer.run(work).await {
+        Ok(Ok(session)) => {
+            let mut response = done();
+            if let Some(session) = session.into() {
+                set_cookies(
+                    &mut response,
+                    &session.session,
+                    &session.csrf,
+                    session.seconds,
+                    secure,
+                );
+            }
+            response
+        }
+        Ok(Err(error)) => {
+            guard.note(state, &error);
+            error.into_response()
+        }
+        Err(error) => writer_error_response(error),
+    })
+}
+
+/// What the page shows first. It names nothing about the organisation until
+/// someone has signed in.
+async fn state(State(state): State<AppState>, headers: HeaderMap) -> Reply {
+    let runtime = runtime(&state)?;
+    let needs_setup = runtime.read(people::needs_setup).await?;
+    let address = address(&state, &runtime).await;
+    let me = match super::read_session(&state, &headers).await {
+        Ok(session) => {
+            let context = session.context.clone();
+            let name = runtime
+                .read(move |connection| people::display_name(connection, &context.account_id))
+                .await?;
+            json!({
+                "account_id": session.context.account_id,
+                "name": name,
+                "organisation": session.context.org.name,
+                "admin": session.context.org.role.is_admin(),
+                "can_change": session.strong,
+            })
+        }
+        Err(AuthError::SignInRequired) => Value::Null,
+        Err(error) => return Err(error),
+    };
+    Ok(json_reply(json!({
+        "needs_setup": needs_setup,
+        "address": address,
+        "address_is_set": runtime.public_origin.is_some(),
+        "passkeys_work": Site::new(&address).is_some(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "me": me,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Setup {
+    code: String,
+    organisation: String,
+    name: String,
+    address: String,
+}
+
+async fn setup(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<Setup>>,
+) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
+    let runtime = runtime(&state)?;
+    if !state.check_setup_code(&body.code) {
+        let needs_setup = runtime.read(people::needs_setup).await?;
+        if !needs_setup {
+            return Err(AuthError::AlreadySetUp);
+        }
+        guard.note(&state, &AuthError::InviteNotFound);
+        return Err(AuthError::InviteNotFound);
+    }
+    let origin = match &runtime.public_origin {
+        Some(origin) => origin.clone(),
+        None => {
+            crate::client::validate_origin(&body.address).map_err(|_| AuthError::InvalidPayload)?
+        }
+    };
+    let input = SetupInput {
+        organisation: body.organisation,
+        person: body.name,
+        public_origin: Some(origin.clone()),
+    };
+    Ok(write(
+        &state,
+        move |connection, now| people::setup(connection, &input, now),
+        |outcome| {
+            state.clear_setup_code();
+            json_reply(json!({ "link": format!("{origin}/join/{}", outcome.code.as_str()) }))
+        },
+    )
+    .await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Code {
+    code: String,
+}
+
+async fn open_link(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<Code>>,
+) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let code = Zeroizing::new(body.ok_or(AuthError::InvalidPayload)?.0.code);
+    let current = super::read_session(&state, &headers).await.ok();
+    begin_session(&state, guard, move |connection, now| {
+        sessions::redeem_link(connection, &code, current.as_ref(), now)
+    })
+    .await
+}
+
+fn creation_options(site: &Site, start: &sessions::RegistrationStart) -> Value {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    json!({
+        "challenge": start.challenge,
+        "site": site.id,
+        "user_id": URL_SAFE_NO_PAD.encode(start.user_id),
+        "handle": start.handle,
+        "name": start.name,
+        "algorithms": [passkeys::ES256, passkeys::RS256],
+        "existing": start.existing.iter()
+            .map(|id| URL_SAFE_NO_PAD.encode(id))
+            .collect::<Vec<_>>(),
+    })
+}
+
+async fn join_start(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<Code>>,
+) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let code = Zeroizing::new(body.ok_or(AuthError::InvalidPayload)?.0.code);
+    let site = site(&state).await?;
+    let runtime = runtime(&state)?;
+    let started = runtime
+        .writer
+        .run(move |connection, now| {
+            sessions::start_registration(connection, &Registrant::Invite(code), now)
+        })
+        .await;
+    Ok(match started {
+        Ok(Ok(start)) => json_reply(creation_options(&site, &start)),
+        Ok(Err(error)) => {
+            guard.note(&state, &error);
+            error.into_response()
+        }
+        Err(error) => writer_error_response(error),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewPasskeyBody {
+    #[serde(default)]
+    code: Option<String>,
+    label: String,
+    passkey: Value,
+}
+
+async fn join_finish(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<NewPasskeyBody>>,
+) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
+    let code = Zeroizing::new(body.code.ok_or(AuthError::InvalidPayload)?);
+    let passkey = passkeys::register(&body.passkey, &site(&state).await?)?;
+    begin_session(&state, guard, move |connection, now| {
+        sessions::finish_registration(
+            connection,
+            &Registrant::Invite(code),
+            &passkey,
+            &body.label,
+            now,
+        )
+    })
+    .await
+}
+
+async fn sign_in_start(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Reply {
+    Guard::check(&state, &extensions, &headers)?;
+    let site = site(&state).await?;
+    Ok(write(
+        &state,
+        |connection, now| {
+            sessions::new_challenge(connection, ChallengePurpose::SignIn, None, None, now)
+        },
+        |challenge| json_reply(json!({ "challenge": challenge, "site": site.id })),
+    )
+    .await)
+}
+
+async fn sign_in(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
+    let site = site(&state).await?;
+    let assertion = passkeys::read_assertion(&body, &site)?;
+    begin_session(&state, guard, move |connection, now| {
+        sessions::sign_in(connection, &assertion, &site, now)
+    })
+    .await
+}
+
+async fn sign_out(
+    State(state): State<AppState>,
+    Extension(session): Extension<WebSession>,
+) -> Reply {
+    let runtime = runtime(&state)?;
+    let secure = address(&state, &runtime).await.starts_with("https://");
+    Ok(write(
+        &state,
+        move |connection, now| sessions::sign_out(connection, &session.session_hash, now),
+        |()| {
+            let mut response = done();
+            set_cookies(&mut response, "", "", 0, secure);
+            response
+        },
+    )
+    .await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Name {
+    name: String,
+}
+
+async fn rename(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    body: Option<Json<Name>>,
+) -> Reply {
+    let name = people::clean_name(
+        &body.ok_or(AuthError::InvalidPayload)?.0.name,
+        tenancy::MAX_ORG_NAME,
+    )?;
+    Ok(write(
+        &state,
+        move |connection, now| {
+            in_transaction(connection, |transaction| {
+                require_admin(transaction, &context)?;
+                transaction
+                    .execute(
+                        "UPDATE organisations SET name = ?1 WHERE org_id = ?2",
+                        params![name, context.org.org_id],
+                    )
+                    .map_err(|_| AuthError::Internal)?;
+                tenancy::write_audit(
+                    transaction,
+                    &context.org.org_id,
+                    Some(&context.account_id),
+                    "organisation_rename",
+                    None,
+                    None,
+                    &rfc3339_utc(now),
+                )
+            })
+        },
+        |()| done(),
+    )
+    .await)
+}
+
+/// Run a query and turn every row into JSON.
+fn rows(
+    connection: &Connection,
+    sql: &str,
+    parameters: &[&dyn rusqlite::ToSql],
+    shape: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
+) -> Result<Vec<Value>, AuthError> {
+    let mut statement = connection.prepare(sql).map_err(|_| AuthError::Internal)?;
+    let rows = statement
+        .query_map(parameters, |row| shape(row))
+        .map_err(|_| AuthError::Internal)?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|_| AuthError::Internal)
+}
+
+async fn activity(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Reply {
+    // Everyone sees what was done to their own account, such as a new link or
+    // key; administrators see everything.
+    let entries = runtime(&state)?
+        .read(move |connection| {
+            rows(
+                connection,
+                "SELECT l.action, COALESCE(a.username, a.subject), COALESCE(t.username, t.subject),
+                        d.hostname_label, l.created_at
+                 FROM org_audit l
+                 LEFT JOIN accounts a ON a.account_id = l.actor_account_id
+                 LEFT JOIN accounts t ON t.account_id = l.target_account_id
+                 LEFT JOIN devices d ON d.device_id = l.target_device_id
+                 WHERE l.org_id = ?1
+                   AND (?3 OR l.target_account_id = ?4 OR l.actor_account_id = ?4)
+                 ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?2",
+                &[
+                    &context.org.org_id,
+                    &MAX_ACTIVITY,
+                    &context.org.role.is_admin(),
+                    &context.account_id,
+                ],
+                |row| {
+                    Ok(json!({
+                        "action": row.get::<_, String>(0)?,
+                        "actor": row.get::<_, Option<String>>(1)?,
+                        "person": row.get::<_, Option<String>>(2)?,
+                        "computer": row.get::<_, Option<String>>(3)?,
+                        "at": row.get::<_, String>(4)?,
+                    }))
+                },
+            )
+        })
+        .await?;
+    Ok(json_reply(json!({ "activity": entries })))
+}
+
+async fn list_people(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Reply {
+    let people = runtime(&state)?
+        .read(move |connection| {
+            rows(
+                connection,
+                "SELECT a.account_id, a.subject, COALESCE(a.username, a.subject), m.role, m.state,
+                        EXISTS(SELECT 1 FROM device_org_grants g JOIN devices d
+                                   ON d.device_id = g.device_id
+                               WHERE g.org_id = m.org_id AND g.account_id = m.account_id
+                                 AND g.state = 'active' AND COALESCE(d.platform, '') <> 'web'),
+                        EXISTS(SELECT 1 FROM passkeys p
+                               WHERE p.account_id = m.account_id AND p.org_id = m.org_id),
+                        m.kind
+                 FROM org_memberships m JOIN accounts a ON a.account_id = m.account_id
+                 WHERE m.org_id = ?1 AND m.state <> 'removed'
+                 ORDER BY COALESCE(a.username, a.subject) COLLATE NOCASE",
+                &[&context.org.org_id],
+                |row| {
+                    Ok(json!({
+                        "account_id": row.get::<_, String>(0)?,
+                        "handle": row.get::<_, String>(1)?,
+                        "name": row.get::<_, String>(2)?,
+                        "role": row.get::<_, String>(3)?,
+                        "state": row.get::<_, String>(4)?,
+                        "has_computer": row.get::<_, bool>(5)?,
+                        "has_passkey": row.get::<_, bool>(6)?,
+                        "workload": row.get::<_, String>(7)? == "workload",
+                    }))
+                },
+            )
+        })
+        .await?;
+    Ok(json_reply(json!({ "people": people })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewPerson {
+    name: String,
+    #[serde(default)]
+    admin: bool,
+    /// `restore` or `new`, after `member_removed` asked which.
+    #[serde(default)]
+    returning: Option<String>,
+}
+
+/// The link to show once, with the address people use.
+async fn link_reply(
+    state: &AppState,
+    work: impl FnOnce(&mut Connection, SystemTime) -> Result<Zeroizing<String>, AuthError>
+    + Send
+    + 'static,
+) -> Reply {
+    let origin = address(state, &*runtime(state)?).await;
+    Ok(write(state, work, |code| {
+        json_reply(json!({ "link": format!("{origin}/join/{}", code.as_str()) }))
+    })
+    .await)
+}
+
+async fn add_person(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    body: Option<Json<NewPerson>>,
+) -> Reply {
+    let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
+    let returning = people::Returning::parse(body.returning.as_deref())?;
+    link_reply(&state, move |connection, now| {
+        in_transaction(connection, |transaction| {
+            require_admin(transaction, &context)?;
+            let account_id = people::add_person(
+                transaction,
+                &context.org.org_id,
+                &people::NewPerson {
+                    name: &body.name,
+                    role: if body.admin {
+                        OrgRole::Admin
+                    } else {
+                        OrgRole::Member
+                    },
+                    kind: OrgKind::Human,
+                    returning,
+                },
+                Some(&context.account_id),
+                "member_add",
+                &rfc3339_utc(now),
+            )?;
+            people::create_invite(
+                transaction,
+                &context.org.org_id,
+                &account_id,
+                InvitePurpose::Person,
+                Some(&context.account_id),
+                now,
+            )
+        })
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkPurpose {
+    purpose: String,
+}
+
+/// A new join link, for someone who never joined or lost every way in, or a
+/// passkey reset. Someone who can already get in connects computers themselves:
+/// a join link made for them would let its maker act as them unnoticed. A reset
+/// is noticed, because it ends the old passkeys and their browsers, so it needs
+/// one to end. The server operator can still make either link for anybody.
+async fn person_link(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(account_id): Path<String>,
+    body: Option<Json<LinkPurpose>>,
+) -> Reply {
+    let purpose = InvitePurpose::parse(&body.ok_or(AuthError::InvalidPayload)?.0.purpose)
+        .filter(|purpose| *purpose != InvitePurpose::Computer)
+        .ok_or(AuthError::InvalidPayload)?;
+    link_reply(&state, move |connection, now| {
+        in_transaction(connection, |transaction| {
+            require_admin(transaction, &context)?;
+            let org_id = &context.org.org_id;
+            if !people::may_make_link(transaction, org_id, &account_id, purpose)? {
+                return Err(AuthError::Forbidden);
+            }
+            people::create_invite(
+                transaction,
+                org_id,
+                &account_id,
+                purpose,
+                Some(&context.account_id),
+                now,
+            )
+        })
+    })
+    .await
+}
+
+async fn list_computers(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Reply {
+    let computers = runtime(&state)?
+        .read(move |connection| {
+            rows(
+                connection,
+                "SELECT d.device_id, d.hostname_label, d.platform, d.last_seen_at, d.account_id,
+                        COALESCE(a.username, a.subject)
+                 FROM device_org_grants g
+                 JOIN devices d ON d.device_id = g.device_id
+                 JOIN accounts a ON a.account_id = d.account_id
+                 WHERE g.org_id = ?1 AND g.state = 'active' AND d.revoked_at IS NULL
+                   AND (?2 OR d.account_id = ?3)
+                   AND NOT EXISTS(SELECT 1 FROM script_keys k WHERE k.device_id = d.device_id)
+                 ORDER BY d.account_id <> ?3, a.username COLLATE NOCASE, d.created_at",
+                &[
+                    &context.org.org_id,
+                    &context.org.role.is_admin(),
+                    &context.account_id,
+                ],
+                |row| {
+                    let account_id: String = row.get(4)?;
+                    Ok(json!({
+                        "device_id": row.get::<_, String>(0)?,
+                        "name": row.get::<_, String>(1)?,
+                        "platform": row.get::<_, Option<String>>(2)?,
+                        "last_seen_at": row.get::<_, String>(3)?,
+                        "mine": account_id == context.account_id,
+                        "person": row.get::<_, String>(5)?,
+                    }))
+                },
+            )
+        })
+        .await?;
+    Ok(json_reply(json!({ "computers": computers })))
+}
+
+/// A link that connects another of the person's own computers.
+async fn add_computer(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Reply {
+    link_reply(&state, move |connection, now| {
+        in_transaction(connection, |transaction| {
+            people::create_invite(
+                transaction,
+                &context.org.org_id,
+                &context.account_id,
+                InvitePurpose::Computer,
+                Some(&context.account_id),
+                now,
+            )
+        })
+    })
+    .await
+}
+
+async fn remove_computer(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(device_id): Path<String>,
+) -> Response {
+    write(
+        &state,
+        move |connection, now| {
+            in_transaction(connection, |transaction| {
+                let mine: bool = transaction
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM devices
+                                       WHERE device_id = ?1 AND account_id = ?2)",
+                        params![device_id, context.account_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| AuthError::Internal)?;
+                if !mine {
+                    require_admin(transaction, &context)?;
+                }
+                tenancy::revoke_device_transaction(
+                    transaction,
+                    &context.org.org_id,
+                    &device_id,
+                    Some(&context.account_id),
+                    &rfc3339_utc(now),
+                )
+            })
+        },
+        |()| done(),
+    )
+    .await
+}
+
+fn key_json(key: &people::ScriptKey) -> Value {
+    json!({
+        "key_id": key.key_id,
+        "person": key.name,
+        "label": key.label,
+        "created_at": key.created_at,
+        "expires_at": key.expires_at,
+        "last_used_at": key.last_used_at,
+    })
+}
+
+/// Administrators see every key; everyone else sees the keys that act as them.
+async fn list_keys(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Reply {
+    let everyone = context.org.role.is_admin();
+    let account_id = context.account_id;
+    let keys = runtime(&state)?
+        .read(move |connection| people::list_keys(connection, &context.org.org_id))
+        .await?;
+    Ok(json_reply(json!({
+        "keys": keys.iter()
+            .filter(|key| key.revoked_at.is_none())
+            .filter(|key| everyone || key.account_id == account_id)
+            .map(key_json)
+            .collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewKey {
+    account_id: String,
+    label: String,
+    days: u64,
+}
+
+/// A key acts as its owner, so an administrator makes one only for themselves
+/// or a workload. The server operator can make one for anybody.
+async fn add_key(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    body: Option<Json<NewKey>>,
+) -> Reply {
+    let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
+    Ok(write(
+        &state,
+        move |connection, now| {
+            in_transaction(connection, |transaction| {
+                require_admin(transaction, &context)?;
+                if body.account_id != context.account_id
+                    && !people::is_workload(transaction, &context.org.org_id, &body.account_id)?
+                {
+                    return Err(AuthError::Forbidden);
+                }
+                people::create_key(
+                    transaction,
+                    &context.org.org_id,
+                    &body.account_id,
+                    &body.label,
+                    Duration::from_secs(body.days.saturating_mul(DAY_SECONDS)),
+                    Some(&context.account_id),
+                    now,
+                )
+            })
+        },
+        |(key, secret)| {
+            let mut value = key_json(&key);
+            value["key"] = json!(secret.as_str());
+            json_reply(value)
+        },
+    )
+    .await)
+}
+
+async fn remove_key(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(key_id): Path<String>,
+) -> Response {
+    write(
+        &state,
+        move |connection, now| {
+            in_transaction(connection, |transaction| {
+                let mine = people::list_keys(transaction, &context.org.org_id)?
+                    .iter()
+                    .any(|key| key.key_id == key_id && key.account_id == context.account_id);
+                if !mine {
+                    require_admin(transaction, &context)?;
+                }
+                people::revoke_key(
+                    transaction,
+                    &context.org.org_id,
+                    &key_id,
+                    Some(&context.account_id),
+                    now,
+                )
+            })
+        },
+        |()| done(),
+    )
+    .await
+}
+
+async fn list_passkeys(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Reply {
+    let passkeys = runtime(&state)?
+        .read(move |connection| sessions::list_passkeys(connection, &context))
+        .await?;
+    Ok(json_reply(json!({
+        "passkeys": passkeys.iter().map(|passkey| json!({
+            "passkey_id": passkey.passkey_id,
+            "label": passkey.label,
+            "created_at": passkey.created_at,
+            "last_used_at": passkey.last_used_at,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+fn signed_in(session: &WebSession) -> Registrant {
+    Registrant::Person {
+        org_id: session.context.org.org_id.clone(),
+        account_id: session.context.account_id.clone(),
+        signed_in_at: session.started_at.clone(),
+    }
+}
+
+async fn start_passkey(
+    State(state): State<AppState>,
+    Extension(session): Extension<WebSession>,
+) -> Reply {
+    let site = site(&state).await?;
+    Ok(write(
+        &state,
+        move |connection, now| sessions::start_registration(connection, &signed_in(&session), now),
+        |start| json_reply(creation_options(&site, &start)),
+    )
+    .await)
+}
+
+async fn add_passkey(
+    State(state): State<AppState>,
+    Extension(session): Extension<WebSession>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<NewPasskeyBody>>,
+) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
+    let passkey = passkeys::register(&body.passkey, &site(&state).await?)?;
+    begin_session(&state, guard, move |connection, now| {
+        sessions::finish_registration(connection, &signed_in(&session), &passkey, &body.label, now)
+    })
+    .await
+}
+
+async fn remove_passkey(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(passkey_id): Path<String>,
+) -> Response {
+    write(
+        &state,
+        move |connection, now| sessions::remove_passkey(connection, &context, &passkey_id, now),
+        |()| done(),
+    )
+    .await
+}
+
+async fn channel(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+) -> Reply {
+    let (channel, head_seq, agents) = runtime(&state)?
+        .read(move |connection| {
+            let channel =
+                crate::server::membership::channel_detail(connection, &context, &channel_id)?;
+            let head_seq: i64 = connection
+                .query_row(
+                    "SELECT head_seq FROM channels WHERE channel_id = ?1",
+                    params![channel_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| AuthError::Internal)?;
+            let agents = rows(
+                connection,
+                "SELECT n.name, COALESCE(u.username, u.subject), a.state
+                 FROM channel_agents a
+                 JOIN channel_agent_names n
+                     ON n.agent_id = a.agent_id AND n.channel_id = a.channel_id
+                 JOIN accounts u ON u.account_id = a.account_id
+                 WHERE a.channel_id = ?1 AND n.retired_at IS NULL
+                 ORDER BY n.name",
+                &[&channel_id],
+                |row| {
+                    Ok(json!({
+                        "name": row.get::<_, String>(0)?,
+                        "person": row.get::<_, String>(1)?,
+                        "state": row.get::<_, String>(2)?,
+                    }))
+                },
+            )?;
+            Ok((channel, head_seq, agents))
+        })
+        .await?;
+    let mut value = routes::channels::access_json(&channel);
+    value["head_seq"] = json!(head_seq);
+    value["agents"] = json!(agents);
+    Ok(json_reply(value))
+}
+
+/// One page of messages, oldest first. Unlike the agents' feed, reading it
+/// never marks a notice as delivered: a person looking is not the agent.
+async fn messages(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(channel_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
+    let after_seq: i64 = match query.get("after_seq") {
+        None => 0,
+        Some(value) => value.parse().map_err(|_| AuthError::InvalidRequest)?,
+    };
+    let page = runtime(&state)?
+        .read(move |connection| {
+            sync::events_page(
+                connection,
+                &context,
+                &channel_id,
+                after_seq,
+                sync::DEFAULT_RETAINED_FROM_SEQ,
+                None,
+            )
+        })
+        .await?;
+    Ok(json_reply(json!({
+        "messages": page.events.iter()
+            .filter_map(|event| event.message.as_ref()
+                .map(|message| sync::message_json(message, Some(event.seq))))
+            .collect::<Vec<_>>(),
+        "next_after_seq": page.next_after_seq,
+        "visible_from_seq": page.visible_from_seq,
+        "head_seq": page.head_seq,
+        "has_more": page.has_more,
+    })))
+}
+
+fn approval_json(view: &approvals::ApprovalView) -> Value {
+    json!({
+        "approval_id": view.approval_id,
+        "person": view.person,
+        "action": view.action,
+        "summary": view.summary,
+        "expires_at": view.expires_at,
+        "approved": view.approved,
+        "used": view.used,
+    })
+}
+
+async fn list_approvals(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Reply {
+    let now = rfc3339_utc(state.clock().now());
+    let waiting = runtime(&state)?
+        .read(move |connection| {
+            approvals::waiting(connection, &context.org.org_id, &context.account_id, &now)
+        })
+        .await?;
+    Ok(json_reply(json!({
+        "approvals": waiting.iter().map(approval_json).collect::<Vec<_>>(),
+    })))
+}
+
+/// Only the person who asked may see or approve the request here.
+async fn own_approval(
+    state: &AppState,
+    context: &AuthContext,
+    approval_id: &str,
+) -> Result<approvals::ApprovalView, AuthError> {
+    let approval_id = approval_id.to_owned();
+    let view = runtime(state)?
+        .read(move |connection| approvals::view(connection, &approval_id))
+        .await?;
+    if view.account_id == context.account_id && view.org_id == context.org.org_id {
+        Ok(view)
+    } else {
+        Err(AuthError::NotFound)
+    }
+}
+
+async fn approval(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(approval_id): Path<String>,
+) -> Reply {
+    Ok(json_reply(approval_json(
+        &own_approval(&state, &context, &approval_id).await?,
+    )))
+}
+
+async fn start_approval(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(approval_id): Path<String>,
+) -> Reply {
+    own_approval(&state, &context, &approval_id).await?;
+    let site = site(&state).await?;
+    Ok(write(
+        &state,
+        move |connection, now| {
+            sessions::new_challenge(
+                connection,
+                ChallengePurpose::Approve,
+                Some(&context.account_id),
+                Some(&approval_id),
+                now,
+            )
+        },
+        |challenge| json_reply(json!({ "challenge": challenge, "site": site.id })),
+    )
+    .await)
+}
+
+async fn approve(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(approval_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Reply {
+    own_approval(&state, &context, &approval_id).await?;
+    let site = site(&state).await?;
+    let assertion = passkeys::read_assertion(&body.ok_or(AuthError::InvalidPayload)?.0, &site)?;
+    Ok(write(
+        &state,
+        move |connection, now| {
+            sessions::approve(connection, &context, &approval_id, &assertion, &site, now)
+        },
+        |view| json_reply(approval_json(&view)),
+    )
+    .await)
+}
+
+struct Live {
+    state: AppState,
+    session: WebSession,
+    receiver: tokio::sync::broadcast::Receiver<stream::Hint>,
+    checked: Instant,
+}
+
+/// Tell the page which channel changed. It carries no message text; the page
+/// then reads the channel through the normal checks.
+async fn live(
+    State(state): State<AppState>,
+    Extension(session): Extension<WebSession>,
+) -> impl IntoResponse {
+    let live = Live {
+        receiver: state.stream().subscribe(),
+        state,
+        session,
+        checked: Instant::now(),
+    };
+    let events = futures_util::stream::unfold(live, |mut live| async move {
+        loop {
+            // Waking each second lets a server shutdown finish promptly.
+            let hint = tokio::time::timeout(Duration::from_secs(1), live.receiver.recv()).await;
+            if live.state.readiness() != Readiness::Ready {
+                return None;
+            }
+            let channel = match hint {
+                Ok(Ok(hint)) if hint.org_id == live.session.context.org.org_id => {
+                    Some(hint.channel_id)
+                }
+                Ok(Ok(_)) => continue,
+                // Falling behind loses nothing: the page reloads what it shows.
+                Ok(Err(RecvError::Lagged(_))) => {
+                    return Some((
+                        Ok::<_, Infallible>(Event::default().event("reload").data("{}")),
+                        live,
+                    ));
+                }
+                Ok(Err(RecvError::Closed)) => return None,
+                Err(_) if live.checked.elapsed() < stream::REAUTH_INTERVAL => continue,
+                Err(_) => None,
+            };
+            live.checked = Instant::now();
+            if !still_visible(&live, channel.clone()).await? {
+                continue;
+            }
+            if let Some(channel_id) = channel {
+                let data = json!({ "channel_id": channel_id }).to_string();
+                return Some((Ok(Event::default().event("channel").data(data)), live));
+            }
+        }
+    });
+    Sse::new(events).keep_alive(KeepAlive::default())
+}
+
+/// `None` ends the feed because the session ended; `Some(false)` means this
+/// channel is not the person's to see.
+async fn still_visible(live: &Live, channel_id: Option<String>) -> Option<bool> {
+    let runtime = live.state.auth()?;
+    let hash = live.session.session_hash;
+    let now = live.state.clock().now();
+    runtime
+        .read(move |connection| {
+            let session = sessions::lookup_hash(connection, &hash, now)?;
+            Ok(channel_id.is_none_or(|channel_id| {
+                crate::server::membership::channel_detail(connection, &session.context, &channel_id)
+                    .is_ok()
+            }))
+        })
+        .await
+        .ok()
+}
