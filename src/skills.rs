@@ -32,8 +32,9 @@ const LOCK_FILE: &str = "skills.lock";
 const MAX_DIFF_BYTES: usize = 16 * 1024;
 /// The private namespace for temp files written beside a target.
 const TEMP_PREFIX: &str = ".postquay-tmp-";
-/// How long a mutating command waits for another one's manifest lock.
-const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// How long a mutating command waits for another one's manifest lock. An
+/// install writes a few dozen files, which takes seconds on a busy computer.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Skill files and the manifest are owner-only.
 #[cfg_attr(not(unix), allow(dead_code))]
 const FILE_MODE: u32 = 0o600;
@@ -443,6 +444,13 @@ fn lock_manifest(state_dir: &Path) -> Result<ManifestLock, ErrorBody> {
             }
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ErrorBody::new(
+                    "write_failed",
+                    true,
+                    "Another skills command is still running in this project. Nothing was changed; try again when it has finished.",
+                ));
             }
             Err(_) => return Err(write_failed()),
         }

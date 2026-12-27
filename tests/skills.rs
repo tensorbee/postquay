@@ -901,6 +901,25 @@ fn concurrent_installs_keep_both_roots() {
     }
 }
 
+/// Another install can hold the project for seconds on a busy computer.
+#[test]
+fn an_install_waits_for_another_one_to_finish() {
+    let project = TempDir::new().expect("temp project");
+    let state = project.path().join(".postquay");
+    fs::create_dir(&state).expect("state folder");
+    let held = fs::File::create(state.join("skills.lock")).expect("lock file");
+    held.lock().expect("lock");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        drop(held);
+    });
+    success(&run(
+        project.path(),
+        &["install", "--host", "codex", "--json"],
+    ));
+    release.join().expect("release");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn skills_are_refused_inside_an_approved_session() {
