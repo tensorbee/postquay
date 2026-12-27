@@ -211,6 +211,12 @@ fn a_new_person_needs_one_link_and_two_commands() {
     ]));
     assert!(context.contains("\"checkout\""), "{context}");
 
+    // It starts where the person is, not at the top of the project.
+    let inner = sam.folder.path().join("inner");
+    fs::create_dir(&inner).expect("folder");
+    let place = text(&sam.run_in(&inner, &["run", "pwd"], ""));
+    assert!(place.trim().ends_with("/inner"), "{place}");
+
     // A second person joins the same channel by name.
     let maya = Computer::new();
     text(&maya.run(&["connect", &invite_link(&origin, "maya"), "--yes"]));

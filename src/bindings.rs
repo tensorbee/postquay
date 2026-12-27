@@ -365,7 +365,7 @@ pub fn detach(
     }
     // A purged channel's history may be removed only after its quarantine is
     // settled; otherwise the operator still has unsent material to inspect.
-    if options.remove_cache && pending.quarantined > 0 {
+    if options.remove_cache && !options.discard_pending && pending.quarantined > 0 {
         return Err(ErrorBody::pending_work(pending.json()));
     }
     // Export copies are written before the transaction and never settle the
@@ -460,9 +460,12 @@ pub fn detach(
             files.remove(&path);
         }
     }
-    for path in crate::attachments::channel_cache_files(state_dir, &resolved.channel_id) {
-        if removed.insert(path.clone()) {
-            files.remove(&path);
+    // Without `--remove-cache` the verified files stay, as their rows do.
+    if cache_cleared {
+        for path in crate::attachments::channel_cache_files(state_dir, &resolved.channel_id) {
+            if removed.insert(path.clone()) {
+                files.remove(&path);
+            }
         }
     }
 
@@ -491,8 +494,8 @@ pub fn detach(
     }))
 }
 
-/// Delete every pending outbox row and held draft for one channel in the
-/// caller's transaction, plus their upload progress and spool rows. Returns the
+/// Delete every pending outbox row, held draft and quarantined send for one
+/// channel in the caller's transaction, plus their upload progress and spool rows. Returns the
 /// spool IDs whose files must be removed after the commit.
 fn discard_pending_rows(
     transaction: &rusqlite::Transaction<'_>,
@@ -511,6 +514,7 @@ fn discard_pending_rows(
     for statement in [
         "DELETE FROM outbox WHERE channel_id = ?1 AND state IN ('queued','uncertain')",
         "DELETE FROM held_drafts WHERE channel_id = ?1",
+        "DELETE FROM sync_quarantine WHERE channel_id = ?1",
         "DELETE FROM upload_progress WHERE channel_id = ?1",
         "DELETE FROM spool_files WHERE channel_id = ?1",
     ] {
@@ -582,6 +586,29 @@ fn export_pending(
                     row.get::<_, String>(1)?,
                     None,
                     row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| journal_error())?;
+        rows.extend(
+            iter.map(|row| row.map_err(|_| journal_error()))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    {
+        let mut statement = connection
+            .prepare(
+                "SELECT operation_id, message_id, staged_files, payload FROM sync_quarantine
+                 WHERE channel_id = ?1
+                 ORDER BY quarantined_at, operation_id",
+            )
+            .map_err(|_| journal_error())?;
+        let iter = statement
+            .query_map(params![channel_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
                 ))
             })
             .map_err(|_| journal_error())?;
@@ -1786,8 +1813,8 @@ pub fn roster(
             visible_from_seq,
             desired,
             observed,
-            binding_count,
             origin,
+            binding_count,
         ) = row.map_err(|_| journal_error())?;
         memberships.push(json!({
             "agent_id": agent_id,
@@ -1867,7 +1894,7 @@ pub fn remote_session_target(
             "SELECT c.profile_id, c.remote_channel_id, m.agent_id
              FROM channels c
              JOIN memberships m ON m.channel_id = c.channel_id
-             WHERE c.channel_id = ?1
+             WHERE c.channel_id = ?1 AND m.origin = 'remote_self'
                AND c.profile_id IS NOT NULL AND c.remote_channel_id IS NOT NULL
              ORDER BY m.joined_at, m.agent_id LIMIT 1",
             params![channel_id],
@@ -1888,7 +1915,7 @@ pub fn running_remote_targets(
              FROM channels c
              JOIN memberships m ON m.channel_id = c.channel_id
              WHERE c.profile_id IS NOT NULL AND c.remote_channel_id IS NOT NULL
-               AND c.desired_state = 'running'
+               AND c.desired_state = 'running' AND m.origin = 'remote_self'
              ORDER BY c.profile_id, m.joined_at, m.agent_id",
         )
         .map_err(|_| journal_error())?;
@@ -2153,5 +2180,79 @@ mod tests {
         assert_eq!(error.exit_code(), 5);
         assert!(!error.retryable);
         assert!(validate_session_context(journal.connection(), &grant, "context").is_ok());
+    }
+
+    #[test]
+    fn only_this_computers_agent_stands_for_a_remote_channel() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(&mut journal);
+        let peer = insert_peer(journal.connection(), &channel_id);
+        // A peer that joined first used to be taken for our own agent.
+        journal
+            .connection()
+            .execute(
+                "UPDATE memberships SET joined_at = '2000-01-01T00:00:00Z' WHERE agent_id = ?1",
+                params![peer],
+            )
+            .unwrap();
+        set_channel_state(journal.connection(), "remote", Some("ops"), "running").unwrap();
+        let (_, _, agent) = remote_session_target(journal.connection(), &channel_id)
+            .unwrap()
+            .expect("target");
+        assert_ne!(agent, peer);
+        let running = running_remote_targets(journal.connection()).unwrap();
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert_eq!(running[0].2, agent);
+
+        let roster = roster(journal.connection(), None, None).unwrap();
+        for member in roster["memberships"].as_array().unwrap() {
+            let origin = if member["agent_id"] == peer.as_str() {
+                "remote_peer"
+            } else {
+                "remote_self"
+            };
+            assert_eq!(member["origin"], origin);
+            assert_eq!(member["binding_count"], 0);
+        }
+    }
+
+    fn quarantined_send(connection: &Connection, channel_id: &str) {
+        connection
+            .execute(
+                "INSERT INTO sync_quarantine
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, payload, source_state, original_reason, reason,
+                  quarantined_at)
+                 SELECT ?1, agent_id, ?2, ?3, 1, 'digest', '[]', '{\"body\":\"synthetic\"}',
+                        'queued', '', 'server_regression', '2026-01-01T00:00:00Z'
+                 FROM memberships WHERE channel_id = ?1 LIMIT 1",
+                params![
+                    channel_id,
+                    "00000000-0000-4000-8000-0000000000f7",
+                    "00000000-0000-4000-8000-0000000000e7"
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_quarantined_send_is_exported_and_discarded_with_the_channel() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(&mut journal);
+        quarantined_send(journal.connection(), &channel_id);
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(
+            export_pending(journal.connection(), &channel_id, folder.path()).unwrap(),
+            1
+        );
+        let transaction = journal.connection_mut().transaction().unwrap();
+        discard_pending_rows(&transaction, &channel_id).unwrap();
+        transaction.commit().unwrap();
+        assert_eq!(
+            pending_counts(journal.connection(), &channel_id)
+                .unwrap()
+                .total(),
+            0
+        );
     }
 }

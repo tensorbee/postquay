@@ -10,11 +10,10 @@ pub mod tokens;
 
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
-use std::path::PathBuf;
 use std::time::SystemTime;
 
-/// Read boundary for access-token validation. Production opens a read-only
-/// WAL connection per lookup; tests inject an in-process reader.
+/// Read boundary for access-token validation. Production borrows a
+/// read-only connection per lookup; tests inject an in-process reader.
 pub trait AccessTokenReader: Send + Sync {
     fn lookup(
         &self,
@@ -24,12 +23,12 @@ pub trait AccessTokenReader: Send + Sync {
 }
 
 pub struct DbAccessTokenReader {
-    path: PathBuf,
+    readers: crate::server::db::Readers,
 }
 
 impl DbAccessTokenReader {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+    pub fn new(readers: crate::server::db::Readers) -> Self {
+        Self { readers }
     }
 }
 
@@ -39,8 +38,7 @@ impl AccessTokenReader for DbAccessTokenReader {
         token_hash: &[u8; 32],
         now: SystemTime,
     ) -> Result<Option<AuthContext>, AuthError> {
-        let connection =
-            crate::server::db::open_reader(&self.path).map_err(|_| AuthError::Internal)?;
+        let connection = self.readers.get().map_err(|_| AuthError::Internal)?;
         tokens::lookup_context(&connection, token_hash, now)
     }
 }
@@ -93,7 +91,7 @@ mod tests {
             )
             .expect("exchange")
         };
-        let reader = DbAccessTokenReader::new(&path);
+        let reader = DbAccessTokenReader::new(crate::server::db::Readers::new(&path));
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_100);
         let context = reader
             .lookup(&tokens::hash_secret(&issued.access_token), now)

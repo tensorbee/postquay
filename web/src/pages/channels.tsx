@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Problem } from '@/components/ui/field'
 import {
   api,
+  ApiError,
   isWithdrawn,
   messageOf,
   useData,
@@ -14,7 +15,7 @@ import {
 } from '@/lib/api'
 import { useLive } from '@/lib/live'
 import { useTitle } from '@/lib/router'
-import { groupThreads, mergeMessages, type Thread } from '@/lib/threads'
+import { groupThreads, mergeMessages, threadsWithoutStart, type Thread } from '@/lib/threads'
 import { ago, clock, cn, fileSize } from '@/lib/utils'
 
 const WINDOW = 200
@@ -28,6 +29,7 @@ function useMessages(channel: ChannelDetail | undefined) {
   // Where the next reading starts, and the oldest place already shown.
   const next = useRef(0)
   const from = useRef(0)
+  const revision = useRef(0)
   const id = channel?.channel_id
 
   // One reading at a time, so two answers can never arrive in the wrong order.
@@ -43,20 +45,47 @@ function useMessages(channel: ChannelDetail | undefined) {
     return queue.current
   }, [])
 
-  const read = useCallback(async (channelId: string, after: number, until = Infinity) => {
-    const found: Message[] = []
-    let floor = 1
-    for (;;) {
-      const page = await api<MessagePage>(
-        'GET',
-        `/channels/${channelId}/messages?after_seq=${after}`,
+  const readPages = useCallback(
+    async (channelId: string, after: number, until = Infinity, thread = '') => {
+      const found: Message[] = []
+      for (;;) {
+        const page = await api<MessagePage>(
+          'GET',
+          `/channels/${channelId}/messages?after_seq=${after}${thread && `&thread_id=${thread}`}`,
+        )
+        found.push(...page.messages.filter((message) => message.seq <= until))
+        after = page.next_after_seq
+        if (!page.has_more || after >= until) {
+          return { found, after, floor: page.visible_from_seq, revision: page.retention_revision }
+        }
+      }
+    },
+    [],
+  )
+
+  // Conversations read from their first message. A long one may have started
+  // before the messages on the page, and its question gives it title and state.
+  const whole = useRef(new Set<string>())
+  const read = useCallback(
+    async (channelId: string, after: number, until = Infinity) => {
+      const reading = await readPages(channelId, after, until)
+      const started = threadsWithoutStart(reading.found, whole.current)
+      const rest = await Promise.all(
+        started.map((thread) =>
+          readPages(channelId, 0, Infinity, thread).then(
+            ({ found }) => found,
+            (cause) => {
+              if (cause instanceof ApiError && cause.code === 'content_unavailable') return []
+              throw cause
+            },
+          ),
+        ),
       )
-      floor = page.visible_from_seq
-      found.push(...page.messages.filter((message) => message.seq <= until))
-      after = page.next_after_seq
-      if (!page.has_more || after >= until) return { found, after, floor }
-    }
-  }, [])
+      for (const message of reading.found) whole.current.add(message.thread_id)
+      return { ...reading, found: mergeMessages(rest.flat(), reading.found) }
+    },
+    [readPages],
+  )
 
   useEffect(() => {
     if (!channel) return
@@ -64,8 +93,10 @@ function useMessages(channel: ChannelDetail | undefined) {
     const start = Math.max(0, channel.head_seq - WINDOW)
     setMessages([])
     void inTurn(async () => {
-      const { found, after, floor } = await read(channel.channel_id, start)
+      whole.current.clear()
+      const { found, after, floor, revision: current_revision } = await read(channel.channel_id, start)
       if (!current) return
+      revision.current = current_revision
       next.current = after
       from.current = start
       setMessages(mergeMessages([], found))
@@ -81,15 +112,17 @@ function useMessages(channel: ChannelDetail | undefined) {
   const follow = useCallback(async () => {
     if (!id) return
     await inTurn(async () => {
-      const started = next.current
-      let reading = await read(id, started)
-      const others = reading.after - started > reading.found.length
-      // Something other than a message happened. It may have deleted the text of
-      // messages already on the page, so read those again.
-      if (others) reading = await read(id, from.current)
+      let reading = await read(id, next.current)
+      // The text of messages already on the page may be gone, so read them again.
+      const deleted = reading.revision !== revision.current
+      if (deleted) {
+        whole.current.clear()
+        reading = await read(id, from.current)
+      }
       const { found, after } = reading
+      revision.current = reading.revision
       next.current = after
-      setMessages((before) => (others ? mergeMessages([], found) : mergeMessages(before, found)))
+      setMessages((before) => (deleted ? found : mergeMessages(before, found)))
     })
   }, [id, read, inTurn])
 
@@ -224,6 +257,9 @@ function ChannelView({
 
   return (
     <div className="grid h-full md:grid-cols-[20rem_1fr] md:grid-rows-[auto_1fr]">
+      <h1 className="sr-only">
+        {channels.find((channel) => channel.channel_id === channelId)?.name ?? 'Channel'}
+      </h1>
       <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-b border-line bg-white px-5 py-4 md:col-span-2">
         <nav aria-label="Channels" className="flex flex-wrap gap-1">
           {channels.map((channel) => (
@@ -250,7 +286,7 @@ function ChannelView({
           </p>
         ) : null}
         <p className="ml-auto text-sm text-quiet" role="status">
-          {live ? 'Live' : 'Reconnecting'}
+          {live}
         </p>
       </div>
       <div
@@ -358,7 +394,7 @@ function Conversation({
         <Button variant="quiet" size="small" className="-ml-3 md:hidden" onClick={onBack}>
           Back to conversations
         </Button>
-        <h1 className="text-2xl font-bold break-words">{thread.subject}</h1>
+        <h2 className="text-2xl font-bold break-words">{thread.subject}</h2>
         <State thread={thread} />
       </div>
       <ol className="grid gap-6">

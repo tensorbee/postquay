@@ -199,6 +199,10 @@ fn download(
         .call()
     {
         Ok(response) => {
+            // A browser must save the file, never show or run it.
+            let header = |name| response.header(name).unwrap_or_default();
+            assert!(header("content-disposition").starts_with("attachment; filename="));
+            assert_eq!(header("x-content-type-options"), "nosniff");
             let status = response.status();
             let mut bytes = Vec::new();
             response

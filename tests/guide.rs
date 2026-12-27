@@ -577,3 +577,30 @@ fn installer_snippets_are_posix_sh() {
         "the operator reference must show the POSIX installer entry point"
     );
 }
+
+/// An agent follows its skill to the letter, so a command or flag that does not
+/// exist stops it.
+#[test]
+fn skills_name_only_commands_that_exist() {
+    let help = help_text();
+    let signatures = signatures(&help);
+    for name in ["postquay", "postquay-coordinator"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("skills/{name}/SKILL.md"));
+        let text = fs::read_to_string(path).expect("skill");
+        let commands: Vec<_> = text
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter_map(|code| code.strip_prefix("postquay "))
+            .collect();
+        assert!(commands.len() >= 3, "{name}");
+        for command in commands {
+            let used = parse_signature(command);
+            let known = signatures
+                .iter()
+                .any(|known| known.path == used.path && used.flags.is_subset(&known.flags));
+            assert!(known, "{name}: `postquay {command}` does not exist");
+        }
+    }
+}

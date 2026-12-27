@@ -1053,6 +1053,23 @@ fn update_rewrites_a_managed_file_whose_bundled_digest_changed() {
 }
 
 #[test]
+fn update_and_uninstall_leave_another_programs_folder_alone() {
+    let project = TempDir::new().expect("temp project");
+    success(&run(
+        project.path(),
+        &["install", "--host", "codex", "--json"],
+    ));
+    let other = project.path().join(".claude/skills/other/SKILL.md");
+    fs::create_dir_all(other.parent().expect("parent")).expect("folder");
+    fs::write(&other, "someone else's\n").expect("file");
+    let updated = success(&run(project.path(), &["update", "--json"]));
+    assert_eq!(updated["state"].as_str(), Some("unchanged"));
+    let removed = success(&run(project.path(), &["uninstall", "--json"]));
+    assert_eq!(removed["state"].as_str(), Some("uninstalled"));
+    assert_eq!(fs::read_to_string(&other).unwrap(), "someone else's\n");
+}
+
+#[test]
 fn a_non_directory_component_is_refused_before_any_write() {
     let project = TempDir::new().expect("temp project");
     fs::write(project.path().join(".agents"), "not a directory").expect("regular file");

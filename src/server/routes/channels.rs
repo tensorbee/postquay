@@ -64,10 +64,9 @@ pub async fn list_channels(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         membership::list_channels(&connection, &context)
     })
     .await;
@@ -89,10 +88,9 @@ pub async fn channel_detail(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         membership::channel_detail(&connection, &context, &channel_id)
     })
     .await;
@@ -121,12 +119,11 @@ pub async fn tombstone(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let org_id = context.org.org_id.clone();
     let account_id = context.account_id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         // A tombstone proves a purge to any active organisation member: the
         // purge removed the channel and its memberships, so membership cannot
         // prove past access (S7-R6).
@@ -190,11 +187,10 @@ pub async fn roster(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let now = state.clock().now();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         roster::roster(&connection, &context, &channel_id, now)
     })
     .await;
@@ -221,12 +217,11 @@ pub async fn events(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let reader_context = context.clone();
     let reader_channel = channel_id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         let page = crate::server::sync::events_page(
             &connection,
             &reader_context,
@@ -300,10 +295,9 @@ pub async fn snapshot(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         crate::server::sync::snapshot_page(
             &connection,
             &context,

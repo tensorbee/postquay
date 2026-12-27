@@ -20,12 +20,11 @@ pub async fn session(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let account_id = context.account_id.clone();
     let device_id = context.device_id.clone();
     let identity = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         let username = crate::server::sessions::account_username(&connection, &account_id)?;
         let hostname = crate::server::sessions::device_hostname(&connection, &device_id)?;
         Ok::<_, AuthError>((username, hostname))

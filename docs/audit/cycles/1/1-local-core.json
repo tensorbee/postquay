@@ -1,0 +1,323 @@
+{
+ "checks_run": [
+  "Static source-code audit and cross-module execution-path tracing across the local daemon, SQLite journal, bindings, messages, IPC, retention, spool, file pool, attachments, profiles, sessions, sync, threads, claims, and CLI surfaces. No builds, cargo tests, or runtime diagnostics were executed because the review sandbox is read-only and offline per review rules."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "src/service.rs (non-test code, lines 1-19620)",
+   "note": "Read all non-test daemon loop, IPC dispatch, upload/hydration/attach/wait/import/cutover state machines, deferred worker resolution, sync/reconcile/retention scheduling, and shutdown paths. Did not read the trailing #[cfg(test)] mod tests (lines 19621-29296)."
+  },
+  {
+   "depth": "full",
+   "module": "src/journal.rs (non-test code, lines 1-903) and src/schema*.sql",
+   "note": "Read journal open/locking/permissions, WAL/FK/busy_timeout configuration, sequential transactional migrations (schema.sql through schema_020.sql), validation, and diagnostics. Skimmed trailing unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/messages.rs (non-test code, lines 1-3655)",
+   "note": "Read local/remote send/reply/resolve staging, outbox and held_drafts transitions, barrier checks, upload_progress tracking, inbox/thread queries, receipt/resubmit, and wait addressed-head queries. Skimmed trailing unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/bindings.rs (lines 1-2157)",
+   "note": "Read entire file including channel lifecycle, detach/reattach, export_pending, discard_pending_rows, provisioning rows, binding resolution, session context validation, and roster queries."
+  },
+  {
+   "depth": "full",
+   "module": "src/domain.rs (non-test code, lines 1-1450)",
+   "note": "Read all error codes, envelope/response types, retryability classifications, and validation primitives. Skimmed trailing unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/contract.rs (lines 1-471)",
+   "note": "Read entire file including IPC protocol limits, wait bounds, field allowlists, and capability block generation."
+  },
+  {
+   "depth": "full",
+   "module": "src/ipc/mod.rs & src/ipc/unix.rs",
+   "note": "Read entire Unix IPC listener, framing, peer UID verification (SO_PEERCRED/getpeereid), lockfile handling, and long-path /tmp fallback logic. Did not read src/ipc/windows.rs (Windows is unsupported in this release)."
+  },
+  {
+   "depth": "full",
+   "module": "src/retention.rs (non-test code, lines 1-1645)",
+   "note": "Read local preview/apply, handover/evidence/attachment protection, per-thread eviction transactions, and local policy scheduling helpers. Skimmed trailing unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/spool.rs (non-test code, lines 1-415)",
+   "note": "Read spool staging, reference tracking, release, startup sweep, and quota accounting. Skimmed trailing unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/file_io.rs (non-test code, lines 1-527)",
+   "note": "Read bounded FilePool worker queue, source inspection, atomic copy/rename, chunk reads, hashing, quarantine moves, and private directory creation. Skimmed trailing unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/attachments.rs, src/profiles.rs, src/session.rs, src/lifecycle.rs, src/sync_quarantine.rs, src/threads.rs, src/claims.rs, src/snapshot.rs, src/sync.rs (non-test code)",
+   "note": "Followed execution paths out of the local core into these companion modules and read their non-test implementations in full. Skimmed trailing unit tests."
+  },
+  {
+   "depth": "partial",
+   "module": "src/cli.rs, src/workers.rs, src/wake.rs, src/legacy/adapter.rs, docs/system.md, docs/removal.md, docs/hld/17-keys-and-web-app.md",
+   "note": "Read targeted paths invoked by or calling into the local service (CLI command dispatch, roster/detach/agent commands, worker request/outcome types, wake recording, legacy adapter constants, and documented limits/contracts). Did not read server, web app, TUI, or full legacy/worker internals (owned by other passes)."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Functional correctness & Messaging integrity (Domains 1, 2, 5)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "`src/profiles.rs:400-431`: `pause_profile_channels` executes `UPDATE channels SET observed_state = ?1, last_error = ?2, updated_at = ?3 WHERE profile_id = ?4` and `resume_profile_channels` executes `UPDATE channels SET observed_state = desired_state, last_error = NULL, updated_at = ?1 WHERE profile_id = ?2` with no filter on terminal or special channel states (`purged`, `membership_revoked`, `archived`, `detached`, `provisioning`). Meanwhile `bindings::channel_purged` (`src/bindings.rs:782-793`), `bindings::reattach`, `bindings::provisioning_rows`, `bindings::pending_remote_channel`, and `messages::barrier_for` (`src/messages.rs:1573-1589`) rely directly on `observed_state` and `last_error` remaining intact.",
+   "id": "LC-001",
+   "impact": "Any token expiry, keychain lock, logout, or re-login on a profile corrupts the lifecycle state of non-active channels in that profile: (1) irreversibly purged channels lose both `observed_state = 'purged'` and `last_error = 'channel_purged'`, defeating `bindings::channel_purged` (violating S7-R7) and allowing `channel start`/`reattach`; (2) revoked memberships lose `membership_revoked`, clearing the local send barrier and permitting reattach; (3) archived channels lose `observed_state = 'archived'` on re-login, clearing the `stale_generation` barrier; (4) detached channels have `observed_state = 'detached'` overwritten while `detached_at` stays set; (5) crashed remote creates in `observed_state = 'provisioning'` (with `remote_channel_id IS NULL`) lose `'provisioning'`, stopping `provisioning_rows` replay and permanently blocking recreation with `channel_exists`.",
+   "location": "src/profiles.rs:400-431 (pause_profile_channels, resume_profile_channels); called from src/profiles.rs:289, src/service.rs:7337, 15149, 17034, 17066",
+   "recommendation": "Restrict both `pause_profile_channels` and `resume_profile_channels` with a `WHERE` guard so they never touch terminal or special states: `AND observed_state NOT IN ('purged', 'membership_revoked', 'archived', 'detached', 'provisioning') AND detached_at IS NULL AND COALESCE(last_error, '') NOT IN ('channel_purged', 'membership_revoked')`. On `resume_profile_channels`, only resume rows whose `observed_state IN ('reauth_required', 'locked', 'logged_out')` (or track auth pause separately from channel lifecycle state).",
+   "regression_risk": "low",
+   "reproduction": "1. Have a profile containing a purged, revoked, archived, detached, or interrupted provisioning channel. 2. Trigger token expiry (`mark_profile_reauth`), keychain lock (`mark_profile_locked`), or logout, which calls `pause_profile_channels`. 3. Complete re-login (`login_complete`), which calls `resume_profile_channels`. 4. Observe `channels.observed_state` is now `desired_state` (`stopped`/`running`) and `last_error` is `NULL`, erasing the purged/revoked/archived/detached/provisioning marker.",
+   "root_cause": "Profile-level auth/lock state is multiplexed into the same `channels.observed_state` and `channels.last_error` columns used to persist irreversible/server-observed channel lifecycle barriers, and bulk profile updates apply to all rows for `profile_id` without a state predicate.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Profile pause/resume unconditionally overwrites purged, revoked, archived, detached, and provisioning channel states",
+   "tradeoffs": "Adding SQL predicates is minimal and backward-compatible with no schema migration; separating auth-pause from channel lifecycle into a dedicated column later would eliminate state-multiplexing bugs structurally.",
+   "verification": "Add unit/integration tests in `src/profiles.rs` and `src/service.rs` verifying that `pause_profile_channels` followed by `resume_profile_channels` preserves `purged`, `membership_revoked`, `archived`, `detached`, and `provisioning` rows (both `observed_state` and `last_error`), while still pausing and resuming `running`/`online`/`offline`/`stopped` channels."
+  },
+  {
+   "category": "Messaging integrity & Functional correctness (Domains 1, 2)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "`src/bindings.rs:408-468`: In `bindings::detach`, when `options.remove_cache` is `false`, `cache_cleared` is set to `false` (lines 418-420), `clear_channel_cache_rows` is not called, `cache_files` remains empty, and `channels.cache_cleared_at` is left untouched. However, after `transaction.commit()`, lines 463-467 execute unconditionally outside `if cache_cleared`: `for path in crate::attachments::channel_cache_files(state_dir, &resolved.channel_id) { if removed.insert(path.clone()) { files.remove(&path); } }`. `channel_cache_files` (`src/attachments.rs:413-421`) walks `cache/attachments/<channel_id>`, `cache/quarantine/<channel_id>`, and `cache/tmp/<channel_id>`.",
+   "id": "LC-002",
+   "impact": "Running `postquay channel detach` without `--remove-cache` silently deletes every verified cached attachment file on disk for that channel, violating the documented removal contract (`docs/removal.md`) and leaving SQLite `message_attachments` rows falsely claiming `verification_state = 'verified'` with dangling `cache_path` pointers. After reattaching (or reading evidence), `agent attachment` and `agent resolve --evidence` fail with `MISSING_LOCAL_FILE`, mark rows `corrupt`, and refuse verified evidence.",
+   "location": "src/bindings.rs:463-467 (bindings::detach)",
+   "recommendation": "Guard the `crate::attachments::channel_cache_files` deletion loop with `if cache_cleared { ... }` so on-disk cache/quarantine/temp files for the channel are removed only when `--remove-cache` was requested and committed in the journal transaction.",
+   "regression_risk": "low",
+   "reproduction": "1. Hydrate a remote attachment on a channel so its file exists under `<state_dir>/cache/attachments/<channel_id>/...` and `message_attachments.verification_state = 'verified'`. 2. Run `channel detach` with `remove_cache = false` (no `--remove-cache` flag). 3. Observe `detached: true, cache_cleared: false`, yet the cached attachment file on disk has been deleted while the journal row still reports `verified`.",
+   "root_cause": "The post-commit filesystem cleanup loop that sweeps residual cache files for the channel was placed unconditionally after `for path in cache_files` instead of inside `if cache_cleared`.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "bindings::detach unconditionally deletes all on-disk attachment cache files even when --remove-cache is false",
+   "tradeoffs": "None; cleanly aligns on-disk cleanup with the already-committed `cache_cleared` flag.",
+   "verification": "Add a test in `src/bindings.rs` verifying that `detach` with `remove_cache: false` preserves files under `cache/attachments/<channel_id>` and leaves `message_attachments` readable, while `detach` with `remove_cache: true` clears both journal rows and on-disk files."
+  },
+  {
+   "category": "Reliability, Concurrency & Resource lifecycle (Domains 2, 5, 9)",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "In `src/service.rs:4239-4434`, `PendingUpload::handle_report` ignores `report.status` (never calls `apply_worker_status_guarded`). In `PendingUpload::handle_failure` (`src/service.rs:4555-4562`), `WorkerFailure::ReauthRequired | WorkerFailure::Locked | WorkerFailure::MissingSecret` sets `self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF` (250ms) and returns `false` without changing `self.phase`. In `PendingUpload::poll` (`src/service.rs:4049-4236`), `self.receiver` was already cleared to `None` before calling `handle_report`, so if the failure happened in `UploadPhase::Chunk`, every subsequent `poll()` reaches line 4236 (`UploadPhase::Publish | UploadPhase::Chunk | UploadPhase::Done => false`) and takes no action forever. In `Reserve`/`Status`/`Complete`/`Publish` phases, `poll()` does not check `profile_sendable` (only `messages::barrier_for`, which intentionally does not bar `reauth_required`/`locked`), so it re-submits every 250ms indefinitely.",
+   "id": "LC-003",
+   "impact": "Two severe failure modes when a token expires or keychain locks during a remote attachment upload: (1) If the failure occurs during `UploadPhase::Chunk`, the upload permanently wedges (never recovers even after re-login), permanently consumes one of the 16 `pending_uploads` slots, and keeps `working = true` in `daemon_loop` (`src/service.rs:1032`), forcing the daemon into a permanent 10ms `WORKER_POLL` CPU wakeup loop until restart. (2) In all other phases, the daemon never transitions the profile to `reauth_required`/`locked` and hammers the worker, keychain, and remote server every 250ms with no backoff or bound.",
+   "location": "src/service.rs:4049-4236 (PendingUpload::poll), src/service.rs:4239-4434 (PendingUpload::handle_report), src/service.rs:4555-4562 (PendingUpload::handle_failure)",
+   "recommendation": "1. Pass `sync_runtime` and `wake` (and `&mut ProfileRuntime`) into `PendingUpload::poll`/`handle_report` and call `apply_worker_status_guarded` on every `WorkerReport`. 2. On `ReauthRequired | Locked | MissingSecret`, transition the upload out of `pending_uploads` (return `true` so the durable `outbox` + `upload_progress` rows stay paused until `resume_uploads` picks them up once `profile_sendable` is true after re-login/unlock), and never leave `self.phase` stuck in `UploadPhase::Chunk` with `self.receiver == None` (reset to `UploadPhase::Status` on any non-terminal retry). 3. Check `profile_sendable` inside `PendingUpload::poll` before calling `workers.ensure`.",
+   "regression_risk": "medium",
+   "reproduction": "1. Start an attachment upload on a remote channel whose access token expires (or whose keychain locks) after `ReserveUpload` completes and while `UploadChunk` is in flight. 2. Worker replies `WorkerFailure::ReauthRequired`. 3. Observe `PendingUpload` stays in `pending_uploads` with `phase = UploadPhase::Chunk` and `receiver = None`, never retries after `profile login`, never marks the profile `reauth_required`, and keeps `daemon_loop` polling every 10ms forever. (Triggering the same failure during `Reserve`/`Status`/`Complete`/`Publish` reproduces the 250ms busy-loop.)",
+   "root_cause": "`PendingUpload` omits profile status reconciliation, has no transition out of `UploadPhase::Chunk` when `handle_failure` returns `false`, and lacks a `profile_sendable` gate or pause-on-auth-failure exit.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "PendingUpload permanently wedges on auth/keychain failure in UploadPhase::Chunk and busy-loops every 250ms in other phases",
+   "tradeoffs": "Evicting auth-paused uploads from `pending_uploads` relies on `resume_uploads` to pick them back up after re-login, which also requires fixing `LC-010` so `resume_uploads` does not stall at 8 slots.",
+   "verification": "Add state-machine tests in `src/service.rs` injecting `WorkerFailure::ReauthRequired` and `WorkerFailure::Locked` during `UploadPhase::Chunk`, `Reserve`, `Status`, `Complete`, and `Publish`; verify the profile transitions to `reauth_required`/`locked`, `pending_uploads` drains (restoring 100ms `IDLE_POLL`), and re-login resumes and completes the upload from the persisted offset."
+  },
+  {
+   "category": "Concurrency, Resource lifecycle & Performance (Domains 5, 8, 9)",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "`src/service.rs:4832-4844`: `hash_spool_file` submits `files.hash_file(path)` to `FilePool` and then synchronously blocks the calling thread via `receiver.recv()` (with a synchronous `thread::sleep(Duration::from_millis(2))` retry loop for up to 5 seconds when the pool is full). `check_resolution_evidence` (`src/service.rs:4853-4960`) calls `hash_spool_file` synchronously inside `resolve` dispatch for up to 16 local evidence attachments (`MAX_ATTACHMENTS`, up to 256 MiB each / 512 MiB spool cap). `start_hydration` (`src/service.rs:5020-5255`) calls `hash_spool_file` synchronously for local attachments (line 5078) and verified remote cache files (line 5171), and also synchronously blocks on `files.quarantine(&path, &destination)` via `receiver.recv()` (line 5192). All of these run directly inside `handle_connection` / `dispatch_async` on the single-threaded daemon event loop.",
+   "id": "LC-004",
+   "impact": "Any `agent resolve` citing large local evidence files or any `agent attachment` read of a large local/cached file freezes the entire single-threaded Postquay daemon for the full disk-hashing duration (seconds on large 256-512 MiB files, or up to 5 seconds per file under FilePool backpressure). While blocked, no other client can execute `status`, `inbox`, `send`, `wait`, or `stop`, and background sync/uploads/heartbeats stall, directly violating the documented S5-R3 non-blocking service-thread invariant (`docs/system.md` and `src/file_io.rs`).",
+   "location": "src/service.rs:4832-4844 (hash_spool_file), src/service.rs:4853-4960 (check_resolution_evidence), src/service.rs:5078, 5171, 5192 (start_hydration)",
+   "recommendation": "Convert local/cached verification in `agent attachment` and evidence verification in `agent resolve` into non-blocking deferred state machines (reusing the `PendingAttach`/`PendingHydration` pattern) so the service thread submits `FilePool::hash_file` / `FilePool::quarantine` jobs and returns immediately to `daemon_loop`, polling `try_recv()` without blocking or sleeping.",
+   "regression_risk": "medium",
+   "reproduction": "1. Attach a 256 MiB file on a local channel (or hydrate a 256 MiB cached file on a remote channel). 2. Issue `agent attachment` (or `agent resolve` referencing it as evidence) while concurrently issuing `postquay status` or `agent inbox` from another client. 3. Observe the second client blocks until the full SHA-256 hash of the 256 MiB file finishes on the service loop thread.",
+   "root_cause": "Although SHA-256 work was offloaded to `FilePool`, the callers wait synchronously with blocking `recv()` and `thread::sleep()` on the service loop thread instead of yielding via `DispatchResult`.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "check_resolution_evidence and start_hydration synchronously block the single-threaded daemon loop on large file hashing",
+   "tradeoffs": "Adds modest state-machine code for deferred hash verification (and requires enforcing `pending_attachments`/`pending_hydrations` bounds before submitting jobs, see `LC-006`), but eliminates head-of-line blocking across the entire daemon.",
+   "verification": "Add a service test using a slow/controlled `FilePool` job verifying that `status` and `inbox` complete immediately while an `agent attachment` re-hash or `agent resolve` evidence hash is in flight."
+  },
+  {
+   "category": "Messaging integrity & Reliability (Domains 1, 2, 5)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/service.rs:869-907`, when a `PendingRemote` reaches `WORKER_RESULT_TIMEOUT` (75s), `daemon_loop` checks `keep_for_a_late_result` (`src/service.rs:5451-5469`), which only matches `DeferredKind::Logout | DeferredKind::QueueReconcile`. For `DeferredKind::Publish`, `daemon_loop` removes the entry from `pending`, hits `_ => {}`, and replies with `remote_timeout(&entry.deferred.kind)` while leaving the `outbox` row in `state = 'queued'` (even when `allow_queue == false`), never setting `sync_runtime.reconcile_due`, and never observing whether the in-flight worker publish ultimately committed on the server.",
+   "id": "LC-005",
+   "impact": "If a remote publish takes longer than 75s (e.g., slow server or worker backlog), the daemon drops the worker reply channel and leaves an ambiguous in-flight write stranded in `outbox.state = 'queued'` instead of `'uncertain'`. For a non-consented send (`allow_queue: false`), the row remains silently queued in the outbox (contradicting S4-R2) rather than marked `uncertain` for receipt reconciliation (contradicting S4-R1); `agent receipt` reports `queued` instead of `uncertain`, no automatic reconciliation is scheduled, and if the server did commit a reply, `wake::record_handled` is never recorded.",
+   "location": "src/service.rs:869-907 (daemon_loop timeout handler), src/service.rs:5451-5469 (keep_for_a_late_result)",
+   "recommendation": "Either include `DeferredKind::Publish` in `keep_for_a_late_result` (replying `uncertain_outcome` to the waiting client while still awaiting the late worker reply to settle the outbox row and record `wake::record_handled`), or on timeout immediately mark the outbox row `state = 'uncertain', result = 'uncertain_outcome'`, insert `profile_id` into `sync_runtime.reconcile_due`, and return `ErrorBody::uncertain_outcome()` (with `operation_id`).",
+   "regression_risk": "low",
+   "reproduction": "1. Issue a remote `agent send` (with or without `allow_queue: true`) when the profile worker is delayed > 75s (e.g., stalled server response or queued worker requests). 2. Wait for `WORKER_RESULT_TIMEOUT` to fire in `daemon_loop`. 3. Observe the pending publish is dropped, the outbox row remains `state = 'queued'` instead of `'uncertain'`, `reconcile_due` is not set, and a late server commit is never applied until a manual `receipt` check or reconnect.",
+   "root_cause": "`DeferredKind::Publish` was omitted from both `keep_for_a_late_result` and the timeout match arm in `daemon_loop`.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Timed-out DeferredKind::Publish is dropped without marking the outbox row uncertain or scheduling reconciliation",
+   "tradeoffs": "Keeping `Publish` in `keep_for_a_late_result` consumes a `pending` slot for up to `LATE_RESULT_TIMEOUT`, so marking `uncertain` + scheduling `reconcile_due` at the first timeout is also safe and bounds slot usage.",
+   "verification": "Add a daemon-loop test where a `PublishMessage` worker reply arrives after `WORKER_RESULT_TIMEOUT`; verify the client receives `uncertain_outcome`, the outbox row is marked `uncertain` (or settled if kept late), and `sync_runtime.reconcile_due` is triggered."
+  },
+  {
+   "category": "Resource lifecycle, Reliability & Concurrency (Domains 5, 9)",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "(1) In `src/service.rs:5271-5335` (`start_hydration`), `attachments::mark_hydrating` commits `verification_state = 'hydrating'` to SQLite at line 5272 **before** `attachments::prepare_cache_channel` (line 5299) and before `workers.submit(WorkerRequest::DownloadAttachment { .. })` (line 5312). If `prepare_cache_channel` fails (lines 5299-5305), it returns `download_failed` without reverting `verification_state` from `'hydrating'`. (2) In `src/service.rs:1079-1138` (`daemon_loop`), the `MAX_PENDING_ATTACHMENTS` capacity checks for `DeferredAttach` (line 1079), `DeferredHydration` (line 1091), `DeferredImport` (line 1115), and `DeferredCutover` (line 1127) happen **after** `dispatch_async` has already executed side effects: `start_hydration` already set `hydrating` and submitted a worker download; `start_attachment` already queued `FilePool::inspect` jobs; `legacy_import_command` already spawned a `postquay-legacy-import-scan` OS thread; and `legacy_cutover_freeze` already froze the legacy adapter, cancelled wakes, and spawned a cutover thread without registering `active_imports`.",
+   "id": "LC-006",
+   "impact": "If `prepare_cache_channel` fails or 16 hydrations are already in flight, a 17th `agent attachment` call returns `download_failed`/`service_busy` yet leaves `message_attachments.verification_state = 'hydrating'` permanently until daemon restart; every subsequent `agent attachment` call hits the `Hydrating` branch (`src/service.rs:5230`) and reports `offset: 0` forever instead of retrying. Meanwhile, dropped `DeferredHydration`/`DeferredAttach`/`DeferredImport`/`DeferredCutover` requests leak running worker downloads, FilePool jobs, detached OS threads, and an unregistered frozen legacy cutover state.",
+   "location": "src/service.rs:1079-1138 (daemon_loop), src/service.rs:5271-5335 (start_hydration)",
+   "recommendation": "1. Pass current queue capacities (or a `PendingLimits` struct) into `dispatch_async` and enforce `MAX_PENDING_ATTACHMENTS` / `MAX_PENDING_WAITS` **before** mutating SQLite, freezing adapters, submitting worker/FilePool jobs, or spawning OS threads. 2. In `start_hydration`, prepare cache directories (`prepare_cache_channel`) before calling `mark_hydrating`, or revert the row on failure (matching the `None` branch of `workers.submit` at lines 5347-5356).",
+   "regression_risk": "low",
+   "reproduction": "1. Trigger 16 concurrent remote attachment hydrations (filling `pending_hydrations` to `MAX_PENDING_ATTACHMENTS = 16`). 2. Issue a 17th `agent attachment` request for another remote attachment. 3. Observe the 17th caller receives `service_busy`, yet the row's `verification_state` is now `'hydrating'` in SQLite and a worker download is running unmonitored; all later `agent attachment` calls for that file return `state: \"hydrating\", offset: 0` until daemon restart. (Alternatively, make `<state_dir>/cache/attachments/<channel_id>` unwritable to hit line 5299.)",
+   "root_cause": "Concurrency bounds are enforced after dispatch returns `DispatchResult::Deferred*` rather than prior to committing state changes and spawning asynchronous work, and `start_hydration` mutates SQLite before filesystem preparation succeeds.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "start_hydration and daemon_loop service_busy checks mutate DB and spawn jobs before enforcing bounds or preconditions",
+   "tradeoffs": "Passing capacity counts or checking limits before side effects slightly widens `dispatch_async` parameters (which can be grouped into a small struct), with no behavioral downside.",
+   "verification": "Add unit tests in `src/service.rs` verifying that (a) a `prepare_cache_channel` failure leaves `verification_state` as `remote`/`corrupt` (never `hydrating`), and (b) hitting `MAX_PENDING_ATTACHMENTS` for attach, hydration, import, and cutover returns `service_busy` without mutating SQLite or spawning worker/OS tasks."
+  },
+  {
+   "category": "Functional correctness & Contracts (Domain 1)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "`src/bindings.rs:1744-1795` (`bindings::roster`): The SQL query selects column 9 = `m.origin` (`String`) and column 10 = `(SELECT COUNT(*) FROM bindings ...)` (`i64`), and `query_map` reads `(..., row.get::<_, String>(9)?, row.get::<_, i64>(10)?)`. At lines 1775-1787, the tuple is destructured in swapped order as `(..., binding_count, origin)` and serialized into JSON as `\"origin\": origin` (an integer) and `\"binding_count\": binding_count` (a string such as `\"local\"`/`\"remote_self\"`/`\"remote_peer\"`).",
+   "id": "LC-007",
+   "impact": "Every local or cached `postquay roster` response returns corrupted field types and values (`\"origin\": 1, \"binding_count\": \"local\"`), breaking CLI/script/UI consumers that parse `origin` as a string or `binding_count` as an integer.",
+   "location": "src/bindings.rs:1775-1795 (bindings::roster)",
+   "recommendation": "Fix the tuple destructuring order at lines 1785-1786 to `origin, binding_count,` (or use a named struct inside `query_map` so Rust's type system prevents positional swaps).",
+   "regression_risk": "low",
+   "reproduction": "1. Create a local channel with one bound agent. 2. Invoke `postquay roster` (which calls `service::roster` -> `bindings::roster`). 3. Inspect the returned JSON membership object: `origin` is `1` (integer) and `binding_count` is `\"local\"` (string).",
+   "root_cause": "Positional 11-element tuple destructuring swapped the final two fields, and `serde_json::json!` accepts arbitrary `Serialize` values without type checking.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "bindings::roster swaps origin and binding_count in its JSON output",
+   "tradeoffs": "Replacing the 11-tuple with a small private row struct eliminates positional mismatch bugs cleanly.",
+   "verification": "Add a unit test in `src/bindings.rs` asserting `membership[\"origin\"] == \"local\"` and `membership[\"binding_count\"] == 1`."
+  },
+  {
+   "category": "Functional correctness & Contracts (Domain 1)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/service.rs:14440-14461` (`roster_remote_command`), `let channel_id = resolved.remote_channel_id.clone()...` is stored in `DeferredKind::Roster { row, channel_id, channel }`. In `resolve_deferred` (`src/service.rs:14975-15014`), `bindings::binding_count(journal.connection(), &channel_id, agent_id)` is called with that remote server UUID. However, `bindings::binding_count` (`src/bindings.rs:1720-1729`) queries `SELECT COUNT(*) FROM bindings WHERE channel_id = ?1 AND agent_id = ?2`, where `bindings.channel_id` references the locally generated `channels.channel_id` UUID, never `remote_channel_id`.",
+   "id": "LC-008",
+   "impact": "Remote channel roster queries (`postquay roster --profile <p> --channel <c>`) always report `\"binding_count\": 0` for every agent, even when local folders are actively bound to that channel and agent.",
+   "location": "src/service.rs:14440-14461 (roster_remote_command), src/service.rs:14975-15014 (resolve_deferred for DeferredKind::Roster)",
+   "recommendation": "Store `local_channel_id: resolved.channel_id` alongside `remote_channel_id` in `DeferredKind::Roster`, and pass `&local_channel_id` to `bindings::binding_count`.",
+   "regression_risk": "low",
+   "reproduction": "1. Join or create a remote channel and bind a local folder to it for your agent. 2. Run `postquay roster --profile <profile> --channel <channel>` while connected. 3. Observe the returned agent entry reports `\"binding_count\": 0` instead of `1`.",
+   "root_cause": "Local `channels.channel_id` and server `channels.remote_channel_id` are both UUID strings; `roster_remote_command` forwarded `remote_channel_id` into `DeferredKind::Roster` and `resolve_deferred` passed it to a local `bindings` table lookup.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "DeferredKind::Roster queries local bindings with remote_channel_id, always returning binding_count: 0",
+   "tradeoffs": "None; using distinct newtypes or explicitly named fields (`local_channel_id` vs `remote_channel_id`) prevents similar ID confusions.",
+   "verification": "Add a test in `src/service.rs` for `DeferredKind::Roster` on a bound remote channel asserting `binding_count == 1`."
+  },
+  {
+   "category": "Messaging integrity & Functional correctness (Domains 1, 2)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/bindings.rs:403-419` (`detach`), `discard_pending_rows` (`src/bindings.rs:495-524`) executes `DELETE FROM upload_progress WHERE channel_id = ?1` and `DELETE FROM spool_files WHERE channel_id = ?1` and returns every `spool_id` for the channel so its files are deleted from disk\u2014without checking or clearing `sync_quarantine`. Because `pending.quarantined > 0` is only blocked when `options.remove_cache` is true (line 410), `detach --discard-pending` (without `--remove-cache`) succeeds while leaving `sync_quarantine` rows intact with their spool files and upload progress destroyed. Furthermore, `export_pending` (`src/bindings.rs:530-625`) only exports `outbox` and `held_drafts`, omitting `sync_quarantine` rows.",
+   "id": "LC-009",
+   "impact": "Running `channel detach --discard-pending` (or `--export <dir> --discard-pending`) on a channel that has quarantined rows from a sync/reset conflict destroys the on-disk spool files and `upload_progress` referenced by unsettled `sync_quarantine` entries while keeping those rows in `sync_quarantine`, and silently omits quarantined drafts from the `--export` backup directory.",
+   "location": "src/bindings.rs:403-419 (detach), src/bindings.rs:495-524 (discard_pending_rows), src/bindings.rs:530-625 (export_pending)",
+   "recommendation": "Either (a) include `sync_quarantine` in `export_pending` and delete `sync_quarantine` in `discard_pending_rows` when `--discard-pending` is explicitly chosen, or (b) refuse `--discard-pending` while `sync_quarantine` has unsettled rows (requiring explicit operator settlement first) and scope `spool_files`/`upload_progress` deletion only to operations actually deleted.",
+   "regression_risk": "low",
+   "reproduction": "1. Create a channel with a quarantined draft in `sync_quarantine` that has an associated `spool_files` / `upload_progress` row (e.g., moved during a sync conflict/repair). 2. Run `channel detach --export /tmp/out --discard-pending` (without `--remove-cache`). 3. Observe the quarantined draft is absent from `/tmp/out`, remains in `sync_quarantine`, and its `upload_progress` row and on-disk spool file have been deleted.",
+   "root_cause": "`discard_pending_rows` uses channel-wide `DELETE` statements on `upload_progress` and `spool_files` while only deleting `outbox` and `held_drafts`, and `export_pending` was not updated to cover `sync_quarantine`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "bindings::detach --discard-pending wipes spool files and upload progress for unsettled sync_quarantine rows (and export_pending omits them)",
+   "tradeoffs": "Refusing `--discard-pending` until `sync_quarantine` is settled is safest for auditability; exporting and discarding them is more ergonomic if documented in `docs/removal.md`.",
+   "verification": "Add tests in `src/bindings.rs` covering `detach` with `--export` and `--discard-pending` when `sync_quarantine` rows exist, verifying no dangling `sync_quarantine` spool references or unexported drafts remain."
+  },
+  {
+   "category": "Resource lifecycle & Reliability (Domains 5, 9)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/service.rs:795-796`, `daemon_loop` computes remaining slots `let upload_slots = MAX_PENDING_ATTACHMENTS.saturating_sub(pending_uploads.len());` and calls `resume_uploads(journal, profiles, &mut pending_uploads, upload_slots);`. Inside `resume_uploads` (`src/service.rs:4771-4820`), line 4786 compares the total vector length against that remaining-slot budget: `if pending_uploads.len() >= limit { break; }`.",
+   "id": "LC-010",
+   "impact": "Whenever 8 or more uploads are active (`pending_uploads.len() >= 8`), `upload_slots <= 8`, so `pending_uploads.len() >= limit` triggers immediately and `resume_uploads` refuses to resume any queued/restarted attachment uploads even though up to 8 slots of `MAX_PENDING_ATTACHMENTS` (16) are free. With 1\u20137 active uploads, resumed concurrency is unnecessarily capped below 16, starving paused/restarted uploads under load.",
+   "location": "src/service.rs:795-796 (daemon_loop), src/service.rs:4771-4820 (resume_uploads)",
+   "recommendation": "Track `let mut added = 0;` in `resume_uploads` and break when `added >= limit` (or pass `MAX_PENDING_ATTACHMENTS` directly as the ceiling).",
+   "regression_risk": "low",
+   "reproduction": "1. Have 8 active uploads in `pending_uploads` and 1 durable queued upload in `upload_progress` waiting to resume (e.g., after `channel start` or `profile login`). 2. Run one `daemon_loop` tick: `upload_slots = 16 - 8 = 8`, `resume_uploads` checks `pending_uploads.len() >= 8` (8 >= 8) and breaks immediately without scheduling the 9th upload.",
+   "root_cause": "Mismatch between caller passing remaining free slots (`MAX_PENDING_ATTACHMENTS - len`) and callee interpreting `limit` as total target `pending_uploads.len()`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "resume_uploads compares total pending_uploads length against remaining-slot limit, stalling resumes at >= 8 active uploads",
+   "tradeoffs": "None; trivial one-line fix.",
+   "verification": "Add a unit test in `src/service.rs` calling `resume_uploads` with 8 existing entries and `limit = 8`, asserting up to 8 additional pending uploads are scheduled (total 16)."
+  },
+  {
+   "category": "Security & Reliability (Domains 3, 5)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "`src/ipc/unix.rs:208-219`: When `<state_dir>/service.sock` exceeds the Unix `sun_path` byte limit (103 bytes on macOS, 107 on Linux), `fallback_dir` constructs a deterministic directory path in world-writable `/tmp`: `PathBuf::from(\"/tmp\").join(format!(\"pq-{uid}-{}\", &hash[..16]))` where `hash` is the hex SHA-256 of `state_dir`. `ensure_fallback_dir` rejects the path with `InvalidState(\"state directory must be owned by the current user\")` if it already exists with a different owner.",
+   "id": "LC-011",
+   "impact": "On multi-user Unix/macOS hosts, any unprivileged local user who knows or guesses a victim's UID and long `state_dir` path (e.g., default macOS `~/Library/Application Support/Postquay/...` or a standard workspace path) can pre-create `/tmp/pq-<victim_uid>-<hash16>`, permanently denying service to the victim's local Postquay daemon and CLI whenever the fallback socket path is needed.",
+   "location": "src/ipc/unix.rs:208-219 (fallback_dir, ensure_fallback_dir)",
+   "recommendation": "Prefer per-user private runtime directories when available (`XDG_RUNTIME_DIR` on Linux, `DARWIN_USER_TEMP_DIR`/`confstr(_CS_DARWIN_USER_TEMP_DIR)` or `$TMPDIR` on macOS when verified owner-only `0700`) before falling back to `/tmp`, or allocate an unpredictable/randomized owner-only directory (`mkdtemp`) and record its path in a `0600` pointer file inside the owner-only `state_dir`.",
+   "regression_risk": "low",
+   "reproduction": "1. Set `POSTQUAY_HOME` to a path > 95 bytes so `socket_path` uses `fallback_dir`. 2. As another local user on the same machine, create `/tmp/pq-<target_uid>-<sha256_prefix_16>`. 3. Attempt to start `postquay` as `<target_uid>`; `ensure_fallback_dir` fails with `InvalidState(\"state directory must be owned by the current user\")` and the daemon cannot bind IPC.",
+   "root_cause": "Deterministic path derivation inside a shared world-writable `/tmp` directory without a private per-user runtime root or state-dir indirection.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "ipc::unix::fallback_dir uses a predictable /tmp path vulnerable to local multi-user squatting DoS",
+   "tradeoffs": "Recording a randomized runtime socket path inside `state_dir` requires clients to read that pointer file (with stale-path cleanup on daemon start) and adds a small amount of discovery logic, while `$XDG_RUNTIME_DIR` / per-user `$TMPDIR` solves the common case directly on both Linux and macOS.",
+   "verification": "Add a test in `src/ipc/unix.rs` verifying fallback socket creation succeeds even when a conflicting path exists in `/tmp`, and verifies owner-only `0700` permissions on the chosen runtime directory."
+  },
+  {
+   "category": "Reliability & Shutdown Durability (Domains 2, 5, 9)",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "In `src/service.rs:1066-1071` and `1149-1151`, handling `stop` (`DispatchResult::Reply(_, true)` or `ReplyThenBackground(_, true, _)`) breaks out of `daemon_loop` immediately. All in-flight `pending`, `pending_attachments`, `pending_uploads`, `pending_hydrations`, `pending_waits`, `pending_legacy_ingests`, `pending_imports`, and `pending_cutovers` are simply dropped without sending replies, without marking in-flight `DeferredKind::Publish` outbox rows as `'uncertain'`, and without joining worker threads (`workers.stop_all()` drops channels without joining) or `PendingImport`/`PendingCutover` OS threads. Compare `docs/system.md`, which states: \"A bounded shutdown records unfinished operations, closes streams and commits before releasing the lock.\"",
+   "id": "LC-012",
+   "impact": "Stopping the daemon while remote publishes, hydrations, attachments, waits, or legacy imports/cutovers are in flight abruptly disconnects waiting IPC clients with raw EOF instead of a structured error, leaves in-flight `Publish` rows in `state = 'queued'` rather than `'uncertain'` even if the worker already sent the HTTP request, leaves `hydrating` rows stranded until next startup recovery, and detaches background OS threads (including `PendingCutover`'s `write_bundle` export thread) while releasing the daemon lock.",
+   "location": "src/service.rs:444-456 (run_daemon teardown), src/service.rs:1066-1071 & 1149-1151 (daemon_loop stop break)",
+   "recommendation": "On `stop`, run a bounded shutdown drain/finalization phase before breaking and releasing the daemon lock: (1) reply with a structured retryable error (`service_unavailable` or `uncertain_outcome` for in-flight `Publish`) to all waiting IPC connections; (2) mark in-flight `DeferredKind::Publish` outbox rows `'uncertain'` and reset in-flight `hydrating` rows; (3) join or bounded-wait background `PendingImport`/`PendingCutover` threads and `FilePool`/worker threads before releasing the daemon lock so no writer continues mutating state files after exit.",
+   "regression_risk": "medium",
+   "reproduction": "1. Start a slow remote `agent send`, `agent attachment` hydration, or `legacy cutover` export. 2. Issue `postquay stop` while the operation is still in flight. 3. Observe the waiting IPC client gets a broken pipe/EOF, the in-flight `Publish` stays `state = 'queued'` (not `'uncertain'`), and the daemon exits and releases its lock while worker/export threads may still be running.",
+   "root_cause": "`stop` triggers an immediate `break` out of `daemon_loop` with no finalization pass over the in-flight `pending*` queues or thread join barrier.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Daemon stop exits immediately without draining, recording unfinished operations, replying to waiting clients, or joining worker threads",
+   "tradeoffs": "A bounded drain (e.g., 1\u20132s wait + structured finalization) slightly increases `stop` latency when work is active, but fulfills the documented shutdown durability contract and prevents post-lock-release filesystem races.",
+   "verification": "Add a daemon lifecycle test that issues `stop` while a `PendingRemote(Publish)`, `PendingHydration`, and `PendingWait` are active; verify waiting clients receive structured JSON error envelopes, in-flight `Publish` rows are recorded `uncertain`, `hydrating` rows are reset, and background threads finish before the lock is released."
+  },
+  {
+   "category": "Performance & Scalability (Domains 8, 10)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "`src/schema_020.sql` creates `events_by_message ON events (channel_id, kind, json_extract(payload, '$.message_id'), sequence)` and explicitly notes that SQLite only uses this expression index when queries write `json_extract(e.payload, '$.message_id') = +m.message_id` (unary `+`). While `messages::thread` and `snapshot::THREAD_MESSAGES` apply `= +m.message_id`, `messages::addressed_head` (`src/messages.rs:2686-2698`), `messages::addressed_item_above` (`src/messages.rs:2707-2725`), and `messages::inbox` (`src/messages.rs:2842-2854`) write `= m.message_id` without the unary `+`.",
+   "id": "LC-013",
+   "impact": "Because `addressed_item_above` is polled repeatedly for every active `PendingWait` (up to `MAX_PENDING_WAITS = 64`) and `inbox` is on the primary agent read path, omitting `+m.message_id` allows SQLite's query planner to invert the join and scan `events` per channel instead of probing `events_by_message`, degrading latency and CPU usage as channel event history grows.",
+   "location": "src/messages.rs:2686-2725 (addressed_head, addressed_item_above), src/messages.rs:2842-2854 (inbox)",
+   "recommendation": "Apply `= +m.message_id` consistently in `addressed_head`, `addressed_item_above`, and `inbox` (and audit any remaining `json_extract(e.payload, '$.message_id') = ...` joins in `src/snapshot.rs`), then verify with `EXPLAIN QUERY PLAN` tests that `events_by_message` is used.",
+   "regression_risk": "low",
+   "reproduction": "Run `EXPLAIN QUERY PLAN` on the `addressed_head`, `addressed_item_above`, and `inbox` queries against a journal populated with thousands of `events` and `messages` rows and compare with and without unary `+m.message_id`.",
+   "root_cause": "The unary `+` planner hint documented in `src/schema_020.sql` was applied to thread queries but missed on inbox and wait queries.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "Hot inbox and wait queries omit SQLite unary +m.message_id required to use schema-20 events_by_message index",
+   "tradeoffs": "None; matches the existing pattern already used in `messages::thread` and `schema_020.sql`.",
+   "verification": "Add `EXPLAIN QUERY PLAN` assertions in `src/messages.rs` (mirroring any existing schema-20 index tests) confirming `SEARCH e USING INDEX events_by_message` for `inbox`, `addressed_head`, and `addressed_item_above`."
+  }
+ ],
+ "limitations": [
+  "Read-only offline review sandbox: no `cargo test`, `cargo clippy`, `EXPLAIN QUERY PLAN`, benchmarks, or live multi-process fault-injection/crash-recovery runs were executed. All findings are statically proven by tracing source code.",
+  "Did not audit `src/ipc/windows.rs` (Windows is explicitly unsupported in this release).",
+  "Did not audit server, web app, TUI, remote transport internals, or full worker/legacy/wake modules outside the execution paths intersecting the local core (assigned to sibling specialist passes).",
+  "Did not read the trailing `#[cfg(test)] mod tests` blocks in full (especially `src/service.rs:19621-29296`), so test-suite gaps are not fully assessed in this pass."
+ ],
+ "release_blockers": [
+  "LC-001 (P1): `profiles::pause_profile_channels` / `resume_profile_channels` overwrite `purged`, `membership_revoked`, `archived`, `detached`, and `provisioning` channel states on any token expiry, lock, logout, or re-login \u2014 violating S7-R7 purge irreversibility and dropping local send barriers.",
+  "LC-002 (P1): `bindings::detach` unconditionally deletes all verified on-disk attachment cache files even without `--remove-cache`, violating `docs/removal.md` and corrupting verified attachment metadata.",
+  "LC-003 (P1): `PendingUpload` permanently wedges on auth/keychain failure during `UploadPhase::Chunk` (leaking an upload slot and forcing permanent 10ms polling) and busy-loops every 250ms without updating profile state in other phases.",
+  "LC-004 (P1): `check_resolution_evidence` and `start_hydration` synchronously block the single-threaded daemon event loop on SHA-256 hashing of up to 256-512 MiB of disk data, violating the S5-R3 non-blocking service invariant.",
+  "LC-005 (P1): Timed-out `DeferredKind::Publish` drops the in-flight operation without marking the outbox row `uncertain` or scheduling reconciliation, stranding writes (including non-consented ones) in `state = 'queued'` and violating S4-R1/S4-R2."
+ ],
+ "strengths": [
+  "Strong SQLite durability and schema discipline: WAL mode, `PRAGMA foreign_keys = ON`, `busy_timeout`, single-writer daemon ownership, transactional sequential migrations (`schema.sql` through `schema_020.sql`), monotonic generation trigger (`channels_generation_monotonic`), and strict `CHECK` constraints across outbox/channel/attachment states.",
+  "Well-designed Unix IPC trust boundary: owner-only `0700` state directory checks, `SO_PEERCRED`/`getpeereid` same-UID peer verification, strict message/response size caps, and bounded JSON field allowlists (`contract.rs` / `reject_fields`).",
+  "Clear local/remote separation and crash-recovery primitives: spool copy-before-commit with atomic rename and startup orphan sweep (`spool.rs`, `file_io.rs`), explicit `held_drafts` and `sync_quarantine` barriers to prevent silent sends across revocation/archive/generation boundaries, and explicit content-free audit/diagnostics conventions.",
+  "Per-thread short transactions in `retention::apply_local_rows` and careful protection of open threads, handover evidence, and active legacy imports during local trims."
+ ],
+ "summary": "Completed specialist pass 1-local-core covering the local Postquay daemon (`src/service.rs` non-test code), SQLite journal and migrations (`src/journal.rs`, `src/schema*.sql`), messaging/outbox (`src/messages.rs`), bindings/lifecycle (`src/bindings.rs`), domain/contract (`src/domain.rs`, `src/contract.rs`), Unix IPC (`src/ipc/`), retention (`src/retention.rs`), spool (`src/spool.rs`), file pool (`src/file_io.rs`), and intersecting execution paths (`src/profiles.rs`, `src/attachments.rs`, `src/session.rs`, `src/lifecycle.rs`, `src/sync.rs`, `src/sync_quarantine.rs`, `src/threads.rs`, `src/claims.rs`, `src/snapshot.rs`, `src/cli.rs`). Identified 13 statically proven findings (5 P1 release blockers, 7 P2 material defects, 1 P3 performance issue), concentrated in profile/channel state multiplexing, unguarded post-detach cache deletion, upload error-recovery/busy-loop bugs, synchronous disk-hashing stalls on the single-threaded event loop, publish-timeout and shutdown state handling, pre-limit side effects, and two concrete roster output bugs."
+}

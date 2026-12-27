@@ -259,11 +259,9 @@ impl StreamClient for TungsteniteStreamClient {
         let _ = stream.set_read_timeout(Some(self.handshake_timeout));
         let _ = stream.set_write_timeout(Some(self.handshake_timeout));
 
-        let config = WebSocketConfig {
-            max_message_size: Some(MAX_MESSAGE_BYTES),
-            max_frame_size: Some(MAX_MESSAGE_BYTES),
-            ..WebSocketConfig::default()
-        };
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_MESSAGE_BYTES));
         match tungstenite::client_tls_with_config(request, stream, Some(config), None) {
             Ok((socket, response)) => {
                 if response.status().as_u16() != 101 {
@@ -357,7 +355,7 @@ impl StreamTransport for TungsteniteTransport {
 
     fn ping(&mut self) -> Result<(), StreamError> {
         self.socket
-            .send(Message::Ping(Vec::new()))
+            .send(Message::Ping(Default::default()))
             .map_err(|_| StreamError::transport(ClientError::ServiceUnavailable))
     }
 

@@ -20,8 +20,8 @@ use crate::profiles::{ProfileRow, RuntimeProfile};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
@@ -53,6 +53,8 @@ pub const WORKER_RESULT_TIMEOUT: Duration = Duration::from_secs(75);
 /// How many times one hydration download resumes after a broken link before it
 /// reports a retryable failure. Each attempt resumes from the bytes already
 /// written to the cache temp file.
+/// The most pages one `history retrieve` reads.
+const MAX_RETRIEVE_PAGES: usize = 500;
 const MAX_DOWNLOAD_ATTEMPTS: u32 = 3;
 const DOWNLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
@@ -886,6 +888,31 @@ fn status_for(failure: &WorkerFailure) -> WorkerStatus {
 
 struct TokenCache {
     access_token: Option<Zeroizing<String>>,
+    /// The token this thread last saw refused, so it is not taken again.
+    refused: Option<Zeroizing<String>>,
+    shared: SharedToken,
+}
+
+/// The newest access token of one profile, for all its threads. A renewal holds
+/// the lock from reading the stored secret to storing its successor: each
+/// secret works once, and using one twice signs the computer out.
+type SharedToken = Arc<Mutex<Option<Zeroizing<String>>>>;
+
+impl TokenCache {
+    fn new(access_token: Option<Zeroizing<String>>, shared: SharedToken) -> Self {
+        Self {
+            access_token,
+            refused: None,
+            shared,
+        }
+    }
+
+    /// The server refused this token or closed the stream over it.
+    fn forget(&mut self) {
+        if let Some(token) = self.access_token.take() {
+            self.refused = Some(token);
+        }
+    }
 }
 
 /// One cached server agent session. Sessions live only in worker memory and are
@@ -912,6 +939,18 @@ fn session_key(channel_id: &str, agent_id: &str) -> (String, String) {
 struct WorkerHandle {
     identity: WorkerIdentity,
     sender: Sender<WorkerJob>,
+    /// Downloads have a thread of their own. One may take minutes, and new
+    /// messages and other commands must not wait for it.
+    downloads: Sender<WorkerJob>,
+}
+
+impl WorkerHandle {
+    fn queue(&self, request: &WorkerRequest) -> &Sender<WorkerJob> {
+        match request {
+            WorkerRequest::DownloadAttachment { .. } => &self.downloads,
+            _ => &self.sender,
+        }
+    }
 }
 
 struct WorkerJob {
@@ -969,6 +1008,11 @@ impl WorkerRegistry {
         let events = self.events.clone();
         let worker_identity = identity.clone();
         let name = identity.name.clone();
+        let initial_token = initial_token.map(Zeroizing::new);
+        let shared: SharedToken = Arc::new(Mutex::new(initial_token.clone()));
+        let Some(downloads) = self.start_downloads(&identity, &shared) else {
+            return false;
+        };
         let spawned = thread::Builder::new()
             .name(format!("postquay-profile-{name}"))
             .spawn(move || {
@@ -980,7 +1024,8 @@ impl WorkerRegistry {
                     stream,
                     files,
                     events,
-                    initial_token.map(Zeroizing::new),
+                    initial_token,
+                    shared,
                     receiver,
                 );
             });
@@ -989,9 +1034,53 @@ impl WorkerRegistry {
         }
         self.workers.insert(
             identity.profile_id.clone(),
-            WorkerHandle { identity, sender },
+            WorkerHandle {
+                identity,
+                sender,
+                downloads,
+            },
         );
         true
+    }
+
+    /// The profile's download thread. It ends when its queue is dropped.
+    fn start_downloads(
+        &self,
+        identity: &WorkerIdentity,
+        shared: &SharedToken,
+    ) -> Option<Sender<WorkerJob>> {
+        let (sender, receiver) = mpsc::channel::<WorkerJob>();
+        let store = Arc::clone(&self.store);
+        let auth_http = Arc::clone(&self.auth_http);
+        let remote = Arc::clone(&self.remote);
+        let files = Arc::clone(&self.files);
+        let events = self.events.clone();
+        let identity = identity.clone();
+        let shared = Arc::clone(shared);
+        thread::Builder::new()
+            .name(format!("postquay-downloads-{}", identity.name))
+            .spawn(move || {
+                let mut cache = TokenCache::new(None, shared);
+                let mut sessions = SessionCache::default();
+                for WorkerJob { request, reply } in receiver {
+                    let report = guard(|| {
+                        run_job(
+                            &mut cache,
+                            &mut sessions,
+                            &identity,
+                            store.as_ref(),
+                            auth_http.as_ref(),
+                            remote.as_ref(),
+                            files.as_ref(),
+                            &events,
+                            request,
+                        )
+                    });
+                    let _ = reply.send(report.unwrap_or_else(WorkerReport::panicked));
+                }
+            })
+            .ok()?;
+        Some(sender)
     }
 
     /// Hand one request to the profile's worker and return the reply receiver.
@@ -1004,7 +1093,8 @@ impl WorkerRegistry {
         let (reply, receiver) = mpsc::channel();
         let job = WorkerJob { request, reply };
         let identity = self.workers.get(profile_id)?.identity.clone();
-        match self.workers.get(profile_id)?.sender.send(job) {
+        let handle = self.workers.get(profile_id)?;
+        match handle.queue(&job.request).send(job) {
             Ok(()) => Some(receiver),
             Err(mpsc::SendError(job)) => {
                 // The thread exited outside the panic guard. Replace it and
@@ -1013,7 +1103,8 @@ impl WorkerRegistry {
                 if !self.ensure(identity, None) {
                     return None;
                 }
-                self.workers.get(profile_id)?.sender.send(job).ok()?;
+                let handle = self.workers.get(profile_id)?;
+                handle.queue(&job.request).send(job).ok()?;
                 Some(receiver)
             }
         }
@@ -1062,11 +1153,10 @@ fn run_worker(
     files: Arc<crate::file_io::FilePool>,
     events: Sender<WorkerEvent>,
     initial_token: Option<Zeroizing<String>>,
+    shared: SharedToken,
     receiver: Receiver<WorkerJob>,
 ) {
-    let mut cache = TokenCache {
-        access_token: initial_token,
-    };
+    let mut cache = TokenCache::new(initial_token, shared);
     let mut sessions = SessionCache::default();
     let mut stream: Option<Box<dyn StreamTransport>> = None;
     let mut backoff = ws::StreamBackoff::new(Instant::now());
@@ -1202,7 +1292,7 @@ fn run_worker(
                             // refreshes it, retry at the first rung and keep
                             // the profile running. A failed refresh pauses
                             // through the Auth path on the next attempt.
-                            cache.access_token = None;
+                            cache.forget();
                             backoff.reconnect_now(now);
                             let _ = events.send(WorkerEvent::Stream {
                                 profile_id: identity.profile_id.clone(),
@@ -1313,7 +1403,7 @@ fn try_open_stream(
             ws::StreamFailure::TokenExpired => {
                 // A 4001 seen at the upgrade still means the cached token
                 // expired: refresh on the next attempt at the first rung.
-                cache.access_token = None;
+                cache.forget();
                 backoff.reconnect_now(now);
                 let _ = events.send(WorkerEvent::Stream {
                     profile_id: identity.profile_id.clone(),
@@ -1404,7 +1494,7 @@ fn open_stream(
                 }
             ) =>
         {
-            cache.access_token = None;
+            cache.forget();
             let token = acquire_token(cache, identity, store, remote).map_err(stream_error)?;
             stream_client.connect(&identity.origin, &token)
         }
@@ -2143,7 +2233,7 @@ fn run_job(
             let mut events: Vec<Value> = Vec::new();
             let mut after = after_seq;
             let mut outcome = Ok(());
-            for _page in 0..32 {
+            for page in 0.. {
                 match remote_body(cache, identity, store, remote, |token| {
                     remote.fetch_thread_events(
                         &identity.origin,
@@ -2166,6 +2256,11 @@ fn run_job(
                             .and_then(Value::as_i64)
                             .unwrap_or(after);
                         if !has_more || next <= after {
+                            break;
+                        }
+                        if page == MAX_RETRIEVE_PAGES {
+                            // Part of a thread must not pass for all of it.
+                            outcome = Err(WorkerFailure::Remote("preview_too_large".to_owned()));
                             break;
                         }
                         after = next;
@@ -2653,7 +2748,15 @@ fn refresh(
     store: &dyn CredentialStore,
     remote: &dyn RemoteApi,
 ) -> Result<String, WorkerFailure> {
-    cache.access_token = None;
+    let shared = Arc::clone(&cache.shared);
+    let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(token) = shared.as_ref()
+        && cache.refused.as_ref() != Some(token)
+    {
+        // Another thread of this profile renewed it already.
+        cache.access_token = Some(token.clone());
+        return Ok(token.to_string());
+    }
     let Some(reference) = identity.credential_ref.as_deref() else {
         return Err(WorkerFailure::MissingSecret);
     };
@@ -2680,6 +2783,7 @@ fn refresh(
             }
             let token = credentials.access_token.to_string();
             cache.access_token = Some(Zeroizing::new(token.clone()));
+            *shared = Some(Zeroizing::new(token.clone()));
             Ok(token)
         }
         401 | 403 => Err(WorkerFailure::ReauthRequired),
@@ -2716,11 +2820,11 @@ where
     }
     // The cached token was rejected: force exactly one refresh before the
     // retry. Without clearing it, `acquire_token` would return the same token.
-    cache.access_token = None;
+    cache.forget();
     let token = acquire_token(cache, identity, store, remote)?;
     let response = call(&token).map_err(|_| WorkerFailure::Unavailable)?;
     if response.status == 401 {
-        cache.access_token = None;
+        cache.forget();
         // Preserve the server's refusal code so a revoked grant is held rather
         // than mistaken for a plain re-login pause.
         return match remote_failure(&response) {
@@ -3693,11 +3797,24 @@ fn reconcile_publish(
                 // commit, so it does not use one of the two content re-posts.
                 reposts -= 1;
             }
-            // A server refusal with a code is definitive; a refresh failure,
-            // locked store or unparseable response from a re-post cannot settle
-            // whether the first POST committed.
+            // The server refuses some requests before it looks for a repeat, so
+            // a refusal here does not prove that an earlier POST was lost. The
+            // receipt does.
             PublishAttempt::Refused(WorkerFailure::Remote(code)) => {
-                return Err(WorkerFailure::Remote(code));
+                return match fetch_operation(
+                    cache,
+                    identity,
+                    store,
+                    remote,
+                    &request.channel_id,
+                    &request.agent_id,
+                    &request.message_id,
+                    &request.operation_id,
+                ) {
+                    Ok(Some((message_id, seq))) => Ok((message_id, seq, true)),
+                    Ok(None) => Err(WorkerFailure::Remote(code)),
+                    Err(_) => Err(WorkerFailure::Uncertain),
+                };
             }
             PublishAttempt::Refused(_) => return Err(WorkerFailure::Uncertain),
             PublishAttempt::Ambiguous => {}
@@ -3918,7 +4035,8 @@ fn download_attachment(
     expected_sha256: &str,
     offset: u64,
 ) -> Result<DownloadOutcome, WorkerFailure> {
-    let token = acquire_token(cache, identity, store, remote)?;
+    let mut token = acquire_token(cache, identity, store, remote)?;
+    let mut token_renewed = false;
     let mut written = offset;
     let mut attempts = 0;
     loop {
@@ -4003,7 +4121,21 @@ fn download_attachment(
                         written = next;
                         break;
                     }
+                    401 if !token_renewed => {
+                        // The short-lived token ran out. Renew it once, as every
+                        // other request does; nothing was written to the file.
+                        token_renewed = true;
+                        cache.forget();
+                        token = match acquire_token(cache, identity, store, remote) {
+                            Ok(token) => token,
+                            Err(failure) => {
+                                files.remove(temp);
+                                return Err(failure);
+                            }
+                        };
+                    }
                     401 => {
+                        cache.forget();
                         files.remove(temp);
                         return Err(WorkerFailure::ReauthRequired);
                     }
@@ -4368,14 +4500,44 @@ fn queue_reconcile(
                         continue;
                     }
                 };
-                match attempt_publish(
+                let mut attempt = attempt_publish(
                     cache,
                     identity,
                     store,
                     remote,
                     &channel_id,
                     &publish_body(request, &session_id),
-                ) {
+                );
+                // The cached session may have ended since it was last used.
+                // That says nothing about the message: open a new one, once.
+                if matches!(&attempt, PublishAttempt::Refused(WorkerFailure::Remote(code))
+                    if code == "session_closed")
+                {
+                    attempt = match renew_session(
+                        cache,
+                        sessions,
+                        identity,
+                        store,
+                        remote,
+                        &request.channel_id,
+                        &request.agent_id,
+                    ) {
+                        Ok(session_id) => attempt_publish(
+                            cache,
+                            identity,
+                            store,
+                            remote,
+                            &channel_id,
+                            &publish_body(request, &session_id),
+                        ),
+                        Err(failure) => {
+                            merge_status(&mut status, &failure);
+                            outcomes.push(QueueOutcome::Retry { operation_id });
+                            continue;
+                        }
+                    };
+                }
+                match attempt {
                     PublishAttempt::Published(response) => match parse_published(&response) {
                         Ok((message_id, seq, replayed)) => outcomes.push(QueueOutcome::Accepted {
                             operation_id,
@@ -4777,6 +4939,7 @@ mod tests {
                 files,
                 events_tx,
                 initial_token.map(Zeroizing::new),
+                SharedToken::default(),
                 job_rx,
             );
         });
@@ -5092,6 +5255,69 @@ mod tests {
     }
 
     #[test]
+    fn two_threads_of_a_profile_renew_a_refused_token_once() {
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let remote = RefreshOnce::default();
+        let old = Some(Zeroizing::new("pqa_OLD".to_owned()));
+        let shared: SharedToken = Arc::new(Mutex::new(old.clone()));
+        let mut worker = TokenCache::new(old, Arc::clone(&shared));
+        let mut downloads = TokenCache::new(None, shared);
+        let identity = identity();
+        assert_eq!(
+            acquire_token(&mut downloads, &identity, &store, &remote).ok(),
+            Some("pqa_OLD".to_owned()),
+            "the newest token needs no renewal"
+        );
+        for cache in [&mut worker, &mut downloads] {
+            cache.forget();
+            assert_eq!(
+                acquire_token(cache, &identity, &store, &remote).ok(),
+                Some("pqa_ROTATED".to_owned())
+            );
+        }
+        assert_eq!(remote.refreshes(), 1, "each stored secret works once");
+    }
+
+    #[test]
+    fn downloads_do_not_queue_with_the_other_work_of_a_profile() {
+        let (sender, work) = mpsc::channel();
+        let (downloads, files) = mpsc::channel();
+        let handle = WorkerHandle {
+            identity: identity(),
+            sender,
+            downloads,
+        };
+        for request in [
+            WorkerRequest::Logout,
+            WorkerRequest::DownloadAttachment {
+                channel_id: String::new(),
+                remote_channel_id: String::new(),
+                message_id: String::new(),
+                attachment_index: 1,
+                temp: PathBuf::new(),
+                final_path: PathBuf::new(),
+                quarantine_path: PathBuf::new(),
+                expected_size: 0,
+                expected_sha256: String::new(),
+                offset: 0,
+            },
+        ] {
+            let (reply, _) = mpsc::channel();
+            let queue = handle.queue(&request);
+            queue.send(WorkerJob { request, reply }).expect("send");
+        }
+        assert!(matches!(
+            work.try_recv().expect("work").request,
+            WorkerRequest::Logout
+        ));
+        assert!(work.try_recv().is_err());
+        assert!(files.try_recv().is_ok());
+    }
+
+    #[test]
     fn a_missing_worker_never_pretends_to_submit() {
         let (events, _receiver) = mpsc::channel();
         let mut workers = WorkerRegistry::new(
@@ -5238,9 +5464,10 @@ mod tests {
             .store("postquay/profile", "pqr_SYNTHETIC")
             .expect("store");
         let remote = RefreshOnce::default();
-        let mut cache = TokenCache {
-            access_token: Some(Zeroizing::new("pqa_OLD".to_owned())),
-        };
+        let mut cache = TokenCache::new(
+            Some(Zeroizing::new("pqa_OLD".to_owned())),
+            SharedToken::default(),
+        );
         let identity = identity();
         let response = call_with_token(&mut cache, &identity, &store, &remote, |token| {
             remote.create_channel("https://comms.example.test", token, &Value::Null)
@@ -5262,9 +5489,10 @@ mod tests {
             .store("postquay/profile", "pqr_SYNTHETIC")
             .expect("store");
         let remote = AlwaysUnauthorized;
-        let mut cache = TokenCache {
-            access_token: Some(Zeroizing::new("pqa_OLD".to_owned())),
-        };
+        let mut cache = TokenCache::new(
+            Some(Zeroizing::new("pqa_OLD".to_owned())),
+            SharedToken::default(),
+        );
         let identity = identity();
         let failure = match call_with_token(&mut cache, &identity, &store, &remote, |token| {
             remote.create_channel("https://comms.example.test", token, &Value::Null)
@@ -6120,6 +6348,69 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_message_outlives_a_session_the_server_closed() {
+        let remote = ScriptedRemote {
+            fetch: Some(lookup_missing),
+            publish: Some(publish_session_closed_then_ok),
+            session: Some(two_sessions),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        let operation = "00000000-0000-4000-8000-0000000000f1";
+        let (outcomes, _) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &[queue_entry(
+                operation,
+                true,
+                Some(replay_request(operation)),
+            )],
+        );
+        assert!(
+            matches!(outcomes.as_slice(), [QueueOutcome::Accepted { .. }]),
+            "a closed session says nothing about the message"
+        );
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_refused_repeat_is_checked_against_the_receipt_before_it_counts() {
+        // The first request arrived but its answer was lost. The channel was
+        // archived meanwhile, so the repeat is refused.
+        static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+        fn missing_then_found() -> Result<HttpResponse, ClientError> {
+            if LOOKUPS.fetch_add(1, Ordering::SeqCst) == 0 {
+                return lookup_missing();
+            }
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: published_response().body,
+            })
+        }
+        let remote = ScriptedRemote {
+            fetch: Some(missing_then_found),
+            publish: Some(|call| {
+                if call == 0 {
+                    unavailable()
+                } else {
+                    Ok(refused_response(409, "channel_not_open"))
+                }
+            }),
+            session: scripted_session(),
+            ..ScriptedRemote::default()
+        };
+        let request = publish_request();
+        let result = run_scripted(&remote, &request).expect("it was delivered");
+        assert_eq!(result.0, request.message_id);
+        assert!(result.2, "the receipt settled it");
+    }
+
+    #[test]
     fn the_session_renewal_threshold_stays_inside_the_active_window() {
         assert_eq!(SESSION_RENEW_AFTER, Duration::from_secs(20));
         assert_eq!(SESSION_HEARTBEAT, Duration::from_secs(30));
@@ -6147,9 +6438,10 @@ mod tests {
                 },
             );
         }
-        let mut cache = TokenCache {
-            access_token: Some(Zeroizing::new("pqa_SYNTHETIC".to_owned())),
-        };
+        let mut cache = TokenCache::new(
+            Some(Zeroizing::new("pqa_SYNTHETIC".to_owned())),
+            SharedToken::default(),
+        );
         end_session(
             &mut cache,
             &mut sessions,
@@ -6175,9 +6467,10 @@ mod tests {
 
     fn cached_state() -> (TokenCache, SessionCache) {
         (
-            TokenCache {
-                access_token: Some(Zeroizing::new("pqa_SYNTHETIC".to_owned())),
-            },
+            TokenCache::new(
+                Some(Zeroizing::new("pqa_SYNTHETIC".to_owned())),
+                SharedToken::default(),
+            ),
             SessionCache::default(),
         )
     }
@@ -6807,6 +7100,8 @@ mod tests {
         partial_first: Option<usize>,
         fail_all: bool,
         ignore_range: bool,
+        /// The access token ran out: the first request is refused.
+        expired: bool,
     }
 
     impl DownloadRemote {
@@ -6817,13 +7112,15 @@ mod tests {
                 partial_first: None,
                 fail_all: false,
                 ignore_range: false,
+                expired: false,
             }
         }
     }
 
     impl RemoteApi for DownloadRemote {
         fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
-            panic!("a cached token needs no refresh")
+            assert!(self.expired, "a cached token needs no refresh");
+            refresh_ok()
         }
         fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
             panic!("unused")
@@ -6859,6 +7156,13 @@ mod tests {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_all {
                 return Err(ClientError::ServiceUnavailable);
+            }
+            if self.expired && call == 0 {
+                return Ok(DownloadMeta {
+                    status: 401,
+                    content_range: None,
+                    bytes: 0,
+                });
             }
             let mut start = 0usize;
             if let Some(range) = range
@@ -6921,15 +7225,20 @@ mod tests {
             origin: "https://example.test".to_owned(),
             organisation_id: None,
             account_id: None,
-            credential_ref: None,
+            credential_ref: Some("postquay/profile".to_owned()),
         };
-        let mut cache = TokenCache {
-            access_token: Some(Zeroizing::new("synthetic-token".to_owned())),
-        };
+        let mut cache = TokenCache::new(
+            Some(Zeroizing::new("synthetic-token".to_owned())),
+            SharedToken::default(),
+        );
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
         let outcome = download_attachment(
             &mut cache,
             &identity,
-            &crate::client::credential::MemoryStore::new(),
+            &store,
             remote,
             files,
             &events,
@@ -7006,6 +7315,20 @@ mod tests {
             assert!(crate::client::http::DOWNLOAD_CHUNK_BYTES <= CACHE_CHUNK_BYTES);
         }
         assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_download_renews_a_token_that_ran_out() {
+        let payload = b"evidence".to_vec();
+        let expected = digest(&payload);
+        let remote = DownloadRemote {
+            expired: true,
+            ..DownloadRemote::new(payload.clone())
+        };
+        let (_directory, temp, final_path, quarantine) = download_paths();
+        let outcome = run_download(&remote, &temp, &final_path, &quarantine, 8, &expected);
+        assert!(matches!(outcome, DownloadOutcome::Verified { .. }));
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
     }
 
     #[test]

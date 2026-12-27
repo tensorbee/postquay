@@ -7,7 +7,8 @@
 
 use super::ClientError;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 use zeroize::Zeroizing;
 
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -46,14 +47,43 @@ fn read_retry_after(response: &ureq::Response) -> Option<u64> {
         .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
+/// How long after its last use a connection may be used again. A longer pause
+/// may mean that the computer slept or changed networks, and a request on a dead
+/// connection would wait for its whole timeout.
+const KEEP_CONNECTIONS: Duration = Duration::from_secs(10);
+
+/// An agent and when it was last asked for. An agent keeps its connection open,
+/// so a burst of calls needs one TCP and TLS handshake.
+type KeptAgent = Mutex<Option<(ureq::Agent, SystemTime)>>;
+
+fn kept_agent(kept: &KeptAgent, now: SystemTime, build: fn() -> ureq::Agent) -> ureq::Agent {
+    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    // The wall clock, unlike `Instant` on macOS, goes on during sleep.
+    let agent = match kept.take() {
+        Some((agent, used))
+            if now
+                .duration_since(used)
+                .is_ok_and(|idle| idle < KEEP_CONNECTIONS) =>
+        {
+            agent
+        }
+        _ => build(),
+    };
+    *kept = Some((agent.clone(), now));
+    agent
+}
+
 fn agent() -> ureq::Agent {
-    // Do not follow redirects: a compromised origin could otherwise replay a
-    // POST body (invite, key or refresh secret) to another
-    // host. Callers treat a 3xx response as a failed request.
-    ureq::AgentBuilder::new()
-        .timeout(HTTP_TIMEOUT)
-        .redirects(0)
-        .build()
+    static KEPT: KeptAgent = Mutex::new(None);
+    kept_agent(&KEPT, SystemTime::now(), || {
+        // Do not follow redirects: a compromised origin could otherwise replay a
+        // POST body (invite, key or refresh secret) to another
+        // host. Callers treat a 3xx response as a failed request.
+        ureq::AgentBuilder::new()
+            .timeout(HTTP_TIMEOUT)
+            .redirects(0)
+            .build()
+    })
 }
 
 /// A streaming request agent: no overall request deadline, so a large transfer
@@ -62,7 +92,10 @@ fn agent() -> ureq::Agent {
 /// route at 120 s and its completion route at 600 s; the client must not cut a
 /// transfer at 30 s before the server's own route timeout can answer.
 fn streaming_agent() -> ureq::Agent {
-    streaming_agent_with_idle(HTTP_TIMEOUT)
+    static KEPT: KeptAgent = Mutex::new(None);
+    kept_agent(&KEPT, SystemTime::now(), || {
+        streaming_agent_with_idle(HTTP_TIMEOUT)
+    })
 }
 
 fn streaming_agent_with_idle(idle: Duration) -> ureq::Agent {
@@ -916,6 +949,14 @@ fn bearer_download_with(
         Err(ureq::Error::Transport(_)) => return Err(ClientError::ServiceUnavailable),
     };
     let content_range = response.header("content-range").map(str::to_owned);
+    if !matches!(status, 200 | 206) {
+        // An error body is not part of the file, so it never reaches the sink.
+        return Ok(DownloadMeta {
+            status,
+            content_range,
+            bytes: 0,
+        });
+    }
     // Stream in bounded chunks. A response that exceeds the per-file bound is
     // refused without ever buffering it whole. A read I/O error or an idle
     // timeout is a broken link, not a malformed response: report it retryable
@@ -1733,6 +1774,23 @@ mod tests {
             let _ = stream.flush();
         });
         (format!("http://{address}"), handle)
+    }
+
+    #[test]
+    fn a_connection_is_kept_only_for_a_short_pause() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static BUILT: AtomicUsize = AtomicUsize::new(0);
+        let build = || {
+            BUILT.fetch_add(1, Ordering::SeqCst);
+            ureq::AgentBuilder::new().build()
+        };
+        let kept: KeptAgent = Mutex::new(None);
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        for (after, built) in [(0, 1), (5, 1), (14, 1), (60, 2), (1, 3)] {
+            // The last step is a clock that was set back.
+            kept_agent(&kept, start + Duration::from_secs(after), build);
+            assert_eq!(BUILT.load(Ordering::SeqCst), built, "after {after} s");
+        }
     }
 
     #[test]

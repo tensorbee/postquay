@@ -21,8 +21,12 @@ export function mergeMessages(before: Message[], found: Message[]): Message[] {
 /** The same rules as `derive_state` in src/threads.rs, in reader's words. */
 export function stateOf(messages: Message[]): ThreadState {
   const first = messages[0]
-  if (!first || first.kind !== 'question') return 'Note'
-  const asker = first.sender_agent_id
+  if (!first) return 'Note'
+  // Someone who joined later cannot read how the conversation began. What they
+  // can read still says whether it was answered or resolved.
+  const joinedLater = first.message_id !== first.thread_id
+  if (!joinedLater && first.kind !== 'question') return 'Note'
+  const asker = joinedLater ? undefined : first.sender_agent_id
   let clarification = -1
   let answer = -1
   let seen = false
@@ -38,7 +42,15 @@ export function stateOf(messages: Message[]): ThreadState {
   if (status === 'blocked') return 'Blocked'
   if (answer > clarification) return 'Answered'
   if (clarification >= 0) return 'Needs detail'
-  return seen ? 'Seen' : 'Waiting'
+  if (seen) return 'Seen'
+  return joinedLater ? 'Note' : 'Waiting'
+}
+
+/** Conversations in `found` whose first message is missing, unless read before. */
+export function threadsWithoutStart(found: Message[], known: Set<string>): string[] {
+  const starts = new Set(found.map((message) => message.message_id))
+  const threads = new Set(found.map((message) => message.thread_id))
+  return [...threads].filter((thread) => !known.has(thread) && !starts.has(thread))
 }
 
 /** Group messages by conversation, most recent conversation first. */

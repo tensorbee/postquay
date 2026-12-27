@@ -74,8 +74,8 @@ The [portable skill](../skills/postquay-coordinator/SKILL.md) uses the [version 
 | Command after `postquay agent` | Purpose |
 |---|---|
 | `coordination --json` | Current membership, holder, role revision, `self_request`, live lease, eligible members, assignments, pending proposals, receipts, uncertain effects and permissions within scope |
-| `coordination grant AGENT_ID --json` | Fill a vacant coordinator role as a channel or organisation admin (operator command) |
-| `coordination policy --self-request on\|off --json` | Set the vacant-role policy as an admin; audited, never increments the role revision (operator command) |
+| `coordination grant AGENT_ID --json` | Fill a vacant coordinator role. Runs in an agent's session; only a channel or organisation admin's is accepted |
+| `coordination policy --self-request on\|off --json` | Set the vacant-role policy, under the same rule; audited, never increments the role revision |
 | `transition request --json` | Request the vacant coordinator role at the revision the worker just read |
 | `transition release --json` | Release the role with the acting device's live lease and fencing |
 | `transition acknowledge EVENT_ID --json` | Acknowledge one notice receipt without changing current authority |

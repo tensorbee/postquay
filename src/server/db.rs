@@ -37,7 +37,7 @@ use crate::server::uploads::{
     self, Cancelled, CompleteResult, Headroom, ReservationInput, ReservationResult,
 };
 use rusqlite::{Connection, OpenFlags};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -484,10 +484,9 @@ pub fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-/// Open a read-only connection for one request. WAL is a persistent property
+/// Open a read-only connection. Requests take theirs from [`Readers`]. WAL is a persistent property
 /// of the database file, set by the writer; a read-only connection cannot
 /// change it.
-#[allow(dead_code)] // Read routes arrive in F-019 onward; unit tests exercise readers.
 pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open_with_flags(
         path,
@@ -501,6 +500,88 @@ pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
     connection.pragma_update(None, "query_only", "ON")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     Ok(connection)
+}
+
+/// Idle read-only connections kept for the next request. Opening one makes
+/// SQLite read the whole schema, which costs far more than most reads.
+const IDLE_READERS: usize = 8;
+
+/// The shared readers of one database.
+#[derive(Clone)]
+pub struct Readers(Arc<ReadersInner>);
+
+struct ReadersInner {
+    database: PathBuf,
+    /// `None` once the server is stopping: then nothing is kept.
+    idle: std::sync::Mutex<Option<Vec<Connection>>>,
+}
+
+impl Readers {
+    pub fn new(database: impl Into<PathBuf>) -> Self {
+        Self(Arc::new(ReadersInner {
+            database: database.into(),
+            idle: std::sync::Mutex::new(Some(Vec::new())),
+        }))
+    }
+
+    /// An idle reader, or a new one when all are busy.
+    pub fn get(&self) -> rusqlite::Result<Reader> {
+        let idle = self.idle().as_mut().and_then(Vec::pop);
+        let connection = match idle {
+            Some(connection) => connection,
+            None => open_reader(&self.0.database)?,
+        };
+        Ok(Reader {
+            connection: Some(connection),
+            readers: self.clone(),
+        })
+    }
+
+    /// Close what is idle and keep nothing from now on, so the writer is the
+    /// last to close the database.
+    pub fn close(&self) {
+        *self.idle() = None;
+    }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, Option<Vec<Connection>>> {
+        self.0
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// One borrowed reader. It goes back when it is dropped.
+pub struct Reader {
+    connection: Option<Connection>,
+    readers: Readers,
+}
+
+impl std::ops::Deref for Reader {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.connection
+            .as_ref()
+            .expect("a reader until it is dropped")
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        // An open transaction would show the next request an old state.
+        if !connection.is_autocommit() {
+            return;
+        }
+        if let Some(idle) = self.readers.idle().as_mut()
+            && idle.len() < IDLE_READERS
+        {
+            idle.push(connection);
+        }
+    }
 }
 
 /// Handle to the dedicated writer thread.
@@ -3008,5 +3089,23 @@ mod tests {
         let connection = open_writer(&path).expect("reopen");
         assert_eq!(test_support::event_count(&connection, &channel), 3);
         assert_eq!(test_support::head(&connection, &channel), 3);
+    }
+
+    #[test]
+    fn a_reader_is_used_again_until_the_server_stops() {
+        let (_directory, path, _connection) = test_support::temp_database();
+        let readers = Readers::new(&path);
+        let kept = |readers: &Readers| readers.idle().as_ref().map(Vec::len);
+        {
+            let first = readers.get().expect("reader");
+            let _second = readers.get().expect("a second one meanwhile");
+            assert!(first.execute("CREATE TABLE nope (id INTEGER)", []).is_err());
+        }
+        assert_eq!(kept(&readers), Some(2));
+        let borrowed = readers.get().expect("reader");
+        assert_eq!(kept(&readers), Some(1), "an idle one was taken");
+        readers.close();
+        drop(borrowed);
+        assert_eq!(kept(&readers), None, "nothing stays open");
     }
 }

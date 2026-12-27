@@ -621,6 +621,7 @@ fn daemon_loop(
     let mut pending_attachments: Vec<PendingAttach> = Vec::new();
     let mut pending_uploads: Vec<PendingUpload> = Vec::new();
     let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
+    let mut pending_checksums: Vec<PendingChecksums> = Vec::new();
     let mut pending_waits: Vec<PendingWait> = Vec::new();
     let mut pending_legacy_ingests: Vec<PendingIngest> = Vec::new();
     let mut pending_imports: Vec<PendingImport> = Vec::new();
@@ -785,17 +786,31 @@ fn daemon_loop(
         // broken link or restart while the profile is signed in (S5-R2).
         let mut upload_index = 0;
         while upload_index < pending_uploads.len() {
-            let done = pending_uploads[upload_index].poll(
-                journal, profiles, workers, sessions, lifecycle, files, spool_dir,
-            );
+            let done = pending_uploads[upload_index]
+                .poll(journal, profiles, workers, lifecycle, files, spool_dir);
             if done {
-                pending_uploads.remove(upload_index);
+                let upload = pending_uploads.remove(upload_index);
+                if let Some(status) = upload.sign_in_lost {
+                    let _ = apply_worker_status_guarded(
+                        journal,
+                        profiles,
+                        sync_runtime,
+                        &upload.profile_id,
+                        &status,
+                        None,
+                        Some(wake),
+                    );
+                }
             } else {
                 upload_index += 1;
             }
         }
-        let upload_slots = MAX_PENDING_ATTACHMENTS.saturating_sub(pending_uploads.len());
-        resume_uploads(journal, profiles, &mut pending_uploads, upload_slots);
+        resume_uploads(
+            journal,
+            profiles,
+            &mut pending_uploads,
+            MAX_PENDING_ATTACHMENTS,
+        );
         release_expired_uploads(journal, files, spool_dir);
 
         // Explicit hydrations: the worker streams the network and the file pool
@@ -903,7 +918,7 @@ fn daemon_loop(
                             std::time::Duration::from_secs(30),
                         );
                     }
-                    _ => {}
+                    kind => settle_unanswered(journal, sync_runtime, kind, &entry.deferred.replies),
                 }
                 if let Some(mut connection) = entry.connection {
                     let error = remote_timeout(&entry.deferred.kind);
@@ -1012,9 +1027,11 @@ fn daemon_loop(
         }
 
         // Ask each profile with running channels to open its hint socket once.
-        start_streams(journal, workers, sync_runtime);
+        let targets = sync::running_targets(journal.connection()).unwrap_or_default();
+        start_streams(&targets, workers, sync_runtime);
         for deferred in poll_sync(
             journal,
+            &targets,
             profiles,
             workers,
             sync_runtime,
@@ -1033,15 +1050,41 @@ fn daemon_loop(
             && pending_attachments.is_empty()
             && pending_uploads.is_empty()
             && pending_hydrations.is_empty()
+            && pending_checksums.is_empty()
             && pending_legacy_ingests.is_empty()
             && pending_imports.is_empty()
             && pending_cutovers.is_empty());
         let wait = if working { WORKER_POLL } else { IDLE_POLL };
         sync_runtime.remote_full = pending.len() >= MAX_PENDING_REMOTE;
+        sync_runtime.downloads_full = pending_hydrations.len() >= MAX_PENDING_ATTACHMENTS;
+        sync_runtime.imports_full =
+            pending_imports.len().max(pending_cutovers.len()) >= MAX_PENDING_ATTACHMENTS;
         sync_runtime.being_sent = operations_being_sent(pending, &pending_uploads);
-        match connection_rx.recv_timeout(wait) {
-            Ok(mut connection) => {
+        let mut ready = None;
+        for index in 0..pending_checksums.len() {
+            if pending_checksums[index].poll(files) {
+                ready = Some(pending_checksums.remove(index));
+                break;
+            }
+        }
+        let next = match ready {
+            Some(PendingChecksums {
+                value,
+                connection: Some(connection),
+                done,
+                ..
+            }) => {
+                sync_runtime.checksums = done;
+                Ok((connection, Some(value)))
+            }
+            _ => connection_rx
+                .recv_timeout(wait)
+                .map(|connection| (connection, None)),
+        };
+        match next {
+            Ok((mut connection, again)) => {
                 let result = handle_connection(
+                    again,
                     &mut connection,
                     journal,
                     lifecycle,
@@ -1058,7 +1101,19 @@ fn daemon_loop(
                     Some(legacy),
                     &active_imports,
                 );
+                sync_runtime.checksums.clear();
                 match result {
+                    DispatchResult::DeferredChecksums(mut checksums) => {
+                        if pending_checksums.len() >= MAX_PENDING_ATTACHMENTS {
+                            let envelope = failure(domain::request_id(), service_busy());
+                            let _ =
+                                connection.send(limit_response(envelope).to_string().as_bytes());
+                            let _ = connection.flush();
+                        } else {
+                            checksums.connection = Some(connection);
+                            pending_checksums.push(*checksums);
+                        }
+                    }
                     DispatchResult::Reply(envelope, stop) => {
                         let _ = connection.send(limit_response(envelope).to_string().as_bytes());
                         let _ = connection.flush();
@@ -1160,6 +1215,72 @@ fn daemon_loop(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+    // Nothing more is awaited. Record the sends whose result is unknown and
+    // answer everyone who still waits, instead of closing the line on them.
+    let stopped = || {
+        ErrorBody::new(
+            "service_unavailable",
+            true,
+            "The service was stopped before this finished. Start it, then check the result before you repeat the command.",
+        )
+    };
+    let mut answers: Vec<(String, Option<Connection>, ErrorBody)> = Vec::new();
+    let mut waiting: Vec<(String, Option<Connection>)> = Vec::new();
+    for entry in pending.drain(..) {
+        settle_unanswered(
+            journal,
+            sync_runtime,
+            &entry.deferred.kind,
+            &entry.deferred.replies,
+        );
+        let error = match entry.deferred.kind {
+            DeferredKind::Publish { .. } => ErrorBody::uncertain_outcome(),
+            _ => stopped(),
+        };
+        answers.push((entry.deferred.request_id, entry.connection, error));
+    }
+    waiting.extend(
+        pending_attachments
+            .into_iter()
+            .map(|entry| (entry.request_id, entry.connection)),
+    );
+    waiting.extend(
+        pending_hydrations
+            .into_iter()
+            .map(|entry| (entry.request_id, entry.connection)),
+    );
+    waiting.extend(
+        pending_checksums
+            .into_iter()
+            .map(|entry| (domain::request_id(), entry.connection)),
+    );
+    waiting.extend(
+        pending_waits
+            .into_iter()
+            .map(|entry| (entry.request_id, entry.connection)),
+    );
+    waiting.extend(
+        pending_imports
+            .into_iter()
+            .map(|entry| (entry.request_id, entry.connection)),
+    );
+    waiting.extend(
+        pending_cutovers
+            .into_iter()
+            .map(|entry| (entry.request_id, entry.connection)),
+    );
+    answers.extend(
+        waiting
+            .into_iter()
+            .map(|(request_id, connection)| (request_id, connection, stopped())),
+    );
+    for (request_id, connection, error) in answers {
+        let Some(mut connection) = connection else {
+            continue;
+        };
+        let _ = connection.send(failure(request_id, error).to_string().as_bytes());
+        let _ = connection.flush();
     }
     Ok(())
 }
@@ -2876,6 +2997,8 @@ enum DeferredKind {
     Roster {
         row: ProfileRow,
         channel_id: String,
+        /// This computer's own ID for the channel; bindings use it.
+        local_channel_id: String,
         channel: String,
     },
     Rename,
@@ -3639,14 +3762,12 @@ impl PendingHydration {
                             ));
                         }
                         Ok(false) => {
-                            // A detach committed while the download was in
-                            // flight. The cache file arrived after the detach
+                            // A detach or a deletion committed while the download
+                            // was in flight. The cache file arrived after their
                             // sweep, so remove it and record no verified row.
                             files.remove(&path);
-                            self.outcome = Some(failure(
-                                self.request_id.clone(),
-                                ErrorBody::channel_detached(),
-                            ));
+                            self.outcome =
+                                Some(failure(self.request_id.clone(), self.gone(journal)));
                         }
                         Err(error) => {
                             self.outcome = Some(failure(self.request_id.clone(), error));
@@ -3680,10 +3801,8 @@ impl PendingHydration {
                             if let Some(path) = &path {
                                 files.remove(path);
                             }
-                            self.outcome = Some(failure(
-                                self.request_id.clone(),
-                                ErrorBody::channel_detached(),
-                            ));
+                            self.outcome =
+                                Some(failure(self.request_id.clone(), self.gone(journal)));
                         }
                         Err(error) => {
                             self.outcome = Some(failure(self.request_id.clone(), error));
@@ -3723,13 +3842,21 @@ impl PendingHydration {
                         )
                     });
                 self.outcome = Some(match settled {
-                    Ok(false) => failure(self.request_id.clone(), ErrorBody::channel_detached()),
+                    Ok(false) => failure(self.request_id.clone(), self.gone(journal)),
                     _ => failure(self.request_id.clone(), error),
                 });
             }
             _ => {
                 self.fail_download(journal, files, "download_failed");
             }
+        }
+    }
+
+    /// Why a finished download has nowhere to go.
+    fn gone(&self, journal: &Journal) -> ErrorBody {
+        match bindings::channel_detached(journal.connection(), &self.channel_id) {
+            Ok(true) => ErrorBody::channel_detached(),
+            _ => attachments::attachment_not_found(),
         }
     }
 
@@ -3743,7 +3870,7 @@ impl PendingHydration {
             attachments::mark_corrupt(connection, &channel_id, &message_id, index, error, None)
         });
         self.outcome = Some(match settled {
-            Ok(false) => failure(self.request_id.clone(), ErrorBody::channel_detached()),
+            Ok(false) => failure(self.request_id.clone(), self.gone(journal)),
             _ => failure(self.request_id.clone(), ErrorBody::remote_unavailable()),
         });
     }
@@ -3843,8 +3970,9 @@ impl PendingWait {
 
 /// Settle one hydration result only while the channel is still attached. The
 /// detached check and the write share one short `BEGIN IMMEDIATE` transaction,
-/// so a detach cannot land between them; on a detached channel the optimistic
-/// `hydrating` row returns to `remote` and nothing else is written (F-039).
+/// so a detach cannot land between them; on a detached channel, or for a message
+/// deleted meanwhile, the optimistic `hydrating` row returns to `remote` and
+/// nothing else is written (F-039).
 fn settle_hydration(
     journal: &mut Journal,
     channel_id: &str,
@@ -3856,7 +3984,20 @@ fn settle_hydration(
         .connection_mut()
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| bindings::journal_error())?;
-    if bindings::channel_detached(&transaction, channel_id)? {
+    // The message may also have been deleted by the server or trimmed here.
+    let readable: bool = transaction
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM message_attachments a
+                 JOIN messages m ON m.channel_id = a.channel_id
+                                AND m.message_id = a.message_id
+                 WHERE a.channel_id = ?1 AND a.message_id = ?2
+                   AND a.attachment_index = ?3 AND m.evicted_at IS NULL)",
+            rusqlite::params![channel_id, message_id, attachment_index],
+            |row| row.get(0),
+        )
+        .map_err(|_| bindings::journal_error())?;
+    if !readable || bindings::channel_detached(&transaction, channel_id)? {
         attachments::reset_hydration(&transaction, channel_id, message_id, attachment_index)?;
         transaction
             .commit()
@@ -3932,6 +4073,8 @@ struct PendingUpload {
     /// How many times the whole manifest was re-reserved after a publish was
     /// refused `upload_expired`. One reset is allowed (F-030).
     publish_resets: u8,
+    /// Set when the server or the key store refused this computer's sign-in.
+    sign_in_lost: Option<WorkerStatus>,
 }
 
 impl PendingUpload {
@@ -3968,6 +4111,7 @@ impl PendingUpload {
             chunk_receiver: None,
             next_attempt: Instant::now(),
             attempts: 0,
+            sign_in_lost: None,
             publish_resets: 0,
         }
     }
@@ -3980,7 +4124,6 @@ impl PendingUpload {
         journal: &mut Journal,
         profiles: &ProfileRuntime,
         workers: &mut WorkerRegistry,
-        sessions: &mut Sessions,
         lifecycle: &Lifecycle,
         files: &FilePool,
         spool_dir: &Spool,
@@ -3995,9 +4138,7 @@ impl PendingUpload {
             match receiver.try_recv() {
                 Ok(report) => {
                     self.receiver = None;
-                    return self.handle_report(
-                        journal, profiles, workers, sessions, lifecycle, files, spool_dir, report,
-                    );
+                    return self.handle_report(journal, files, spool_dir, report);
                 }
                 Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => {
@@ -4059,6 +4200,13 @@ impl PendingUpload {
         }
         if lifecycle.preferences().paused {
             return false;
+        }
+        // Another job may have found that the sign-in is lost. Starting the
+        // worker again would only repeat that answer.
+        if profiles.by_id(&self.profile_id).is_some_and(|entry| {
+            entry.status == profiles::REAUTH_REQUIRED || entry.status == profiles::LOCKED
+        }) {
+            return true;
         }
         // The daemon keeps one worker per signed-in profile. Ensure it before
         // submitting the next job; `ensure` is idempotent.
@@ -4266,14 +4414,16 @@ impl PendingUpload {
     fn handle_report(
         &mut self,
         journal: &mut Journal,
-        profiles: &ProfileRuntime,
-        workers: &mut WorkerRegistry,
-        sessions: &mut Sessions,
-        lifecycle: &Lifecycle,
         files: &FilePool,
         spool_dir: &Spool,
         report: WorkerReport,
     ) -> bool {
+        if matches!(
+            report.status,
+            WorkerStatus::ReauthRequired { .. } | WorkerStatus::Locked
+        ) {
+            self.sign_in_lost = Some(report.status.clone());
+        }
         match report.outcome {
             WorkerOutcome::UploadReserved {
                 upload_id,
@@ -4455,9 +4605,9 @@ impl PendingUpload {
                 self.phase = UploadPhase::Done;
                 true
             }
-            WorkerOutcome::Failed(failure) => self.handle_failure(
-                journal, profiles, workers, sessions, lifecycle, files, spool_dir, failure,
-            ),
+            WorkerOutcome::Failed(failure) => {
+                self.handle_failure(journal, files, spool_dir, failure)
+            }
             _ => {
                 self.fail(journal, files, spool_dir, "remote_unavailable");
                 true
@@ -4465,14 +4615,9 @@ impl PendingUpload {
         }
     }
 
-    #[allow(clippy::too_many_arguments)] // The daemon state is passed explicitly.
     fn handle_failure(
         &mut self,
         journal: &mut Journal,
-        profiles: &ProfileRuntime,
-        workers: &mut WorkerRegistry,
-        sessions: &mut Sessions,
-        lifecycle: &Lifecycle,
         files: &FilePool,
         spool_dir: &Spool,
         failure: WorkerFailure,
@@ -4552,16 +4697,11 @@ impl PendingUpload {
                 self.phase = UploadPhase::Done;
                 true
             }
+            // Nothing can be sent until someone signs in again. The stored
+            // progress stays, and `resume_uploads` starts from it after that.
             WorkerFailure::ReauthRequired
             | WorkerFailure::Locked
-            | WorkerFailure::MissingSecret => {
-                self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
-                let _ = profiles;
-                let _ = workers;
-                let _ = sessions;
-                let _ = lifecycle;
-                false
-            }
+            | WorkerFailure::MissingSecret => true,
             WorkerFailure::Remote(code) => {
                 self.fail(journal, files, spool_dir, &code);
                 true
@@ -4776,7 +4916,7 @@ fn resume_uploads(
     pending_uploads: &mut Vec<PendingUpload>,
     limit: usize,
 ) {
-    if limit == 0 {
+    if pending_uploads.len() >= limit {
         return;
     }
     let Ok(operations) = messages::pending_upload_operations(journal.connection()) else {
@@ -4831,18 +4971,116 @@ fn invalid_parent() -> ErrorBody {
     )
 }
 
-/// Hash one local spool file on the file pool. The service thread never hashes
-/// a file itself (S5-R3); it only waits for the bounded pool, never holding a
-/// journal transaction.
-fn hash_spool_file(files: &FilePool, path: &Path) -> Result<(u64, String), FileFailure> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match files.hash_file(path) {
-            Ok(receiver) => return receiver.recv().map_err(|_| FileFailure::Io)?,
-            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
-            Err(_) => return Err(FileFailure::Io),
+type ChecksumAnswer = Receiver<Result<(u64, String), FileFailure>>;
+
+/// A command that needs file checksums before it can be answered. The file pool
+/// reads the files while the service thread keeps answering, then the same
+/// request runs again with the results. Nothing has changed before that.
+struct PendingChecksums {
+    value: Value,
+    connection: Option<Connection>,
+    /// Each file, and its answer once the file pool has taken it.
+    waiting: Vec<(PathBuf, Option<ChecksumAnswer>)>,
+    done: HashMap<PathBuf, Option<(u64, String)>>,
+}
+
+impl PendingChecksums {
+    fn new(value: &Value, paths: Vec<PathBuf>) -> Self {
+        Self {
+            value: value.clone(),
+            connection: None,
+            waiting: paths.into_iter().map(|path| (path, None)).collect(),
+            done: HashMap::new(),
         }
     }
+
+    fn poll(&mut self, files: &FilePool) -> bool {
+        let done = &mut self.done;
+        self.waiting.retain_mut(|(path, receiver)| {
+            let Some(started) = receiver else {
+                // A full file queue is only a delay; the next tick asks again.
+                *receiver = files.hash_file(path).ok();
+                return true;
+            };
+            let result = match started.try_recv() {
+                Ok(result) => result.ok(),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            done.insert(path.clone(), result);
+            false
+        });
+        self.waiting.is_empty()
+    }
+}
+
+/// The files a command must have checksums for, less those it already has.
+fn missing_checksums(sync_runtime: &SyncRuntime, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|path| !sync_runtime.checksums.contains_key(path))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// The stored file behind one attachment, when it must be checked again before
+/// it is handed out.
+fn attachment_to_check(
+    journal: &Journal,
+    spool: &Spool,
+    channel_id: &str,
+    message_id: &str,
+    file_id: i64,
+) -> Option<PathBuf> {
+    let row = attachments::load_attachment(journal.connection(), channel_id, message_id, file_id)
+        .ok()
+        .flatten()?;
+    let path = if row.origin == "local" {
+        spool.file_path(row.spool_id.as_deref()?)
+    } else if row.state == attachments::VerificationState::Verified.as_str() {
+        PathBuf::from(row.cache_path?)
+    } else {
+        return None;
+    };
+    path.exists().then_some(path)
+}
+
+/// The local files a resolution names as evidence.
+fn evidence_to_check(
+    journal: &Journal,
+    spool: &Spool,
+    context: &bindings::Context,
+    fields: &Map<String, Value>,
+) -> Vec<PathBuf> {
+    let Some(evidence) = fields
+        .get("evidence")
+        .and_then(|value| attachments::parse_evidence(value).ok())
+    else {
+        return Vec::new();
+    };
+    evidence
+        .iter()
+        .filter_map(|item| {
+            let row = attachments::load_attachment(
+                journal.connection(),
+                &context.channel_id,
+                &item.message_id,
+                item.file_id,
+            )
+            .ok()
+            .flatten()?;
+            let path = spool.file_path(row.spool_id.as_deref()?);
+            (row.origin == "local" && path.exists()).then_some(path)
+        })
+        .collect()
+}
+
+/// The checksum the file pool made for this command, or `None` when the file
+/// could not be read.
+fn checksum(sync_runtime: &SyncRuntime, path: &Path) -> Option<(u64, String)> {
+    sync_runtime.checksums.get(path).cloned().flatten()
 }
 
 /// Check the explicit evidence list of a resolution against this client's own
@@ -4853,7 +5091,7 @@ fn hash_spool_file(files: &FilePool, path: &Path) -> Result<(u64, String), FileF
 /// attachment refuses `evidence_unverified` before any server call.
 fn check_resolution_evidence(
     journal: &Journal,
-    files: &FilePool,
+    sync_runtime: &SyncRuntime,
     spool: &Spool,
     context: &bindings::Context,
     fields: &Map<String, Value>,
@@ -4897,8 +5135,8 @@ fn check_resolution_evidence(
                     .as_deref()
                     .ok_or_else(attachments::evidence_unverified)?;
                 let path = spool.file_path(spool_id);
-                match hash_spool_file(files, &path) {
-                    Ok((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {
+                match checksum(sync_runtime, &path) {
+                    Some((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {
                         attachments::mark_verified(
                             journal.connection(),
                             &context.channel_id,
@@ -4907,7 +5145,7 @@ fn check_resolution_evidence(
                             None,
                         )?;
                     }
-                    Ok((size, _)) if size != row.size_bytes => {
+                    Some((size, _)) if size != row.size_bytes => {
                         attachments::mark_corrupt(
                             journal.connection(),
                             &context.channel_id,
@@ -4918,7 +5156,7 @@ fn check_resolution_evidence(
                         )?;
                         return Err(attachments::evidence_unverified());
                     }
-                    Ok(_) => {
+                    Some(_) => {
                         attachments::mark_corrupt(
                             journal.connection(),
                             &context.channel_id,
@@ -4929,7 +5167,7 @@ fn check_resolution_evidence(
                         )?;
                         return Err(attachments::evidence_unverified());
                     }
-                    Err(_) => {
+                    None => {
                         attachments::mark_corrupt(
                             journal.connection(),
                             &context.channel_id,
@@ -5022,6 +5260,7 @@ fn attachment_envelope(
 #[allow(clippy::too_many_arguments)] // The dispatch state is explicit.
 fn start_hydration(
     journal: &mut Journal,
+    sync_runtime: &SyncRuntime,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
     files: &FilePool,
@@ -5073,8 +5312,8 @@ fn start_hydration(
             );
             return reply(attachments::attachment_not_verified());
         }
-        match hash_spool_file(files, &path) {
-            Ok((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {
+        match checksum(sync_runtime, &path) {
+            Some((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {
                 let _ = attachments::mark_verified(
                     journal.connection(),
                     &context.channel_id,
@@ -5106,7 +5345,7 @@ fn start_hydration(
                     false,
                 );
             }
-            Ok((size, _)) => {
+            Some((size, _)) => {
                 let _ = attachments::mark_corrupt(
                     journal.connection(),
                     &context.channel_id,
@@ -5121,7 +5360,7 @@ fn start_hydration(
                 );
                 return reply(attachments::attachment_not_verified());
             }
-            Err(_) => {
+            None => {
                 let _ = attachments::mark_corrupt(
                     journal.connection(),
                     &context.channel_id,
@@ -5163,9 +5402,9 @@ fn start_hydration(
             // Re-hash the cached file on the file pool. A file that changed
             // since verification is quarantined/recorded and refused, never
             // returned as verified (S5-R3, S5-R5).
-            match hash_spool_file(files, &path) {
-                Ok((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {}
-                Ok((size, _)) => {
+            match checksum(sync_runtime, &path) {
+                Some((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {}
+                Some((size, _)) => {
                     // A cache file that changed after verification is corrupt
                     // and must leave the valid cache path. Move it into the
                     // quarantine root before recording the state; if the move
@@ -5178,10 +5417,8 @@ fn start_hydration(
                         file_id,
                         &nonce,
                     );
-                    let quarantined = match files.quarantine(&path, &destination) {
-                        Ok(receiver) => matches!(receiver.recv(), Ok(Ok(()))),
-                        Err(_) => false,
-                    };
+                    // A rename, so it needs no place in the file queue.
+                    let quarantined = RealFs.quarantine(&path, &destination).is_ok();
                     if !quarantined {
                         files.remove(&path);
                     }
@@ -5200,7 +5437,7 @@ fn start_hydration(
                     );
                     return reply(attachments::attachment_not_verified());
                 }
-                Err(_) => {
+                None => {
                     let _ = attachments::mark_corrupt(
                         journal.connection(),
                         &context.channel_id,
@@ -5253,8 +5490,20 @@ fn start_hydration(
         Some(channel_id) => channel_id,
         None => return reply(ErrorBody::remote_unavailable()),
     };
+    // Everything that can refuse comes before the row says `hydrating`: nothing
+    // would ever take it out of that state again.
+    if sync_runtime.downloads_full {
+        return reply(service_busy());
+    }
     if attachments::prepare_cache(spool.state_dir()).is_err() {
         return reply(attachments::local_write_failed());
+    }
+    if attachments::prepare_cache_channel(spool.state_dir(), &context.channel_id).is_err() {
+        return reply(ErrorBody::new(
+            "download_failed",
+            true,
+            "The attachment cache directory could not be prepared.",
+        ));
     }
     // A retry replaces the previous corrupt record. Only a corrupt row is
     // cleaned here: a verified file is never removed because its state is not
@@ -5300,13 +5549,6 @@ fn start_hydration(
         };
     }
     let nonce = Uuid::new_v4().to_string();
-    if attachments::prepare_cache_channel(spool.state_dir(), &context.channel_id).is_err() {
-        return reply(ErrorBody::new(
-            "download_failed",
-            true,
-            "The attachment cache directory could not be prepared.",
-        ));
-    }
     let temp = attachments::cache_temp_file(spool.state_dir(), &context.channel_id, &nonce);
     let final_path =
         attachments::cache_file(spool.state_dir(), &context.channel_id, message_id, file_id);
@@ -5369,6 +5611,8 @@ enum DispatchResult {
     /// An explicit hydration of a remote attachment: the worker streams into
     /// the cache through the file pool while the accept loop keeps answering.
     DeferredHydration(Box<PendingHydration>),
+    /// Files must be read before the command can be answered.
+    DeferredChecksums(Box<PendingChecksums>),
     /// A bounded `wait` (F-049): the accept loop keeps answering while the
     /// daemon polls the journal for the caller's next addressed item.
     DeferredWait(Box<PendingWait>),
@@ -5385,6 +5629,7 @@ enum DispatchResult {
 
 #[allow(clippy::too_many_arguments)] // The injected runtime state is passed explicitly; grouping hides the daemon wiring.
 fn handle_connection(
+    again: Option<Value>,
     connection: &mut Connection,
     journal: &mut Journal,
     lifecycle: &mut Lifecycle,
@@ -5401,22 +5646,32 @@ fn handle_connection(
     legacy: Option<&crate::legacy::LegacyRuntime>,
     active_imports: &HashSet<String>,
 ) -> DispatchResult {
-    let buffer = match connection.recv(REQUEST_LIMIT) {
-        Ok(buffer) => buffer,
-        Err(ipc::Error::InvalidState(_)) => {
-            return DispatchResult::Reply(
-                failure(domain::request_id(), request_too_large()),
-                false,
-            );
-        }
-        Err(_) => {
-            return DispatchResult::Reply(failure(domain::request_id(), invalid_request()), false);
-        }
-    };
-    let value: Value = match serde_json::from_slice(&buffer) {
-        Ok(value) => value,
-        Err(_) => {
-            return DispatchResult::Reply(failure(domain::request_id(), invalid_request()), false);
+    let value = if let Some(value) = again {
+        value
+    } else {
+        let buffer = match connection.recv(REQUEST_LIMIT) {
+            Ok(buffer) => buffer,
+            Err(ipc::Error::InvalidState(_)) => {
+                return DispatchResult::Reply(
+                    failure(domain::request_id(), request_too_large()),
+                    false,
+                );
+            }
+            Err(_) => {
+                return DispatchResult::Reply(
+                    failure(domain::request_id(), invalid_request()),
+                    false,
+                );
+            }
+        };
+        match serde_json::from_slice(&buffer) {
+            Ok(value) => value,
+            Err(_) => {
+                return DispatchResult::Reply(
+                    failure(domain::request_id(), invalid_request()),
+                    false,
+                );
+            }
         }
     };
     dispatch_async(
@@ -5444,15 +5699,39 @@ fn may_ask_the_server(command: &str) -> bool {
     client_read_timeout(command) == ipc::DEFERRED_READ_TIMEOUT
 }
 
-/// A sign-out or a queue pass can finish after its time is up. Its answer still
+/// Whether a waiting job changes something on the server.
+fn changes_the_server(kind: &DeferredKind) -> bool {
+    matches!(
+        kind,
+        DeferredKind::Logout { .. }
+            | DeferredKind::QueueReconcile { .. }
+            | DeferredKind::Resubmit { .. }
+            | DeferredKind::Publish { .. }
+            | DeferredKind::Create { .. }
+            | DeferredKind::Join { .. }
+            | DeferredKind::Claim { .. }
+            | DeferredKind::RenewLease { .. }
+            | DeferredKind::ReleaseLease { .. }
+            | DeferredKind::EffectRecord { .. }
+            | DeferredKind::EffectResolve { .. }
+            | DeferredKind::CoordinatorTransition { .. }
+            | DeferredKind::CoordinatorOverride { .. }
+            | DeferredKind::TransitionApply { .. }
+            | DeferredKind::AccountLeave { .. }
+            | DeferredKind::LifecycleAction { .. }
+            | DeferredKind::PurgeApprove { .. }
+            | DeferredKind::HistoryTrim { .. }
+            | DeferredKind::HistoryPolicy { .. }
+    )
+}
+
+/// A change can finish on the server after its time is up. Its answer still
 /// changes what is stored here, so the caller is told about the delay and the
-/// job stays for one longer wait. `None` means the job must be dropped.
+/// job stays for one longer wait. `None` means the job must be dropped, which
+/// is right for a read: the next one asks again.
 #[allow(clippy::type_complexity)] // The answer and where to send it.
 fn keep_for_a_late_result(entry: &mut PendingRemote) -> Option<Option<(Connection, Envelope)>> {
-    let late = matches!(
-        entry.deferred.kind,
-        DeferredKind::Logout { .. } | DeferredKind::QueueReconcile { .. }
-    );
+    let late = changes_the_server(&entry.deferred.kind);
     if !late || entry.waited_longer {
         return None;
     }
@@ -5470,12 +5749,43 @@ fn keep_for_a_late_result(entry: &mut PendingRemote) -> Option<Option<(Connectio
     )
 }
 
+/// A send whose answer never came may still have arrived. Record that, so the
+/// next queue pass asks the server for its receipt.
+fn settle_unanswered(
+    journal: &Journal,
+    sync_runtime: &mut SyncRuntime,
+    kind: &DeferredKind,
+    replies: &[PendingReply],
+) {
+    let DeferredKind::Publish {
+        channel_id,
+        agent_id,
+        operation_id,
+        ..
+    } = kind
+    else {
+        return;
+    };
+    let _ = messages::mark_state(
+        journal.connection(),
+        channel_id,
+        agent_id,
+        operation_id,
+        "uncertain",
+        Some("uncertain_outcome"),
+    );
+    for reply in replies {
+        sync_runtime.reconcile_due.insert(reply.profile_id.clone());
+    }
+}
+
 /// Every operation a worker may be publishing at this moment.
 fn operations_being_sent(pending: &[PendingRemote], uploads: &[PendingUpload]) -> HashSet<String> {
     let replays = pending
         .iter()
         .filter_map(|entry| match &entry.deferred.kind {
-            DeferredKind::QueueReconcile { operation_ids, .. } => Some(operation_ids),
+            DeferredKind::QueueReconcile { operation_ids, .. } => Some(operation_ids.as_slice()),
+            DeferredKind::Publish { operation_id, .. } => Some(std::slice::from_ref(operation_id)),
             _ => None,
         })
         .flatten();
@@ -5541,7 +5851,9 @@ fn dispatch_async(
     };
     // Bound the deferred work one local user can pin. Refuse here, before a
     // worker starts: a refusal after that would deny work that still happens.
-    if sync_runtime.remote_full && may_ask_the_server(command) {
+    if (sync_runtime.remote_full && may_ask_the_server(command))
+        || (sync_runtime.imports_full && command.starts_with("legacy_"))
+    {
         return DispatchResult::Reply(failure(request_id, service_busy()), false);
     }
 
@@ -7790,6 +8102,15 @@ fn dispatch_async(
                 let profile_id = remote_profile(journal.connection(), profiles, &context)?;
                 Ok((context, grant, payload(value), profile_id))
             })();
+            if let Ok((context, _, fields, _)) = &parsed {
+                let paths = evidence_to_check(journal, spool_dir, context, fields);
+                let missing = missing_checksums(sync_runtime, paths);
+                if !missing.is_empty() {
+                    return DispatchResult::DeferredChecksums(Box::new(PendingChecksums::new(
+                        value, missing,
+                    )));
+                }
+            }
             match parsed {
                 Err(error) => {
                     pending_result = Some(DispatchResult::Reply(failure(request_id, error), false));
@@ -7797,7 +8118,11 @@ fn dispatch_async(
                 }
                 Ok((context, grant, fields, None)) => {
                     let evidence = match check_resolution_evidence(
-                        journal, files, spool_dir, &context, &fields,
+                        journal,
+                        sync_runtime,
+                        spool_dir,
+                        &context,
+                        &fields,
                     ) {
                         Ok(value) => value,
                         Err(error) => {
@@ -7829,7 +8154,11 @@ fn dispatch_async(
                 }
                 Ok((context, grant, fields, Some(profile_id))) => {
                     let evidence = match check_resolution_evidence(
-                        journal, files, spool_dir, &context, &fields,
+                        journal,
+                        sync_runtime,
+                        spool_dir,
+                        &context,
+                        &fields,
                     ) {
                         Ok(value) => value,
                         Err(error) => {
@@ -7935,8 +8264,22 @@ fn dispatch_async(
                     (success(domain::request_id(), Value::Null), false)
                 }
                 Ok((context, grant, message_id, file_id)) => {
+                    let path = attachment_to_check(
+                        journal,
+                        spool_dir,
+                        &context.channel_id,
+                        &message_id,
+                        file_id,
+                    );
+                    let missing = missing_checksums(sync_runtime, path.into_iter().collect());
+                    if !missing.is_empty() {
+                        return DispatchResult::DeferredChecksums(Box::new(PendingChecksums::new(
+                            value, missing,
+                        )));
+                    }
                     pending_result = Some(start_hydration(
                         journal,
+                        sync_runtime,
                         profiles,
                         workers,
                         files,
@@ -9994,7 +10337,7 @@ fn dispatch_with(
     spool_dir: &Spool,
     coordination: &mut snapshot::CoordinationCache,
 ) -> (Envelope, bool) {
-    match dispatch_async(
+    let result = dispatch_async(
         value,
         journal,
         lifecycle,
@@ -10010,7 +10353,29 @@ fn dispatch_with(
         None,
         None,
         &HashSet::new(),
-    ) {
+    );
+    sync_runtime.checksums.clear();
+    match result {
+        DispatchResult::DeferredChecksums(mut checksums) => {
+            while !checksums.poll(files) {
+                thread::sleep(WORKER_POLL);
+            }
+            sync_runtime.checksums = checksums.done;
+            dispatch_with(
+                value,
+                journal,
+                lifecycle,
+                sessions,
+                store,
+                profiles,
+                workers,
+                preflight,
+                sync_runtime,
+                files,
+                spool_dir,
+                coordination,
+            )
+        }
         DispatchResult::Reply(envelope, stop) => (envelope, stop),
         DispatchResult::Deferred(deferred) => {
             let mut deferred = *deferred;
@@ -14456,6 +14821,7 @@ fn roster_remote_command(
             kind: DeferredKind::Roster {
                 row: row.clone(),
                 channel_id,
+                local_channel_id: resolved.channel_id,
                 channel: channel.to_owned(),
             },
             replies: vec![PendingReply {
@@ -14959,6 +15325,7 @@ fn resolve_deferred(
         DeferredKind::Roster {
             row,
             channel_id,
+            local_channel_id,
             channel,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
@@ -14986,7 +15353,7 @@ fn resolve_deferred(
                                 object.get("agent_id").and_then(Value::as_str).unwrap_or("");
                             let count = bindings::binding_count(
                                 journal.connection(),
-                                &channel_id,
+                                &local_channel_id,
                                 agent_id,
                             )
                             .unwrap_or(0);
@@ -16852,7 +17219,15 @@ fn resolve_deferred(
                         wake,
                     ) {
                         Ok(outcome) => success(request_id, json!({"tombstone": outcome})),
-                        Err(error) => failure(request_id, error),
+                        // An answer that cannot be read proves nothing either.
+                        Err(error) => {
+                            sync_runtime.schedule_purge_retry(
+                                &channel_id,
+                                std::time::Duration::from_secs(30),
+                            );
+                            sync_runtime.purge_due.insert(channel_id.clone());
+                            failure(request_id, error)
+                        }
                     }
                 }
                 WorkerOutcome::Failed(_) | WorkerOutcome::Panicked => {
@@ -16891,6 +17266,10 @@ fn resolve_deferred(
                     page,
                 } => {
                     if returned != remote_channel_id {
+                        sync_runtime.schedule_retirement_retry(
+                            &channel_id,
+                            std::time::Duration::from_secs(30),
+                        );
                         return failure(request_id, invalid_remote_response());
                     }
                     match apply_retirements_page(
@@ -16904,7 +17283,13 @@ fn resolve_deferred(
                         &page,
                     ) {
                         Ok(outcome) => success(request_id, json!({"retirements": outcome})),
-                        Err(error) => failure(request_id, error),
+                        Err(error) => {
+                            sync_runtime.schedule_retirement_retry(
+                                &channel_id,
+                                std::time::Duration::from_secs(30),
+                            );
+                            failure(request_id, error)
+                        }
                     }
                 }
                 WorkerOutcome::Failed(_) | WorkerOutcome::Panicked => {
@@ -17037,6 +17422,10 @@ fn remote_timeout(kind: &DeferredKind) -> ErrorBody {
         }
         DeferredKind::Create { .. } | DeferredKind::Join { .. } => {
             "The remote operation did not finish in time. It may still complete in the background; check with `postquay channel list --all` before retrying."
+        }
+        DeferredKind::Publish { .. } => return ErrorBody::uncertain_outcome(),
+        kind if changes_the_server(kind) => {
+            "The server did not answer in time. The change may still complete; check before you repeat it."
         }
         _ => "The remote read did not finish in time; retry when the profile is reachable.",
     };
@@ -18443,7 +18832,7 @@ fn drain_worker_events(
                      WHERE message_id = ?2 AND attachment_index = ?3
                        AND verification_state = 'hydrating'
                        AND channel_id IN (SELECT channel_id FROM channels
-                                          WHERE remote_channel_id = ?1
+                                          WHERE channel_id = ?1
                                             AND detached_at IS NULL)",
                     rusqlite::params![channel_id, message_id, attachment_index, offset as i64],
                 );
@@ -18454,12 +18843,13 @@ fn drain_worker_events(
 
 /// Ask each profile with a running channel to open its hint socket once. The
 /// worker reconnects itself afterwards with capped backoff.
-fn start_streams(journal: &Journal, workers: &mut WorkerRegistry, sync_runtime: &mut SyncRuntime) {
-    let Ok(targets) = sync::running_targets(journal.connection()) else {
-        return;
-    };
+fn start_streams(
+    targets: &[sync::SyncTarget],
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+) {
     let mut profiles: HashSet<String> = HashSet::new();
-    for target in &targets {
+    for target in targets {
         profiles.insert(target.profile_id.clone());
     }
     for profile_id in profiles {
@@ -18480,18 +18870,13 @@ fn start_streams(journal: &Journal, workers: &mut WorkerRegistry, sync_runtime: 
 /// makes its channel due immediately and coalesces to the highest head.
 fn poll_sync(
     journal: &Journal,
+    targets: &[sync::SyncTarget],
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
     limit: usize,
 ) -> Vec<DeferredRemote> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let Ok(targets) = sync::running_targets(journal.connection()) else {
-        return Vec::new();
-    };
-    if targets.is_empty() {
+    if limit == 0 || targets.is_empty() {
         return Vec::new();
     }
     let now = Instant::now();
@@ -21961,6 +22346,8 @@ mod tests {
         /// server's completion route timing out or a proxy timeout.
         complete_timeouts: AtomicUsize,
         publish_body: Mutex<Option<Value>>,
+        /// The computer's sign-in was turned off.
+        refused: AtomicBool,
     }
 
     impl RemoteApi for UploadRemote {
@@ -22002,6 +22389,13 @@ mod tests {
             _: &str,
             body: &Value,
         ) -> Result<HttpResponse, ClientError> {
+            if self.refused.load(Ordering::SeqCst) {
+                return Ok(HttpResponse {
+                    retry_after: None,
+                    status: 401,
+                    body: json!({"error": {"code": "invalid_token"}}),
+                });
+            }
             self.reserves.fetch_add(1, Ordering::SeqCst);
             let size = body["size_bytes"].as_u64().unwrap_or(0);
             self.size.store(size, Ordering::SeqCst);
@@ -22280,7 +22674,6 @@ mod tests {
             test_files(),
             events,
         );
-        let mut sessions = Sessions::default();
         let lifecycle = Lifecycle::load(state.path()).expect("lifecycle");
         let progress = messages::upload_progress_rows(
             journal.connection(),
@@ -22315,7 +22708,6 @@ mod tests {
             &mut journal,
             &profiles,
             &mut workers,
-            &mut sessions,
             &lifecycle,
             &files,
             &spool_dir,
@@ -22384,7 +22776,6 @@ mod tests {
         journal: Journal,
         profiles: ProfileRuntime,
         workers: WorkerRegistry,
-        sessions: Sessions,
         lifecycle: Lifecycle,
         files: FilePool,
         spool_dir: Spool,
@@ -22557,7 +22948,6 @@ mod tests {
                 journal,
                 profiles,
                 workers,
-                sessions: Sessions::default(),
                 lifecycle,
                 files,
                 spool_dir,
@@ -22574,7 +22964,6 @@ mod tests {
                 &mut self.journal,
                 &self.profiles,
                 &mut self.workers,
-                &mut self.sessions,
                 &self.lifecycle,
                 &self.files,
                 &self.spool_dir,
@@ -22630,6 +23019,17 @@ mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+
+    #[test]
+    fn an_upload_waits_for_a_new_sign_in_instead_of_trying_on() {
+        let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+        fixture.remote.refused.store(true, Ordering::SeqCst);
+        fixture.settle();
+        assert!(fixture.upload.sign_in_lost.is_some());
+        assert_eq!(fixture.outbox_state().0, "queued", "nothing is lost");
+        assert_eq!(harness_count(&fixture.journal, "upload_progress"), 1);
+        assert!(fixture.spool_exists());
     }
 
     #[test]
@@ -23160,7 +23560,6 @@ mod tests {
             &mut harness.journal,
             &harness.runtime,
             &mut harness.workers,
-            &mut harness.sessions,
             &harness.lifecycle,
             &harness.files,
             &harness.spool_dir,
@@ -25536,10 +25935,9 @@ mod tests {
 
             stop_daemon(daemon);
             let pending = remote_thread.join().expect("remote thread");
-            assert!(
-                pending.is_err(),
-                "a stopped daemon must not answer the pending remote command"
-            );
+            let answer = pending.expect("a stopping service still answers");
+            assert_eq!(answer["ok"], false, "no result is invented: {answer}");
+            assert_eq!(answer["error"]["code"], "service_unavailable");
         }
 
         #[test]
@@ -27303,6 +27701,140 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rows, 0, "a detached cache removal is not repopulated");
+    }
+
+    #[test]
+    fn a_download_that_ends_after_the_message_was_deleted_is_thrown_away() {
+        let directory = tempfile::tempdir().expect("cache");
+        let (mut journal, _profile_id, channel_id, agent_id) = queue_environment();
+        let message_id = Uuid::new_v4().to_string();
+        let timestamp = "2026-01-01T00:00:00Z";
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, requires_response, subject, body, created_at, evicted_at,
+                  eviction_reason)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'question', 1, '', '', ?4, ?4,
+                         'server_retirement')",
+                rusqlite::params![&channel_id, &message_id, &agent_id, timestamp],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, blob_id, verification_state, created_at)
+                 VALUES (?1, ?2, 1, 'remote', 'Evidence.bin', 4, ?3, ?4, 'hydrating', ?5)",
+                rusqlite::params![
+                    &channel_id,
+                    &message_id,
+                    "a".repeat(64),
+                    Uuid::new_v4().to_string(),
+                    timestamp
+                ],
+            )
+            .unwrap();
+        let cache = directory.path().join("1");
+        std::fs::write(&cache, b"text").expect("cache file");
+        let mut hydration = pending_hydration(&channel_id, &agent_id, &message_id, 1);
+        hydration.apply(
+            &mut journal,
+            &test_files(),
+            WorkerReport {
+                outcome: WorkerOutcome::AttachmentDownloaded {
+                    channel_id: channel_id.clone(),
+                    message_id: message_id.clone(),
+                    attachment_index: 1,
+                    outcome: DownloadOutcome::Verified {
+                        size_bytes: 4,
+                        sha256: "a".repeat(64),
+                        path: cache.clone(),
+                    },
+                },
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            },
+        );
+        let error = hydration.outcome.and_then(|envelope| envelope.error);
+        assert_eq!(error.expect("refused").code, "attachment_not_found");
+        wait_for_file_removal(&cache);
+        assert!(!cache.exists(), "deleted text does not come back as a file");
+    }
+
+    #[test]
+    fn a_send_whose_answer_never_came_is_uncertain_and_checked_again() {
+        let (journal, profile_id, channel_id, agent_id) = queue_environment();
+        let operation_id = queue_row(&journal, &channel_id, &agent_id, true, "queued");
+        let kind = DeferredKind::Publish {
+            channel_id,
+            agent_id,
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: operation_id.clone(),
+            allow_queue: true,
+            thread_id: Uuid::new_v4().to_string(),
+            kind: "question".into(),
+        };
+        let (_reply, receiver) = mpsc::channel();
+        let mut sync_runtime = SyncRuntime::default();
+        settle_unanswered(
+            &journal,
+            &mut sync_runtime,
+            &kind,
+            &[PendingReply {
+                profile_id: profile_id.clone(),
+                receiver,
+                report: None,
+            }],
+        );
+        let state: String = journal
+            .connection()
+            .query_row(
+                "SELECT state FROM outbox WHERE operation_id = ?1",
+                rusqlite::params![operation_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "uncertain", "it may have reached the server");
+        assert!(sync_runtime.reconcile_due.contains(&profile_id));
+        assert_eq!(remote_timeout(&kind).code, "uncertain_outcome");
+    }
+
+    #[test]
+    fn files_are_checked_away_from_the_thread_that_answers() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (capability, _) = harness.local_capabilities(workspace.path());
+        write_file(workspace.path(), "Evidence.txt", b"evidence bytes");
+        let sent = harness.send(&capability, &Uuid::new_v4().to_string(), &["Evidence.txt"]);
+        let message_id = sent.data.expect("sent")["message_id"].clone();
+        let result = dispatch_async(
+            &json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "attachment",
+                "session": capability,
+                "message_id": message_id,
+                "file_id": 1,
+            }),
+            &mut harness.journal,
+            &mut harness.lifecycle,
+            &mut harness.sessions,
+            harness.store.as_ref(),
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.preflight,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &harness.spool_dir,
+            &mut harness.coordination,
+            None,
+            None,
+            &HashSet::new(),
+        );
+        assert!(matches!(result, DispatchResult::DeferredChecksums(_)));
     }
 
     #[test]

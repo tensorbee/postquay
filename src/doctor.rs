@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// It carries versions, a target triple and paths only; no secret is stored.
 pub const INSTALL_RECORD: &str = "install.json";
 /// The content-free self-update state file (S11-R2 keeps update state in files).
-pub const UPDATE_RECORD: &str = "update.json";
+pub const UPDATE_RECORD: &str = "updates/state.json";
 /// Below this much free space an update is a warning, never a failure.
 pub const UPDATE_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 /// The server's pilot thresholds, reported as informational only (F-031).
@@ -293,7 +293,10 @@ pub fn run(options: &Options) -> Result<Report, DoctorError> {
 
     let state = service::state_dir();
     let state_path = state.as_ref().ok().cloned();
-    let install = match state_path.as_ref() {
+    // The installer and the updater keep their records beside the releases, not
+    // in the state directory.
+    let install_root = crate::self_update::managed_install_root();
+    let install = match install_root.as_ref() {
         Some(path) => read_install_record(path),
         None => InstallRecordRead::Absent,
     };
@@ -353,7 +356,7 @@ pub fn run(options: &Options) -> Result<Report, DoctorError> {
     checks.push(login_check(journal_connection.as_ref()));
     checks.push(updates_check(
         &install,
-        state_path.as_ref().map(|path| path.join(UPDATE_RECORD)),
+        install_root.as_ref().map(|path| path.join(UPDATE_RECORD)),
     ));
 
     Ok(Report {

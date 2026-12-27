@@ -12,7 +12,7 @@ set -eu
 umask 077
 
 PROGRAM=postquay
-DEFAULT_BASE_URL=https://get.postquay.dev
+DEFAULT_BASE_URL=https://tensorbee.github.io/postquay
 CHANNEL=stable
 NAMESPACE=postquay-release
 PATH_START='# >>> postquay installer >>>'
@@ -62,7 +62,7 @@ Usage: sh install.sh [OPTIONS]
 
 Install the Postquay client from a signed release mirror.
 
-  --base-url URL    https:// or file:// mirror (default https://get.postquay.dev)
+  --base-url URL    https:// or file:// mirror (default https://tensorbee.github.io/postquay)
   --version V       install a pinned release instead of stable
   --dir PATH        install root (default $HOME/.local/share/postquay)
   --prefix PATH     alias for --dir
@@ -538,6 +538,13 @@ check_release_order() {
   installed_seq=$(json_number "$record" release_seq)
   installed_version=$(json_field "$record" release_version)
   [ -n "$installed_seq" ] || return 0
+  # A rollback lowers the installed number but not the highest one seen.
+  if [ -f "$INSTALL_ROOT/updates/state.json" ]; then
+    seen_seq=$(json_number "$INSTALL_ROOT/updates/state.json" last_release_seq)
+    if [ -n "$seen_seq" ] && [ "$release_seq" -lt "$seen_seq" ] && [ "$ALLOW_DOWNGRADE" -ne 1 ]; then
+      fail downgrade_refused 2 "the requested release_seq is lower than one already used here; pass --allow-downgrade"
+    fi
+  fi
   if [ "$release_seq" -lt "$installed_seq" ] && [ "$ALLOW_DOWNGRADE" -ne 1 ]; then
     fail downgrade_refused 2 "the requested release_seq is lower than the installed release; pass --allow-downgrade"
   fi
@@ -791,7 +798,8 @@ link_bin() {
 preserve_path_edit() {
   [ "$PATH_EDITED" -eq 1 ] && return 0
   [ -f "$INSTALL_ROOT/install.json" ] || return 0
-  file=$(sed -n 's/.*"path_edit":{"file":"\([^"]*\)".*/\1/p' "$INSTALL_ROOT/install.json" | head -n 1)
+  # The updater writes the same object with its keys in another order.
+  file=$(sed -n 's/.*"path_edit":{[^}]*"file":"\([^"]*\)".*/\1/p' "$INSTALL_ROOT/install.json" | head -n 1)
   [ -n "$file" ] || return 0
   if [ -f "$file" ] && grep -Fq "$PATH_START" "$file" 2>/dev/null; then
     PATH_EDITED=1
@@ -1148,6 +1156,9 @@ parse_args() {
     fail invalid_request 2 "--replace-trust cannot be combined with --uninstall"
   fi
   [ -n "$BASE_URL" ] || fail invalid_request 2 "--base-url needs a value"
+  case $BASE_URL in
+    *\\*|*[\"[:space:][:cntrl:]\"]*) fail invalid_request 2 "the base URL contains an unsupported character" ;;
+  esac
   case $BASE_URL in
     https://*) ;;
     file://*) ;;

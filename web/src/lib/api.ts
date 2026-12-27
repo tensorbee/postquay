@@ -126,7 +126,9 @@ export function useAction() {
       setBusy(false)
     }
   }, [])
-  return { busy, error, run }
+  /** Forget the last error, for example when another dialog opens. */
+  const clear = useCallback(() => setError(undefined), [])
+  return { busy, error, run, clear }
 }
 
 export interface Me {
@@ -202,6 +204,8 @@ export interface MessagePage {
   next_after_seq: number
   visible_from_seq: number
   head_seq: number
+  /** Goes up when the text of messages is deleted. */
+  retention_revision: number
   has_more: boolean
 }
 

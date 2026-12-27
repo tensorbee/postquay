@@ -212,12 +212,11 @@ pub async fn policy_status(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let lifecycle = runtime.lifecycle.clone();
     let now = state.clock().now();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         crate::server::retention::policy_status(&connection, &context, &channel_id, now, &lifecycle)
     })
     .await;
@@ -246,10 +245,9 @@ pub async fn retirements(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         crate::server::retention::retirements_feed(
             &connection,
             &context,
@@ -305,10 +303,9 @@ pub async fn status(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         crate::server::retention::status(&connection, &context, &channel_id)
     })
     .await;

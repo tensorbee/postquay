@@ -4,7 +4,7 @@ import { NotPrivate, PasswordField, PasswordForm } from '@/components/password'
 import { Welcome } from '@/components/layout'
 import { Button } from '@/components/ui/button'
 import { Field, Problem } from '@/components/ui/field'
-import { api, messageOf, useAction, type Invite, type ServerState } from '@/lib/api'
+import { api, ApiError, messageOf, useAction, type Invite, type ServerState } from '@/lib/api'
 import { createPasskey, deviceName, signWithPasskey, type CreateOptions } from '@/lib/passkeys'
 import { go } from '@/lib/router'
 import { day } from '@/lib/utils'
@@ -69,6 +69,7 @@ export function Setup({ state }: { state: ServerState }) {
             value={code}
             onChange={(event) => setCode(event.target.value)}
           />
+          <Problem>{error}</Problem>
           <Button type="submit" className="justify-self-start">
             Continue
           </Button>
@@ -93,6 +94,11 @@ export function Setup({ state }: { state: ServerState }) {
               organisation,
               name,
               address,
+            }).catch((cause) => {
+              if (!(cause instanceof ApiError) || cause.code !== 'invite_not_found') throw cause
+              // The answers stay; only the code has to be entered again.
+              setStep(-1)
+              throw new Error('That setup code is not right. Copy it again from the terminal.')
             })
             location.assign(made.link)
           })
@@ -161,11 +167,20 @@ export function Join({
   const [invite, setInvite] = useState<Invite>()
   const [problem, setProblem] = useState<string>()
   const { busy, error, run } = useAction()
+  const elsewhere = isElsewhere(state)
   useEffect(() => {
+    if (elsewhere) return
     api<Invite>('POST', '/invite', { invite: code }).then(setInvite, (cause) =>
       setProblem(messageOf(cause)),
     )
-  }, [code])
+  }, [code, elsewhere])
+  if (elsewhere) {
+    return (
+      <Welcome title="This link opens at another address">
+        <ElsewhereNotice state={state} />
+      </Welcome>
+    )
+  }
   if (problem) {
     return (
       <Welcome title="This link does not work">

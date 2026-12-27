@@ -78,6 +78,7 @@ pub const FREEZE_CUTOVER: &str = "cutover";
 
 /// A bounded supervisor tick. Commands are drained on every pass.
 const TICK: Duration = Duration::from_millis(50);
+const IDLE: Duration = Duration::from_secs(3600);
 /// The control-command reply budget on the service thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const COPY_CHUNK: usize = 64 * 1024;
@@ -495,7 +496,9 @@ fn run(commands: Receiver<Command>, events: SyncSender<Event>) {
                 process_publishes(adapter, &events);
             }
         }
-        match commands.recv_timeout(TICK) {
+        // With no folder attached there is nothing to do until a command comes.
+        let wait = if adapters.is_empty() { IDLE } else { TICK };
+        match commands.recv_timeout(wait) {
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 adapters.clear();
                 return;
@@ -1545,11 +1548,11 @@ fn recipient_role_for(
     sender_agent_id: &str,
     recipient_agent_id: Option<&str>,
 ) -> Result<&'static str, ErrorBody> {
-    if kind == crate::threads::STATUS {
-        return peer_role_of(role_map);
-    }
     let sender_role = role_for_agent(connection, channel_id, role_map, sender_agent_id)
         .ok_or_else(ErrorBody::legacy_role_map_conflict)?;
+    if kind == crate::threads::STATUS {
+        return peer_role(sender_role).ok_or_else(ErrorBody::legacy_role_map_conflict);
+    }
     if let Some(parent_id) = parent_id {
         let parent: (String, Option<String>) = connection
             .query_row(
@@ -1587,16 +1590,6 @@ fn recipient_role_for(
         return Err(ErrorBody::legacy_role_map_conflict());
     }
     Ok(recipient_role)
-}
-
-/// The role that is not ours; a status is addressed to it.
-fn peer_role_of(role_map: &RoleMap) -> Result<&'static str, ErrorBody> {
-    // The two roles are distinct by construction; pick the peer of the first.
-    if role_map.role_for_name(&role_map.owner) == Some(ROLE_OWNER) {
-        Ok(ROLE_INFRA)
-    } else {
-        Ok(ROLE_OWNER)
-    }
 }
 
 /// Recompute the legacy manifest digest the writer published for one journal
@@ -2929,6 +2922,28 @@ mod tests {
             .expect("role"),
             "INFRA"
         );
+    }
+
+    #[test]
+    fn a_status_from_either_role_goes_to_the_other() {
+        let (_temp, journal) = journal();
+        attach(&journal);
+        let map = attachment(journal.connection(), CHANNEL)
+            .expect("attachment")
+            .expect("row")
+            .role_map;
+        for (sender, recipient) in [(OWNER_AGENT, "INFRA"), (INFRA_AGENT, "OWNER")] {
+            let role = recipient_role_for(
+                journal.connection(),
+                CHANNEL,
+                &map,
+                "status",
+                None,
+                sender,
+                None,
+            );
+            assert_eq!(role.expect("role"), recipient);
+        }
     }
 
     #[test]

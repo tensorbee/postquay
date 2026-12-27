@@ -724,7 +724,7 @@ fn latest_attribution(
                  FROM messages m
                  JOIN events e ON e.channel_id = m.channel_id
                              AND e.kind = 'message_published'
-                             AND json_extract(e.payload, '$.message_id') = m.message_id
+                             AND json_extract(e.payload, '$.message_id') = +m.message_id
                  WHERE m.channel_id = ?1 AND m.sender_agent_id = ?2
                  ORDER BY e.sequence DESC LIMIT 1",
             params![channel_id, agent_id],
@@ -848,7 +848,7 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
              FROM messages m
              JOIN events e ON e.channel_id = m.channel_id
                          AND e.kind = 'message_published'
-                         AND json_extract(e.payload, '$.message_id') = m.message_id
+                         AND json_extract(e.payload, '$.message_id') = +m.message_id
              JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              LEFT JOIN memberships r ON r.channel_id = m.channel_id

@@ -855,7 +855,7 @@ pub fn pending_upload_operations(
     connection: &Connection,
 ) -> Result<Vec<PendingUploadOperation>, ErrorBody> {
     let mut statement = connection
-        .prepare(
+        .prepare_cached(
             "SELECT o.channel_id, o.sender_agent_id, o.operation_id, o.message_id,
                     o.generation, c.profile_id, c.remote_channel_id
              FROM outbox o
@@ -1497,7 +1497,7 @@ pub fn expired_upload_operations(
     connection: &Connection,
 ) -> Result<Vec<(String, String, String)>, ErrorBody> {
     let mut statement = connection
-        .prepare(
+        .prepare_cached(
             "SELECT o.channel_id, o.sender_agent_id, o.operation_id
              FROM outbox o
              WHERE o.state = 'failed' AND o.result = 'queue_expired'
@@ -2688,7 +2688,7 @@ pub fn addressed_head(
              FROM messages m
              JOIN events e ON e.channel_id = m.channel_id
                          AND e.kind = 'message_published'
-                         AND json_extract(e.payload, '$.message_id') = m.message_id
+                         AND json_extract(e.payload, '$.message_id') = +m.message_id
              WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2",
             params![channel_id, agent_id],
             |row| row.get(0),
@@ -2711,7 +2711,7 @@ pub fn addressed_item_above(
              FROM messages m
              JOIN events e ON e.channel_id = m.channel_id
                          AND e.kind = 'message_published'
-                         AND json_extract(e.payload, '$.message_id') = m.message_id
+                         AND json_extract(e.payload, '$.message_id') = +m.message_id
              WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2
                AND e.sequence > ?3
              ORDER BY e.sequence ASC
@@ -2796,7 +2796,7 @@ pub fn inbox(
              FROM messages m
              JOIN events e ON e.channel_id = m.channel_id
                          AND e.kind = 'message_published'
-                         AND json_extract(e.payload, '$.message_id') = m.message_id
+                         AND json_extract(e.payload, '$.message_id') = +m.message_id
              JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2

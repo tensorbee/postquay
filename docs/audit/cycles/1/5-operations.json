@@ -1,0 +1,321 @@
+{
+ "checks_run": [
+  "Static code inspection only (read-only, networkless sandbox): traced execution paths across src/backup.rs, src/self_update.rs, src/release.rs, src/doctor.rs, src/supervisor.rs, src/legacy/*, src/server/check.rs, src/server/migrate.rs, src/server/config.rs, src/server/purge.rs, src/server/fs.rs, src/server/uploads.rs, src/server/mod.rs, src/server/web/mod.rs, src/service.rs, src/cli.rs, packaging/install.sh, deploy/*, scripts/*, .github/workflows/*, build.rs, Cargo.toml, Cargo.lock, web/package.json, web/package-lock.json, web/vite.config.ts, web/dist/*, docs/publishing.md, and docs/release/*. No build, test suite, cargo audit, or npm audit was executed."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "src/doctor.rs",
+   "note": "Read all 1489 lines including tests, plus tests/doctor.rs (all 772 lines). Traced run(), read_install_record(), install_check(), updates_check(), and Report::envelope()."
+  },
+  {
+   "depth": "full",
+   "module": "src/self_update.rs",
+   "note": "Read all 3576 lines including tests, plus tests/self_update.rs (lines 1-800 of 811). Traced managed_install_root(), update_check(), update(), rollback(), recover_pending_locked(), doctor_check_bounds(), activate_release(), and update_install_record()."
+  },
+  {
+   "depth": "full",
+   "module": "src/release.rs",
+   "note": "Read all 978 lines. Verified manifest parsing, Ed25519 signature verification, rotation verification, replay protection, and embedded key placeholders."
+  },
+  {
+   "depth": "full",
+   "module": "src/supervisor.rs",
+   "note": "Read all 1005 lines. Audited Linux systemd user unit and macOS LaunchAgent plist generation, ownership checks, install/uninstall, and is_installed detection."
+  },
+  {
+   "depth": "partial",
+   "module": "src/backup.rs",
+   "note": "Read lines 1-3200 of 4087 (100% of production code lines 1-2492 and part of unit tests; remaining lines 3201-4087 are unit tests). Traced create_set, MaintenanceLease, encryption/decryption wrappers, restore, revocation/deletion logs, and snapshot verification."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/check.rs",
+   "note": "Read all 575 lines. Audited config, data_dir, database inspection, and headroom checks."
+  },
+  {
+   "depth": "partial",
+   "module": "src/legacy/",
+   "note": "Read 100% of mod.rs (18), protocol.rs (558), share.rs (329), writer.rs (336), and production code of inventory.rs (1-800/932), import.rs (1-1600/2148), cutover.rs (1-2400/2581), and adapter.rs (1-2400/3049). Skipped only tail unit test sections."
+  },
+  {
+   "depth": "full",
+   "module": "packaging/install.sh",
+   "note": "Read all 1263 lines, plus tests/installer.rs (lines 1-800 of 1336). Audited POSIX sh portability, signature/hash verification, trust store merge/validation, replay checks, PATH block management, install.json serialization, and fallback uninstall."
+  },
+  {
+   "depth": "full",
+   "module": "deploy/",
+   "note": "Read all files: postquay.service, Caddyfile.template, server.toml.template, provision.sh, pilot-check.sh, firewall.nft, rollback.md, and README.md."
+  },
+  {
+   "depth": "full",
+   "module": "scripts/",
+   "note": "Read verify.py, release.py, sprint_workflow.py, and sync_agent_skills.py in full."
+  },
+  {
+   "depth": "full",
+   "module": ".github/workflows/",
+   "note": "Read release.yml and preview.yml in full."
+  },
+  {
+   "depth": "full",
+   "module": "build.rs, Cargo.toml, Cargo.lock",
+   "note": "Read build.rs (10), Cargo.toml (87), and Cargo.lock (all 3767 lines)."
+  },
+  {
+   "depth": "full",
+   "module": "web/package.json, web/package-lock.json, web/vite.config.ts, web/dist/",
+   "note": "Read web/package.json (34), web/vite.config.ts (45), web/package-lock.json (all 3839 lines), web/dist/index.html, and web/dist/licences.txt (first 100 lines); verified embedding in src/server/web/mod.rs."
+  },
+  {
+   "depth": "full",
+   "module": "docs/publishing.md, docs/release/, docs/installation.md, docs/native-macos.md, docs/hld/17-keys-and-web-app.md",
+   "note": "Read all of these in full; read first 46 KB each of docs/system.md and docs/digitalocean.md."
+  },
+  {
+   "depth": "partial",
+   "module": "Supporting server/client paths (src/server/mod.rs, config.rs, migrate.rs, fs.rs, uploads.rs, purge.rs, web/mod.rs, schema/016-018, src/cli.rs, src/service.rs, src/journal.rs)",
+   "note": "Read full config.rs, fs.rs, uploads.rs, web/mod.rs (1-400/438), schema 016/017/018; read production portions of mod.rs (1-800), migrate.rs (1-800), purge.rs (1-2400), service.rs (1-1600), cli.rs (1-2400, 3700-6400), and journal.rs (1-120) to trace execution paths out of the operations area. Did not audit web React UI components or messaging/auth handlers outside these paths."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Reliability and Recovery / Diagnostics",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "packaging/install.sh:802-863 writes install.json into $INSTALL_ROOT/install.json (default ~/.local/share/postquay/install.json). src/self_update.rs:24-27,117-146 resolves install_root from std::env::current_exe() (managed_install_root()) and stores update state at <install_root>/updates/state.json and <install_root>/updates/pending.json. However, src/doctor.rs:26-29 defines INSTALL_RECORD = \"install.json\" and UPDATE_RECORD = \"update.json\", and src/doctor.rs:296-300,348-352 calls read_install_record(state_path) (reading <state_dir>/install.json) and passes state_path.join(\"update.json\") to updates_check(). Neither packaging/install.sh nor src/self_update.rs ever creates <state_dir>/install.json or <state_dir>/update.json. tests/doctor.rs:241 only runs against the Cargo build binary and asserts \"source install (no managed install record)\".",
+   "id": "OPS-01",
+   "impact": "On every real managed installation, postquay doctor misclassifies the install as a source install (release_version: null), skips checking releases_dir, current symlink, trust_store presence/expiry, PATH wiring, previous_release availability, pending update phase, and last update outcome. Operators and support bundles lose all installation and updater diagnostics, and self-update's post-swap doctor check cannot catch broken install/trust metadata.",
+   "location": "src/doctor.rs:26-29,296-300,348-352,482-484,1245-1325 (run, read_install_record, updates_check, read_update_record)",
+   "recommendation": "Have src/doctor.rs locate the managed install root using the same executable-relative discovery as src/self_update.rs::managed_install_root() (resolving <root>/install.json), and read <root>/updates/pending.json and <root>/updates/state.json (mapping phase and last_outcome) instead of <state_dir>/update.json. Add an integration test in tests/doctor.rs exercising a real managed layout created by install.sh / self_update.",
+   "regression_risk": "low",
+   "reproduction": "1. Install Postquay via packaging/install.sh into ~/.local/share/postquay (creating ~/.local/share/postquay/install.json and ~/.local/share/postquay/trust/keys.json). 2. Run postquay self update (creating ~/.local/share/postquay/updates/state.json). 3. Run postquay doctor --json. 4. Observe data.release_version is null, install check says \"source install (no managed install record)\", and updates check says \"source install; update phase none\".",
+   "root_cause": "Path and schema drift between doctor.rs (which assumed install.json and update.json would live in the client state directory) and the implemented installer/self-updater (which keep install.json and updates/{state,pending}.json under the managed install root).",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "postquay doctor reads install.json and update.json from state_dir instead of the managed install root, blinding install and updater diagnostics",
+   "tradeoffs": "Sharing managed_install_root and update state readers between self_update and doctor creates a small module dependency, which is desirable to prevent future layout drift.",
+   "verification": "Add an integration test installing into a temp managed layout (with install.json, trust/keys.json, and updates/state.json or pending.json), invoke that binary with `doctor --json`, and assert release_version, install check, trust expiry warnings, and updates phase/last_outcome are reported."
+  },
+  {
+   "category": "Reliability and Recovery / Self-Update",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/cli.rs:3912-3940 outputs report.envelope() for `postquay doctor --json`, which (per src/doctor.rs:193-248) wraps the doctor payload under a top-level \"data\" object: {\"ok\": true, \"request_id\": \"...\", \"context\": {\"service\": \"operator\"}, \"data\": {\"ok\": <bool>, \"protocol_major\": 1, \"schema_version\": 20, \"checks\": [...]}}. However, src/self_update.rs:2945-2988 (doctor_check_bounds) reads value.get(\"ok\"), value.get(\"protocol_major\"), value.get(\"schema_version\"), and value.get(\"checks\") directly at the top level of the parsed JSON rather than under value.get(\"data\"). Top-level \"ok\" is always true whenever doctor ran without a DoctorError (src/doctor.rs:193), and top-level protocol_major, schema_version, and checks are always None.",
+   "id": "OPS-02",
+   "impact": "The post-replacement health check executed during `postquay self update` and `postquay self rollback` silently skips protocol_major compatibility verification, schema_version [min, max] bounds verification, and JSON check-status inspection. A candidate release with an incompatible protocol_major or out-of-range schema_version that exits 0 from doctor will pass doctor_check_bounds unchecked instead of triggering automatic rollback.",
+   "location": "src/self_update.rs:2945-2988 (doctor_check_bounds)",
+   "recommendation": "Extract `let data = value.get(\"data\").and_then(Value::as_object)` in doctor_check_bounds (failing with update_health_failed if missing), require data[\"ok\"] == true, require protocol_major to be present and equal to PROTOCOL_VERSION, validate schema_version (when present) against [schema_min, schema_max], and check data[\"checks\"] for any \"fail\" status.",
+   "regression_risk": "low",
+   "reproduction": "1. Inspect output of `postquay doctor --json`: protocol_major, schema_version, and checks live under `.data`, while top-level `.ok` is the envelope success boolean. 2. In `self_update::doctor_check_bounds`, `value.get(\"protocol_major\")`, `value.get(\"schema_version\")`, and `value.get(\"checks\")` all evaluate to `None`, so lines 2962-2985 never trigger.",
+   "root_cause": "doctor_check_bounds was written against the unwrapped Report::to_json() shape rather than the enveloped CLI output produced by Report::envelope(), and used optional `if let Some(...)` guards that silently pass when fields are missing.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "self_update::doctor_check_bounds parses top-level JSON instead of data.*, bypassing protocol_major, schema_version, and checks validation",
+   "tradeoffs": "Making data.protocol_major and data.checks mandatory in doctor_check_bounds assumes future doctor versions keep the v1 envelope contract, which is already a documented compatibility invariant.",
+   "verification": "Add unit/integration tests feeding enveloped doctor JSON into doctor_check_bounds with mismatched data.protocol_major, out-of-bounds data.schema_version, data.ok=false, and a failing item in data.checks, confirming all four trigger update_health_failed and rollback."
+  },
+  {
+   "category": "Security and Supply Chain / Self-Update",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/self_update.rs:1588-1630 (update), manifest_bytes and signature_bytes are fetched (line 1588), manifest_bytes is parsed as untrusted JSON (line 1589), and lines 1601-1616 return Ok(UpdateReport { outcome: \"current\", ... }) if record.release_version == manifest.version && record.release_seq == manifest.release_seq \u2014 BEFORE calling release::verify_metadata_bytes_with_rotation(...) at line 1619. By contrast, update_check() (line 1538) verifies signature and expiry first, but noninteractive `postquay self update --yes` skips update_check() in src/cli.rs:4066 and invokes update() directly.",
+   "id": "OPS-03",
+   "impact": "A network attacker (MITM/compromised mirror) or stale mirror can indefinitely freeze noninteractive `postquay self update --yes` clients on an outdated or vulnerable release by serving an unsigned, forged, or expired manifest matching the installed version and release_seq. Clients exit 0 with outcome \"current\" instead of failing with release_expired or release_unverified, defeating TUF freeze-attack protection.",
+   "location": "src/self_update.rs:1588-1630 (update)",
+   "recommendation": "Move fetch_rotation() and release::verify_metadata_bytes_with_rotation(...) ahead of the release_seq replay/downgrade and \"current\" early-return checks in self_update::update(), matching update_check(). Also verify key rotation updates are persisted even when the release version is unchanged.",
+   "regression_risk": "low",
+   "reproduction": "1. Have a managed installation at version 0.1.0, release_seq 1. 2. Serve an expired or invalidly signed manifest.json (with version 0.1.0, release_seq 1) from the configured mirror. 3. Run `postquay self update --yes`. 4. Because cli.rs skips update_check() under --yes and self_update::update() returns at line 1602 before verify_metadata_bytes_with_rotation at line 1619, the command exits 0 (\"current\") without detecting the invalid signature or expired metadata.",
+   "root_cause": "Ordering bug in self_update::update(): an optimization short-circuiting \"already current\" was placed before cryptographic signature, revocation, and expiry verification.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "self_update::update returns \"current\" before verifying manifest signature, revocation, or expiry (freeze-attack bypass under --yes)",
+   "tradeoffs": "Verifying the manifest and optional rotation before the current check requires fetching/verifying rotation metadata on no-op update checks, which is negligible and required for TUF freeze/revocation freshness.",
+   "verification": "Add tests in tests/self_update.rs running `postquay self update --yes` against (a) an expired manifest matching the installed version/seq and (b) a tampered signature matching the installed version/seq, asserting non-zero exit with release_expired / release_unverified."
+  },
+  {
+   "category": "Reliability and Recovery / Service Supervision",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/service.rs:1330-1343 (install_at_login) calls supervisor::install(&state). On Linux, src/supervisor.rs:68-72 calls std::env::current_exe() (which reads /proc/self/exe and resolves all symlinks) and writes ExecStart=\"<exe>\" service run into ~/.config/systemd/user/postquay.service. On macOS, src/supervisor.rs:151-155 also calls std::env::current_exe() and writes it into ~/Library/LaunchAgents/dev.postquay.service.plist, and macos::is_installed_at (src/supervisor.rs:273-294) checks whether the plist contains the exact current_exe() path. Meanwhile, src/self_update.rs:2772-2798 (activate_release) only swaps the <install_root>/current symlink and never updates login units or plists.",
+   "id": "OPS-04",
+   "impact": "For a managed installation (~/.local/share/postquay), current_exe() resolves through ~/.local/bin/postquay -> current/postquay -> releases/<ver>/postquay, pinning the systemd unit (and macOS plist if resolved) to the old versioned release binary. After `postquay self update` upgrades to a newer release, the next login/reboot starts the obsolete binary; if the newer release migrated the local journal schema, the old binary fails with schema_newer and enters a Restart=on-failure crash loop every 2 seconds. On macOS, is_installed_at() also falsely reports false after an update because current_exe() changed.",
+   "location": "src/supervisor.rs:68-78,151-155,273-294 (install, macos::install_for, macos::is_installed_at); src/self_update.rs:2772-2798 (activate_release)",
+   "recommendation": "When running from a managed install (self_update::managed_install_root() returns Some(root)), resolve the supervisor executable path to <install_root>/current/postquay (the stable symlink) instead of the resolved releases/<ver>/postquay path, and match against <install_root>/current/postquay in is_installed_at(). Alternatively/additionally, have self_update::activate_release refresh an owned login unit if it points at a versioned path under install_root.",
+   "regression_risk": "low",
+   "reproduction": "1. Install release 0.1.0 via packaging/install.sh on Linux. 2. Run `postquay service install-at-login`. 3. Inspect ~/.config/systemd/user/postquay.service: ExecStart points to ~/.local/share/postquay/releases/0.1.0/postquay rather than ~/.local/share/postquay/current/postquay. 4. Run `postquay self update` to 0.2.0. 5. Restart the systemd user unit (or reboot): systemd launches 0.1.0 instead of 0.2.0.",
+   "root_cause": "supervisor::install relies on std::env::current_exe(), which dereferences the stable `current` symlink to the versioned release directory, while self_update relies exclusively on flipping the `current` symlink.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "service install-at-login pins the versioned releases/<ver>/postquay path instead of current/postquay, breaking upgrades on reboot",
+   "tradeoffs": "Using <install_root>/current/postquay requires that `current` remains an atomic symlink swap (which self_update already guarantees) and keeps non-managed source installs using current_exe() as before.",
+   "verification": "Add unit/integration tests verifying that a binary invoked from <root>/releases/<ver>/postquay with a valid <root>/install.json writes <root>/current/postquay into the systemd unit and launchd plist, and that is_installed() remains true after switching to a newer release binary under <root>/releases/<ver2>/postquay."
+  },
+  {
+   "category": "Functional Correctness / Legacy Migration",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/legacy/adapter.rs:1548-1555, recipient_role_for() handles kind == crate::threads::STATUS by returning peer_role_of(role_map) without passing sender_role. peer_role_of() (src/legacy/adapter.rs:1594-1600) is implemented as `if role_map.role_for_name(&role_map.owner) == Some(ROLE_OWNER) { Ok(ROLE_INFRA) } else { Ok(ROLE_OWNER) }`. Because role_map.role_for_name(&role_map.owner) is unconditionally Some(ROLE_OWNER), peer_role_of() ALWAYS returns ROLE_INFRA. In contrast, src/legacy/cutover.rs:1805 correctly computes `peer_role(sender_role)`. When INFRA publishes a status message via pending_publish_jobs (adapter.rs:1788), message.json records sender_role=\"INFRA\" and recipient_role=\"INFRA\". When OWNER polls INFRA/, verify_message (adapter.rs:898) rejects it with \"invalid_recipient_role\" (message.recipient_role != adapter.role), and legacy import (src/legacy/import.rs:1244-1250) aborts with legacy_manifest_mismatch.",
+   "id": "OPS-05",
+   "impact": "Any status message authored by the INFRA side on a legacy-attached channel is silently addressed to INFRA instead of OWNER. OWNER permanently rejects it during live polling (losing status updates), and any later `legacy import` or `legacy cutover` against that share fails with legacy_manifest_mismatch, blocking migration off the legacy share.",
+   "location": "src/legacy/adapter.rs:1548-1600 (recipient_role_for, peer_role_of)",
+   "recommendation": "Compute sender_role first in recipient_role_for(), then for kind == STATUS return `Ok(if sender_role == ROLE_OWNER { ROLE_INFRA } else { ROLE_OWNER })` (matching src/legacy/cutover.rs:1805), and remove the broken peer_role_of helper.",
+   "regression_risk": "low",
+   "reproduction": "1. Attach a legacy share with role=INFRA and publish a status message from the INFRA agent. 2. Inspect the written INFRA/<id>/message.json: sender_role is \"INFRA\" and recipient_role is \"INFRA\". 3. Poll the share from the OWNER adapter or run `legacy import`: OWNER rejects the message with invalid_recipient_role and import fails with legacy_manifest_mismatch.",
+   "root_cause": "peer_role_of() checked the static role of role_map.owner rather than the message's actual sender_role, causing it to return ROLE_INFRA regardless of who sent the status message.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "legacy::adapter::peer_role_of always returns \"INFRA\", breaking INFRA-authored status delivery and legacy import/cutover",
+   "tradeoffs": "None; this is a straightforward bug fix aligning adapter.rs with cutover.rs and protocol.rs.",
+   "verification": "Add a test in src/legacy/adapter.rs publishing a status message from INFRA, asserting message.json has recipient_role == \"OWNER\", verifying OWNER ingests it cleanly, and verifying legacy import/cutover accepts the resulting share."
+  },
+  {
+   "category": "Build, Packaging and Operations / Supply Chain",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "Three concrete interoperability/integrity defects in packaging/install.sh when combined with src/self_update.rs: (1) packaging/install.sh:790-799 (preserve_path_edit) matches `sed -n 's/.*\"path_edit\":{\"file\":\"\\([^\"]*\\)\".*/\\1/p'`, assuming \"file\" is the first key in path_edit. However, src/self_update.rs:3233-3264 (update_install_record) parses install.json into serde_json::Value (BTreeMap) and rewrites it with alphabetically sorted keys: `\"path_edit\":{\"added\":true,\"file\":\"...\",\"marker\":\"...\"}`. After any self update, re-running install.sh fails to match path_edit and overwrites it with null, stranding the PATH block on future uninstall. (2) packaging/install.sh:532-546 (check_release_order) reads release_seq only from install.json (which `self rollback` lowers) and ignores updates/state.json's monotonic last_release_seq replay floor, and install.sh never updates updates/state.json after installing a newer release \u2014 leaving state.json stale and allowing replay/downgrade past the floor. (3) packaging/install.sh:1145-1153 validates INSTALL_ROOT and BIN_DIR against `\"`, `\\`, `$`, backtick, and newline, but validates BASE_URL only for https:// or file:// prefix before interpolating \"$BASE_URL\" unescaped into JSON at line 861, allowing invalid/corrupt install.json if BASE_URL contains `\"` or `\\` or newline.",
+   "id": "OPS-06",
+   "impact": "Re-running install.sh after a self_update silently erases path_edit metadata (breaking clean PATH removal on uninstall) and desynchronizes install.json from updates/state.json, weakening replay-floor enforcement after rollback or manual reinstall. A --base-url containing quotes/backslashes/newlines produces malformed install.json that breaks subsequent self_update calls.",
+   "location": "packaging/install.sh:532-546,790-799,850-863,1145-1153 (check_release_order, preserve_path_edit, write_install_record, parse_args); src/self_update.rs:3233-3264 (update_install_record)",
+   "recommendation": "1. Fix preserve_path_edit in packaging/install.sh to extract `\"file\":\"...\"` from within the `\"path_edit\":{...}` object regardless of key order (matching any keys before `\"file\"`). 2. In check_release_order, take max(install.json release_seq, updates/state.json last_release_seq) as the replay floor, and update/synchronize updates/state.json (or have self_update reconcile when install.json is newer) on installer upgrades. 3. Reject `\"`, `\\`, control chars, and whitespace in BASE_URL in parse_args().",
+   "regression_risk": "low",
+   "reproduction": "1. Install via install.sh --path (install.json has \"path_edit\":{\"file\":\"...\",\"marker\":\"...\",\"added\":true}). 2. Run `postquay self update` (update_install_record rewrites path_edit as {\"added\":true,\"file\":\"...\",\"marker\":\"...\"}). 3. Re-run install.sh --no-path (or upgrade via install.sh): preserve_path_edit returns empty, and write_install_record writes \"path_edit\":null. 4. Similarly, after self rollback from seq 2 to seq 1 (state.json last_release_seq=2, install.json release_seq=1), install.sh accepts seq 1 without --allow-downgrade.",
+   "root_cause": "Fragile key-order-dependent sed parsing of JSON written by serde_json (BTreeMap-sorted), split state ownership between install.json and updates/state.json, and incomplete input sanitization on --base-url.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "packaging/install.sh breaks path_edit preservation and replay-floor checks after self_update, and leaves --base-url unescaped in JSON",
+   "tradeoffs": "Keeping shell JSON parsing POSIX-only requires careful regexes that do not depend on object key order; alternatively, delegating post-verification install record updates to the verified postquay binary would eliminate shell JSON duplication.",
+   "verification": "Extend tests/installer.rs to (a) run install.sh -> self_update -> install.sh and assert path_edit is preserved and removed on uninstall, (b) run self_update (seq 2) -> self rollback (seq 1) -> install.sh (seq 1) and assert downgrade_refused without --allow-downgrade, and (c) pass a --base-url containing `\"` and assert invalid_request."
+  },
+  {
+   "category": "Reliability and Recovery / Self-Update",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/self_update.rs:2273-2305 (rollback), `record = read_install_record(&root)?` is loaded at line 2274, the update lock is acquired at line 2279, and `recover_pending_locked(&root, &state_dir, true)?` runs at line 2280. Unlike update() (lines 1577-1583, which explicitly comments \"Recovery may have committed the interrupted release, so the record and state must be read again\" and re-reads `let record = read_install_record(&root)?;`), rollback() NEVER re-reads `record` after recover_pending_locked(). It then calls `read_update_state(&root, &record)`, looks up `record.previous_release`, and checks `owned_digest(&record, ...)` against the stale pre-recovery InstallRecord.",
+   "id": "OPS-07",
+   "impact": "If a previous update crashed during finalization/commit and the user subsequently runs `postquay self rollback`, recover_pending_locked() completes and updates install.json on disk, but rollback() continues operating on the stale in-memory InstallRecord. Depending on which phase was recovered, rollback can fail with spurious rollback_unavailable (missing owned_files digest or stale previous_release) or persist stale metadata.",
+   "location": "src/self_update.rs:2273-2305 (rollback)",
+   "recommendation": "Re-read `let record = read_install_record(&root)?;` immediately after `recover_pending_locked(&root, &state_dir, true)?;` in rollback(), identical to update() at line 1583. Also check rollback_preview() to make sure it handles pending recovery consistently or surfaces pending state clearly.",
+   "regression_risk": "low",
+   "reproduction": "1. Stage an interrupted update in updates/pending.json at a post-swap phase where recover_pending_locked() commits and rewrites install.json (updating release_version, previous_release, and owned_files). 2. Invoke `postquay self rollback`. 3. rollback() evaluates state against the stale InstallRecord read at line 2274 before recovery.",
+   "root_cause": "Oversight when implementing S11-R12 post-recovery re-read in update() without applying the same fix to rollback().",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "self_update::rollback uses a stale InstallRecord after recover_pending_locked()",
+   "tradeoffs": "None; one extra small local file read under the update lock.",
+   "verification": "Add a test in src/self_update.rs or tests/self_update.rs that plants a recoverable pending update at the post-swap phase and invokes rollback(), asserting it uses the post-recovery install.json record and rolls back cleanly."
+  },
+  {
+   "category": "Reliability and Recovery / Resource Lifecycle",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/backup.rs:914-926 (create_set), the SQLite online backup loop matches `Ok(StepResult::Busy | StepResult::Locked)` by calling `lease.renew(clock)?;` and `std::thread::sleep(Duration::from_millis(10));` with NO deadline or retry limit (unlike src/self_update.rs:689-705 which bounds Busy|Locked retries to 30 seconds). Furthermore, `lease.renew(clock)` is called on every StepResult::More (every 128 pages = 512 KiB) AND every 10 ms Busy|Locked iteration. write_lease_file() (src/backup.rs:617-643) creates a temp file, fsyncs it, fsyncs the maintenance directory, renames it, and fsyncs the maintenance directory a second time (3 fsyncs per call).",
+   "id": "OPS-08",
+   "impact": "Under sustained write contention or a wedged lock on the live SQLite database, `postquay backup create` never times out, performs ~300 fsyncs/second continuously on the maintenance directory, and perpetually renews its 6-hour maintenance lease \u2014 permanently blocking server channel purge and retention blob reclamation. Even during normal backups of a large database, renewing/fsyncing 3x every 512 KiB creates severe unnecessary I/O amplification (e.g., ~6,000 fsyncs per GiB of SQLite data).",
+   "location": "src/backup.rs:588-643,914-926 (MaintenanceLease::renew, write_lease_file, create_set)",
+   "recommendation": "1. Enforce a bounded deadline (or configurable timeout) for Busy|Locked retries in create_set, returning a clean busy/timeout BackupError and releasing the lease if exceeded. 2. Throttle MaintenanceLease::renew() so it only rewrites the lease file when at least e.g. 60-300 seconds have elapsed since the last renewal (the lease TTL is 6 hours, so renewing every few minutes gives ample margin without fsync storms).",
+   "regression_risk": "low",
+   "reproduction": "1. Hold an exclusive SQLite lock (or heavy continuous writer) on server.sqlite3 while running `postquay backup create`. 2. StepResult::Busy/Locked loops every 10 ms indefinitely, calling write_lease_file() (3 fsyncs) 100 times per second and extending expires_at forever. 3. For a 1 GiB database without contention, BACKUP_PAGES_PER_STEP=128 (~512 KiB) triggers ~2,048 lease renewals (~6,144 fsyncs) during the copy loop alone.",
+   "root_cause": "Unbounded Busy|Locked loop combined with unthrottled per-step lease renewal backed by triple-fsync atomic writes.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "backup::create has an unbounded Busy|Locked spin loop and performs 3x fsync lease renewals every 10 ms or 512 KiB",
+   "tradeoffs": "Throttling lease renewal to a minute-level interval requires storing `last_renewed: Instant` on MaintenanceLease (a minimal in-memory field) and still renews hundreds of times before the 6-hour TTL expires.",
+   "verification": "Add unit tests verifying (a) a locked source DB fails backup::create cleanly within the bounded deadline and removes its lease file, and (b) renewing within the throttle window does not rewrite the lease file while renewing after the interval updates expires_at."
+  },
+  {
+   "category": "Build, Packaging and Operations / Deployment",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "deploy/pilot-check.sh:53 hardcodes `EXPECTED_SCHEMA=\"7\"` and line 219 runs `grep -q \"schema_version=${EXPECTED_SCHEMA}\"` against `journalctl -u postquay.service`. The server is actually at SCHEMA_VERSION = 18 (src/server/migrate.rs:14) and logs `schema_version=18` at startup (src/server/mod.rs:584). Running the exact verification command documented in deploy/README.md:122 and deploy/provision.sh:238 fails check 8 unconditionally. Additionally, src/server/check.rs:163,168,210 hardcodes literal `\"schema-7\"` and `\"schema 7\"` in `--check-config` JSON details for missing/empty databases instead of interpolating SCHEMA_VERSION. Related operator docs also drifted after S12: deploy/README.md:17,133 still refers to OpenID identity providers and commented `[[organisations]]` blocks that were removed in schema 016, and docs/release/RELEASE_CANDIDATE.md & RELEASE_DECISION.md still cite server schema 015 and local journal schema 19 (actual: 18 and 20).",
+   "id": "OPS-09",
+   "impact": "The documented post-deployment pilot verification script (`deploy/pilot-check.sh`) fails out of the box on every healthy server deployment, causing false-negative deployment failures or forcing operators to override flags manually. `postquay serve --check-config` reports misleading schema-7 messages, and stale OpenID/schema documentation misguides operators during production provisioning and release sign-off.",
+   "location": "deploy/pilot-check.sh:34,53,218-226; src/server/check.rs:163,168,210; deploy/README.md:17,122,133; docs/release/RELEASE_CANDIDATE.md; docs/release/RELEASE_DECISION.md",
+   "recommendation": "Update deploy/pilot-check.sh default EXPECTED_SCHEMA to 18 (or derive/verify it in a test against src/server/migrate.rs::SCHEMA_VERSION). Replace literal \"schema-7\"/\"schema 7\" strings in src/server/check.rs with `SCHEMA_VERSION`. Update deploy/README.md (removing obsolete OpenID instructions) and refresh docs/release/RELEASE_CANDIDATE.md and RELEASE_DECISION.md to reflect current schema versions (server 18, local 20) and S12 web/keys capabilities.",
+   "regression_risk": "low",
+   "reproduction": "1. Deploy Postquay following deploy/README.md and deploy/provision.sh. 2. Run `deploy/pilot-check.sh --domain <domain> --host <host>` as instructed at deploy/provision.sh:238. 3. Check 8 greps journald for `schema_version=7` while the server logged `schema_version=18`, failing with `FAIL schema_version: server did not report schema_version=7`. 4. Run `postquay serve --check-config` on a fresh data_dir and observe the JSON details claim \"a schema-7 database is created on first start\".",
+   "root_cause": "Hardcoded schema version literals across deployment scripts, check-config messages, and release docs were not updated as server migrations advanced from 7 -> 15 -> 18 and local journal schema advanced to 20.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "deploy/pilot-check.sh and server --check-config hardcode stale schema version 7 (actual: 18), causing pilot checks to fail unconditionally",
+   "tradeoffs": "Adding a unit test asserting deploy/pilot-check.sh's default EXPECTED_SCHEMA equals migrate::SCHEMA_VERSION prevents future schema drift at near-zero cost.",
+   "verification": "Add a test in src/server/check.rs (or tests/) verifying check-config reports the current SCHEMA_VERSION and that deploy/pilot-check.sh's default EXPECTED_SCHEMA matches migrate::SCHEMA_VERSION."
+  },
+  {
+   "category": "Security, Privacy and Dependencies / CI/CD Supply Chain",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": ".github/workflows/release.yml (lines 20-38, 70-100, 127-166) and .github/workflows/preview.yml (lines 19-108) reference GitHub Actions by mutable major tags (`actions/checkout@v4`, `actions/upload-artifact@v4`, `actions/download-artifact@v4`, `actions/setup-node@v4`, `actions/setup-python@v5`), run unpinned container tags (`quay.io/pypa/manylinux_2_28_x86_64`, `quay.io/pypa/manylinux_2_28_aarch64` with no SHA-256 digest), install Rust via unverified `curl -sSf https://sh.rustup.rs | sh` and floating `stable` toolchain (no rust-toolchain.toml or pinned version/hash) inside the release build pipeline. Separately, src/self_update.rs:1182 and packaging/install.sh:15 still default DEFAULT_BASE_URL to `https://get.postquay.dev`, even though docs/installation.md:10-16 explicitly warns that `get.postquay.dev` has no verified ownership and docs/publishing.md + .github/workflows/release.yml + src/server/web/mod.rs:36 publish at `https://tensorbee.github.io/postquay`.",
+   "id": "OPS-10",
+   "impact": "Tag compromise on any third-party GitHub Action, manylinux image, or rustup bootstrap script in the release workflow can tamper with signed release binaries or exfiltrate the release signing key during CI execution; floating `stable` prevents reproducible release builds. Leaving unowned `https://get.postquay.dev` as DEFAULT_BASE_URL in self_update.rs risks directing fallback update requests to an attacker-registered domain if `base_url` is omitted from an install record.",
+   "location": ".github/workflows/release.yml:20-38,70-100,127-166; .github/workflows/preview.yml:19-108; src/self_update.rs:1182; packaging/install.sh:15",
+   "recommendation": "Pin all GitHub Actions in release.yml and preview.yml to full 40-character commit SHAs, pin manylinux container images by `@sha256:...` digest, add a committed `rust-toolchain.toml` with an exact Rust version, and avoid unverified `curl | sh` in release jobs (or verify the rustup-init checksum). Update DEFAULT_BASE_URL in src/self_update.rs and packaging/install.sh to the actual controlled publication origin (or refuse missing base_url in self_update.rs rather than falling back to an unowned domain).",
+   "regression_risk": "low",
+   "reproduction": "1. Inspect .github/workflows/release.yml: actions use `@v4`/`@v5`, containers use unpinned tags, and Linux builds execute `curl -sSf https://sh.rustup.rs | sh` with `--default-toolchain stable`. 2. Inspect src/self_update.rs:1182: `DEFAULT_BASE_URL = \"https://get.postquay.dev\"`, which is returned by base_url() if install.json omits base_url, contradicting docs/installation.md's warning that get.postquay.dev is not owned by the project.",
+   "root_cause": "Release pipeline hardening and domain ownership alignment were deferred while prototyping the GitHub Pages publication flow.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Release workflow uses unpinned actions, images, and floating curl|sh Rust toolchain; self_update falls back to unowned get.postquay.dev",
+   "tradeoffs": "Pinning SHAs, image digests, and rust-toolchain.toml requires periodic intentional bumps (e.g. via Dependabot/Renovate) in exchange for supply-chain integrity and reproducible builds.",
+   "verification": "Audit .github/workflows/*.yml for SHA-pinned actions and digest-pinned container images, verify `rust-toolchain.toml` is honored in CI, and test that `self_update` rejects a missing `base_url` or uses the verified publication origin."
+  },
+  {
+   "category": "Reliability and Recovery / Schema Integrity",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/server/migrate.rs:14 sets SCHEMA_VERSION = 18 and applies 018_transfer_index.sql (line 35), which creates index `events_work_transferred` on `events(channel_id, seq) WHERE kind = 'work_transferred'`. However, validate_objects() (src/server/migrate.rs:596-604) validates tables/indexes/triggers for versions 1 through 17 and stops at `if version >= 17`, never checking `events_work_transferred` for `version >= 18`.",
+   "id": "OPS-11",
+   "impact": "A corrupt or partially altered schema-18 server database missing the `events_work_transferred` index silently passes startup schema validation instead of being caught as an incomplete schema, degrading work-transfer queries.",
+   "location": "src/server/migrate.rs:14,35,596-604; src/server/schema/018_transfer_index.sql",
+   "recommendation": "Add `const V18_INDEXES: &[&str] = &[\"events_work_transferred\"];` and an `if version >= 18` check in validate_objects() in src/server/migrate.rs.",
+   "regression_risk": "low",
+   "reproduction": "1. Migrate a server database to schema 18. 2. Run `DROP INDEX events_work_transferred;` externally. 3. Re-open the database with `migrate::open_or_migrate`: validate_objects() succeeds instead of returning an incomplete-schema error.",
+   "root_cause": "Migration 018 was added to MIGRATIONS and SCHEMA_VERSION without adding the corresponding entry in validate_objects().",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "server::migrate::validate_objects omits schema-18 index events_work_transferred",
+   "tradeoffs": "None.",
+   "verification": "Add a migration test in src/server/migrate.rs dropping `events_work_transferred` on a schema-18 DB and asserting startup refuses it as an incomplete schema."
+  },
+  {
+   "category": "Security, Privacy and Dependencies / Supply Chain",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "Cargo.toml:25-60 and Cargo.lock pull significant duplicate security-sensitive stacks into the single Postquay binary: (1) `keyring = { version = \"3\", features = [\"apple-native\", \"windows-native\", \"async-secret-service\", \"crypto-rust\", \"tokio\"] }` pulls BOTH `dbus-secret-service` (with C `libdbus-sys`) AND `secret-service` (with `zbus` + `async-io`/`async-executor`/`async-process`) plus `windows-native` despite Windows being unsupported; (2) `tungstenite = \"0.24\"` is pinned directly while `axum` pulls `tungstenite 0.29.0`, shipping two WebSocket implementations; (3) `security-framework` appears in both 2.11.1 and 3.7.0, `rand` in 0.8.8 and 0.9.5 (`rand_core` in 0.6/0.9/0.10), and `ureq` stays on 2.12.1. Note: no vulnerability database was accessible in this offline environment, so this is a dependency surface/duplication finding rather than a CVE claim.",
+   "id": "OPS-12",
+   "impact": "Larger binary attack surface and C native-library linkage (`libdbus-sys` via `keyring` on Linux, which can also cause dynamic library portability friction across Linux distros alongside manylinux builds), plus duplicated security-critical crates (WebSocket, TLS/keychain bindings, RNG) increasing maintenance and CVE exposure.",
+   "location": "Cargo.toml:25-60; Cargo.lock",
+   "recommendation": "Trim keyring features to only the needed backend (e.g., drop `windows-native` while Windows is unsupported, and avoid pulling both libdbus and zbus secret-service stacks by selecting `linux-native-async-persistent` or pure-Rust `secret-service` / `zbus` alone if feasible). Align direct `tungstenite` with the version pulled by `axum` (0.29) and run `cargo audit` / `cargo deny` + `npm audit` in CI with a vulnerability database.",
+   "regression_risk": "medium",
+   "reproduction": "Inspect Cargo.toml:30-45 and Cargo.lock entries for `keyring`, `dbus-secret-service`, `libdbus-sys`, `secret-service`, `tungstenite`, `security-framework`, and `rand`.",
+   "root_cause": "Incremental feature additions across sprints without periodic lockfile pruning or automated `cargo deny` / `cargo audit` CI checks.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "Cargo dependency graph duplicates security-critical crates and pulls C libdbus-sys alongside zbus via keyring features",
+   "tradeoffs": "Changing keyring backends on Linux requires verifying secret-service interoperability on target desktops (GNOME Keyring / KWallet) and ensuring manylinux binary portability.",
+   "verification": "Run `cargo tree -d` to verify duplicate crypto/WebSocket/keychain crates are reduced, run `ldd` on the Linux release binary to confirm no unintended `libdbus` dynamic dependency, and add `cargo audit`/`npm audit` checks to CI."
+  }
+ ],
+ "limitations": [
+  "Read-only, networkless sandbox: could not compile Rust or web assets, could not run cargo test / scripts/verify.py / vitest / installer shell tests, and could not execute live systemd/launchd/Caddy/Linux/macOS host operations.",
+  "No vulnerability advisory database was available: could not run `cargo audit`, `cargo deny`, or `npm audit` against Cargo.lock or web/package-lock.json; no claim of a clean CVE scan is made.",
+  "Did not audit frontend React source files, core messaging protocol/storage handlers, or authentication/authorization endpoints beyond the execution paths directly called from operations modules (assigned to other specialist passes).",
+  "Trailing unit-test sections of src/backup.rs (lines 3201-4087) and src/legacy/{adapter,cutover,import,inventory}.rs were not read in full; all production code in those modules was read."
+ ],
+ "release_blockers": [
+  "OPS-01 (P1): postquay doctor reads install.json and update.json from state_dir instead of the managed install root, blinding all managed install and self-update diagnostics.",
+  "OPS-02 (P1): self_update::doctor_check_bounds inspects top-level JSON instead of data.*, silently bypassing protocol_major, schema_version, and checks verification during update/rollback health checks.",
+  "OPS-03 (P1): self_update::update returns \"current\" before verifying manifest signature, revocation, or expiry, allowing freeze attacks against noninteractive `postquay self update --yes`.",
+  "OPS-04 (P1): service install-at-login pins versioned releases/<ver>/postquay instead of current/postquay, breaking upgrades on reboot and risking schema_newer crash loops.",
+  "OPS-05 (P1): legacy::adapter::peer_role_of always returns \"INFRA\", breaking INFRA-authored status delivery to OWNER and blocking legacy import/cutover.",
+  "Pre-existing documented external release gates (docs/release/RELEASE_DECISION.md, not new code defects): S5-O1 (live host pilot), S9-O1 (live agent verification), S10-O1 (live legacy share rehearsal), S11-O3 (production signing key ceremony replacing placeholder pinned keys in src/release.rs and packaging/install.sh), and S11-O4 (public mirror publication and curl|sh verification)."
+ ],
+ "strengths": [
+  "Backup/restore architecture (src/backup.rs + src/server/purge.rs) is unusually thorough: uses SQLite's online backup API over a separate read-only connection, checks disk headroom, verifies SHA-256 digests and counts against the manifest, enforces symlink/traversal defenses, strips web sessions/invites/tickets/in-flight uploads on restore, requires explicit independent deletion-log handling or --no-independent-deletions opt-in, and reconciles purged channels and retired messages before serving traffic.",
+  "Release verification and installer design (src/release.rs, packaging/install.sh, scripts/release.py) implement signed manifests (ssh-keygen -Y Ed25519 with explicit namespace), archive size + SHA-256 verification before extraction/execution, explicit expiry enforcement, key-rotation with revocation persistence, rollback protection via release_seq, strict POSIX sh compliance, and safe refusal of plain HTTP mirrors.",
+  "Deployment templates (deploy/postquay.service, deploy/Caddyfile.template, deploy/firewall.nft, deploy/server.toml.template, deploy/provision.sh) apply strong least-privilege hardening: systemd DynamicUser/ProtectSystem=strict/PrivateTmp/NoNewPrivileges/RestrictAddressFamilies, loopback-only default listener, deny_unknown_fields TOML config refusing inline secrets, strict CSP with per-request nonces and __Host- cookies in src/server/web/mod.rs, and safe nftables defaults.",
+  "Web asset packaging embeds the prebuilt Vite bundle and third-party licences directly into the single server binary (src/server/web/mod.rs) with clean lockfile provenance (all web/package-lock.json entries resolve from https://registry.npmjs.org with sha512 integrity hashes)."
+ ],
+ "summary": "Specialist pass 5-operations audited Postquay's backup/restore, self-update, release signing/packaging, diagnostics, service supervision, legacy migration, deployment scripts/templates, CI workflows, build configuration, and Cargo/npm lockfiles. The architecture has strong security and recovery foundations (online SQLite backups with startup deletion reconciliation, signed Ed25519 release manifests, hardened systemd/Caddy/nftables templates, and embedded web assets), but code tracing uncovered 5 confirmed P1 defects and 5 confirmed P2 defects (plus 2 P3 defects) that directly impair real-world operations, upgrades, and legacy cutover. Most critically: `postquay doctor` reads `install.json`/`update.json` from `state_dir` instead of the managed install root (blinding managed-install diagnostics); `self_update::doctor_check_bounds` reads top-level JSON instead of `data.*` (bypassing protocol/schema/check health verification); `self_update::update` returns `\"current\"` before signature/expiry verification (freeze-attack bypass under `--yes`); `service install-at-login` pins versioned `releases/<ver>/postquay` instead of `current/postquay` (breaking upgrades on reboot); and `legacy::adapter::peer_role_of` always returns `\"INFRA\"` (breaking `INFRA`-authored status messages and subsequent `legacy import`/`cutover`). Additional P2 issues affect `install.sh`/`self_update` JSON interop and replay-floor alignment, stale `InstallRecord` in `self_update::rollback` after recovery, an unbounded `Busy|Locked` triple-fsync loop in `backup::create`, stale schema-7 hardcoding in `deploy/pilot-check.sh` and `src/server/check.rs`, and unpinned CI/supply-chain inputs in `.github/workflows/release.yml` plus fallback to unowned `get.postquay.dev`."
+}

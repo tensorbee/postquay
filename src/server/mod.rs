@@ -96,9 +96,10 @@ pub struct AuthRuntime {
     pub config: AuthConfig,
     pub writer: WriterClient,
     pub reader: Arc<dyn AccessTokenReader>,
-    /// Read-only tenant queries (organisation, member, channel and roster
-    /// reads) open their own connection to this database.
     pub database: std::path::PathBuf,
+    /// Read-only tenant queries (organisation, member, channel and roster
+    /// reads) borrow a connection here.
+    pub readers: db::Readers,
     /// The lifecycle settings needed by read-only policy estimates.
     pub lifecycle: crate::server::config::LifecycleConfig,
     /// The configured address people use. Without one, the address given at
@@ -121,9 +122,9 @@ impl AuthRuntime {
         &self,
         work: impl FnOnce(&rusqlite::Connection) -> Result<T, error::AuthError> + Send + 'static,
     ) -> Result<T, error::AuthError> {
-        let database = self.database.clone();
+        let readers = self.readers.clone();
         tokio::task::spawn_blocking(move || {
-            let connection = db::open_reader(&database).map_err(|_| error::AuthError::Internal)?;
+            let connection = readers.get().map_err(|_| error::AuthError::Internal)?;
             work(&connection)
         })
         .await
@@ -556,11 +557,13 @@ async fn serve_async(
         Some(state.stream()),
     )
     .map_err(|error| ServeError::runtime(error.code(), error.description()))?;
+    let readers = db::Readers::new(database.clone());
     state.set_auth(AuthRuntime {
         config: config.auth.clone(),
         writer: writer.client(),
-        reader: Arc::new(DbAccessTokenReader::new(database.clone())),
+        reader: Arc::new(DbAccessTokenReader::new(readers.clone())),
         database: database.clone(),
+        readers: readers.clone(),
         public_origin: config.public_origin.clone(),
         lifecycle: config.lifecycle.clone(),
     });
@@ -780,6 +783,7 @@ async fn serve_async(
         Some(started) => config.shutdown_timeout.saturating_sub(started.elapsed()),
         None => config.shutdown_timeout,
     };
+    readers.close();
     let writer_result = tokio::task::spawn_blocking(move || writer.shutdown(remaining)).await;
     let writer_error = match writer_result {
         Ok(Ok(())) => None,

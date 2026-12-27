@@ -395,7 +395,8 @@ impl ProfileRuntime {
 
 /// Pause only the channels owned by one profile: desired state is unchanged and
 /// observed state becomes `reauth_required` (or `locked`). Local channels and
-/// every other profile are untouched.
+/// every other profile are untouched. So is a channel whose state records
+/// something signing in cannot undo, such as a purge or an archive.
 pub fn pause_profile_channels(
     connection: &Connection,
     profile_id: &str,
@@ -407,7 +408,9 @@ pub fn pause_profile_channels(
         .execute(
             "UPDATE channels
              SET observed_state = ?1, last_error = ?2, updated_at = ?3
-             WHERE profile_id = ?4",
+             WHERE profile_id = ?4
+               AND observed_state NOT IN ('purged', 'membership_revoked', 'archived',
+                                          'detached', 'provisioning')",
             params![observed, observed, now, profile_id],
         )
         .map_err(ProfileError::from)?;
@@ -426,7 +429,9 @@ pub fn resume_profile_channels(
         .execute(
             "UPDATE channels
              SET observed_state = desired_state, last_error = NULL, updated_at = ?1
-             WHERE profile_id = ?2",
+             WHERE profile_id = ?2
+               AND observed_state NOT IN ('purged', 'membership_revoked', 'archived',
+                                          'detached', 'provisioning')",
             params![now, profile_id],
         )
         .map_err(ProfileError::from)?;
@@ -812,6 +817,40 @@ mod tests {
         .expect("resume");
         for name in ["remote-a", "remote-b"] {
             assert_eq!(observed(name, &engineering.profile_id), "running", "{name}");
+        }
+    }
+
+    #[test]
+    fn signing_in_again_never_revives_a_channel_that_is_gone() {
+        let mut journal = journal();
+        let connection = journal.connection_mut();
+        let row = upsert_signed_in(connection, &profile("engineering")).expect("profile");
+        insert_profile_channels(connection, &row.profile_id, 1);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(5_000);
+        for state in [
+            "purged",
+            "membership_revoked",
+            "archived",
+            "detached",
+            "provisioning",
+        ] {
+            connection
+                .execute(
+                    "UPDATE channels SET observed_state = ?1 WHERE name = 'remote-a'",
+                    params![state],
+                )
+                .expect("state");
+            pause_profile_channels(connection, &row.profile_id, REAUTH_REQUIRED, now)
+                .expect("pause");
+            resume_profile_channels(connection, &row.profile_id, now).expect("resume");
+            let observed: String = connection
+                .query_row(
+                    "SELECT observed_state FROM channels WHERE name = 'remote-a'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(observed, state);
         }
     }
 

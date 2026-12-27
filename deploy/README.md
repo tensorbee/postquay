@@ -2,8 +2,8 @@
 
 This directory is the reproducible deployment package for one Linux Droplet.
 It is a set of reviewed templates and scripts; **nothing here provisions,
-starts, or contacts a paid host, a real domain, a certificate authority or an
-identity provider by itself.** The live pilot is run by an operator against a
+starts, or contacts a paid host, a real domain or a certificate authority by
+itself.** The live pilot is run by an operator against a
 host they have separately authorised, and the automated test suite never runs
 the pilot script (S5-O1).
 
@@ -13,7 +13,7 @@ the pilot script (S5-O1).
 |---|---|
 | `Caddyfile.template` | Automatic TLS, streaming reverse proxy, HSTS/no-store headers, JSON access logs without bodies, URIs or headers |
 | `postquay.service` | Hardened systemd unit for the unprivileged `postquay` user |
-| `server.toml.template` | Exact `[server]` and `[auth]` keys plus a commented `[[organisations]]` block; placeholders only |
+| `server.toml.template` | The exact `[server]` and `[auth]` keys, placeholders only. People are added with `postquay server setup` and the web app |
 | `provision.sh` | Idempotent provisioning: user, directories, binary, rendered config, unit, `--check-config`, then enable |
 | `pilot-check.sh` | Read-only operator checks for TLS, listeners, restart, WebSocket route and a restored host |
 | `firewall.nft` | Default-drop nftables policy; SSH only from the operator CIDR; 8787 loopback-only |
@@ -129,7 +129,8 @@ log.
 
 Use synthetic data only:
 
-1. Sign in from two workstations with a disposable identity provider.
+1. Invite two test people with `postquay server invite` and connect two
+   workstations with `postquay connect`.
 2. Create a channel and send a synthetic message.
 3. Upload and download a 150 MiB synthetic file; confirm the size and SHA-256.
 4. Drop the network during an upload and confirm the client resumes from the
@@ -250,7 +251,7 @@ synthetic sign-in and a synthetic message. Never downgrade the schema in place.
 - The diagnostic reads the database header without opening it, so it creates no
   lock, no WAL sidecar and no readiness line. Stop the service before relying on
   the reported schema version if the WAL has uncheckpointed migrations.
-- Automated tests never contact this host, a paid host, a real domain or a real
-  identity provider. The live pilot remains an external gap in the sprint
+- Automated tests never contact this host, a paid host or a real domain. The
+  live pilot remains an external gap in the sprint
   review until the operator records the `pilot-check.sh` output and the manual
   steps.

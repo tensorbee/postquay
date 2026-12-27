@@ -39,7 +39,12 @@ export function People({ me }: { me: Me }) {
   const [open, setOpen] = useState<Open>()
   const [name, setName] = useState('')
   const [admin, setAdmin] = useState(false)
-  const { busy, error, run } = useAction()
+  const { busy, error, run, clear } = useAction()
+  // Each dialog starts without the error of the one before it.
+  const show = (next?: Open) => {
+    clear()
+    setOpen(next)
+  }
   const manage = me.admin && me.can_change
   const act = (work: () => Promise<void>) =>
     void run(async () => {
@@ -92,7 +97,7 @@ export function People({ me }: { me: Me }) {
             onClick={() => {
               setName('')
               setAdmin(false)
-              setOpen({ kind: 'add' })
+              show({ kind: 'add' })
             }}
           >
             Add person
@@ -139,7 +144,7 @@ export function People({ me }: { me: Me }) {
                         >
                           {person.state === 'active' ? 'Turn off' : 'Turn on'}
                         </MenuItem>
-                        <MenuItem onSelect={() => setOpen({ kind: 'remove', person })}>
+                        <MenuItem onSelect={() => show({ kind: 'remove', person })}>
                           Remove
                         </MenuItem>
                       </>
@@ -154,7 +159,7 @@ export function People({ me }: { me: Me }) {
 
       <Dialog
         open={open?.kind === 'add'}
-        onClose={() => setOpen(undefined)}
+        onClose={() => show()}
         title="Add person"
         description="You get a link to send them."
       >
@@ -191,19 +196,19 @@ export function People({ me }: { me: Me }) {
 
       <Dialog
         open={open?.kind === 'link'}
-        onClose={() => setOpen(undefined)}
+        onClose={() => show()}
         title={open?.kind === 'link' ? open.title : ''}
         description={open?.kind === 'link' ? open.description : ''}
       >
         {open?.kind === 'link' ? <Copy value={open.link} label="Copy the link" /> : null}
-        <Button variant="outline" className="justify-self-start" onClick={() => setOpen(undefined)}>
+        <Button variant="outline" className="justify-self-start" onClick={() => show()}>
           Done
         </Button>
       </Dialog>
 
       <Dialog
         open={open?.kind === 'returning'}
-        onClose={() => setOpen(undefined)}
+        onClose={() => show()}
         title={`Is this the same ${name.trim()}?`}
         description="Someone with that name was removed from here. Bringing them back also gives back their history and their private channels."
       >
@@ -220,7 +225,7 @@ export function People({ me }: { me: Me }) {
 
       <Dialog
         open={open?.kind === 'remove'}
-        onClose={() => setOpen(undefined)}
+        onClose={() => show()}
         title={open?.kind === 'remove' ? `Remove ${open.person.name}?` : ''}
         description="Their computers, keys, password and passkeys stop working now. Their messages stay."
       >
@@ -239,7 +244,7 @@ export function People({ me }: { me: Me }) {
           >
             Remove
           </Button>
-          <Button variant="outline" onClick={() => setOpen(undefined)}>
+          <Button variant="outline" onClick={() => show()}>
             Keep
           </Button>
         </div>

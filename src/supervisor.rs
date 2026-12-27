@@ -67,6 +67,7 @@ pub struct Removal {
 #[cfg(target_os = "linux")]
 pub fn install(state: &std::path::Path) -> Result<Installation, SupervisorError> {
     let exe = std::env::current_exe().map_err(SupervisorError::Io)?;
+    let exe = crate::self_update::login_executable(&exe);
     linux::install_for(&exe, state)
 }
 
@@ -150,6 +151,7 @@ mod macos {
     pub fn install_for(state: &Path) -> Result<Installation, SupervisorError> {
         let home = home()?;
         let exe = std::env::current_exe().map_err(SupervisorError::Io)?;
+        let exe = crate::self_update::login_executable(&exe);
         install_at(&home, &exe, state)
     }
 
@@ -285,6 +287,7 @@ mod macos {
             return Ok(false);
         }
         let exe = std::env::current_exe().map_err(SupervisorError::Io)?;
+        let exe = crate::self_update::login_executable(&exe);
         let exe = exe
             .to_str()
             .ok_or_else(|| SupervisorError::Invalid("the executable path is not UTF-8".into()))?;

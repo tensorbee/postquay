@@ -130,6 +130,16 @@ pub fn managed_install_root() -> Option<PathBuf> {
     install_root_for_exe(&exe)
 }
 
+/// The path a login item should start. A managed install keeps its releases side
+/// by side and moves the `current` link, so the item must follow that link and
+/// not the release that happened to create it.
+pub fn login_executable(exe: &Path) -> PathBuf {
+    install_root_for_exe(exe)
+        .map(|root| root.join("current").join(BIN_NAME))
+        .filter(|current| current.is_file())
+        .unwrap_or_else(|| exe.to_path_buf())
+}
+
 pub fn install_root_for_exe(exe: &Path) -> Option<PathBuf> {
     if exe.file_name().and_then(|name| name.to_str()) != Some(BIN_NAME) {
         return None;
@@ -943,7 +953,7 @@ pub const UPDATE_DIR: &str = "updates";
 pub const UPDATE_LOCK: &str = "updates/update.lock";
 pub const UPDATE_PENDING: &str = "updates/pending.json";
 pub const UPDATE_HEALTH: &str = "updates/health.json";
-pub const DEFAULT_BASE_URL: &str = "https://get.postquay.dev";
+pub const DEFAULT_BASE_URL: &str = "https://tensorbee.github.io/postquay";
 const UPDATE_FORMAT_VERSION: u64 = 1;
 const STAGING_PREFIX: &str = "staging-";
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -1598,6 +1608,19 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
     {
         return Err(ErrorBody::release_replay());
     }
+    let trust = root.join("trust/keys.json");
+    let rotation = fetch_rotation(&base, &dir)?;
+    release::verify_metadata_bytes_with_rotation(
+        &manifest_bytes,
+        &signature_bytes,
+        &trust,
+        Some(&root),
+        options.allow_downgrade,
+        rotation
+            .as_ref()
+            .map(|(rotation, signature)| (rotation.as_slice(), signature.as_slice())),
+    )?;
+    // Only a signed, unexpired release may say that nothing newer exists.
     if record.release_version == manifest.version && record.release_seq == manifest.release_seq {
         let (queued, held) = journal_counts(&state_dir)?;
         return Ok(UpdateReport {
@@ -1614,19 +1637,6 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
             recovered,
         });
     }
-
-    let trust = root.join("trust/keys.json");
-    let rotation = fetch_rotation(&base, &dir)?;
-    release::verify_metadata_bytes_with_rotation(
-        &manifest_bytes,
-        &signature_bytes,
-        &trust,
-        Some(&root),
-        options.allow_downgrade,
-        rotation
-            .as_ref()
-            .map(|(rotation, signature)| (rotation.as_slice(), signature.as_slice())),
-    )?;
     check_free_space(&root, &state_dir, manifest.size_bytes)?;
 
     let staging_name = format!("{STAGING_PREFIX}{}", Uuid::new_v4());
@@ -2280,6 +2290,8 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
     let state_dir = service::state_dir().map_err(|_| invalid_record())?;
     let lock = acquire_update_lock(&root)?;
     let _recovered = recover_pending_locked(&root, &state_dir, true)?;
+    // Recovery may have finished an interrupted update, so read this again.
+    let record = read_install_record(&root)?;
     let state = read_update_state(&root, &record)?;
     let previous = state
         .previous_version
@@ -2956,7 +2968,14 @@ fn doctor_check_bounds(binary: &Path, schema_min: i64, schema_max: i64) -> Resul
             "check": "doctor",
         })));
     }
-    if let Some(protocol) = value.get("protocol_major").and_then(Value::as_u64)
+    // The report itself is inside the envelope's `data`.
+    let report = value.get("data").unwrap_or(&Value::Null);
+    if report.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(ErrorBody::update_health_failed().with_details(json!({
+            "check": "doctor",
+        })));
+    }
+    if let Some(protocol) = report.get("protocol_major").and_then(Value::as_u64)
         && protocol != crate::domain::PROTOCOL_VERSION
     {
         return Err(ErrorBody::update_health_failed().with_details(json!({
@@ -2964,7 +2983,7 @@ fn doctor_check_bounds(binary: &Path, schema_min: i64, schema_max: i64) -> Resul
             "found": protocol,
         })));
     }
-    if let Some(schema) = value.get("schema_version").and_then(Value::as_i64)
+    if let Some(schema) = report.get("schema_version").and_then(Value::as_i64)
         && (schema < schema_min || schema > schema_max)
     {
         return Err(ErrorBody::update_health_failed().with_details(json!({
@@ -2972,7 +2991,7 @@ fn doctor_check_bounds(binary: &Path, schema_min: i64, schema_max: i64) -> Resul
             "found": schema,
         })));
     }
-    if value
+    if report
         .get("checks")
         .and_then(Value::as_array)
         .is_some_and(|checks| {
@@ -3572,5 +3591,50 @@ mod update_tests {
         assert!(!valid_base_url("http://get.postquay.dev"));
         assert!(!valid_base_url("ftp://example"));
         assert!(!valid_base_url("https://"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_new_version_must_report_that_it_is_healthy() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().expect("folder");
+        let answer = folder.path().join("answer");
+        let binary = folder.path().join(BIN_NAME);
+        fs::write(&binary, format!("#!/bin/sh\ncat '{}'\n", answer.display())).expect("script");
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).expect("mode");
+        let check = |text: &str| {
+            fs::write(&answer, text).expect("answer");
+            doctor_check_bounds(&binary, 1, 20).is_ok()
+        };
+        let good = r#"{"ok":true,"data":{"ok":true,"schema_version":20,"checks":[]}}"#;
+        assert!(check(good));
+        for bad in [
+            "{}",
+            r#"{"ok":true}"#,
+            r#"{"ok":false,"data":{"ok":true}}"#,
+            r#"{"ok":true,"data":{"ok":false}}"#,
+            r#"{"ok":true,"data":{"ok":true,"schema_version":21}}"#,
+            r#"{"ok":true,"data":{"ok":true,"protocol_major":99}}"#,
+            r#"{"ok":true,"data":{"ok":true,"checks":[{"status":"fail"}]}}"#,
+        ] {
+            assert!(!check(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_login_item_follows_the_current_release() {
+        let folder = tempfile::tempdir().expect("folder");
+        let root = folder.path();
+        for dir in ["releases/0.1.0", "current"] {
+            fs::create_dir_all(root.join(dir)).expect("folders");
+            fs::write(root.join(dir).join(BIN_NAME), b"").expect("binary");
+        }
+        let release = root.join("releases/0.1.0").join(BIN_NAME);
+        assert_eq!(login_executable(&release), release, "not a managed install");
+        fs::write(root.join(INSTALL_RECORD), b"{}").expect("record");
+        assert_eq!(
+            login_executable(&release),
+            root.join("current").join(BIN_NAME)
+        );
     }
 }

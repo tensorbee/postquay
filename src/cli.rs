@@ -571,7 +571,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ttl_seconds,
             program,
             args,
-        } => session_launch(binding, ttl_seconds, program, args, true),
+        } => session_launch(binding, ttl_seconds, program, args, true, None),
         Route::SessionRevoke(session_id) => session_revoke(&session_id),
         Route::Connect(options) => onboard::connect(options),
         Route::Here(options) => onboard::here(options),
@@ -741,6 +741,7 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "profile"
                         | "queue"
                         | "backup"
+                        | "device"
                         | "job"
                         | "history"
                         | "coordination"
@@ -759,6 +760,12 @@ fn route(args: &[String], has_session: bool) -> Route {
         }
         [first, rest @ ..] if first == "demo" => route_terminal(rest, false),
         [first, rest @ ..] if first == "tui" => route_terminal(rest, true),
+        // Names and owners are the operator's to change, not an agent's.
+        [first, verb, ..]
+            if has_session && first == "agent" && matches!(verb.as_str(), "rename" | "assign") =>
+        {
+            Route::Failure(ErrorBody::operator_forbidden())
+        }
         [first, rest @ ..] if first == "agent" => route_agent(rest),
         [first, rest @ ..] if first == "service" => route_service(rest),
         [first, rest @ ..] if first == "serve" => route_serve(rest),
@@ -1463,8 +1470,13 @@ fn parse_command_args(
         if let Some(flag) = arg.strip_prefix("--") {
             if value_flags.contains(&flag) {
                 index += 1;
-                let value = args.get(index).ok_or_else(ErrorBody::unsupported)?;
-                values.insert(flag.to_owned(), value.clone());
+                let value = args
+                    .get(index)
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or_else(ErrorBody::unsupported)?;
+                if values.insert(flag.to_owned(), value.clone()).is_some() {
+                    return Err(ErrorBody::unsupported());
+                }
             } else if switch_flags.contains(&flag) {
                 switches.insert(flag.to_owned());
             } else {
@@ -2253,8 +2265,11 @@ fn route_history(args: &[String]) -> Route {
                     _ => return Route::Failure(ErrorBody::unsupported()),
                 }
             }
-            if !json || Uuid::parse_str(job_id).is_err() {
+            if !json {
                 return Route::Failure(ErrorBody::json_required());
+            }
+            if Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
             }
             Route::History(HistoryCommand::Status {
                 profile,
@@ -2284,8 +2299,11 @@ fn route_history(args: &[String]) -> Route {
                     _ => return Route::Failure(ErrorBody::unsupported()),
                 }
             }
-            if !json || Uuid::parse_str(job_id).is_err() {
+            if !json {
                 return Route::Failure(ErrorBody::json_required());
+            }
+            if Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
             }
             Route::History(HistoryCommand::Cancel {
                 profile,
@@ -2528,8 +2546,11 @@ fn route_job(args: &[String]) -> Route {
                     _ => return Route::Failure(ErrorBody::unsupported()),
                 }
             }
-            if !json || Uuid::parse_str(job_id).is_err() {
+            if !json {
                 return Route::Failure(ErrorBody::json_required());
+            }
+            if Uuid::parse_str(job_id).is_err() {
+                return Route::Failure(ErrorBody::invalid_payload());
             }
             let profile = profile;
             Route::Job(JobCommand::Status {
@@ -3720,7 +3741,9 @@ fn failure(error: ErrorBody) -> ExitCode {
 fn for_a_person() -> bool {
     io::stdout().is_terminal()
         && session::read_handle().is_none()
-        && !std::env::args().any(|argument| argument == "--json")
+        && !std::env::args()
+            .take_while(|argument| argument != "--")
+            .any(|argument| argument == "--json")
 }
 
 fn print_failure(envelope: &serde_json::Value) {
@@ -4091,6 +4114,7 @@ fn self_update_command(
                 }
                 return ExitCode::SUCCESS;
             }
+            Ok(_) if json => return failure(ErrorBody::confirmation_required()),
             Ok(report) => {
                 println!(
                     "update preview: {} -> {} for {} (release_seq {})",
@@ -4323,7 +4347,7 @@ fn read_masked_line() -> io::Result<String> {
                     KeyCode::Backspace => {
                         line.pop();
                     }
-                    KeyCode::Char(character) if line.len() < MAX_INVITATION => {
+                    KeyCode::Char(character) if line.len() <= MAX_INVITATION => {
                         line.push(character);
                     }
                     _ => {}
@@ -4916,6 +4940,7 @@ fn session_launch(
     program: String,
     args: Vec<String>,
     announce: bool,
+    folder: Option<&str>,
 ) -> ExitCode {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return failure(ErrorBody::unsupported_platform());
@@ -4951,7 +4976,7 @@ fn session_launch(
         eprintln!("{info}");
     }
 
-    let mut child = match session::spawn(&program, &args, capability, root) {
+    let mut child = match session::spawn(&program, &args, capability, folder.unwrap_or(root)) {
         Ok(child) => child,
         Err(error) => {
             let _ = service::session_revoke(session_id);
@@ -5108,89 +5133,7 @@ fn print_service_value(value: &serde_json::Value) -> ExitCode {
 }
 
 fn service_exit_code(code: &str) -> u8 {
-    match code {
-        "service_unavailable"
-        | "service_busy"
-        | "channel_stopped"
-        | "binding_disabled"
-        | "service_paused"
-        | "session_limit"
-        | "remote_unavailable"
-        | "profile_offline"
-        | "queue_expired"
-        | "cursor_expired"
-        | "legacy_share_unavailable" => 4,
-        "missing_context"
-        | "ambiguous_binding"
-        | "unknown_binding"
-        | "unknown_profile"
-        | "ambiguous_channel"
-        | "ambiguous_remote_channel"
-        | "unknown_agent"
-        | "invite_not_found"
-        | "attachment_not_found"
-        | "channel_purged"
-        | "content_unavailable"
-        | "not_found" => 3,
-        "session_required"
-        | "session_invalid"
-        | "session_expired"
-        | "session_revoked"
-        | "membership_revoked"
-        | "action_not_allowed"
-        | "operator_forbidden"
-        | "reauth_required"
-        | "invitation_origin_mismatch"
-        | "invite_wrong_account"
-        | "org_membership_required"
-        | "account_disabled"
-        | "credential_store_unavailable"
-        | "device_revoked"
-        | "grant_revoked"
-        | "session_closed"
-        | "profile_logged_out"
-        | "forbidden"
-        | "not_requester"
-        | "grant_required"
-        | "approval_required"
-        | "not_coordinator" => 5,
-        "stale_generation" | "operation_conflict" | "server_regression" => 6,
-        "claim_held"
-        | "lease_superseded"
-        | "lease_expired"
-        | "effect_uncertain"
-        | "invalid_effect_state"
-        | "coordinator_held"
-        | "stale_revision"
-        | "coordinator_lease_conflict"
-        | "stale_preview"
-        | "proposal_closed"
-        | "handover_required"
-        | "consent_required"
-        | "duty_exists"
-        | "successor_revoked"
-        | "successor_cannot_answer"
-        | "coordinator_vacant"
-        | "lifecycle_conflict"
-        | "legacy_writer_conflict"
-        | "legacy_conflict" => 6,
-        "legacy_manifest_mismatch" | "legacy_parity_failed" => 8,
-        "legacy_export_failed" => 2,
-        "release_unverified" | "release_expired" => 8,
-        "release_replay" | "install_conflict" | "uninstall_conflict" => 6,
-        "release_incompatible" | "downgrade_refused" | "schema_newer" => 2,
-        "version_unavailable" => 3,
-        "uncertain_outcome" => 7,
-        "channel_not_open"
-        | "invalid_recipient"
-        | "invalid_parent"
-        | "invalid_kind"
-        | "thread_resolved"
-        | "thread_not_answered"
-        | "message_too_large" => 2,
-        "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
-        _ => 2,
-    }
+    domain::exit_code_for(code)
 }
 
 fn absolute_path(path: &str) -> Result<String, ErrorBody> {
@@ -6217,18 +6160,16 @@ enables Axum's `ws` feature; the daemon keeps one standard-library thread per
 profile and adds no async runtime. F-025 adds no migration. F-029 raises the
 server to schema 7 and the local journal to schema 9 for resumable attachment
 transport, and message bodies and attachment bytes stay unencrypted (S4-R7).
-Native server
-acceptance is Linux-only for now; macOS and Windows are cross-checked with
-Clippy and their native acceptance, including WebSocket sockets, is deferred to
-F-065.
+The
+server is tested on Linux and macOS; Windows is not supported yet.
 `postquay tui` reads bounded
 operator snapshots from the running local daemon and applies explicit keyboard
 actions: create a channel, bind a workspace, start or stop a channel, and pause
 or resume local scheduling. It never changes agent session identity. A stale,
 overflowing or uncertain view blocks mutations until a refresh reconciles it;
 detach and refresh stay responsive. The live terminal is rejected inside an
-approved agent session. Linux controls are implemented; macOS and Windows
-terminal integration is deferred to F-065.
+approved agent session. It works on Linux and macOS; Windows is not supported
+yet.
 "
 }
 
@@ -6791,7 +6732,7 @@ mod tests {
         ));
         assert!(matches!(
             route(&args(&["job", "status", "not-a-uuid", "--json"]), false),
-            Route::Failure(error) if error.code == "json_required"
+            Route::Failure(error) if error.code == "invalid_payload"
         ));
         assert!(matches!(
             route(&args(&["job", "status", id, "--json"]), true),
@@ -7446,5 +7387,49 @@ mod tests {
             explain(&envelope),
             "Work is waiting. (pending_work)\nOperation: op-1\nqueued: 2"
         );
+    }
+
+    #[test]
+    fn an_agent_session_cannot_change_computers_or_owners() {
+        for values in [
+            &["device", "list"][..],
+            &["agent", "rename", "infra", "ops"],
+            &["agent", "assign", "infra", "sam"],
+        ] {
+            assert!(
+                matches!(
+                    route(&args(values), true),
+                    Route::Failure(error) if error.code == "operator_forbidden"
+                ),
+                "{values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flag_is_given_once_and_never_swallows_the_next_one() {
+        let parse = |values: &[&str]| parse_command_args(&args(values), &["profile"], &["json"]);
+        assert!(parse(&["--profile", "ops", "--json"]).is_ok());
+        assert!(parse(&["--profile", "--json"]).is_err());
+        assert!(parse(&["--profile", "ops", "--profile", "dev"]).is_err());
+    }
+
+    #[test]
+    fn every_error_exits_the_same_way_wherever_it_was_found() {
+        for error in [
+            ErrorBody::release_replay(),
+            ErrorBody::confirmation_required(),
+        ] {
+            assert_eq!(service_exit_code(error.code), error.exit_code());
+        }
+        for (code, exit) in [
+            ("being_sent", 4),
+            ("download_failed", 4),
+            ("upload_offset_mismatch", 6),
+            ("ambiguous_profile", 3),
+            ("update_health_failed", 8),
+        ] {
+            assert_eq!(service_exit_code(code), exit, "{code}");
+        }
     }
 }

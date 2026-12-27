@@ -14,15 +14,18 @@ use support::server::{
 const ORG: &str = "00000000-0000-4000-8000-0000000000a1";
 
 fn start() -> TestServer {
-    let directory = private_tempdir();
-    let config = directory.path().join("server.toml");
-    let seeds = [OrganisationSeed {
+    start_with(&[OrganisationSeed {
         id: ORG,
         name: "Synthetic",
         admin: "sam",
-    }];
+    }])
+}
+
+fn start_with(seeds: &[OrganisationSeed]) -> TestServer {
+    let directory = private_tempdir();
+    let config = directory.path().join("server.toml");
     // With no public address set, a browser may use the address it reached.
-    let text: String = config_text(directory.path(), "127.0.0.1:0", &seeds)
+    let text: String = config_text(directory.path(), "127.0.0.1:0", seeds)
         .lines()
         .filter(|line| !line.starts_with("public_origin"))
         .map(|line| format!("{line}\n"))
@@ -614,4 +617,72 @@ fn a_reset_link_ends_the_wait_after_too_many_guesses() {
     let code = made["link"].as_str().expect("link").rsplit('/').next();
     assert_eq!(choose(code.expect("code"), "seven green bicycles"), 204);
     assert_eq!(enter(12, "seven green bicycles"), 204);
+}
+
+#[test]
+fn one_conversation_can_be_read_on_its_own() {
+    let server = start();
+    let token = token(&server, "sam");
+    let call = |path: &str, body: Value| {
+        let (status, body) = post(server.address, path, &body, Some(&token));
+        assert_eq!(status, 201, "{path}: {body}");
+        body
+    };
+    let channel = call("/v1/channels", json!({"name": "pilot", "agent": "infra"}));
+    let id = channel["channel_id"].as_str().expect("channel");
+    let session = call(
+        "/v1/sessions",
+        json!({"channel_id": id, "agent_id": channel["agent_id"], "tool_label": "postquay"}),
+    );
+    let ids: Vec<String> = (0..2).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    for message_id in &ids {
+        call(
+            &format!("/v1/channels/{id}/messages"),
+            json!({
+                "message_id": message_id,
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "generation": 1,
+                "session_id": session["session_id"],
+                "kind": "status",
+                "subject": "synthetic",
+                "body": "synthetic",
+            }),
+        );
+    }
+    let Ok(browser) = Browser::open(&server, &link_code(&server, &token)) else {
+        panic!("the link opens a browser");
+    };
+    let path = format!("/web/api/channels/{id}/messages");
+    let all = browser.get(&path).body;
+    assert_eq!(all["messages"].as_array().map(Vec::len), Some(2), "{all}");
+    assert!(all["retention_revision"].is_i64(), "{all}");
+    let one = browser.get(&format!("{path}?thread_id={}", ids[1])).body;
+    let messages = one["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 1, "{one}");
+    assert_eq!(messages[0]["message_id"], ids[1].as_str());
+}
+
+#[test]
+fn the_web_app_knows_an_address_that_was_set_later() {
+    let server = start_with(&[]);
+    let state = |server: &TestServer| {
+        let origin = format!("http://{}", server.address);
+        send(agent().get(&format!("{origin}/web/api/state")), None).body
+    };
+    assert_eq!(state(&server)["address_is_set"], false);
+    operator(
+        server.address,
+        &[
+            "setup",
+            "--organisation",
+            "Synthetic",
+            "--name",
+            "sam",
+            "--address",
+            "https://chat.example.test",
+        ],
+    );
+    let set = state(&server);
+    assert_eq!(set["address_is_set"], true, "{set}");
+    assert_eq!(set["address"], "https://chat.example.test");
 }

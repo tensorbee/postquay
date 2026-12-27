@@ -305,10 +305,9 @@ pub async fn job_status(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         // A purge job is read first; an unknown ID falls through to the trim
         // jobs and the response carries `kind` (F-046).
         match crate::server::purge::job_status(&connection, &context, &job_id) {
@@ -336,10 +335,9 @@ pub async fn status(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         crate::server::lifecycle::status(&connection, &context, &channel_id)
     })
     .await;

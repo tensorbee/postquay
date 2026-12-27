@@ -76,7 +76,7 @@ pub async fn create_upload(
                 let _guard = state.upload_locks().lock(&result.upload_id).await;
                 let unchanged = matches!(
                     read_status(
-                        &runtime.database,
+                        &runtime.readers,
                         recheck_context,
                         result.upload_id.clone()
                     )
@@ -136,7 +136,7 @@ pub async fn upload_chunk(
     }
 
     let data_dir = data_dir(&runtime.database);
-    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
+    let status = match read_status(&runtime.readers, context.clone(), upload_id.clone()).await {
         Ok(status) => status,
         Err(error) => return error.into_response(),
     };
@@ -164,7 +164,7 @@ pub async fn upload_chunk(
 
     // Re-read under the lock: a concurrent chunk may have advanced the offset
     // between the first read and the lock acquisition.
-    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
+    let status = match read_status(&runtime.readers, context.clone(), upload_id.clone()).await {
         Ok(status) => status,
         Err(error) => return error.into_response(),
     };
@@ -269,7 +269,7 @@ pub async fn upload_status(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    match read_status(&runtime.database, context, upload_id).await {
+    match read_status(&runtime.readers, context, upload_id).await {
         Ok(status) => axum::Json(json!({
             "upload_id": status.upload_id,
             "channel_id": status.channel_id,
@@ -297,7 +297,7 @@ pub async fn complete_upload(
     let data_dir = data_dir(&runtime.database);
     let _guard = state.upload_locks().lock(&upload_id).await;
 
-    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
+    let status = match read_status(&runtime.readers, context.clone(), upload_id.clone()).await {
         Ok(status) => status,
         Err(error) => return error.into_response(),
     };
@@ -405,7 +405,7 @@ pub async fn complete_upload(
     // Until the commit, the stage is what a retry needs: put it back if the
     // database does not end up naming the blob.
     let restore = async || {
-        let committed = read_status(&runtime.database, context.clone(), upload_id.clone())
+        let committed = read_status(&runtime.readers, context.clone(), upload_id.clone())
             .await
             .map(|status| status.state == "complete");
         if matches!(committed, Ok(false))
@@ -449,7 +449,7 @@ pub async fn cancel_upload(
     };
     let data_dir = data_dir(&runtime.database);
     let _guard = state.upload_locks().lock(&upload_id).await;
-    let status = match read_status(&runtime.database, context.clone(), upload_id.clone()).await {
+    let status = match read_status(&runtime.readers, context.clone(), upload_id.clone()).await {
         Ok(status) => status,
         Err(error) => return error.into_response(),
     };
@@ -481,14 +481,13 @@ pub async fn download_attachment(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let record = {
         let context = context.clone();
         let channel_id = channel_id.clone();
         let message_id = message_id.clone();
         tokio::task::spawn_blocking(move || {
-            let connection =
-                crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+            let connection = readers.get().map_err(|_| AuthError::Internal)?;
             uploads::download_record(
                 &connection,
                 &context,
@@ -550,7 +549,7 @@ pub async fn download_attachment(
         length,
         context,
         session.map(|Extension(session)| session.session_hash),
-        runtime.database.clone(),
+        runtime.readers.clone(),
         record.channel_id.clone(),
         record.agent_id,
         state.clock(),
@@ -575,6 +574,13 @@ pub async fn download_attachment(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
+    // A browser must save the file, never open it as a page of this site. The
+    // name is the one stored with the message, limited to plain characters.
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CONTENT_DISPOSITION, disposition(&record.name));
     if status == StatusCode::PARTIAL_CONTENT {
         headers.insert(
             header::CONTENT_RANGE,
@@ -583,6 +589,32 @@ pub async fn download_attachment(
         );
     }
     response
+}
+
+/// `Content-Disposition` for one attachment. Characters with a meaning in the
+/// header are replaced; other alphabets go in the encoded form.
+fn disposition(name: &str) -> header::HeaderValue {
+    let plain: String = name
+        .chars()
+        .map(|character| match character {
+            '"' | '\\' | '%' => '_',
+            character if character.is_ascii_graphic() || character == ' ' => character,
+            _ => '_',
+        })
+        .collect();
+    let mut value = format!("attachment; filename=\"{plain}\"");
+    if plain != name {
+        value.push_str("; filename*=UTF-8''");
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_') {
+                value.push(byte as char);
+            } else {
+                value.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    header::HeaderValue::from_str(&value)
+        .unwrap_or_else(|_| header::HeaderValue::from_static("attachment"))
 }
 
 /// The recheck cadence of an open download: 16 MiB or 30 s, whichever first.
@@ -595,7 +627,7 @@ struct DownloadState {
     context: AuthContext,
     /// Set for a browser, whose session is checked instead of a token.
     web_session: Option<[u8; 32]>,
-    database: PathBuf,
+    readers: crate::server::db::Readers,
     channel_id: String,
     agent_id: String,
     clock: Arc<dyn Clock>,
@@ -609,7 +641,7 @@ fn download_stream(
     length: u64,
     context: AuthContext,
     web_session: Option<[u8; 32]>,
-    database: PathBuf,
+    readers: crate::server::db::Readers,
     channel_id: String,
     agent_id: String,
     clock: Arc<dyn Clock>,
@@ -623,7 +655,7 @@ fn download_stream(
         last_check: Instant::now(),
         context,
         web_session,
-        database,
+        readers,
         channel_id,
         agent_id,
         clock,
@@ -635,14 +667,15 @@ fn download_stream(
         }
         if state.read >= state.next_check || state.last_check.elapsed() >= uploads::RECHECK_INTERVAL
         {
-            let database = state.database.clone();
+            let readers = state.readers.clone();
             let context = state.context.clone();
             let web_session = state.web_session;
             let channel_id = state.channel_id.clone();
             let agent_id = state.agent_id.clone();
             let now = state.clock.now();
             let checked = tokio::task::spawn_blocking(move || {
-                let connection = crate::server::db::open_reader(&database)
+                let connection = readers
+                    .get()
                     .map_err(|_| std::io::Error::other("download recheck reader"))?;
                 uploads::recheck_stream(
                     &connection,
@@ -743,14 +776,13 @@ fn fsync_dir(_path: &FsPath) -> std::io::Result<()> {
 }
 
 async fn read_status(
-    database: &FsPath,
+    readers: &crate::server::db::Readers,
     context: AuthContext,
     upload_id: String,
 ) -> Result<uploads::UploadStatus, AuthError> {
-    let database = database.to_path_buf();
+    let readers = readers.clone();
     tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         uploads::status(&connection, &context, &upload_id)
     })
     .await
@@ -841,4 +873,19 @@ fn parse_reservation(value: &Value) -> Result<ReservationInput, AuthError> {
     };
     uploads::validate_reservation(&input)?;
     Ok(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::disposition;
+
+    #[test]
+    fn a_file_name_cannot_change_the_header() {
+        let value = |name: &str| disposition(name).to_str().unwrap().to_owned();
+        assert_eq!(value("a b.txt"), "attachment; filename=\"a b.txt\"");
+        assert_eq!(
+            value("x\"; é\r\n"),
+            "attachment; filename=\"x_; ___\"; filename*=UTF-8''x%22%3B%20%C3%A9%0D%0A"
+        );
+    }
 }

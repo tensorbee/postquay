@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Message } from './api'
-import { groupThreads, mergeMessages, stateOf } from './threads'
+import { groupThreads, mergeMessages, stateOf, threadsWithoutStart } from './threads'
 
 let seq = 0
 function message(kind: string, sender: string, extra: Partial<Message> = {}): Message {
@@ -23,7 +23,7 @@ function message(kind: string, sender: string, extra: Partial<Message> = {}): Me
 }
 
 describe('stateOf', () => {
-  const question = message('question', 'api')
+  const question = message('question', 'api', { message_id: 't1' })
   it.each([
     [[question], 'Waiting'],
     [[question, message('ack', 'web')], 'Seen'],
@@ -34,6 +34,11 @@ describe('stateOf', () => {
     [[question, message('status', 'web', { subject: 'blocked' })], 'Blocked'],
     [[question, message('answer', 'web'), message('resolution', 'api')], 'Resolved'],
     [[message('status', 'web')], 'Note'],
+    // The question was sent before this person joined.
+    [[message('answer', 'web')], 'Answered'],
+    [[message('answer', 'web'), message('resolution', 'api')], 'Resolved'],
+    [[message('status', 'web', { subject: 'blocked' })], 'Blocked'],
+    [[message('clarification', 'web')], 'Needs detail'],
   ])('derives %#', (messages, expected) => {
     expect(stateOf(messages)).toBe(expected)
   })
@@ -66,4 +71,15 @@ it('names a note by its own subject, and a conversation never by a status marker
   expect(groupThreads([note])[0]!.subject).toBe('Deployed')
   const later = message('status', 'api', { thread_id: 'gone', subject: 'blocked' })
   expect(groupThreads([later])[0]!.subject).toBe('No subject')
+})
+
+it('finds the conversations that began before the messages on the page', () => {
+  const found = [
+    message('question', 'api', { message_id: 'a', thread_id: 'a' }),
+    message('answer', 'web', { thread_id: 'a' }),
+    message('answer', 'web', { thread_id: 'b' }),
+    message('resolution', 'api', { thread_id: 'b' }),
+    message('answer', 'web', { thread_id: 'c' }),
+  ]
+  expect(threadsWithoutStart(found, new Set(['c']))).toEqual(['b'])
 })

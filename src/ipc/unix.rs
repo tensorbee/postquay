@@ -25,11 +25,19 @@ const READ_SLICE: Duration = Duration::from_millis(100);
 pub struct Connection {
     stream: UnixStream,
     read_timeout: Duration,
+    /// A service reads requests: each must arrive in full within the timeout.
+    accepted: bool,
 }
 
 /// Read to the end of the stream. The timeout covers each wait for more data,
-/// however often the reader itself gives up waiting.
-fn read_message(reader: &mut impl Read, limit: usize, timeout: Duration) -> Result<Vec<u8>> {
+/// however often the reader itself gives up waiting. With `whole` it covers the
+/// message, so a client that sends a byte now and then cannot hold up a service.
+fn read_message(
+    reader: &mut impl Read,
+    limit: usize,
+    timeout: Duration,
+    whole: bool,
+) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut waiting_since = Instant::now();
@@ -41,7 +49,11 @@ fn read_message(reader: &mut impl Read, limit: usize, timeout: Duration) -> Resu
                 if buffer.len() > limit {
                     return Err(Error::InvalidState("message exceeds size limit".into()));
                 }
-                waiting_since = Instant::now();
+                if !whole {
+                    waiting_since = Instant::now();
+                } else if waiting_since.elapsed() >= timeout {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if super::is_timeout(&error) && waiting_since.elapsed() < timeout => {}
@@ -57,7 +69,7 @@ impl Connection {
     }
 
     pub fn recv(&mut self, limit: usize) -> Result<Vec<u8>> {
-        read_message(&mut self.stream, limit, self.read_timeout)
+        read_message(&mut self.stream, limit, self.read_timeout, self.accepted)
     }
 
     /// Set this connection's read budget. A client raises it only for a
@@ -102,6 +114,7 @@ impl Listener {
         Ok(Connection {
             stream,
             read_timeout: IO_TIMEOUT,
+            accepted: true,
         })
     }
 
@@ -147,6 +160,7 @@ pub fn connect(state: &Path) -> Result<Connection> {
     Ok(Connection {
         stream,
         read_timeout: IO_TIMEOUT,
+        accepted: false,
     })
 }
 
@@ -207,13 +221,62 @@ fn endpoint_path(state: &Path, create: bool) -> Result<(PathBuf, Option<PathBuf>
     if candidate.as_os_str().len() <= MAX_SOCKET_PATH {
         return Ok((candidate, None));
     }
-    let dir = fallback_dir(state);
-    if create {
-        ensure_fallback_dir(&dir)?;
-    } else {
-        verify_fallback_dir_for_client(&dir)?;
+    // Every candidate is tried in the same order on both sides, so a client
+    // finds the folder the service could use.
+    let mut refused = None;
+    for dir in fallback_dirs(state) {
+        let usable = if create {
+            ensure_fallback_dir(&dir)
+        } else {
+            verify_fallback_dir_for_client(&dir)
+        };
+        match usable {
+            Ok(()) => return Ok((dir.join("s"), Some(dir))),
+            Err(error) if refused.is_none() || matches!(error, Error::Unavailable) => {
+                refused = Some(error);
+            }
+            Err(_) => {}
+        }
     }
-    Ok((dir.join("s"), Some(dir)))
+    Err(refused.unwrap_or(Error::Unavailable))
+}
+
+/// Short folders for the endpoint. Anyone can take a name in `/tmp` in advance,
+/// so the system's own private folder for this user is the second choice. It is
+/// not the first, because Linux removes it when the user's last login ends.
+fn fallback_dirs(state: &Path) -> Vec<PathBuf> {
+    let shared = fallback_dir(state);
+    let name = shared.file_name().map(PathBuf::from).unwrap_or_default();
+    let private = private_runtime_dir()
+        .map(|dir| dir.join(name))
+        .filter(|dir| dir.as_os_str().len() + 2 <= MAX_SOCKET_PATH);
+    std::iter::once(shared).chain(private).collect()
+}
+
+/// Not read from the environment: a service started at login and a command in a
+/// terminal must find the same folder.
+fn private_runtime_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let dir = {
+        use std::os::unix::ffi::OsStringExt;
+        let mut buffer = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: the buffer is writable for the length that is passed.
+        let length = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_TEMP_DIR,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if length < 2 || length > buffer.len() {
+            return None;
+        }
+        buffer.truncate(length - 1);
+        PathBuf::from(std::ffi::OsString::from_vec(buffer))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let dir = PathBuf::from(format!("/run/user/{}", process_owner()));
+    verify_private_dir(&dir).ok().map(|()| dir)
 }
 
 fn fallback_dir(state: &Path) -> PathBuf {
@@ -464,15 +527,15 @@ mod tests {
     #[test]
     fn a_missed_wake_up_does_not_lose_a_complete_message() {
         let parts = || GivesUpWaiting(vec![b"one ".to_vec(), b"two".to_vec()], false);
-        let message = read_message(&mut parts(), 7, Duration::from_secs(5)).unwrap();
+        let message = read_message(&mut parts(), 7, Duration::from_secs(5), false).unwrap();
         assert_eq!(message, b"one two");
         assert!(matches!(
-            read_message(&mut parts(), 6, Duration::from_secs(5)),
+            read_message(&mut parts(), 6, Duration::from_secs(5), false),
             Err(Error::InvalidState(_))
         ));
         // Once the time is up, it is still reported as a timeout.
         assert!(matches!(
-            read_message(&mut parts(), 7, Duration::ZERO),
+            read_message(&mut parts(), 7, Duration::ZERO, false),
             Err(Error::Io(error)) if super::super::is_timeout(&error)
         ));
     }
@@ -487,6 +550,7 @@ mod tests {
         let mut connection = Connection {
             stream: server,
             read_timeout: IO_TIMEOUT,
+            accepted: false,
         };
         connection
             .set_read_timeout(std::time::Duration::from_millis(50))
@@ -503,6 +567,50 @@ mod tests {
             started.elapsed()
         );
         drop(peer);
+    }
+
+    #[test]
+    fn a_taken_name_in_tmp_does_not_keep_the_service_from_starting() {
+        let state = PathBuf::from("/").join("deep".repeat(40)).join(format!(
+            "taken-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let taken = fallback_dir(&state);
+        // Anything that is not our own private folder stands for another user's.
+        std::fs::write(&taken, b"").unwrap();
+        let service = endpoint_path(&state, true);
+        let client = endpoint_path(&state, false);
+        std::fs::remove_file(&taken).unwrap();
+        if private_runtime_dir().is_none() {
+            assert!(service.is_err(), "there is no second choice here");
+            return;
+        }
+        let (endpoint, dir) = service.unwrap();
+        let dir = dir.unwrap();
+        assert_ne!(dir, taken);
+        assert_eq!(client.unwrap().0, endpoint, "both sides agree");
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(matches!(
+            endpoint_path(&state, false),
+            Err(Error::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn a_request_sent_byte_by_byte_cannot_hold_up_the_service() {
+        struct Drip;
+        impl Read for Drip {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(5));
+                buffer[0] = b'x';
+                Ok(1)
+            }
+        }
+        let started = Instant::now();
+        let error = read_message(&mut Drip, 1_000_000, Duration::from_millis(60), true);
+        assert!(error.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

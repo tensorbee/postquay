@@ -1257,150 +1257,153 @@ impl ErrorBody {
 
     /// Suggested process status from the documented exit codes.
     pub fn exit_code(&self) -> u8 {
-        match self.code {
-            "service_unavailable"
-            | "service_busy"
-            | "channel_stopped"
-            | "binding_disabled"
-            | "service_paused"
-            | "session_limit"
-            | "jwks_unavailable"
-            | "remote_unavailable"
-            | "profile_offline"
-            | "queue_expired"
-            | "cursor_expired"
-            | "upload_expired"
-            | "download_failed"
-            | "insufficient_storage"
-            | "backup_in_progress"
-            | "backup_source_unavailable"
-            | "encryptor_unavailable"
-            | "legacy_share_unavailable"
-            | "being_sent"
-            | "service_still_running"
-            | "restart_required" => 4,
-            "missing_context"
-            | "ambiguous_binding"
-            | "unknown_binding"
-            | "unknown_profile"
-            | "ambiguous_channel"
-            | "ambiguous_profile"
-            | "ambiguous_remote_channel"
-            | "unknown_agent"
-            | "invite_not_found"
-            | "attachment_not_found"
-            | "channel_purged"
-            | "content_unavailable"
-            | "not_found" => 3,
-            "session_required"
-            | "session_invalid"
-            | "session_expired"
-            | "session_revoked"
-            | "membership_revoked"
-            | "action_not_allowed"
-            | "operator_forbidden"
-            | "reauth_required"
-            | "invitation_origin_mismatch"
-            | "invite_wrong_account"
-            | "org_membership_required"
-            | "account_disabled"
-            | "credential_store_unavailable"
-            | "device_revoked"
-            | "grant_revoked"
-            | "session_closed"
-            | "profile_logged_out"
-            | "forbidden"
-            | "not_requester"
-            | "grant_required"
-            | "not_coordinator" => 5,
-            "stale_generation"
-            | "operation_conflict"
-            | "upload_offset_mismatch"
-            | "server_regression" => 6,
-            "claim_held"
-            | "lease_superseded"
-            | "lease_expired"
-            | "effect_uncertain"
-            | "invalid_effect_state"
-            | "coordinator_held"
-            | "stale_revision"
-            | "coordinator_lease_conflict"
-            | "stale_preview"
-            | "proposal_closed"
-            | "handover_required"
-            | "consent_required"
-            | "duty_exists"
-            | "successor_revoked"
-            | "successor_cannot_answer"
-            | "lifecycle_conflict"
-            | "trim_in_progress"
-            | "coordinator_vacant" => 6,
-            "confirmation_required" => 2,
-            "purge_blocked" => 2,
-            "retention_blocked"
-            | "thread_retired"
-            | "job_not_cancellable"
-            | "preview_too_large" => 2,
-            "uncertain_outcome" => 7,
-            "channel_not_open"
-            | "invalid_recipient"
-            | "invalid_parent"
-            | "invalid_kind"
-            | "thread_resolved"
-            | "thread_not_answered"
-            | "message_too_large"
-            | "upload_size_mismatch"
-            | "upload_digest_mismatch"
-            | "upload_not_complete"
-            | "upload_not_cancellable"
-            | "invalid_attachment_name"
-            | "attachment_quota_exceeded"
-            | "evidence_unverified"
-            | "invalid_evidence"
-            | "attachment_not_verified"
-            | "request_too_large" => 2,
-            "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
-            "pending_work"
-            | "channel_detached"
-            | "channel_not_detached"
-            | "export_failed"
-            | "deletions_unavailable"
-            | "deletions_invalid" => 2,
-            // F-049: a usage refusal and a protocol mismatch are documented
-            // exit 2, not the catch-all by accident.
-            "unsupported_command" | "unsupported_protocol" => 2,
-            // F-053: an invalid or mismatched legacy channel is a usage
-            // refusal; the share itself being unavailable is exit 4 above.
-            "legacy_channel_invalid" | "legacy_channel_mismatch" => 2,
-            // F-054: a held writer lock or an attachment conflict is a
-            // conflict; the remaining legacy refusals are usage refusals.
-            "legacy_writer_conflict" | "legacy_conflict" => 6,
-            "legacy_not_isolated" | "legacy_role_map_conflict" | "unsupported_legacy" => 2,
-            // F-055: a verified share whose bytes no longer match the manifest is
-            // exit 8, distinct from a usage refusal or a conflict.
-            "legacy_manifest_mismatch" => 8,
-            // F-056: a parity mismatch is exit 8; a refused rollback target is
-            // a usage refusal.
-            "legacy_parity_failed" => 8,
-            "legacy_export_failed" => 2,
-            // F-050: a target that drifted from the manifest is a conflict, not
-            // a usage error; the remaining local refusals are exit 2.
-            "skill_conflict" => 6,
-            "skill_unmanaged" | "unsupported_host" | "host_required" | "invalid_project"
-            | "write_failed" => 2,
-            // F-057: a failed signature, hash or size is exit 8; expired
-            // metadata is also 8; replay and ownership conflicts are 6.
-            "release_unverified" | "release_expired" => 8,
-            "release_replay" | "install_conflict" | "uninstall_conflict" => 6,
-            "release_incompatible" | "downgrade_refused" | "schema_newer" => 2,
-            "version_unavailable" | "rollback_unavailable" => 3,
-            // F-062: an update lock conflict and a write-loss rollback refusal
-            // are conflicts; a failed replacement or restore is exit 8.
-            "update_in_progress" | "rollback_would_lose_writes" => 6,
-            "rollback_failed" | "update_health_failed" => 8,
-            "package_managed" => 2,
-            _ => 2,
-        }
+        exit_code_for(self.code)
+    }
+}
+
+/// The documented exit code for one error code, whichever side reports it.
+pub fn exit_code_for(code: &str) -> u8 {
+    match code {
+        "service_unavailable"
+        | "service_busy"
+        | "channel_stopped"
+        | "binding_disabled"
+        | "service_paused"
+        | "session_limit"
+        | "jwks_unavailable"
+        | "remote_unavailable"
+        | "profile_offline"
+        | "queue_expired"
+        | "cursor_expired"
+        | "upload_expired"
+        | "download_failed"
+        | "insufficient_storage"
+        | "backup_in_progress"
+        | "backup_source_unavailable"
+        | "encryptor_unavailable"
+        | "legacy_share_unavailable"
+        | "being_sent"
+        | "service_still_running"
+        | "restart_required" => 4,
+        "missing_context"
+        | "ambiguous_binding"
+        | "unknown_binding"
+        | "unknown_profile"
+        | "ambiguous_channel"
+        | "ambiguous_profile"
+        | "ambiguous_remote_channel"
+        | "unknown_agent"
+        | "invite_not_found"
+        | "attachment_not_found"
+        | "channel_purged"
+        | "content_unavailable"
+        | "not_found" => 3,
+        "session_required"
+        | "session_invalid"
+        | "session_expired"
+        | "session_revoked"
+        | "membership_revoked"
+        | "action_not_allowed"
+        | "operator_forbidden"
+        | "reauth_required"
+        | "invitation_origin_mismatch"
+        | "invite_wrong_account"
+        | "org_membership_required"
+        | "account_disabled"
+        | "credential_store_unavailable"
+        | "device_revoked"
+        | "grant_revoked"
+        | "session_closed"
+        | "profile_logged_out"
+        | "forbidden"
+        | "not_requester"
+        | "grant_required"
+        | "approval_required"
+        | "not_coordinator" => 5,
+        "stale_generation"
+        | "operation_conflict"
+        | "upload_offset_mismatch"
+        | "server_regression" => 6,
+        "claim_held"
+        | "lease_superseded"
+        | "lease_expired"
+        | "effect_uncertain"
+        | "invalid_effect_state"
+        | "coordinator_held"
+        | "stale_revision"
+        | "coordinator_lease_conflict"
+        | "stale_preview"
+        | "proposal_closed"
+        | "handover_required"
+        | "consent_required"
+        | "duty_exists"
+        | "successor_revoked"
+        | "successor_cannot_answer"
+        | "lifecycle_conflict"
+        | "trim_in_progress"
+        | "coordinator_vacant" => 6,
+        "confirmation_required" => 2,
+        "purge_blocked" => 2,
+        "retention_blocked" | "thread_retired" | "job_not_cancellable" | "preview_too_large" => 2,
+        "uncertain_outcome" => 7,
+        "channel_not_open"
+        | "invalid_recipient"
+        | "invalid_parent"
+        | "invalid_kind"
+        | "thread_resolved"
+        | "thread_not_answered"
+        | "message_too_large"
+        | "upload_size_mismatch"
+        | "upload_digest_mismatch"
+        | "upload_not_complete"
+        | "upload_not_cancellable"
+        | "invalid_attachment_name"
+        | "attachment_quota_exceeded"
+        | "evidence_unverified"
+        | "invalid_evidence"
+        | "attachment_not_verified"
+        | "request_too_large" => 2,
+        "agent_name_conflict" | "name_retired" | "no_eligible_device" => 2,
+        "pending_work"
+        | "channel_detached"
+        | "channel_not_detached"
+        | "export_failed"
+        | "deletions_unavailable"
+        | "deletions_invalid" => 2,
+        // F-049: a usage refusal and a protocol mismatch are documented
+        // exit 2, not the catch-all by accident.
+        "unsupported_command" | "unsupported_protocol" => 2,
+        // F-053: an invalid or mismatched legacy channel is a usage
+        // refusal; the share itself being unavailable is exit 4 above.
+        "legacy_channel_invalid" | "legacy_channel_mismatch" => 2,
+        // F-054: a held writer lock or an attachment conflict is a
+        // conflict; the remaining legacy refusals are usage refusals.
+        "legacy_writer_conflict" | "legacy_conflict" => 6,
+        "legacy_not_isolated" | "legacy_role_map_conflict" | "unsupported_legacy" => 2,
+        // F-055: a verified share whose bytes no longer match the manifest is
+        // exit 8, distinct from a usage refusal or a conflict.
+        "legacy_manifest_mismatch" => 8,
+        // F-056: a parity mismatch is exit 8; a refused rollback target is
+        // a usage refusal.
+        "legacy_parity_failed" => 8,
+        "legacy_export_failed" => 2,
+        // F-050: a target that drifted from the manifest is a conflict, not
+        // a usage error; the remaining local refusals are exit 2.
+        "skill_conflict" => 6,
+        "skill_unmanaged" | "unsupported_host" | "host_required" | "invalid_project"
+        | "write_failed" => 2,
+        // F-057: a failed signature, hash or size is exit 8; expired
+        // metadata is also 8; replay and ownership conflicts are 6.
+        "release_unverified" | "release_expired" => 8,
+        "release_replay" | "install_conflict" | "uninstall_conflict" => 6,
+        "release_incompatible" | "downgrade_refused" | "schema_newer" => 2,
+        "version_unavailable" | "rollback_unavailable" => 3,
+        // F-062: an update lock conflict and a write-loss rollback refusal
+        // are conflicts; a failed replacement or restore is exit 8.
+        "update_in_progress" | "rollback_would_lose_writes" => 6,
+        "rollback_failed" | "update_health_failed" => 8,
+        "package_managed" => 2,
+        _ => 2,
     }
 }
 

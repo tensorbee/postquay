@@ -353,8 +353,13 @@ fn checked_profiles(wanted: &dyn Fn(&SavedProfile) -> bool) -> Result<Vec<SavedP
         .find(|entry| wanted(entry) && entry.connected)
     {
         let answer = service::web_link(&existing.name).map_err(service_failure)?;
+        // Only a refused sign-in is about to change what is saved here.
+        let refused = matches!(
+            answer.pointer("/error/code").and_then(Value::as_str),
+            Some("reauth_required" | "grant_revoked" | "device_revoked" | "account_disabled")
+        );
         let deadline = Instant::now() + STATUS_WAIT;
-        while answer.get("ok").and_then(Value::as_bool) != Some(true)
+        while refused
             && profiles
                 .iter()
                 .any(|entry| wanted(entry) && entry.connected)
@@ -749,6 +754,8 @@ pub(super) fn run_agent(program: String, args: Vec<String>) -> ExitCode {
             program,
             args,
             false,
+            // A subfolder belongs to the same agent, and the person is in it.
+            folder.to_str(),
         ),
         Ok(None) => failure(ErrorBody::new(
             "unknown_binding",

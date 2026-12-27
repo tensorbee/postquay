@@ -85,10 +85,9 @@ pub async fn receipt(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         match messages::receipt(&connection, &context, &operation_id, &scope) {
             Ok(receipt) => Ok(Some(Json(json!({
                 "operation_id": receipt.operation_id,

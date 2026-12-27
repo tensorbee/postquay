@@ -60,6 +60,10 @@ pub const CHECKSUMS_FILE: &str = "checksums.sha256";
 /// The suffix the external encryption tool writes next to every stored file.
 pub const CIPHERTEXT_SUFFIX: &str = ".age";
 
+/// How often a running backup writes its lease again.
+const LEASE_RENEW_EVERY: Duration = Duration::from_secs(60);
+/// How long the live database may stay locked before the backup gives up.
+const BUSY_LIMIT: Duration = Duration::from_secs(30);
 /// Where a restore takes its deletion records from (F-042). A set's own
 /// `deletions.jsonl` is complete only up to the moment of the backup, so a
 /// restore of a pre-purge set must merge the separately replicated log; the
@@ -909,14 +913,22 @@ fn create_set(
     {
         let backup = rusqlite::backup::Backup::new(&source, &mut destination)
             .map_err(|_| BackupError::source_unavailable())?;
+        let mut renewed = std::time::Instant::now();
+        let mut busy_since = None;
         loop {
+            // Writing the lease waits for the disk, and it lasts six hours.
+            if renewed.elapsed() >= LEASE_RENEW_EVERY {
+                lease.renew(clock)?;
+                renewed = std::time::Instant::now();
+            }
             match backup.step(BACKUP_PAGES_PER_STEP) {
                 Ok(rusqlite::backup::StepResult::Done) => break,
-                Ok(rusqlite::backup::StepResult::More) => {
-                    lease.renew(clock)?;
-                }
+                Ok(rusqlite::backup::StepResult::More) => busy_since = None,
                 Ok(rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked) => {
-                    lease.renew(clock)?;
+                    let since = *busy_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= BUSY_LIMIT {
+                        return Err(BackupError::source_unavailable());
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Ok(_) => return Err(BackupError::source_corrupt()),

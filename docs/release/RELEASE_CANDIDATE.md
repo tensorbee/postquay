@@ -6,6 +6,8 @@
 **Decision:** conditional (see [RELEASE_DECISION.md](RELEASE_DECISION.md))
 **Shipping:** false · **Tag:** none · **Publish:** none · **Deploy:** none
 
+**Since this record:** the server schema is now 18 and the local journal schema 20 (see [system.md](../system.md)). The numbers below are those of the candidate that was checked on the date above.
+
 This record consolidates the support matrix, residual risks, upgrade notes, migration gate and release verification checklist. It is an evidence record, not a shipping claim. No tag was created, no release was uploaded, no infrastructure was deployed and no real release host was contacted (S11-O3). The decision record is kept separate from shipping.
 
 The user-facing guide is [docs/guide/index.html](../guide/index.html). It is one self-contained offline HTML file with inline CSS, no scripts, no remote fonts, images or resource loads, and a table of contents; it is readable in a browser and printable.

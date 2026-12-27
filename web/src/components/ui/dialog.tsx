@@ -19,7 +19,8 @@ export function Dialog({
       <Radix.Portal>
         <Radix.Overlay className="fixed inset-0 bg-ink/60" />
         <Radix.Content
-          aria-describedby={description ? undefined : ''}
+          // Radix links the description by itself; without one, say so.
+          {...(description ? {} : { 'aria-describedby': undefined })}
           className="fixed top-1/2 left-1/2 grid max-h-[90dvh] w-[min(30rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 gap-5 overflow-y-auto rounded-control bg-white p-6"
         >
           <div className="grid gap-1">

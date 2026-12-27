@@ -2692,6 +2692,13 @@ async fn observe_trim_failure(
     })
 }
 
+async fn list_pending(database: &Path, include_failed: bool) -> Result<Vec<String>, AuthError> {
+    let database = database.to_path_buf();
+    tokio::task::spawn_blocking(move || pending_trim_jobs(&database, include_failed))
+        .await
+        .map_err(|_| AuthError::Internal)?
+}
+
 async fn record_trim_failure(
     state: &crate::server::AppState,
     writer: &crate::server::db::WriterClient,
@@ -2700,7 +2707,9 @@ async fn record_trim_failure(
     job_id: &str,
     error_class: &str,
 ) {
-    let Some(channel_id) = trim_job_channel(database, job_id) else {
+    let (path, id) = (database.to_path_buf(), job_id.to_owned());
+    let found = tokio::task::spawn_blocking(move || trim_job_channel(&path, &id)).await;
+    let Some(channel_id) = found.ok().flatten() else {
         tracing::warn!(job_id = %job_id, code = error_class, "trim job failure was not recorded");
         return;
     };
@@ -2878,7 +2887,7 @@ pub async fn worker(
         state.trim_notify().notified().await;
         let mut include_failed = true;
         loop {
-            let jobs = match pending_trim_jobs(&database, include_failed) {
+            let jobs = match list_pending(&database, include_failed).await {
                 Ok(jobs) => jobs,
                 Err(_) => {
                     tracing::warn!("trim worker could not list pending jobs");
@@ -2892,7 +2901,7 @@ pub async fn worker(
                 run_trim_job(&state, &database, &data_dir, job_id).await;
             }
             include_failed = false;
-            match pending_trim_jobs(&database, false) {
+            match list_pending(&database, false).await {
                 Ok(remaining) if !remaining.is_empty() => {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }

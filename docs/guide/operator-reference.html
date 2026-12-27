@@ -287,9 +287,9 @@ curl --fail --silent http://127.0.0.1:8787/readyz</pre>
 
 <p>The installer is <code>packaging/install.sh</code>, a POSIX <code>sh</code> script. It fetches the signed manifest and detached signature from <code>&lt;base&gt;/&lt;target&gt;/stable/</code>, verifies the OpenSSH <code>sshsig</code> signature with the pinned key block or an operator-supplied trust key, checks the archive size and SHA-256, and only then extracts. Missing <code>ssh-keygen -Y</code> or a SHA-256 tool refuses <code>release_unverified</code> (exit 8) before writing anything. It never executes a downloaded candidate binary to verify itself. A rerun over an existing install merges <code>trust/keys.json</code> instead of resetting it: keys, <code>rotation_seq</code> and revocations are kept, a revoked or conflicting key is refused with <code>release_unverified</code> (exit 8), and a supplied key that is not already pinned needs the explicit <code>--replace-trust</code> flag, which prints what it discards. A lower <code>release_seq</code> than the installed record is <code>downgrade_refused</code> (exit 2) unless <code>--allow-downgrade</code> is given; an equal sequence with a different version is <code>release_replay</code> (exit 6).</p>
 
-<pre class="cmd">sh packaging/install.sh --base-url https://get.postquay.dev --yes --path</pre>
+<pre class="cmd">sh packaging/install.sh --base-url https://tensorbee.github.io/postquay --yes --path</pre>
 
-<p class="note">The address <code>get.postquay.dev</code> has no verified ownership or live installer in this project. Do not run scripts from that address until the operator records the key ceremony, HTTPS URL and DNS ownership (S11-O3). For an offline or authorised mirror, pass a <code>file://</code> base URL and an explicit trust key:</p>
+<p class="note">No release is published at this address yet. For an offline or authorised mirror, pass a <code>file://</code> base URL and an explicit trust key:</p>
 
 <pre class="cmd">sh packaging/install.sh \
   --base-url file:///srv/postquay-mirror \
@@ -306,10 +306,10 @@ curl --fail --silent http://127.0.0.1:8787/readyz</pre>
 
 <p>The installer is a trust boundary: a checksum fetched from the same host is not proof. If you prefer to inspect before running, download the script, read it, and compare its digest with an independently published value before executing it.</p>
 
-<pre class="cmd">curl -fsSLo postquay-install.sh https://get.postquay.dev/install.sh
+<pre class="cmd">curl -fsSLo postquay-install.sh https://tensorbee.github.io/postquay/install.sh
 less postquay-install.sh
 sha256sum postquay-install.sh
-sh postquay-install.sh --base-url https://get.postquay.dev --yes --path</pre>
+sh postquay-install.sh --base-url https://tensorbee.github.io/postquay --yes --path</pre>
 
 <p>On macOS, use <code>shasum -a 256 postquay-install.sh</code> if <code>sha256sum</code> is not installed. The release manifest itself is signed; the installer verifies it before extraction. The pinned public-key block in the script is an operator-key-ceremony placeholder until S11-O3 is recorded.</p>
 
@@ -750,7 +750,7 @@ postquay self rollback --yes</pre>
 
 <p>A pinned older release needs an explicit <code>--allow-downgrade</code>; without it the updater refuses <code>downgrade_refused</code> (exit 2). A replay of an equal or lower <code>release_seq</code> is <code>release_replay</code> (exit 6). A tampered archive is <code>release_unverified</code> (exit 8), expired metadata is <code>release_expired</code> (exit 8), and a package-managed install is <code>package_managed</code> (exit 2) with the package manager's upgrade command. This release does not build a deb or rpm.</p>
 
-<p>The base URL comes from <code>install.json</code> and accepts only <code>https://</code> and <code>file://</code>. The installer default is <code>https://get.postquay.dev</code>; that address remains an operator gap until S11-O3 is recorded. For an offline exercise, install from a <code>file://</code> mirror built with <code>scripts/release.py</code>.</p>
+<p>The base URL comes from <code>install.json</code> and accepts only <code>https://</code> and <code>file://</code>. The installer default is <code>https://tensorbee.github.io/postquay</code>. For an offline exercise, install from a <code>file://</code> mirror built with <code>scripts/release.py</code>.</p>
 
 <h3>8.2 Snapshots and verification</h3>
 

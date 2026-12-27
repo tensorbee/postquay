@@ -247,7 +247,7 @@ async fn state(State(state): State<AppState>, headers: HeaderMap) -> Reply {
     Ok(json_reply(json!({
         "needs_setup": needs_setup,
         "address": address,
-        "address_is_set": runtime.public_origin.is_some(),
+        "address_is_set": runtime.public_origin().await.is_some(),
         "passkeys_work": Site::new(&address).is_some(),
         "version": env!("CARGO_PKG_VERSION"),
         "me": me,
@@ -1189,6 +1189,7 @@ async fn messages(
         None => 0,
         Some(value) => value.parse().map_err(|_| AuthError::InvalidRequest)?,
     };
+    let thread_id = query.get("thread_id").cloned();
     let page = runtime(&state)?
         .read(move |connection| {
             sync::events_page(
@@ -1197,7 +1198,7 @@ async fn messages(
                 &channel_id,
                 after_seq,
                 sync::DEFAULT_RETAINED_FROM_SEQ,
-                None,
+                thread_id.as_deref(),
             )
         })
         .await?;
@@ -1209,6 +1210,7 @@ async fn messages(
         "next_after_seq": page.next_after_seq,
         "visible_from_seq": page.visible_from_seq,
         "head_seq": page.head_seq,
+        "retention_revision": page.retention_revision,
         "has_more": page.has_more,
     })))
 }
@@ -1342,6 +1344,7 @@ async fn approve(
 }
 
 struct Live {
+    _open: stream::OpenStream,
     state: AppState,
     session: WebSession,
     receiver: tokio::sync::broadcast::Receiver<stream::Hint>,
@@ -1353,8 +1356,12 @@ struct Live {
 async fn live(
     State(state): State<AppState>,
     Extension(session): Extension<WebSession>,
-) -> impl IntoResponse {
+) -> Response {
+    let Some(open) = state.stream().open(&session.context.account_id) else {
+        return AuthError::TooManyAttempts.into_response();
+    };
     let live = Live {
+        _open: open,
         receiver: state.stream().subscribe(),
         state,
         session,
@@ -1393,7 +1400,9 @@ async fn live(
             }
         }
     });
-    Sse::new(events).keep_alive(KeepAlive::default())
+    Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// `None` ends the feed because the session ended; `Some(false)` means this

@@ -1001,8 +1001,8 @@ mod acceptance {
             Some(0),
             "the new channel has nothing of the old one: {new_queue}"
         );
-        // Export by the renamed name resolves the same purged row; the export
-        // copy is empty because the old pending work is quarantined.
+        // Export by the renamed name resolves the same purged row. The send the
+        // purge set aside is the only copy left, so it is written out too.
         let export_dir = private_tempdir();
         let detached = ok(
             &laptop,
@@ -1027,8 +1027,8 @@ mod acceptance {
         );
         assert_eq!(
             detached["data"]["exported"].as_u64(),
-            Some(0),
-            "the old pending work is quarantined, not exported: {detached}"
+            Some(1),
+            "the send that was set aside is exported: {detached}"
         );
 
         // The live server has no stale content and no old channel.

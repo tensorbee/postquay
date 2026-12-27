@@ -1234,6 +1234,18 @@ fn a_lower_release_seq_needs_allow_downgrade_and_a_replay_is_refused() {
     assert_eq!(record["release_version"].as_str(), Some("0.1.0"));
     assert_eq!(record["previous_release"].as_str(), Some("0.1.1"));
 
+    // The updater's record remembers the newest release ever installed, so an
+    // older release that was never here cannot pass for a new one.
+    fs::create_dir_all(install_root(&directory).join("updates")).expect("updates");
+    fs::write(
+        install_root(&directory).join("updates/state.json"),
+        "{\"schema\":1,\"last_release_seq\":5}",
+    )
+    .expect("update record");
+    let older = run_install_args(&directory, &args);
+    assert_error(&older, "downgrade_refused", 2);
+    fs::remove_dir_all(install_root(&directory).join("updates")).expect("remove");
+
     // An equal release_seq with a different version is a replay.
     build_release(
         &mirror,

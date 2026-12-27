@@ -429,6 +429,29 @@ fn a_tampered_archive_expired_metadata_and_replay_are_refused() {
 }
 
 #[test]
+fn old_metadata_never_passes_for_being_up_to_date() {
+    let directory = temp_home();
+    let (key, _public, mirror, binary) = prepare(&directory);
+    build_release(&mirror, "0.1.0", 1, &binary, &key, "2000-01-01T00:00:00Z");
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_error(&output, "release_expired", 8);
+}
+
+#[test]
+fn doctor_reads_the_record_of_the_installed_release() {
+    let directory = temp_home();
+    let _ = prepare(&directory);
+    ensure_journal(&directory);
+    let output = run_installed(&directory, &["doctor", "--json"]);
+    let value = envelope(&output);
+    assert_eq!(
+        value["data"]["release_version"].as_str(),
+        Some("0.1.0"),
+        "{value}"
+    );
+}
+
+#[test]
 fn a_pinned_older_release_needs_allow_downgrade() {
     let directory = temp_home();
     let (key, _public, mirror, binary) = prepare(&directory);

@@ -2498,6 +2498,13 @@ fn pending_jobs(database: &Path, include_failed: bool) -> Result<Vec<String>, Au
         .collect()
 }
 
+async fn list_pending(database: &Path, include_failed: bool) -> Result<Vec<String>, AuthError> {
+    let database = database.to_path_buf();
+    tokio::task::spawn_blocking(move || pending_jobs(&database, include_failed))
+        .await
+        .map_err(|_| AuthError::Internal)?
+}
+
 /// The channel ID of one job, read on a read connection so the worker can count
 /// residual files after a step error. Only the ID leaves the database.
 fn job_channel(database: &Path, job_id: &str) -> Option<String> {
@@ -2564,7 +2571,9 @@ async fn record_failure(
     job_id: &str,
     error_class: &str,
 ) {
-    let Some(channel_id) = job_channel(database, job_id) else {
+    let (path, id) = (database.to_path_buf(), job_id.to_owned());
+    let found = tokio::task::spawn_blocking(move || job_channel(&path, &id)).await;
+    let Some(channel_id) = found.ok().flatten() else {
         tracing::warn!(
             job_id = %job_id,
             code = error_class,
@@ -2684,18 +2693,25 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                 let now = state.clock().now();
                 let now_seconds = crate::server::sessions::epoch_seconds(now);
                 let directory = data_dir.to_path_buf();
-                let (held_backups, held_backup_latest) =
-                    tokio::task::spawn_blocking(move || lease_state(&directory, now_seconds))
-                        .await
-                        .unwrap_or((0, None));
+                let path = database.to_path_buf();
+                let ((held_backups, held_backup_latest), wal, sweep) =
+                    tokio::task::spawn_blocking(move || {
+                        (
+                            lease_state(&directory, now_seconds),
+                            wal_bytes(&path),
+                            sweep_checkpoint(&directory),
+                        )
+                    })
+                    .await
+                    .unwrap_or_default();
                 let report = PurgeScanReport {
                     staged_bytes,
                     payload_files,
                     open_file_handles: state.downloads().count(&channel_id) as i64,
                     held_backups,
                     held_backup_latest,
-                    wal_bytes: wal_bytes(database),
-                    sweep_checkpoint: sweep_checkpoint(data_dir),
+                    wal_bytes: wal,
+                    sweep_checkpoint: sweep,
                 };
                 if let Ok(receiver) = writer.try_purge_scan_done(job_id.to_owned(), report)
                     && !matches!(receiver.await, Ok(Ok(())))
@@ -2723,7 +2739,7 @@ pub async fn worker(
         // of spinning on the same verification failure.
         let mut include_failed = true;
         loop {
-            let jobs = match pending_jobs(&database, include_failed) {
+            let jobs = match list_pending(&database, include_failed).await {
                 Ok(jobs) => jobs,
                 Err(_) => {
                     tracing::warn!("purge worker could not list pending jobs");
@@ -2737,7 +2753,7 @@ pub async fn worker(
                 run_job(&state, &database, &data_dir, job_id).await;
             }
             include_failed = false;
-            match pending_jobs(&database, false) {
+            match list_pending(&database, false).await {
                 Ok(remaining) if !remaining.is_empty() => {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }

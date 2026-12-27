@@ -438,9 +438,7 @@ fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             }
         }
     }
-    lines.push(Line::from(
-        "I close · labels bounded · full IDs in JSON".fg(MUTED),
-    ));
+    lines.push(Line::from("I or Esc close · full IDs in JSON".fg(MUTED)));
     f.render_widget(
         Paragraph::new(lines)
             .block(card("ROSTER · SESSIONS".into(), MINT))
@@ -540,7 +538,7 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
         ),
         crate::tui::LiveView::History => (
             "  L Free space here   S Trim server history   R Re-run   Esc Close",
-            "  Preview only · nothing is removed · content is never rendered",
+            "  F removes the previewed text from this computer · T trims the server",
         ),
         crate::tui::LiveView::Wake => (
             "  ↑↓ Binding   D Disable   R Re-read   Esc Close",
@@ -1056,13 +1054,19 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                     .fg(MUTED),
             ));
         }
-    } else if loaded && let Some(coord) = &state.coord {
-        lines.push(Line::from("Choose a successor".fg(MUTED)));
-        for (index, member) in coord.eligible.iter().take(12).enumerate() {
-            if coord.is_self(&member.agent_id) {
-                continue;
-            }
-            let active = index == state.selection;
+    } else if loaded {
+        lines.push(Line::from("Who takes over your role".fg(MUTED)));
+        let nobody = state.selection == 0;
+        let mut line = Line::from(vec![
+            tag(if nobody { "› " } else { "  " }, MINT),
+            tag("No successor".to_owned(), if nobody { MINT } else { TEXT }),
+        ]);
+        if nobody {
+            line = line.bg(ACTIVE);
+        }
+        lines.push(line);
+        for (index, member) in state.transfer_targets().iter().take(12).enumerate() {
+            let active = index + 1 == state.selection;
             let mut line = Line::from(vec![
                 tag(if active { "› " } else { "  " }, MINT),
                 tag(
@@ -1985,15 +1989,6 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
 
 fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
     let width = area.width.clamp(1, 76);
-    let desired_height = (form.fields.len() + 3 + usize::from(!form.error.is_empty())) as u16;
-    let height = desired_height.min(area.height).max(1);
-    let popup = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
-    f.render_widget(Clear, popup);
     let title = match &form.kind {
         crate::tui::CoordFormKind::Join => "JOIN · INVITATION",
         crate::tui::CoordFormKind::Grant => "GRANT · COORDINATOR",
@@ -2040,12 +2035,20 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
         lines.push(Line::from(form.error.clone().fg(ROSE)));
     }
     lines.push(Line::from("Tab next · Enter submit · Esc cancel".fg(MUTED)));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card(title.into(), MINT))
-            .wrap(Wrap { trim: false }),
-        popup,
+    let block = card(title.into(), MINT);
+    let inside = block.inner(Rect::new(0, 0, width, area.height));
+    let frame = area.height.saturating_sub(inside.height);
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = text.line_count(inside.width) as u16;
+    let height = rows.saturating_add(frame).min(area.height).max(1);
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
     );
+    f.render_widget(Clear, popup);
+    f.render_widget(text.block(block), popup);
 }
 
 fn compact_status(state: &crate::tui::LiveState) -> Line<'static> {
@@ -2128,7 +2131,7 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let Some(snapshot) = &state.snapshot else {
         return;
     };
-    let visible = (area.height.saturating_sub(2) / 2).max(1) as usize;
+    let visible = area.height.saturating_sub(2).max(1) as usize;
     let shown: Vec<&crate::tui::ChannelView> = snapshot
         .channels
         .iter()
@@ -2199,7 +2202,8 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             .fg(MUTED),
         ));
     }
-    let first = selected_row.saturating_sub(visible.saturating_sub(1));
+    // A channel takes two rows; keep both on screen.
+    let first = (selected_row + 2).saturating_sub(visible).min(selected_row);
     let window: Vec<Line<'static>> = rows.into_iter().skip(first).take(visible).collect();
     let title = if shown.is_empty() {
         "CHANNELS  0/0".to_owned()

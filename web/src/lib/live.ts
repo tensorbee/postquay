@@ -3,9 +3,11 @@ import { useEffect, useRef, useState } from 'react'
 const FIRST_WAIT = 1_000
 const LONGEST_WAIT = 30_000
 
+export type Connection = 'Connecting' | 'Live' | 'Reconnecting'
+
 /** Follow changes. The callback gets a channel, or nothing for "reload all". */
-export function useLive(onChange: (channelId?: string) => void): boolean {
-  const [connected, setConnected] = useState(true)
+export function useLive(onChange: (channelId?: string) => void): Connection {
+  const [connection, setConnection] = useState<Connection>('Connecting')
   const callback = useRef(onChange)
   callback.current = onChange
   useEffect(() => {
@@ -17,13 +19,13 @@ export function useLive(onChange: (channelId?: string) => void): boolean {
       source = new EventSource('/web/api/live')
       source.onopen = () => {
         wait = FIRST_WAIT
-        setConnected(true)
+        setConnection('Live')
         // Anything sent while the connection was down is picked up here.
         if (seen) callback.current()
         seen = true
       }
       source.onerror = () => {
-        setConnected(false)
+        setConnection('Reconnecting')
         seen = true
         // The browser retries a lost connection by itself, but gives up for good
         // when the server answers with an error, for example while restarting.
@@ -46,5 +48,5 @@ export function useLive(onChange: (channelId?: string) => void): boolean {
       source.close()
     }
   }, [])
-  return connected
+  return connection
 }

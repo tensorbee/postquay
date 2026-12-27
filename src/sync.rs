@@ -314,6 +314,12 @@ pub struct SyncRuntime {
     pub being_sent: std::collections::HashSet<String>,
     /// True while no further remote job may start for a local command.
     pub remote_full: bool,
+    /// The same for attachment downloads.
+    pub downloads_full: bool,
+    /// The same for imports and cutovers from the old message folder.
+    pub imports_full: bool,
+    /// Checksums the file pool made for the command being answered now.
+    pub checksums: HashMap<std::path::PathBuf, Option<(u64, String)>>,
     /// Channels that must be probed for a purge tombstone before any queue
     /// replay (F-042, S7-R8). Filled at start, reconnect and re-login.
     pub purge_due: std::collections::HashSet<String>,
@@ -374,6 +380,9 @@ impl Default for SyncRuntime {
             reconcile_waiting: HashMap::new(),
             being_sent: std::collections::HashSet::new(),
             remote_full: false,
+            downloads_full: false,
+            imports_full: false,
+            checksums: HashMap::new(),
             purge_due: std::collections::HashSet::new(),
             purge_checked: std::collections::HashSet::new(),
             purge_held: std::collections::HashSet::new(),
@@ -2026,6 +2035,17 @@ pub fn rehydrate_thread(
             .optional()
             .map_err(|_| journal_error())?;
         match existing {
+            // The server removed this message for good. It stays a placeholder.
+            Some(Some(_)) if parsed.retired => {
+                transaction
+                    .execute(
+                        "UPDATE messages SET eviction_reason = 'server_retirement',
+                                remote_seq = COALESCE(remote_seq, ?3)
+                         WHERE channel_id = ?1 AND message_id = ?2",
+                        params![channel_id, parsed.message_id, seq],
+                    )
+                    .map_err(|_| journal_error())?;
+            }
             Some(Some(_)) => {
                 transaction
                     .execute(
@@ -2178,7 +2198,7 @@ pub fn require_snapshot(
 /// Every running remote channel with the profile device that owns its cursor.
 pub fn running_targets(connection: &Connection) -> Result<Vec<SyncTarget>, ErrorBody> {
     let mut statement = connection
-        .prepare(
+        .prepare_cached(
             "SELECT c.channel_id, c.profile_id, p.device_id, c.remote_channel_id,
                     EXISTS(SELECT 1 FROM bindings b
                            WHERE b.channel_id = c.channel_id AND b.enabled = 1)
@@ -4350,6 +4370,51 @@ mod tests {
         assert!(again.already_present);
         assert_eq!(again.updated, 0);
         assert_eq!(again.inserted, 0);
+    }
+
+    #[test]
+    fn a_message_the_server_removed_stays_a_placeholder_after_a_retrieve() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let (channel_id, message_id, agent, _) = retirement_fixture(&mut journal);
+        let connection = journal.connection_mut();
+        connection
+            .execute(
+                "UPDATE messages SET subject = '', body = '',
+                        evicted_at = '2026-02-01T00:00:00Z', eviction_reason = 'local_trim'
+                 WHERE message_id = ?1",
+                params![message_id],
+            )
+            .unwrap();
+        let events = [json!({
+            "seq": 1,
+            "message": {
+                "seq": 1,
+                "message_id": message_id,
+                "thread_id": message_id,
+                "parent_id": null,
+                "sender_agent_id": agent,
+                "recipient_agent_id": null,
+                "sender": "infra",
+                "recipient": null,
+                "kind": "question",
+                "requires_response": false,
+                "subject": "",
+                "body": "",
+                "created_at": "2026-01-01T00:00:00Z",
+                "retired": true,
+                "attachments": []
+            }
+        })];
+        rehydrate_thread(connection, &channel_id, &message_id, &events).unwrap();
+        let (evicted, reason): (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT evicted_at, eviction_reason FROM messages WHERE message_id = ?1",
+                params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(evicted.is_some(), "an empty message must not look restored");
+        assert_eq!(reason.as_deref(), Some("server_retirement"));
     }
 
     /// One cached thread root with a cached attachment and one queued reply.

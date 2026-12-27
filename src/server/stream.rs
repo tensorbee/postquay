@@ -41,9 +41,9 @@ use axum::response::{IntoResponse, Response};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::broadcast;
 
@@ -104,12 +104,52 @@ pub struct ReadyChannel {
 /// by the writer (which publishes after a commit) and every socket.
 pub struct StreamHub {
     sender: broadcast::Sender<Hint>,
+    open: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// How many live connections one account may hold at once: every computer, key
+/// and browser tab of that person. Each one costs the server memory and work.
+pub const MAX_STREAMS_PER_ACCOUNT: usize = 100;
+
+/// One live connection of an account. It is counted until this is dropped.
+pub struct OpenStream {
+    open: Arc<Mutex<HashMap<String, usize>>>,
+    account_id: String,
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = open.get_mut(&self.account_id) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.account_id);
+            }
+        }
+    }
 }
 
 impl StreamHub {
     pub fn new() -> Self {
         let (sender, _) = broadcast::channel(HINT_CAPACITY);
-        Self { sender }
+        Self {
+            sender,
+            open: Arc::default(),
+        }
+    }
+
+    /// Count one more live connection, or `None` when the account has too many.
+    pub fn open(&self, account_id: &str) -> Option<OpenStream> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = open.entry(account_id.to_owned()).or_default();
+        if *count >= MAX_STREAMS_PER_ACCOUNT {
+            return None;
+        }
+        *count += 1;
+        Some(OpenStream {
+            open: Arc::clone(&self.open),
+            account_id: account_id.to_owned(),
+        })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Hint> {
@@ -414,7 +454,13 @@ pub async fn events(
     };
     let database = runtime.database.clone();
     let hub = state.stream();
-    ws.on_upgrade(move |socket| handle_socket(socket, database, hub, context, token_hash))
+    let Some(open) = hub.open(&context.account_id) else {
+        return AuthError::TooManyAttempts.into_response();
+    };
+    ws.on_upgrade(async move |socket| {
+        handle_socket(socket, database, hub, context, token_hash).await;
+        drop(open);
+    })
 }
 
 async fn handle_socket(
@@ -1167,5 +1213,17 @@ mod tests {
         assert!(matches!(lapsed, StreamFailure::Auth { .. }));
         let expired = failure(Ok(SocketState::TokenExpired));
         assert_eq!(expired, StreamFailure::TokenExpired);
+    }
+
+    #[test]
+    fn one_account_cannot_hold_every_connection() {
+        let hub = StreamHub::new();
+        let mut open: Vec<_> = (0..MAX_STREAMS_PER_ACCOUNT)
+            .map(|_| hub.open("maya").expect("within the limit"))
+            .collect();
+        assert!(hub.open("maya").is_none());
+        assert!(hub.open("sam").is_some(), "others are not affected");
+        open.pop();
+        assert!(hub.open("maya").is_some(), "a closed one makes room");
     }
 }

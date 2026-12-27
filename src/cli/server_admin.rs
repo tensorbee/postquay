@@ -410,6 +410,10 @@ fn run(options: ServerOptions) -> Result<ExitCode, ExitCode> {
     if let ServerCommand::Approve { approval_id } = &options.command {
         // A pasted link works as well as the bare ID.
         let approval_id = approval_id
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/')
             .rsplit('/')
             .next()
             .unwrap_or_default()

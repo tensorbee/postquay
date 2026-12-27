@@ -543,6 +543,25 @@ fn selected_roots(
 
 /// Refuse an empty target set: install and plan need an existing host root,
 /// while update and uninstall need an ownership entry.
+/// The same for a run that changes what is already installed: without `--host`
+/// that is every root in the manifest. A folder that only another program put
+/// there is not ours to update or remove.
+fn managed_roots(
+    selection: &Selection,
+    manifest: &ManifestState,
+    project: &Path,
+) -> Result<Vec<(&'static str, Vec<String>)>, ErrorBody> {
+    let mut roots = selected_roots(selection, manifest, project)?;
+    if matches!(selection, Selection::Default) {
+        roots.retain(|(root, _)| {
+            manifest
+                .entries()
+                .is_some_and(|state| state.entry(root).is_some())
+        });
+    }
+    Ok(roots)
+}
+
 fn require_roots(
     roots: Vec<(&'static str, Vec<String>)>,
     action: Action,
@@ -892,7 +911,7 @@ fn update(
         return Err(ErrorBody::skill_unmanaged());
     };
     let roots = require_roots(
-        selected_roots(selection, &manifest_state, project)?,
+        managed_roots(selection, &manifest_state, project)?,
         Action::Update,
         &manifest_state,
     )?;
@@ -1049,7 +1068,7 @@ fn uninstall(
         return Err(ErrorBody::skill_unmanaged());
     };
     let roots = require_roots(
-        selected_roots(selection, &manifest_state, project)?,
+        managed_roots(selection, &manifest_state, project)?,
         Action::Uninstall,
         &manifest_state,
     )?;
@@ -1150,11 +1169,11 @@ fn preflight(
     action: Action,
     force: bool,
 ) -> Result<(), ErrorBody> {
-    let roots = require_roots(
-        selected_roots(selection, manifest, project)?,
-        action,
-        manifest,
-    )?;
+    let selected = match action {
+        Action::Install => selected_roots(selection, manifest, project)?,
+        _ => managed_roots(selection, manifest, project)?,
+    };
+    let roots = require_roots(selected, action, manifest)?;
     let mut conflicts = Vec::new();
     for (root, _) in roots {
         let entry = manifest.entries().and_then(|state| state.entry(root));

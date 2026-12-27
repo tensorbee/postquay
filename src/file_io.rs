@@ -423,11 +423,6 @@ enum Job {
         path: PathBuf,
         reply: Sender<Result<(u64, String), FileFailure>>,
     },
-    Quarantine {
-        path: PathBuf,
-        destination: PathBuf,
-        reply: Sender<Result<(), FileFailure>>,
-    },
 }
 
 /// A bounded pool of dedicated file threads. It holds no journal connection.
@@ -515,13 +510,6 @@ impl FilePool {
                                 }
                                 Ok(Job::CacheHash { path, reply }) => {
                                     let _ = reply.send(ops.hash_file(&path));
-                                }
-                                Ok(Job::Quarantine {
-                                    path,
-                                    destination,
-                                    reply,
-                                }) => {
-                                    let _ = reply.send(ops.quarantine(&path, &destination));
                                 }
                                 Ok(Job::Remove { path }) => ops.remove(&path),
                                 Err(_) => break,
@@ -657,26 +645,6 @@ impl FilePool {
         self.sender()
             .try_send(Job::CacheHash {
                 path: path.to_path_buf(),
-                reply,
-            })
-            .map_err(|error| match error {
-                TrySendError::Full(_) | TrySendError::Disconnected(_) => SubmitError::Busy,
-            })?;
-        Ok(receiver)
-    }
-
-    /// Move one cache file into the quarantine root on the file pool. The
-    /// caller records `corrupt` only after the move succeeds.
-    pub fn quarantine(
-        &self,
-        path: &Path,
-        destination: &Path,
-    ) -> Result<Receiver<Result<(), FileFailure>>, SubmitError> {
-        let (reply, receiver) = channel();
-        self.sender()
-            .try_send(Job::Quarantine {
-                path: path.to_path_buf(),
-                destination: destination.to_path_buf(),
                 reply,
             })
             .map_err(|error| match error {
@@ -1428,7 +1396,6 @@ mod tests {
 
     #[test]
     fn a_changed_verified_cache_file_is_moved_out_of_the_valid_path() {
-        let pool = FilePool::start(FILE_THREADS, FILE_QUEUE, Arc::new(RealFs)).expect("pool");
         let directory = tempdir().expect("cache");
         let valid = directory.path().join("attachments").join("1");
         std::fs::create_dir_all(valid.parent().unwrap()).expect("valid parent");
@@ -1441,10 +1408,8 @@ mod tests {
         }
         let quarantine = directory.path().join("quarantine").join("1.nonce");
 
-        pool.quarantine(&valid, &quarantine)
-            .expect("quarantine job")
-            .recv()
-            .expect("quarantine")
+        RealFs
+            .quarantine(&valid, &quarantine)
             .expect("quarantine result");
         assert!(
             !valid.exists(),

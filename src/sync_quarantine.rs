@@ -176,7 +176,11 @@ fn quarantine_rows(
               digest, payload, staged_files, source_state, original_reason, reason,
               quarantined_at)
              SELECT channel_id, sender_agent_id, operation_id, message_id, generation,
-                    digest, payload, '[]', 'held', reason, ?2,
+                    digest, payload,
+                    CASE WHEN json_valid(payload)
+                         THEN COALESCE(json_extract(payload, '$.staged_files'), '[]')
+                         ELSE '[]' END,
+                    'held', reason, ?2,
                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              FROM held_drafts
              WHERE channel_id = ?1",
@@ -549,6 +553,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(events, 9, "purge quarantine keeps readable history");
+    }
+
+    #[test]
+    fn a_held_send_keeps_its_files_through_quarantine() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        seed(&journal);
+        let staged = r#"[{"spool_id":"s1"}]"#;
+        journal
+            .connection()
+            .execute(
+                "UPDATE held_drafts SET payload = json_object('staged_files', json(?1))",
+                params![staged],
+            )
+            .unwrap();
+        let transaction = journal.connection_mut().transaction().unwrap();
+        quarantine_purged(&transaction, CHANNEL).unwrap();
+        transaction.commit().unwrap();
+        let kept: String = journal
+            .connection()
+            .query_row(
+                "SELECT staged_files FROM sync_quarantine WHERE source_state = 'held'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, staged);
     }
 
     #[test]

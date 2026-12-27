@@ -369,6 +369,7 @@ pub struct FormState {
     pub field: FormField,
     pub channel_id: Option<String>,
     pub channel: Option<String>,
+    pub profile: Option<String>,
     pub error: String,
 }
 
@@ -381,11 +382,12 @@ impl FormState {
             field: FormField::First,
             channel_id: None,
             channel: None,
+            profile: None,
             error: String::new(),
         }
     }
 
-    fn bind(channel_id: String, channel: String) -> Self {
+    fn bind(channel_id: String, channel: String, profile: Option<String>) -> Self {
         Self {
             kind: FormKind::Bind,
             first: String::new(),
@@ -393,6 +395,7 @@ impl FormState {
             field: FormField::First,
             channel_id: Some(channel_id),
             channel: Some(channel),
+            profile,
             error: String::new(),
         }
     }
@@ -430,6 +433,7 @@ impl FormState {
                     path: absolute_path(&self.first)?,
                     channel: self.channel.clone().unwrap_or_default(),
                     agent: second.to_owned(),
+                    profile: self.profile.clone(),
                 })
             }
         }
@@ -465,9 +469,16 @@ pub enum OperatorAction {
         path: String,
         channel: String,
         agent: String,
+        profile: Option<String>,
     },
-    StartChannel(String),
-    StopChannel(String),
+    StartChannel {
+        name: String,
+        profile: Option<String>,
+    },
+    StopChannel {
+        name: String,
+        profile: Option<String>,
+    },
     Pause,
     Resume,
     /// Read the coordination view for one remote channel (F-038).
@@ -625,8 +636,8 @@ impl OperatorAction {
             self,
             Self::CreateChannel { .. }
                 | Self::Bind { .. }
-                | Self::StartChannel(_)
-                | Self::StopChannel(_)
+                | Self::StartChannel { .. }
+                | Self::StopChannel { .. }
                 | Self::Pause
                 | Self::Resume
                 | Self::TransitionApply { .. }
@@ -637,7 +648,9 @@ impl OperatorAction {
                 | Self::LifecycleAction { .. }
                 | Self::HistoryTrim { .. }
                 | Self::HistoryPolicy { .. }
+                | Self::HistoryApply { .. }
                 | Self::HistoryCancel { .. }
+                | Self::WakeDisable { .. }
                 | Self::Detach { .. }
         )
     }
@@ -3049,6 +3062,10 @@ impl LiveState {
         if self.too_small {
             return Some("Resize to 60×16+ before changing local state.");
         }
+        self.settling_block()
+    }
+
+    fn settling_block(&self) -> Option<&'static str> {
         if self.action_pending {
             return Some("Another action is still running · wait for its result.");
         }
@@ -3056,6 +3073,17 @@ impl LiveState {
             return Some("Action outcome uncertain · refresh and verify before retrying.");
         }
         None
+    }
+
+    /// Why this action may not start now. Updating and rolling back work without
+    /// the local service, and a rollback may be the way to get it running again,
+    /// so they wait only for an action that has not settled.
+    fn block_for(&self, action: &OperatorAction) -> Option<&'static str> {
+        match action {
+            OperatorAction::UpdateApply | OperatorAction::RollbackApply => self.settling_block(),
+            action if action.is_mutation() => self.mutation_block(),
+            _ => None,
+        }
     }
 
     pub fn stale(&mut self, reason: String) {
@@ -3193,11 +3221,13 @@ impl LiveState {
             self.set_action_notice("Select a channel first.", true, false);
             return KeyAction::Continue;
         };
+        // Two profiles may each have a channel with this name.
         let name = channel.name.clone();
+        let profile = channel.profile.clone();
         if stop {
-            KeyAction::Submit(OperatorAction::StopChannel(name))
+            KeyAction::Submit(OperatorAction::StopChannel { name, profile })
         } else {
-            KeyAction::Submit(OperatorAction::StartChannel(name))
+            KeyAction::Submit(OperatorAction::StartChannel { name, profile })
         }
     }
 
@@ -3223,7 +3253,8 @@ impl LiveState {
         };
         let channel_id = channel.id.clone();
         let channel_name = channel.name.clone();
-        self.form = Some(FormState::bind(channel_id, channel_name));
+        let profile = channel.profile.clone();
+        self.form = Some(FormState::bind(channel_id, channel_name, profile));
         self.action_notice = None;
         self.action_error = false;
         self.action_uncertain = false;
@@ -4225,14 +4256,9 @@ impl LiveState {
                         .map(|channel| channel.id.clone())
                         .unwrap_or_default();
                     self.departure_target = Some((channel_id, channel.clone(), profile.clone()));
-                    KeyAction::Submit(OperatorAction::LeavePreview {
-                        channel,
-                        profile,
-                        successor: None,
-                    })
-                } else {
-                    KeyAction::Submit(OperatorAction::CoordinationRead { channel, profile })
                 }
+                // Departure needs this too: it lists who can take over.
+                KeyAction::Submit(OperatorAction::CoordinationRead { channel, profile })
             }
         }
     }
@@ -4310,9 +4336,6 @@ impl LiveState {
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 if self.view == LiveView::Wake {
                     return KeyAction::Refresh;
-                }
-                if self.view == LiveView::Departure {
-                    return self.preview_leave();
                 }
                 if self.view == LiveView::Lifecycle {
                     let Some((channel, profile)) = self.selected_remote() else {
@@ -4460,7 +4483,11 @@ impl LiveState {
                 .coord
                 .as_ref()
                 .map_or(0, |coord| coord.assignments.len() + coord.duties.len() + 1),
-            LiveView::Departure => self.coord.as_ref().map_or(0, |coord| coord.eligible.len()),
+            // The first line is "no successor".
+            LiveView::Departure => self
+                .coord
+                .as_ref()
+                .map_or(0, |_| self.transfer_targets().len() + 1),
             LiveView::Wake => self
                 .selected_channel()
                 .and_then(|channel| channel.wake.as_ref())
@@ -4471,6 +4498,13 @@ impl LiveState {
     }
 
     fn selected_successor(&self) -> Option<String> {
+        // The departure list leaves out the agent that is leaving.
+        if self.view == LiveView::Departure {
+            return self
+                .transfer_targets()
+                .get(self.selection.checked_sub(1)?)
+                .map(|member| member.agent_id.clone());
+        }
         let coord = self.coord.as_ref()?;
         coord
             .eligible
@@ -5583,6 +5617,11 @@ impl LiveState {
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
                 }
+                if let Some(reason) = self.settling_block() {
+                    form.error = reason.to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
                 self.coord_form = None;
                 self.update_loading = true;
                 KeyAction::Submit(OperatorAction::UpdateApply)
@@ -5600,6 +5639,11 @@ impl LiveState {
                 {
                     form.error =
                         "The journal has newer writes; rollback would lose them.".to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                if let Some(reason) = self.settling_block() {
+                    form.error = reason.to_owned();
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
                 }
@@ -5702,12 +5746,23 @@ impl LiveState {
             }
             return KeyAction::Continue;
         }
+        // The roster covers the view, so no other key may act behind it.
+        if self.show_roster {
+            if matches!(code, KeyCode::Esc | KeyCode::Char('i' | 'I')) {
+                self.show_roster = false;
+            }
+            return KeyAction::Continue;
+        }
         if self.view != LiveView::Channels {
             return self.handle_view_key(code);
         }
         match code {
             KeyCode::Char('?') => {
                 self.show_help = true;
+                KeyAction::Continue
+            }
+            KeyCode::Enter => {
+                self.pane = Pane::Detail;
                 KeyAction::Continue
             }
             KeyCode::Tab | KeyCode::BackTab => {
@@ -5793,6 +5848,18 @@ pub enum KeyAction {
 enum Request {
     Refresh(u64),
     Stop,
+}
+
+/// Hand an action to the worker. A change needs a fresh, settled snapshot,
+/// whether a key or an earlier result asked for it.
+fn submit_action(state: &mut LiveState, actions: &ActionWorker, action: OperatorAction) {
+    if let Some(reason) = state.block_for(&action) {
+        state.set_action_notice(reason, true, state.reconcile_required);
+    } else if actions.submit(action).is_err() {
+        state.action_busy();
+    } else {
+        state.action_pending = true;
+    }
 }
 
 /// Background snapshot reader. Blocking IPC runs off the input thread.
@@ -5921,9 +5988,14 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
             path,
             channel,
             agent,
-        } => service::bind(path, channel, agent, None),
-        OperatorAction::StartChannel(name) => service::channel_start(name, None),
-        OperatorAction::StopChannel(name) => service::channel_stop(name, None),
+            profile,
+        } => service::bind(path, channel, agent, profile.as_deref()),
+        OperatorAction::StartChannel { name, profile } => {
+            service::channel_start(name, profile.as_deref())
+        }
+        OperatorAction::StopChannel { name, profile } => {
+            service::channel_stop(name, profile.as_deref())
+        }
         OperatorAction::Pause => service::pause(),
         OperatorAction::Resume => service::resume(),
         OperatorAction::CoordinationRead { channel, profile } => {
@@ -6184,6 +6256,7 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
             path,
             channel,
             agent,
+            ..
         } => {
             let binding = data_str(data, "binding_id");
             let root = data_str(data, "root");
@@ -6194,10 +6267,10 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
                 format!("Bound @{agent} to {root} in {channel} (binding {binding}).")
             }
         }
-        OperatorAction::StartChannel(name) | OperatorAction::StopChannel(name) => {
+        OperatorAction::StartChannel { name, .. } | OperatorAction::StopChannel { name, .. } => {
             let desired = data_str(data, "desired");
             let desired = if desired.is_empty() {
-                if matches!(action, OperatorAction::StartChannel(_)) {
+                if matches!(action, OperatorAction::StartChannel { .. }) {
                     "running"
                 } else {
                     "stopped"
@@ -6420,11 +6493,7 @@ pub fn run(
                     }
                     worker.request();
                     if let Some(next) = state.pending_action.take() {
-                        if actions.submit(next).is_err() {
-                            state.action_busy();
-                        } else {
-                            state.action_pending = true;
-                        }
+                        submit_action(&mut state, &actions, next);
                     }
                 }
                 terminal.draw(|frame| ui::draw_live(frame, &state, render))?;
@@ -6454,19 +6523,7 @@ pub fn run(
                         KeyAction::Refresh => {
                             worker.request();
                         }
-                        KeyAction::Submit(action) => {
-                            let blocked = action
-                                .is_mutation()
-                                .then(|| state.mutation_block())
-                                .flatten();
-                            if let Some(reason) = blocked {
-                                state.set_action_notice(reason, true, state.reconcile_required);
-                            } else if actions.submit(action).is_err() {
-                                state.action_busy();
-                            } else {
-                                state.action_pending = true;
-                            }
-                        }
+                        KeyAction::Submit(action) => submit_action(&mut state, &actions, action),
                         KeyAction::Continue => {}
                     }
                 }
@@ -7143,7 +7200,7 @@ mod tests {
             }
         );
 
-        let mut bind = FormState::bind("c1".into(), "alpha".into());
+        let mut bind = FormState::bind("c1".into(), "alpha".into(), None);
         bind.first = "/tmp/workspace".into();
         bind.second = "owner".into();
         assert_eq!(
@@ -7152,13 +7209,14 @@ mod tests {
                 path: "/tmp/workspace".into(),
                 channel: "alpha".into(),
                 agent: "owner".into(),
+                profile: None,
             }
         );
     }
 
     #[test]
     fn bind_paths_preserve_exact_text_and_reject_ambiguous_whitespace() {
-        let mut bind = FormState::bind("c1".into(), "alpha".into());
+        let mut bind = FormState::bind("c1".into(), "alpha".into(), None);
         bind.first = " /tmp/workspace".into();
         bind.second = "owner".into();
         assert_eq!(
@@ -7178,6 +7236,7 @@ mod tests {
                 path: "/tmp/workspace".into(),
                 channel: "alpha".into(),
                 agent: "owner".into(),
+                profile: None,
             }
         });
     }
@@ -7195,7 +7254,7 @@ mod tests {
         assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
         assert!(state.form.as_ref().unwrap().error.contains("Both fields"));
 
-        state.form = Some(FormState::bind("c1".into(), "alpha".into()));
+        state.form = Some(FormState::bind("c1".into(), "alpha".into(), None));
         state.form.as_mut().unwrap().first = "/tmp/workspace".into();
         state.form.as_mut().unwrap().second = "owner".into();
         state.apply(snapshot(vec![channel("c2", "alpha", vec![])]));
@@ -7338,7 +7397,10 @@ mod tests {
         state.selected_channel = Some("c2".into());
         state.selected_thread = Some("t2".into());
         state.apply_action(
-            &OperatorAction::StartChannel("beta".into()),
+            &OperatorAction::StartChannel {
+                name: "beta".into(),
+                profile: None,
+            },
             ActionOutcome {
                 ok: true,
                 message: "Channel beta is running (c2).".into(),
@@ -7548,10 +7610,30 @@ mod tests {
         let action = state.handle_key(KeyCode::Char('v'));
         assert!(matches!(
             action,
-            KeyAction::Submit(OperatorAction::LeavePreview { .. })
+            KeyAction::Submit(OperatorAction::CoordinationRead { .. })
         ));
         assert_eq!(state.view, LiveView::Departure);
         assert!(state.coord_loading);
+
+        // The list of who can take over starts with nobody.
+        state.coord = CoordinationView::from_value(&coordination_value());
+        state.coord_loading = false;
+        let targets = state.transfer_targets();
+        assert_eq!(state.view_list_len(), targets.len() + 1);
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter),
+            KeyAction::Submit(OperatorAction::LeavePreview {
+                successor: None,
+                ..
+            })
+        ));
+        state.handle_key(KeyCode::Down);
+        match state.handle_key(KeyCode::Enter) {
+            KeyAction::Submit(OperatorAction::LeavePreview { successor, .. }) => {
+                assert_eq!(successor.as_deref(), Some(targets[0].agent_id.as_str()))
+            }
+            other => panic!("a departure preview was expected: {other:?}"),
+        }
 
         assert_eq!(state.handle_key(KeyCode::Esc), KeyAction::Continue);
         assert_eq!(state.view, LiveView::Channels);
@@ -7563,6 +7645,96 @@ mod tests {
             state.detach.as_ref().map(|detach| detach.channel.as_str()),
             Some("remote")
         );
+    }
+
+    #[test]
+    fn every_change_waits_for_a_settled_view() {
+        let gated = [
+            OperatorAction::HistoryApply {
+                preview_id: "p".into(),
+            },
+            OperatorAction::WakeDisable {
+                binding_id: "b".into(),
+            },
+        ];
+        let mut state = LiveState::default();
+        for action in &gated {
+            assert!(state.block_for(action).is_some(), "offline: {action:?}");
+        }
+        // A rollback must work while the service is down, but not twice.
+        assert!(state.block_for(&OperatorAction::RollbackApply).is_none());
+        state.apply(snapshot(vec![remote_channel(false)]));
+        for action in &gated {
+            assert!(state.block_for(action).is_none(), "ready: {action:?}");
+        }
+        state.reconcile_required = true;
+        for action in gated
+            .iter()
+            .chain([&OperatorAction::UpdateApply, &OperatorAction::RollbackApply])
+        {
+            assert!(state.block_for(action).is_some(), "uncertain: {action:?}");
+        }
+    }
+
+    #[test]
+    fn channel_actions_name_the_profile_of_the_selected_channel() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let expected = state.selected_channel().expect("channel").profile.clone();
+        assert!(expected.is_some());
+        for (key, stop) in [('s', false), ('x', true)] {
+            let profile = match state.handle_key(KeyCode::Char(key)) {
+                KeyAction::Submit(OperatorAction::StartChannel { profile, .. }) if !stop => profile,
+                KeyAction::Submit(OperatorAction::StopChannel { profile, .. }) if stop => profile,
+                other => panic!("{key} gave {other:?}"),
+            };
+            assert_eq!(profile, expected);
+        }
+        state.handle_key(KeyCode::Char('b'));
+        assert_eq!(state.form.as_ref().expect("bind form").profile, expected);
+    }
+
+    #[test]
+    fn the_open_roster_takes_every_key() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.handle_key(KeyCode::Char('i'));
+        for key in [KeyCode::Char('x'), KeyCode::Char('z'), KeyCode::Char('q')] {
+            assert_eq!(state.handle_key(key), KeyAction::Continue);
+            assert!(state.show_roster);
+            assert_eq!(state.view, LiveView::Channels);
+        }
+        assert_eq!(state.handle_key(KeyCode::Esc), KeyAction::Continue);
+        assert!(!state.show_roster);
+        assert_eq!(state.handle_key(KeyCode::Esc), KeyAction::Quit);
+    }
+
+    #[test]
+    fn a_confirmation_shows_its_phrase_error_and_keys() {
+        let state = LiveState {
+            coord_form: Some(CoordForm {
+                kind: CoordFormKind::LifecycleConfirm {
+                    action: "purge".into(),
+                    ticket_id: "t".into(),
+                    phrase: "PURGE remote 00000000".into(),
+                },
+                fields: vec![CoordField {
+                    label: "Phrase",
+                    value: String::new(),
+                    masked: false,
+                }],
+                focus: 0,
+                channel_id: String::new(),
+                channel_name: String::new(),
+                profile: String::new(),
+                error: "word ".repeat(30),
+            }),
+            ..LiveState::default()
+        };
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("PURGE remote 00000000"), "{screen}");
+        assert_eq!(screen.matches("word").count(), 30, "{screen}");
+        assert!(screen.contains("Esc cancel"), "{screen}");
     }
 
     #[test]
@@ -8369,7 +8541,10 @@ mod tests {
         assert!(screen.contains("recent_activity 2"), "{screen}");
         assert!(screen.contains("unconfirmed"), "{screen}");
         assert!(screen.contains("2 threads · 5 messages"), "{screen}");
-        assert!(screen.contains("Preview only"), "{screen}");
+        assert!(
+            screen.contains("F removes the previewed text"),
+            "the footer names what F does: {screen}"
+        );
 
         // S previews the server scope without submitting an action.
         match state.handle_key(KeyCode::Char('s')) {

@@ -258,8 +258,8 @@ pub fn pending_ids(connection: &Connection, ids: &[String]) -> Vec<String> {
     pending
 }
 
-/// Staged rows that no live outbox row, held draft or local message attachment
-/// references. They are the only reclaimable spool files (S5-R4).
+/// Staged rows that no live outbox row, held draft, quarantined send or local
+/// message attachment references. They are the only reclaimable spool files (S5-R4).
 pub fn unreferenced_staged(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
     let mut statement = connection
         .prepare(
@@ -282,6 +282,11 @@ pub fn unreferenced_staged(connection: &Connection) -> Result<Vec<String>, Error
                AND NOT EXISTS (
                    SELECT 1 FROM upload_progress up
                    WHERE up.spool_id = s.spool_id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM sync_quarantine q
+                   WHERE EXISTS (
+                       SELECT 1 FROM json_each(q.staged_files) e
+                       WHERE json_extract(e.value, '$.spool_id') = s.spool_id))
              ORDER BY s.spool_id",
         )
         .map_err(|_| journal_error())?;

@@ -4,9 +4,8 @@
 # The operator runs this from a workstation against a host they have separately
 # authorised. It is read-only apart from a deliberate service restart and a
 # Caddy restart: it provisions nothing, creates no account, reads no
-# credential, never calls the DigitalOcean API and never contacts a real
-# identity provider. It prints a pass/fail record for the operator to copy into
-# the runbook.
+# credential and never calls the DigitalOcean API. It prints a pass/fail record
+# for the operator to copy into the runbook.
 #
 # Automated checks: TLS chain and expiry, GET /livez, internal GET /readyz,
 # listener reachability (443 public, 8787 loopback-only), a forced unit
@@ -50,7 +49,7 @@ need_arg() {
 DOMAIN=""
 HOST=""
 RESTORE_HOST=""
-EXPECTED_SCHEMA="7"
+EXPECTED_SCHEMA="18"
 
 while [ "$#" -gt 0 ]; do
 	case "$1" in

@@ -989,11 +989,13 @@ mod acceptance {
         expect(&view_b, "Joined the channel", "B join");
         expect(&view_b, "second", "B second channel");
 
-        // V: B previews departure, sees the coordinator disposition, and the
-        // typed LEAVE confirmation is required.
-        view_b.send(b"\x1b");
+        // V: B chooses who takes over, previews departure, sees the coordinator
+        // disposition, and the typed LEAVE confirmation is required.
+        // Joining already went back to the channels, where Esc would quit.
         view_b.send(b"v");
         expect(&view_b, "V · DEPARTURE", "B departure view");
+        expect(&view_b, "› No successor", "B successor choice");
+        view_b.send(b"\r");
         expect(&view_b, "Coordinator", "B departure disposition");
         expect(&view_b, "vacant", "B vacant disposition");
         expect(&view_b, "Type LEAVE", "B leave confirmation");

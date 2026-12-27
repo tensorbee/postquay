@@ -1258,6 +1258,7 @@ mod tests {
             writer: WriterClient::test_client(),
             reader,
             database: std::path::PathBuf::from("/nonexistent/server.sqlite3"),
+            readers: crate::server::db::Readers::new("/nonexistent/server.sqlite3"),
             public_origin: Some("https://comms.example.test".to_owned()),
             lifecycle: crate::server::config::LifecycleConfig::default(),
         });
@@ -1642,8 +1643,11 @@ mod tests {
         state.set_auth(crate::server::AuthRuntime {
             config: AuthConfig::default(),
             writer: WriterClient::test_client(),
-            reader: Arc::new(DbAccessTokenReader::new(&path)),
+            reader: Arc::new(DbAccessTokenReader::new(crate::server::db::Readers::new(
+                &path,
+            ))),
             database: path.clone(),
+            readers: crate::server::db::Readers::new(&path),
             public_origin: Some("https://comms.example.test".to_owned()),
             lifecycle: crate::server::config::LifecycleConfig::default(),
         });

@@ -145,11 +145,10 @@ pub async fn read(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let database = runtime.database.clone();
+    let readers = runtime.readers.clone();
     let now = state.clock().now();
     let result = tokio::task::spawn_blocking(move || {
-        let connection =
-            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
         let event_id = query.get("event_id").map(String::as_str);
         coordination::coordination_view_with(&connection, &context, &channel_id, event_id, now)
     })

@@ -29,7 +29,7 @@ export function Computers({ me }: { me: Me }) {
   const computers = useData<{ computers: Computer[] }>('/computers')
   const [link, setLink] = useState<string>()
   const [leaving, setLeaving] = useState<Computer>()
-  const { busy, error, run } = useAction()
+  const { busy, error, run, clear } = useAction()
   return (
     <Page
       title="Computers"
@@ -62,7 +62,10 @@ export function Computers({ me }: { me: Me }) {
                     variant="outline"
                     size="small"
                     aria-label={`Disconnect ${computer.name}`}
-                    onClick={() => setLeaving(computer)}
+                    onClick={() => {
+                      clear()
+                      setLeaving(computer)
+                    }}
                   >
                     Disconnect
                   </Button>
@@ -100,7 +103,10 @@ export function Computers({ me }: { me: Me }) {
 
       <Dialog
         open={leaving !== undefined}
-        onClose={() => setLeaving(undefined)}
+        onClose={() => {
+          clear()
+          setLeaving(undefined)
+        }}
         title={`Disconnect ${leaving?.name ?? ''}?`}
         description="It stops working now. A new link connects it again."
       >
@@ -118,7 +124,13 @@ export function Computers({ me }: { me: Me }) {
           >
             Disconnect
           </Button>
-          <Button variant="outline" onClick={() => setLeaving(undefined)}>
+          <Button
+            variant="outline"
+            onClick={() => {
+              clear()
+              setLeaving(undefined)
+            }}
+          >
             Keep
           </Button>
         </div>
@@ -143,7 +155,7 @@ function Keys({ me }: { me: Me }) {
   const [label, setLabel] = useState('')
   const [account, setAccount] = useState(me.account_id)
   const [days, setDays] = useState('90')
-  const { busy, error, run } = useAction()
+  const { busy, error, run, clear } = useAction()
   // A key acts as its owner, so nobody makes one for another person here.
   const workloads =
     people.data?.people.filter((person) => person.workload && person.state === 'active') ?? []
@@ -161,6 +173,7 @@ function Keys({ me }: { me: Me }) {
           <Button
             variant="outline"
             onClick={() => {
+              clear()
               setLabel('')
               setMade(undefined)
               setAdding(true)
@@ -203,7 +216,10 @@ function Keys({ me }: { me: Me }) {
       ) : null}
       <Dialog
         open={adding}
-        onClose={() => setAdding(false)}
+        onClose={() => {
+          clear()
+          setAdding(false)
+        }}
         title={made ? 'Copy the key now' : 'Create key'}
         description={
           made
