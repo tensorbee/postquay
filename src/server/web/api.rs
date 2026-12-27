@@ -1381,6 +1381,7 @@ async fn live(
     // The response is only read while the browser takes data. A task of its own
     // notices one that stopped, and gives its place back.
     let (sender, events) = tokio::sync::mpsc::channel(4);
+    let mut stopping = live.stopping.clone();
     tokio::spawn(async move {
         loop {
             let event = tokio::select! {
@@ -1388,11 +1389,7 @@ async fn live(
                 event = next_event(&mut live) => event,
             };
             let Some(event) = event else { break };
-            let sent = sender.send(Ok::<_, Infallible>(event));
-            if !matches!(
-                tokio::time::timeout(stream::SEND_TIMEOUT, sent).await,
-                Ok(Ok(()))
-            ) {
+            if !deliver(&sender, Ok::<_, Infallible>(event), &mut stopping).await {
                 break;
             }
         }
@@ -1403,6 +1400,21 @@ async fn live(
     Sse::new(events)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// Hand one event to the connection. `false` when it must end: the browser
+/// stopped reading, or the server is stopping and waits for nobody.
+async fn deliver<T>(
+    sender: &tokio::sync::mpsc::Sender<T>,
+    event: T,
+    stopping: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        _ = stopping.wait_for(|stopping| *stopping) => false,
+        sent = tokio::time::timeout(stream::SEND_TIMEOUT, sender.send(event)) => {
+            matches!(sent, Ok(Ok(())))
+        }
+    }
 }
 
 /// The next thing to tell the page, or `None` when the connection must end.
@@ -1469,4 +1481,25 @@ async fn still_visible(live: &Live, channel_id: Option<String>) -> Option<bool> 
         })
         .await
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A browser that stopped reading must not hold up a server that stops.
+    #[tokio::test]
+    async fn a_stopping_server_does_not_wait_for_a_slow_browser() {
+        let (stop, mut stopping) = tokio::sync::watch::channel(false);
+        let (sender, mut events) = tokio::sync::mpsc::channel(1);
+        assert!(deliver(&sender, 1, &mut stopping).await);
+        let started = Instant::now();
+        let waiting = tokio::spawn(async move { deliver(&sender, 2, &mut stopping).await });
+        tokio::task::yield_now().await;
+        stop.send(true).expect("stop");
+        assert!(!waiting.await.expect("deliver"));
+        assert!(started.elapsed() < stream::SEND_TIMEOUT / 2);
+        assert_eq!(events.recv().await, Some(1));
+        assert_eq!(events.recv().await, None);
+    }
 }

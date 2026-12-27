@@ -110,7 +110,7 @@ fn work_ids(
 }
 
 /// Read one channel's ordered threads, files and exclusion facts inside the
-/// caller's transaction.
+/// caller's transaction; `only` limits it to these threads.
 fn load_input(
     transaction: &Transaction<'_>,
     channel_id: &str,
@@ -118,29 +118,65 @@ fn load_input(
     high_water_seq: i64,
     now_text: &str,
     legal_hold: bool,
+    only: Option<&[String]>,
 ) -> Result<(RetentionInput, Value), AuthError> {
+    let only = only.map(|threads| json!(threads).to_string());
+    let threads_wanted = if only.is_some() {
+        "thread_id IN (SELECT value FROM json_each(?2))"
+    } else {
+        "?2 IS NULL"
+    };
+    // For a few threads the receipt of each message names its event. If one has
+    // none, the events themselves are read below, as they are for all threads.
+    const BY_RECEIPT: &str = "message_receipts r
+         CROSS JOIN events e
+              ON e.channel_id = r.channel_id AND e.seq = r.seq AND e.kind = 'message_published'
+         WHERE r.channel_id = m.channel_id AND r.message_id = m.message_id";
+    let by_receipt = only.is_some()
+        && !transaction
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM messages m
+                     WHERE m.channel_id = ?1 AND m.{threads_wanted}
+                       AND NOT EXISTS (SELECT 1 FROM {BY_RECEIPT}))"
+                ),
+                params![channel_id, only],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|_| AuthError::Internal)?;
     // Read the published events once in sequence order, bounded by the
     // high-water mark, rather than joining every message to the event payload.
     // The event carries the server-assigned commit time and actor.
     let mut published: HashMap<String, (i64, Option<String>)> = HashMap::new();
     {
         let mut statement = transaction
-            .prepare(
+            .prepare(&if by_receipt {
+                format!(
+                    "SELECT m.message_id, e.seq, e.actor_account_id
+                     FROM messages m CROSS JOIN {BY_RECEIPT}
+                       AND m.channel_id = ?1 AND m.{threads_wanted} AND e.seq <= ?3"
+                )
+            } else {
                 "SELECT json_extract(payload, '$.message_id'), seq, actor_account_id
                  FROM events
                  WHERE channel_id = ?1 AND kind = 'message_published' AND seq <= ?2
-                 ORDER BY seq",
-            )
-            .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![channel_id, high_water_seq], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
+                 ORDER BY seq"
+                    .to_owned()
             })
             .map_err(|_| AuthError::Internal)?;
+        let read = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        };
+        let rows = if by_receipt {
+            statement.query_map(params![channel_id, only, high_water_seq], read)
+        } else {
+            statement.query_map(params![channel_id, high_water_seq], read)
+        };
+        let rows = rows.map_err(|_| AuthError::Internal)?;
         for row in rows {
             let (message_id, seq, actor) = row.map_err(|_| AuthError::Internal)?;
             if let Some(message_id) = message_id {
@@ -151,16 +187,16 @@ fn load_input(
     let mut threads: BTreeMap<String, Vec<RetentionMessage>> = BTreeMap::new();
     {
         let mut statement = transaction
-            .prepare(
+            .prepare(&format!(
                 "SELECT message_id, thread_id, parent_id, sender_agent_id,
                         kind, requires_response, created_at
                  FROM messages
-                 WHERE channel_id = ?1
-                 ORDER BY thread_id, message_id",
-            )
+                 WHERE channel_id = ?1 AND {threads_wanted}
+                 ORDER BY thread_id, message_id"
+            ))
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id], |row| {
+            .query_map(params![channel_id, only], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -379,18 +415,26 @@ fn load_input(
 
     // Server files: one blob per attachment, so a unique blob is reclaimable
     // only when its message's thread is eligible.
+    let messages_wanted = only
+        .is_some()
+        .then(|| json!(thread_of_message.keys().collect::<Vec<_>>()).to_string());
     let mut attachments: Vec<RetentionAttachment> = Vec::new();
     {
         let mut statement = transaction
-            .prepare(
+            .prepare(&format!(
                 "SELECT a.blob_id, b.size_bytes, a.message_id
                  FROM message_attachments a
                  JOIN blobs b ON b.channel_id = a.channel_id AND b.blob_id = a.blob_id
-                 WHERE a.channel_id = ?1",
-            )
+                 WHERE a.channel_id = ?1 AND {}",
+                if only.is_some() {
+                    "a.message_id IN (SELECT value FROM json_each(?2))"
+                } else {
+                    threads_wanted
+                }
+            ))
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id], |row| {
+            .query_map(params![channel_id, messages_wanted], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
@@ -570,6 +614,7 @@ pub fn preview(
         high_water_seq,
         &now_text,
         settings.legal_hold,
+        None,
     )?;
     let result = retention::evaluate(&retention_input);
     let reason_counts = result
@@ -1093,7 +1138,7 @@ fn operator_qualifies(
         .query_row(
             "SELECT role FROM channel_memberships
              WHERE channel_id = ?1 AND account_id = ?2 AND state = 'active'
-             LIMIT 1",
+             ORDER BY role = 'admin' DESC LIMIT 1",
             params![channel_id, account_id],
             |row| row.get(0),
         )
@@ -1287,6 +1332,7 @@ pub fn trim_request(
         preview.high_water_seq,
         &now_text,
         settings.legal_hold,
+        None,
     )?;
     let result = retention::evaluate(&retention_input);
     if result.digest != preview.eligible_digest {
@@ -1789,6 +1835,41 @@ fn fail_trim_job(
     Ok(())
 }
 
+/// The messages of one thread, newest first, so replies come before the root.
+pub(super) fn messages_of_thread(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    thread_id: &str,
+) -> Result<Vec<String>, AuthError> {
+    let mut statement = transaction
+        .prepare(
+            "SELECT message_id FROM messages
+             WHERE channel_id = ?1 AND thread_id = ?2 ORDER BY rowid DESC",
+        )
+        .map_err(|_| AuthError::Internal)?;
+    statement
+        .query_map(params![channel_id, thread_id], |row| row.get(0))
+        .and_then(Iterator::collect)
+        .map_err(|_| AuthError::Internal)
+}
+
+/// Run one deletion for each message (`?1` the channel, `?2` the message). With
+/// the thread in a subquery instead, SQLite reads every message of the channel.
+pub(super) fn delete_for_messages(
+    transaction: &Transaction<'_>,
+    sql: &str,
+    channel_id: &str,
+    message_ids: &[String],
+) -> Result<(), AuthError> {
+    let mut statement = transaction.prepare(sql).map_err(|_| AuthError::Internal)?;
+    for message_id in message_ids {
+        statement
+            .execute(params![channel_id, message_id])
+            .map_err(|_| AuthError::Internal)?;
+    }
+    Ok(())
+}
+
 /// Delete one eligible thread in FK-safe order and record one retirement row
 /// per message. Every step is idempotent by message and thread ID so a restart
 /// repeats nothing that already committed.
@@ -1798,27 +1879,14 @@ fn retire_thread(
     thread_id: &str,
     now_text: &str,
 ) -> Result<i64, AuthError> {
+    let message_ids = messages_of_thread(transaction, &job.channel_id, thread_id)?;
+    let of_each_message =
+        |sql: &str| delete_for_messages(transaction, sql, &job.channel_id, &message_ids);
     // (b) effects, then claims, then the root's work assignment.
-    transaction
-        .execute(
-            "DELETE FROM claim_effects
-             WHERE channel_id = ?1 AND message_id IN (
-                 SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2
-             )",
-            params![&job.channel_id, thread_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    transaction
-        .execute(
-            "DELETE FROM claims
-             WHERE channel_id = ?1 AND state <> 'active' AND message_id IN (
-                 SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2
-             )",
-            params![&job.channel_id, thread_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
+    of_each_message("DELETE FROM claim_effects WHERE channel_id = ?1 AND message_id = ?2")?;
+    of_each_message(
+        "DELETE FROM claims WHERE channel_id = ?1 AND message_id = ?2 AND state <> 'active'",
+    )?;
     transaction
         .execute(
             "DELETE FROM work_assignments WHERE channel_id = ?1 AND work_id = ?2",
@@ -1826,31 +1894,7 @@ fn retire_thread(
         )
         .map_err(|_| AuthError::Internal)?;
     // (b) attachments, then replies before the root.
-    transaction
-        .execute(
-            "DELETE FROM message_attachments
-             WHERE channel_id = ?1 AND message_id IN (
-                 SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2
-             )",
-            params![&job.channel_id, thread_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let message_ids: Vec<String> = {
-        let mut statement = transaction
-            .prepare(
-                "SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2 ORDER BY rowid DESC",
-            )
-            .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![&job.channel_id, thread_id], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(|_| AuthError::Internal)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| AuthError::Internal)?
-    };
+    of_each_message("DELETE FROM message_attachments WHERE channel_id = ?1 AND message_id = ?2")?;
     for message_id in &message_ids {
         transaction
             .execute(
@@ -1984,6 +2028,9 @@ fn retire_batch(
         )?;
         return Ok(TrimStepAction::Continue);
     }
+    // The writer has nothing else to do meanwhile, so read only this batch. One
+    // thread never decides about another.
+    let threads: Vec<String> = pending.iter().map(|(thread, _)| thread.clone()).collect();
     let (retention_input, _counts) = load_input(
         transaction,
         &job.channel_id,
@@ -1991,6 +2038,7 @@ fn retire_batch(
         job.high_water_seq,
         now_text,
         legal_hold,
+        Some(&threads),
     )?;
     let result = retention::evaluate(&retention_input);
     let eligible: BTreeSet<&str> = result.eligible_threads.iter().map(String::as_str).collect();
@@ -3808,6 +3856,7 @@ pub fn policy_status(
         channel.head_seq,
         &now_text,
         settings.legal_hold,
+        None,
     )?;
     let estimate = retention::evaluate(&retention_input);
     let mut body = match &row {
@@ -4038,6 +4087,7 @@ pub fn policy_run(
         head_seq,
         &now_text,
         settings.legal_hold,
+        None,
     )?;
     let result = retention::evaluate(&retention_input);
     if result.counts.threads > policy.max_batch_threads
@@ -4409,6 +4459,131 @@ mod tests {
         assert_eq!(removed.bytes, 9);
         assert_eq!(removed.handled, vec![blob.clone()]);
         assert!(!path.exists());
+    }
+
+    /// The one writer retires a batch, so a long history must not cost more.
+    #[test]
+    fn a_batch_of_a_trim_reads_only_its_own_threads() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let (mut connection, channel_id, org_id, _, now) = fixture();
+        let now_text = rfc3339_utc(now);
+        let job_id = Uuid::new_v4().to_string();
+        insert_trim_job(
+            &connection,
+            &job_id,
+            &channel_id,
+            &org_id,
+            "retiring",
+            &now_text,
+        );
+        let first: i64 = connection
+            .query_row(
+                "SELECT head_seq + 1 FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .expect("head");
+        connection
+            .execute(
+                "INSERT INTO channel_lifecycle (channel_id, phase, updated_at)
+                 VALUES (?1, 'open', ?2)
+                 ON CONFLICT(channel_id) DO UPDATE SET phase = 'open'",
+                params![channel_id, now_text],
+            )
+            .expect("open");
+        let transaction = connection.transaction().expect("transaction");
+        let count = 2 * TRIM_BATCH_THREADS as i64 + 2_000;
+        for index in 0..count {
+            let id = Uuid::new_v4().to_string();
+            transaction
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, sender_agent_id, kind,
+                      requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, ?3, 'status', 0, 's', 'b', ?4)",
+                    params![channel_id, id, AGENT, now_text],
+                )
+                .expect("message");
+            let seq = first + index;
+            crate::server::events::append_in_transaction(
+                &transaction,
+                &channel_id,
+                "message_published",
+                &json!({ "message_id": id }).to_string(),
+                None,
+                &now_text,
+            )
+            .expect("event");
+            transaction
+                .execute(
+                    "INSERT INTO message_receipts
+                     (channel_id, sender_agent_id, operation_id, digest, message_id, seq,
+                      created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        channel_id,
+                        AGENT,
+                        Uuid::new_v4().to_string(),
+                        "a".repeat(64),
+                        id,
+                        seq,
+                        now_text
+                    ],
+                )
+                .expect("receipt");
+            // The last ones are named too, and were published after the preview.
+            if index < TRIM_BATCH_THREADS as i64 - 2 || index >= count - 2 {
+                transaction
+                    .execute(
+                        "INSERT INTO trim_items (job_id, thread_id, size_bytes, state, reason)
+                         VALUES (?1, ?2, 1, 'pending', NULL)",
+                        params![job_id, id],
+                    )
+                    .expect("item");
+            }
+        }
+        let job = TrimJobRow {
+            job_id: job_id.clone(),
+            channel_id: channel_id.clone(),
+            org_id,
+            source: "operator".to_owned(),
+            actor_account_id: Some(ACCOUNT.to_owned()),
+            retention_revision: 0,
+            cutoff: "2030-01-01T00:00:00Z".to_owned(),
+            high_water_seq: first + count - 3,
+            phase: "retiring".to_owned(),
+            checkpoint_json: "{\"phase\":\"retiring\"}".to_owned(),
+            error_class: None,
+        };
+        let steps = std::sync::Arc::new(AtomicI64::new(0));
+        let counter = steps.clone();
+        transaction.commit().expect("commit");
+        connection
+            .progress_handler(
+                100,
+                Some(move || {
+                    counter.fetch_add(100, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .expect("count steps");
+        let transaction = connection.transaction().expect("transaction");
+        let qualifies = operator_qualifies(&transaction, &job.org_id, &channel_id, ACCOUNT);
+        assert!(qualifies.expect("operator"));
+        let action = retire_batch(&transaction, &job, &now_text, false).expect("batch");
+        assert!(matches!(action, TrimStepAction::Continue));
+        let taken = steps.load(Ordering::Relaxed);
+        let states: String = transaction
+            .query_row(
+                "SELECT group_concat(state || n) FROM (SELECT state, count(*) AS n
+                 FROM trim_items GROUP BY state ORDER BY state)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("states");
+        assert_eq!(states, "retired48,skipped2");
+        // About 500 steps for each thread of the batch, and none for the others.
+        assert!(taken < 20 * count, "{taken} steps for {count} messages");
     }
 
     #[test]
@@ -5465,6 +5640,48 @@ mod tests {
         };
         approved_change(connection, context, &input, now).expect("grant");
         phrase
+    }
+
+    #[test]
+    fn an_administrator_with_another_agent_still_qualifies() {
+        let (mut connection, channel_id, org_id, _context, now) = fixture();
+        let now_text = rfc3339_utc(now);
+        connection
+            .execute_batch(&format!(
+                "UPDATE org_memberships SET role = 'member';
+                 INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000001', '{channel_id}', '{ACCOUNT}',
+                         'active', '{now_text}');
+                 UPDATE channel_memberships SET role = 'member';
+                 INSERT INTO channel_memberships
+                 (channel_id, agent_id, account_id, device_id, role, visible_from_seq, state,
+                  joined_at)
+                 VALUES ('{channel_id}', '00000000-0000-4000-8000-000000000001', '{ACCOUNT}',
+                         '{DEVICE}', 'member', 1, 'active', '{now_text}');"
+            ))
+            .expect("a second agent");
+        let agents: Vec<String> = connection
+            .prepare("SELECT agent_id FROM channel_memberships")
+            .expect("agents")
+            .query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("ids");
+        assert_eq!(agents.len(), 2);
+        // Whichever of the two rows comes first, one administrator is enough.
+        for admin in &agents {
+            connection
+                .execute(
+                    "UPDATE channel_memberships
+                     SET role = CASE agent_id WHEN ?1 THEN 'admin' ELSE 'member' END",
+                    params![admin],
+                )
+                .expect("roles");
+            let transaction = connection.transaction().expect("transaction");
+            assert!(
+                operator_qualifies(&transaction, &org_id, &channel_id, ACCOUNT).expect("qualifies")
+            );
+        }
     }
 
     #[test]

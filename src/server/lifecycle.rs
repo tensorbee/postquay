@@ -752,6 +752,21 @@ pub fn archive(
         .map_err(|_| AuthError::Internal)?;
     coordination::end_all_active_for_archive(&transaction, &channel.channel_id)?;
     let attribution = sessions::attribution_for(&transaction, context, &channel.channel_id)?;
+    // Nobody can renew, release or end anything until a restore, so it ends
+    // now. An action that was under way is kept as uncertain.
+    transaction
+        .execute(
+            "UPDATE agent_sessions SET ended_at = ?1
+             WHERE channel_id = ?2 AND ended_at IS NULL AND revoked_at IS NULL",
+            params![now_text, &channel.channel_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    crate::server::claims::end_claims_of_closed_sessions(
+        &transaction,
+        "s.channel_id = ?1",
+        &[&channel.channel_id],
+        &now_text,
+    )?;
     let payload = json!({
         "archived_at": now_text,
         "restore_deadline": restore_deadline,

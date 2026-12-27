@@ -122,6 +122,7 @@ impl CoordinationCache {
                     .iter()
                     .filter(|receipt| {
                         receipt.get("notice").and_then(Value::as_str) == Some("stand_down")
+                            && crate::workers::receipt_is_for(receipt, self_agent_id.as_deref())
                     })
                     .filter_map(|receipt| {
                         Some(StandDownReceipt {

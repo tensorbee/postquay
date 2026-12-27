@@ -882,6 +882,15 @@ fn archive_freezes_writes_and_keeps_the_coordinator() {
     assert_eq!(status, 201, "{claimed}");
     let claim_lease = claimed["lease_id"].as_str().expect("lease").to_owned();
     let claim_fencing = claimed["fencing"].as_i64().expect("fencing");
+    let (status, recorded) = effect(
+        server,
+        &world.member_token,
+        channel_id,
+        &claim_lease,
+        &world.member_session,
+        claim_fencing,
+    );
+    assert_eq!(status, 201, "{recorded}");
 
     // Upload A is in progress; upload B is complete but unpublished.
     let in_progress_bytes = chunk_bytes(0, MIB as usize);
@@ -1030,6 +1039,34 @@ fn archive_freezes_writes_and_keeps_the_coordinator() {
     );
     assert_eq!(lease_states(server, channel_id), vec!["ended".to_owned()]);
     assert_eq!(count(server, "notice_receipts", channel_id), notices_before);
+    // Nobody could end these later, so they end with it. The action that was
+    // under way is kept for somebody to look into.
+    let database = rusqlite::Connection::open(server.database()).expect("database");
+    let number = |sql: &str| -> i64 {
+        database
+            .query_row(sql, rusqlite::params![channel_id], |row| row.get(0))
+            .expect(sql)
+    };
+    for open in [
+        "SELECT count(*) FROM agent_sessions WHERE channel_id = ?1 AND ended_at IS NULL",
+        "SELECT count(*) FROM claims WHERE channel_id = ?1 AND state = 'active'",
+        "SELECT count(*) FROM claim_effects WHERE channel_id = ?1 AND phase <> 'uncertain'",
+    ] {
+        assert_eq!(number(open), 0, "{open}");
+    }
+    assert_eq!(
+        number("SELECT count(*) FROM claim_effects WHERE channel_id = ?1"),
+        1
+    );
+    drop(database);
+    let (status, refused) = post(
+        server.address,
+        &format!("/v1/sessions/{}/heartbeat", world.member_session),
+        &json!({}),
+        Some(&world.member_token),
+    );
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("channel_not_open"));
     let mut actions = audit_actions(server, channel_id);
     actions.sort();
     assert_eq!(actions, vec!["archive", "preview"]);
@@ -1509,6 +1546,8 @@ fn restore_revokes_invitations_vacates_the_coordinator_and_fences_old_generation
     );
     assert_eq!(status, 409, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("stale_generation"));
+    // The archive ended every session, so the agent starts a new one.
+    let session = create_session(server, &world.member_token, channel_id, &world.member_agent);
     let (status, published) = publish(
         server,
         &world.member_token,
@@ -1517,7 +1556,7 @@ fn restore_revokes_invitations_vacates_the_coordinator_and_fences_old_generation
             &uuid::Uuid::new_v4().to_string(),
             &uuid::Uuid::new_v4().to_string(),
             3,
-            &world.member_session,
+            &session,
             "infra",
         ),
     );

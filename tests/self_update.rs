@@ -203,12 +203,6 @@ fn sign_rotation(mirror: &Path, rotation: &Value, key: &Path) {
     );
 }
 
-fn remove_rotation(mirror: &Path) {
-    let directory = mirror.join(target()).join("stable");
-    let _ = fs::remove_file(directory.join("rotation.json"));
-    let _ = fs::remove_file(directory.join("rotation.json.sig"));
-}
-
 /// Build 0.1.1 then 0.1.0 so `stable` first points at 0.1.0 while both release
 /// directories exist. Promoting 0.1.1 again rebuilds the same deterministic
 /// archive and moves `stable` to it.
@@ -675,8 +669,10 @@ fn a_signed_rotation_is_persisted_and_used_for_the_next_release() {
         "{value}"
     );
 
+    // The rotation stays where it is for computers that still need it.
+    let check = run_installed(&directory, &["self", "update", "--check", "--json"]);
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
     // The new key verifies the next release; the revoked old key is refused.
-    remove_rotation(&mirror);
     build_release_with_key_id(
         &mirror,
         "0.1.2",
@@ -990,4 +986,54 @@ fn a_failed_update_starts_the_previous_service_again() {
 fn set_executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make it executable");
+}
+
+/// A release that fails its checks leaves nothing behind, and that includes the
+/// keys it came with. The install record would not know them, so the program
+/// could neither be updated nor removed.
+#[test]
+fn a_failed_update_with_new_keys_can_be_repeated_and_uninstalled() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    let (new_key, new_public) = keypair(&directory);
+    let broken = directory.join("broken-postquay");
+    fs::write(&broken, "#!/bin/sh\nexit 1\n").expect("write the broken release");
+    set_executable(&broken);
+    let publish = |sequence: u64, version: &str, binary: &Path| {
+        build_release_with_key_id(
+            &mirror,
+            version,
+            sequence,
+            binary,
+            &new_key,
+            "new-key",
+            "2099-01-01T00:00:00Z",
+        );
+    };
+    publish(2, "0.1.1", &broken);
+    let rotation = json!({
+        "format_version": 1,
+        "rotation_seq": 1,
+        "add_keys": [{
+            "key_id": "new-key",
+            "algorithm": "ssh-ed25519",
+            "public_key": fs::read_to_string(&new_public).expect("public key").trim(),
+            "not_before": null,
+            "not_after": null
+        }],
+        "revoke_keys": ["test-key"]
+    });
+    sign_rotation(&mirror, &rotation, &key);
+    let keys = install_root(&directory).join("trust/keys.json");
+    let before = fs::read(&keys).expect("keys");
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_error(&output, "update_health_failed", 8);
+    assert_eq!(fs::read(&keys).expect("keys"), before);
+
+    publish(3, "0.1.2", &binary);
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(read_json(&keys)["rotation_seq"].as_u64(), Some(1));
+    let output = run_installed(&directory, &["uninstall", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
 }

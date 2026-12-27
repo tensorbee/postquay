@@ -265,7 +265,12 @@ mod macos {
         let root = install_root
             .to_str()
             .ok_or_else(|| SupervisorError::Invalid("the install root is not UTF-8".into()))?;
-        if !String::from_utf8_lossy(&content).contains(root) {
+        // The program it starts, not merely a path that begins alike.
+        let text = String::from_utf8_lossy(&content);
+        if !["current", "releases"]
+            .iter()
+            .any(|place| text.contains(&format!("<string>{}/{place}/", xml_escape(root))))
+        {
             return Ok(None);
         }
         fs::remove_file(&plist)?;
@@ -462,6 +467,31 @@ mod macos {
             shell_quote(path)
         ))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_the_install_that_registered_it_removes_the_login_item() {
+            let home = tempfile::tempdir().expect("home");
+            let state = home.path().join("state");
+            for name in ["pq-staging", "pq & \"co\" %d $e"] {
+                let root = home.path().join(name);
+                let exe = root.join("current/postquay");
+                install_at(home.path(), &exe, &state).expect("install");
+                for other in ["pq", "pq-stag", "state"] {
+                    let other = home.path().join(other);
+                    let removed = uninstall_for_install_at(home.path(), &other).expect("other");
+                    assert!(removed.is_none(), "{name}");
+                }
+                let removed = uninstall_for_install_at(home.path(), &root).expect("own");
+                assert!(removed.is_some_and(|removal| removal.changed), "{name}");
+                let again = uninstall_for_install_at(home.path(), &root).expect("again");
+                assert!(again.is_none(), "{name}");
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -618,7 +648,10 @@ mod linux {
         let root = install_root
             .to_str()
             .ok_or_else(|| SupervisorError::Invalid("the install root is not UTF-8".into()))?;
-        if !String::from_utf8_lossy(&content).contains(root) {
+        // The program it starts, not merely a path that begins alike.
+        let quoted = quote(root);
+        let start = format!("\nExecStart={}/", quoted.trim_end_matches('"'));
+        if !String::from_utf8_lossy(&content).contains(&start) {
             return Ok(None);
         }
         let mut changed = false;
@@ -909,6 +942,26 @@ mod linux {
 
             let again = uninstall_at(config.path()).unwrap();
             assert!(!again.changed);
+        }
+
+        #[test]
+        fn only_the_install_that_registered_it_removes_the_login_item() {
+            let home = tempfile::tempdir().expect("home");
+            let state = home.path().join("state");
+            for name in ["pq-staging", "pq & \"co\" %d $e"] {
+                let root = home.path().join(name);
+                let exe = root.join("current/postquay");
+                install_at(home.path(), &exe, &state).expect("install");
+                for other in ["pq", "pq-stag", "state"] {
+                    let other = home.path().join(other);
+                    let removed = uninstall_for_install_at(home.path(), &other).expect("other");
+                    assert!(removed.is_none(), "{name}");
+                }
+                let removed = uninstall_for_install_at(home.path(), &root).expect("own");
+                assert!(removed.is_some_and(|removal| removal.changed), "{name}");
+                let again = uninstall_for_install_at(home.path(), &root).expect("again");
+                assert!(again.is_none(), "{name}");
+            }
         }
 
         #[test]

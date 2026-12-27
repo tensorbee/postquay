@@ -1,0 +1,550 @@
+{
+ "checks_run": [
+  "Static code and schema audit only; no build, cargo test, benchmark, or runtime execution was performed because the review sandbox is read-only and has no network.",
+  "Verified every earlier 1-local-core fix and its regression test directly in the current checkout sources against review-context/findings.md, baseline.md, evidence.md, and coverage.md.",
+  "Full end-to-end static trace of local service dispatch, IPC framing, session authorization, journal transactions, outbox/upload/hydration/reconcile state machines, detach/quarantine lifecycle, spool quota reclamation, and local retention."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "src/service.rs",
+   "note": "Read all 20,233 non-test lines plus all regression tests in mod tests (lines 20233-30471). Found LC3-01, LC3-02, LC3-03, LC3-04."
+  },
+  {
+   "depth": "full",
+   "module": "src/messages.rs",
+   "note": "Read all 5,936 lines including tests. Found LC3-02 and LC3-06."
+  },
+  {
+   "depth": "full",
+   "module": "src/bindings.rs",
+   "note": "Read all 2,296 lines including tests. Found LC3-04 and LC3-05."
+  },
+  {
+   "depth": "full",
+   "module": "src/journal.rs",
+   "note": "Read all non-test code (lines 1-940) and migration/schema verification logic plus src/schema.sql, src/schema_009.sql, and src/schema_020.sql."
+  },
+  {
+   "depth": "full",
+   "module": "src/domain.rs",
+   "note": "Read all non-test code (lines 1-1520). Verified ErrorBody codes and unified exit-code mapping."
+  },
+  {
+   "depth": "full",
+   "module": "src/contract.rs",
+   "note": "Read all 471 lines including tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/ipc/mod.rs",
+   "note": "Read all 187 lines."
+  },
+  {
+   "depth": "full",
+   "module": "src/ipc/unix.rs",
+   "note": "Read all 688 lines including tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/retention.rs",
+   "note": "Read all 3,018 lines including tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/spool.rs",
+   "note": "Read all non-test code and tests (lines 1-800)."
+  },
+  {
+   "depth": "full",
+   "module": "src/file_io.rs",
+   "note": "Read all non-test code and tests (lines 1-800)."
+  },
+  {
+   "depth": "full",
+   "module": "src/profiles.rs",
+   "note": "Read all 889 lines including tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/session.rs",
+   "note": "Read all 1,104 lines including tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/sync_quarantine.rs",
+   "note": "Read all 608 lines including tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/claims.rs",
+   "note": "Read all 546 lines including tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/attachments.rs",
+   "note": "Read all non-test code (lines 1-800)."
+  },
+  {
+   "depth": "partial",
+   "module": "src/workers.rs",
+   "note": "Read lines 1-5600 covering WorkerRegistry, per-profile upload/download/main worker queues, publish_message, reconcile_publish, reserve_upload, upload_chunk, upload_status, complete_upload, download_attachment, fetch_operation, queue_reconcile, held_reason, archived_refusal, and worker tests. Did not read remaining unit tests lines 5601-7811."
+  },
+  {
+   "depth": "partial",
+   "module": "src/sync.rs",
+   "note": "Read lines 1-800 covering SyncRuntime, targets, purge/retirement gating, and cursor state. Did not read full event/snapshot ingestion implementation beyond interaction points."
+  },
+  {
+   "depth": "partial",
+   "module": "src/snapshot.rs",
+   "note": "Read lines 1-1200 covering CoordinationCache, snapshot queries, and FROM_EVENTS thread queries."
+  },
+  {
+   "depth": "partial",
+   "module": "src/legacy/adapter.rs",
+   "note": "Read lines 1-800 and 1100-2200 covering LegacyRuntime idle sleep, messages_on_share, enqueue_publication, and apply_ingest. Did not read lines 801-1099 or tests 2201-3064."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-005",
+   "note": "Verified fixed in src/messages.rs::complete_progress (updates only manifest_index = ?4). Regression test finishing_one_file_leaves_the_others_to_upload inserts 3 files, completes index 1, and asserts indexes 2 and 3 remain reserved at offset 0; would genuinely fail before fix."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-006",
+   "note": "Verified fixed in src/service.rs::PendingUpload::poll (lines 4342-4395): session expiry/revocation is no longer rechecked during background upload; only profile sign-out/reauth/locked, barriers, and channel_running are checked."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-007",
+   "note": "Verified fixed in src/messages.rs::validate_local_reply (checks EXISTS(SELECT 1 FROM outbox WHERE ...) before thread-resolved/state checks). Regression test repeating_a_reply_or_resolution_returns_the_first_receipt genuinely exercises repeating a resolution and reply after resolution plus conflicting content refusal."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-008",
+   "note": "Verified fixed in src/service.rs:8169-8170 (reply reject_fields allows lease_id and fencing) and src/messages.rs:513-523 (validates paired lease_id/fencing for remote replies, rejects for local)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-011",
+   "note": "Verified fixed in src/session.rs::Sessions::create (lines 156-168 evicts oldest revoked_at entry when grants.len() >= MAX_SESSIONS). Regression test ended_sessions_do_not_use_up_the_limit creates and revokes MAX_SESSIONS+10 sessions then creates MAX_SESSIONS active sessions and verifies limit on the next."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-014",
+   "note": "Verified fixed in src/retention.rs:655-672 and src/legacy/adapter.rs::messages_on_share (UNION of legacy_ingest, legacy_import_messages, and published legacy_publish). Regression test an_attached_share_only_frees_messages_it_holds verifies pre-attach and pending-publish messages stay local_only_history."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-016",
+   "note": "Verified fixed in src/ipc/unix.rs:22-60 (100 ms READ_SLICE loop retries WouldBlock/TimedOut until waiting_since.elapsed() >= timeout). Regression test verified in src/ipc/unix.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-018",
+   "note": "Verified fixed in src/service.rs (IDLE_POLL=100ms, LegacyRuntime sleeps IDLE=3600s when no adapters attached) and src/workers.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-021",
+   "note": "Verified fixed via schema 20 (src/schema_020.sql events_by_message index) and PQ-075 follow-up in src/messages.rs and src/snapshot.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-041",
+   "note": "Verified fixed in src/service.rs:15950-15975 and src/workers.rs::fetch_operation (passes channel_id, agent_id, message_id, operation_id and verifies returned message_id matches before settling)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-058",
+   "note": "Verified fixed in src/messages.rs::wrong_field (names field without echoing value). Regression test a_wrong_field_is_named_without_its_value verifies offending value is absent."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-062",
+   "note": "Verified fixed in src/service.rs:6022-6027 (sync_runtime.remote_full / imports_full checked in dispatch_async before work starts) and src/service.rs:5701-5710 (downloads_full checked before mark_hydrating). Regression test a_full_service_refuses_before_it_starts_remote_work verifies 0 outbox rows on service_busy."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-063",
+   "note": "Verified fixed in src/messages.rs::resubmit_commit (DELETE checks affected rows == 1 before inserting replacement outbox row). Regression test a_message_discarded_during_a_resubmit_stays_discarded covers queued, held, and accepted transitions."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-064",
+   "note": "Partially fixed: queue_discard (src/service.rs:6350) and queue_resubmit (src/service.rs:16117) check sync_runtime.being_sent and are covered by a_message_on_its_way_cannot_be_discarded, but channel_detach --discard-pending/--keep-held omits the being_sent check; reported as LC3-04."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-065",
+   "note": "Verified fixed in src/messages.rs::discard (deletes upload_progress for both held and queued discards) and src/service.rs:6354-6356 (calls spool::reclaim). Regression test discarding_a_queued_message_removes_its_attachment_copies verifies both tables reach 0."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-066",
+   "note": "Verified fixed in src/retention.rs:709 (reads reply_to from outbox and held_drafts payloads). Regression test the_local_adapter_selects_a_resolved_thread_and_counts_one_unique_file now inserts reply_to and verifies queued_work protection."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-067",
+   "note": "Verified fixed in src/service.rs::background_queue_reconcile (reconcile_waiting tracks channels awaiting purge/retirement checks and re-inserts profile_id into reconcile_due once ready). Regression test a_channel_that_is_ready_later_still_gets_its_queue_sent genuinely exercises staggered channel readiness."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-068",
+   "note": "Verified fixed in src/service.rs::keep_for_a_late_result (lines 5950-5970 give mutating jobs one LATE_RESULT_TIMEOUT extension). Regression test a_late_queue_result_is_awaited_once_more_but_a_late_read_is_not verifies extension once for mutations and none for reads."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-075",
+   "note": "Verified fixed in src/messages.rs::addressed_from (switches between FROM_MESSAGES <= 500 and FROM_EVENTS > 500) and src/snapshot.rs (uses FROM_EVENTS ORDER BY e.sequence DESC LIMIT ?2). Regression test an_inbox_stays_cheap_in_a_busy_channel uses SQLite progress_handler step counts for both busy and quiet agents."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-076",
+   "note": "Verified fixed via outbox_by_operation index in src/schema_020.sql and verified in src/messages.rs tests."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-077",
+   "note": "Incomplete fix: PendingUpload::resume_after_break (src/service.rs:4872-4901) keeps allow_queue: true rows after 12 attempts, but PendingUpload::handle_report never propagates WorkerStatus::Offline and resume_uploads has no retry_at cooldown, causing an immediate respawn loop on the same daemon tick whenever profile_sendable remains true; regression test only polls PendingUpload in isolation. Reported as LC3-03."
+  },
+  {
+   "depth": "full",
+   "module": "LC-001",
+   "note": "Verified fixed in src/profiles.rs:387-419 (pause_profile_channels and resume_profile_channels skip purged, membership_revoked, archived, detached, provisioning). Regression test signing_in_again_never_revives_a_channel_that_is_gone checks all 5 states."
+  },
+  {
+   "depth": "full",
+   "module": "LC-002",
+   "note": "Verified fixed in src/bindings.rs:458-464 (channel_cache_files deletion is now guarded by if cache_cleared). Note: still has no dedicated unit test verifying cache files remain on disk without --remove-cache."
+  },
+  {
+   "depth": "full",
+   "module": "LC-003",
+   "note": "Verified fixed in src/service.rs:4342-4347, 4612-4618, 4859-4862, 797-808 (PendingUpload exits on ReauthRequired/Locked, records sign_in_lost, applies status in daemon_loop, and ReadChunk does not set UploadPhase::Chunk before submit succeeds). Regression test an_upload_waits_for_a_new_sign_in_instead_of_trying_on exercises 401 refusal."
+  },
+  {
+   "depth": "full",
+   "module": "LC-004",
+   "note": "Verified fixed in src/service.rs::PendingChecksums (offloads file hashing in resolve and attachment to FilePool). Regression test files_are_checked_away_from_the_thread_that_answers verifies DispatchResult::DeferredChecksums."
+  },
+  {
+   "depth": "full",
+   "module": "LC-005",
+   "note": "Verified fixed in src/service.rs::settle_unanswered (lines 5987-5996 mark timed-out Publish rows uncertain and re-add profile_id to reconcile_due). Regression test a_send_whose_answer_never_came_is_uncertain_and_checked_again verifies state and reconcile_due."
+  },
+  {
+   "depth": "full",
+   "module": "LC-006",
+   "note": "Verified fixed in src/service.rs:5701-5710 and 6022-6027 (downloads_full checked before mark_hydrating; remote_full/imports_full checked before dispatch). Same fix as PQ-062."
+  },
+  {
+   "depth": "full",
+   "module": "LC-007",
+   "note": "Verified fixed in src/bindings.rs:1762-1824 (origin and binding_count tuple fields match SELECT order). Regression test only_this_computers_agent_stands_for_a_remote_channel asserts both fields."
+  },
+  {
+   "depth": "full",
+   "module": "LC-008",
+   "note": "Verified fixed in src/service.rs:15035, 15636 (DeferredKind::Roster stores local_channel_id and passes it to bindings::binding_count). Note: still no dedicated unit test."
+  },
+  {
+   "depth": "full",
+   "module": "LC-009",
+   "note": "Verified fixed in src/bindings.rs:505-610, src/sync_quarantine.rs, and src/spool.rs:266-270 (quarantined rows preserve staged_files, are exported by export_pending, discarded by discard_pending_rows, and protected by spool::unreferenced_staged). Regression test a_quarantined_send_is_exported_and_discarded_with_the_channel verifies export and discard."
+  },
+  {
+   "depth": "full",
+   "module": "LC-010",
+   "note": "Verified fixed in src/service.rs::resume_uploads (lines 5110-5115 check pending_uploads.len() >= limit directly). Note: daemon_loop line 766 bypasses this cap when pushing from PendingAttach, reported in LC3-01."
+  },
+  {
+   "depth": "full",
+   "module": "LC-011",
+   "note": "Verified fixed in src/ipc/unix.rs:192-245 (falls back to user-private runtime dir when /tmp name is squatted). Regression test a_taken_name_in_tmp_does_not_keep_the_service_from_starting verified in src/ipc/unix.rs."
+  },
+  {
+   "depth": "full",
+   "module": "LC-012",
+   "note": "Verified fixed in src/service.rs:1020-1085 and 621-626 (stop marks unanswered publishes uncertain, replies to waiting clients, calls ANSWERING.finish(LAST_ANSWERS) and workers.stop_all())."
+  },
+  {
+   "depth": "full",
+   "module": "LC-013",
+   "note": "Superseded and fixed by PQ-075; verified in src/messages.rs::addressed_from and src/snapshot.rs."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-001",
+   "note": "Verified fixed with LC-003 and LC2-03 in src/service.rs::PendingUpload::poll and resume_uploads."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-003",
+   "note": "Verified fixed in src/bindings.rs:1895-1930 (remote_session_target and running_remote_targets filter m.origin = 'remote_self'). Verified by only_this_computers_agent_stands_for_a_remote_channel."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-005",
+   "note": "Same as LC-005; verified fixed in src/service.rs::settle_unanswered."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-008",
+   "note": "Same as LC-004; verified fixed via PendingChecksums in src/service.rs."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-009",
+   "note": "Verified fixed in src/service.rs:19053-19066 (WorkerEvent::DownloadProgress matches local channel_id against channels.channel_id)."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-010",
+   "note": "Verified fixed in src/service.rs:5701-5710 and PendingHydration::apply (checks evicted_at and deletes cache file on retirement). Verified by a_download_that_ends_after_the_message_was_deleted_is_thrown_away."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-011",
+   "note": "Verified fixed with LC-009 in src/sync_quarantine.rs, src/spool.rs, and src/bindings.rs."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-012",
+   "note": "Same as LC-007; verified fixed in src/bindings.rs::roster."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-01",
+   "note": "Replaced and fixed by ARCH2-001; verified in src/service.rs::Attendants and src/ipc/unix.rs."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-02",
+   "note": "Same as LC-004; verified fixed via PendingChecksums in src/service.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-01",
+   "note": "Replaced and fixed by PQ-075; verified in src/messages.rs and src/snapshot.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-04",
+   "note": "Verified fixed in src/service.rs (prepared cached queries, single running_targets query per tick) and src/legacy/adapter.rs (IDLE = 3600s when adapters is empty)."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH-01",
+   "note": "Deferred deferral is reasonable (splitting monolithic src/service.rs is a dedicated refactor story, not a release blocker)."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-01",
+   "note": "Verified fixed in src/messages.rs::ResubmitSource and resubmit_commit (carries staged_files into resubmitted outbox row). Regression test a_resubmitted_upload_keeps_its_files verifies published attachments."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-02",
+   "note": "Verified fixed in src/service.rs:4563-4567 (files.chunk Err sets next_attempt backoff instead of failing upload). Regression test a_busy_disk_delays_an_upload_instead_of_losing_it fills FilePool queue and verifies upload recovers and accepts."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-03",
+   "note": "Verified fixed in src/service.rs:4342-4395 and 5129-5132 (PendingUpload::poll checks REAUTH_REQUIRED/LOCKED, barrier_for, channel_running, and sync_runtime.may_replay before calling workers.ensure; resume_uploads calls want_replay). Verified by an_upload_waits_until_the_channel_was_checked and signing_out_during_an_upload_starts_no_new_worker."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-04",
+   "note": "Verified fixed in src/service.rs::keep_for_a_late_result (lines 5959 calls record_unanswered immediately on first timeout) and verified by a_send_reported_as_uncertain_is_recorded_as_uncertain. Also checked the rejected race claim against ARCH2-002: PublishMessage, FetchOperation, and QueueReconcile all remain on the single per-profile main sender thread in FIFO order, so the rejection holds."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-05",
+   "note": "Verified fixed in src/service.rs:4350-4359 and 5037-5047 (PendingUpload::poll exits when waiting_upload returns Ok(None), and fail checks waiting_upload before modifying outbox or releasing spool files). Regression test discarding_a_message_ends_its_upload verifies clean exit."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-06",
+   "note": "Verified fixed in src/service.rs::release_settled_uploads and src/messages.rs::settled_upload_operations (reclaims upload_progress and spool files for failed/accepted outbox rows). Regression test every_way_to_settle_an_upload_frees_its_files covers accepted, not_committed, failed, receipt, and held."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-07",
+   "note": "Database state preservation is fixed in src/bindings.rs::set_resolved_state (keeps archived/provisioning/detached/purged/membership_revoked), verified by stopping_and_starting_keeps_what_the_server_said_about_a_channel. However, the fix introduced a regression where the JSON response returns the stale pre-update observed_state; reported as LC3-05."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-08",
+   "note": "Verified fixed in src/service.rs::PendingChecksums (stores request_id and deadline = Instant::now() + WORKER_RESULT_TIMEOUT; daemon_loop expires overdue entries with matching request_id). Regression test files_are_checked_away_from_the_thread_that_answers verifies request_id and deadline."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-09",
+   "note": "Verified fixed in src/service.rs::needs_a_remote_slot (local channels bypass remote_full check). Regression test a_hung_server_does_not_stop_a_local_channel verifies local send, receipt, and legacy_status succeed while remote_full/imports_full are set."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-001",
+   "note": "Verified fixed in src/service.rs::PendingUpload::handle_failure (not_found retries once via publish_resets/expired_resets then held_reason holds drafts preserving files; fail checks waiting_upload). Regression tests a_refused_upload_keeps_the_files_for_the_sender_to_decide and an_upload_the_server_forgot_starts_again_once genuinely cover both paths."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-004",
+   "note": "Same as LC2-04; verified fixed in src/service.rs::keep_for_a_late_result and resolve_deferred."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-005",
+   "note": "Same as LC2-08; verified fixed in src/service.rs::PendingChecksums."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-006",
+   "note": "Verified fixed in src/service.rs::PendingHydration (sign_in_lost calls reset_hydration back to remote instead of mark_corrupt; answer_timeout keeps hydration in flight). Regression test a_remote_download_outcome_settles_the_attachment_state verifies both cases."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-001",
+   "note": "Verified fixed in src/service.rs::Attendants (READING and ANSWERING bounded to MAX_SLOW_CLIENTS=32 threads) and AcceptLoop::start. Regression test a_slow_client_keeps_nobody_else_waiting verifies silent/slow clients do not stall concurrent requests."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-002",
+   "note": "Verified in src/workers.rs::WorkerHandle (separate uploads and downloads threads sharing SignIn token and SessionCache, while PublishMessage/FetchOperation/QueueReconcile remain FIFO on sender). Verified by transfers_do_not_queue_with_the_other_work_of_a_profile."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-004",
+   "note": "Same as LC2-08; verified fixed in src/service.rs::PendingChecksums."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Messaging Integrity & Concurrency",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/service.rs::PendingAttach::poll (lines 3678-3729), the settled check only matches Some(\"accepted\") | Some(\"failed\"). If the existing outbox row is 'queued' (already being driven by an entry in pending_uploads) or 'uncertain' (after an ambiguous PublishMessage awaiting receipt reconciliation), PendingAttach::poll returns state: \"uploading\" and sets self.upload = Some(Box::new(PendingUpload::from_operation(...))). In src/service.rs::daemon_loop (lines 765-767), `if let Some(upload) = entry.upload { pending_uploads.push(*upload); }` appends unconditionally without deduplicating by operation_id (unlike resume_uploads at lines 5117-5121) and without checking MAX_PENDING_ATTACHMENTS. Furthermore, PendingUpload::poll (lines 4350-4359) calls messages::waiting_upload (src/messages.rs:1174-1180), which matches state IN ('queued', 'uncertain'), and jumps directly to UploadPhase::Publish when all upload_progress entries are complete.",
+   "id": "LC3-01",
+   "impact": "1) Two or more concurrent PendingUpload state machines drive the same operation_id simultaneously, racing on ReserveUpload, UploadChunk, UploadStatus, advance_progress, and reset_progress (causing upload_offset_mismatch thrashing and stale upload_id overwrites). 2) Repeated retries grow pending_uploads past MAX_PENDING_ATTACHMENTS (16), starving resume_uploads (line 5110) for every other queued upload on the machine. 3) Retrying an 'uncertain' attachment send falsely reports state: \"uploading\" and directly republishes without calling GET /v1/operations/{id} first, even when allow_queue is false, violating non-consented replay rules and racing with QueueReconcile.",
+   "location": "src/service.rs:765-767 (daemon_loop), src/service.rs:3678-3729 (PendingAttach::poll), src/messages.rs:1174-1180 (waiting_upload)",
+   "recommendation": "In PendingAttach::poll (line 3678), include Some(\"uncertain\") alongside Some(\"accepted\") | Some(\"failed\") so an uncertain send releases fresh copies and returns its receipt_for_owner without spawning a PendingUpload. In daemon_loop (line 765), push entry.upload only when `!pending_uploads.iter().any(|u| u.operation_id == upload.operation_id)` and `pending_uploads.len() < MAX_PENDING_ATTACHMENTS` (leaving overflow to resume_uploads). Also prevent PendingUpload from publishing 'uncertain' rows whose upload_progress entries are already complete, matching pending_upload_operations (src/messages.rs:862-875).",
+   "regression_risk": "low",
+   "reproduction": "1) Send a remote message with attachments using operation_id X; first PendingAttach commits outbox state='queued' and pushes PendingUpload(X) onto pending_uploads. 2) While upload X is still in flight, retry the identical send/reply with operation_id X (e.g., after a timeout). PendingAttach::poll sees state='queued', constructs a second PendingUpload(X), and daemon_loop pushes it onto pending_uploads alongside the first. Repeating 16 times fills pending_uploads >= MAX_PENDING_ATTACHMENTS and stalls resume_uploads for all other operations. 3) Alternatively, let PublishMessage return WorkerFailure::Uncertain so outbox.state becomes 'uncertain' with all upload_progress rows 'complete', then retry send/reply with operation_id X (even with allow_queue: false): PendingAttach::poll returns state=\"uploading\" and spawns PendingUpload(X), which passes waiting_upload and immediately submits PublishMessage without a receipt lookup.",
+   "root_cause": "PendingAttach::poll omits 'uncertain' from its settled-state guard and always produces a PendingUpload for non-accepted/non-failed rows, while daemon_loop pushes PendingAttach uploads without checking for an existing active upload or the MAX_PENDING_ATTACHMENTS bound.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Retried remote attachment send/reply spawns duplicate unbounded PendingUpload tasks and republishes uncertain rows without receipt reconciliation",
+   "tradeoffs": "When pending_uploads is already at MAX_PENDING_ATTACHMENTS, the newly staged upload waits in the journal until resume_uploads picks it up on a later tick rather than starting immediately, which preserves the bounded concurrency invariant.",
+   "verification": "Add unit/integration tests in src/service.rs: (1) retrying an in-flight attachment send keeps pending_uploads.len() == 1 for that operation_id and does not starve other queued uploads; (2) retrying an attachment send whose outbox row is 'uncertain' (with complete upload_progress and allow_queue: false) returns state=\"uncertain\", releases the replay's fresh spool copies, and spawns no PendingUpload."
+  },
+  {
+   "category": "Messaging Integrity & Durability",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/messages.rs::stage_remote (lines 655-711), when an existing outbox row matches (channel_id, sender_agent_id, operation_id) and digest, it does not inspect or return outbox.state; it returns Ok(RemoteMessage { ..., payload: stored_payload.unwrap_or(payload) }). In src/service.rs, plain remote send (lines 8121-8145), reply (lines 8262-8286), and resolve (lines 8414-8440) call submit_publish unconditionally whenever profile_sendable is true\u2014unlike PendingAttach::poll (lines 3678-3695), which short-circuits on accepted/failed rows. When that redundant PublishMessage fails in resolve_deferred (lines 15858-15935), messages::mark_state (src/messages.rs:1128-1144) executes `UPDATE outbox SET state = ?4, result = ?5 ... WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3` with no `AND state != 'accepted'` guard (and hold_draft deletes the outbox row and inserts it into held_drafts). Conversely, for a failed ('queue_expired') row, submit_publish sends the expired payload to the server and mark_accepted flips it to 'accepted'.",
+   "id": "LC3-02",
+   "impact": "1) Retrying an already-accepted remote message with the same operation_id when the server is unreachable, returns a transient/network error, or after membership revocation/archive/thread resolution overwrites the durable 'accepted' outbox receipt to 'failed' or 'uncertain' (keeping the stale remote_seq) or moves it into held_drafts, corrupting local delivery state. 2) Retrying an expired ('queue_expired') or previously failed plain remote send while online bypasses expiry and publishes the expired message to the server, contradicting both the documented rule that failed/expired rows are never replayed and the attachment/offline send behavior.",
+   "location": "src/messages.rs:655-711 (stage_remote), src/messages.rs:1128-1144 (mark_state), src/service.rs:8121-8145 (send), src/service.rs:8262-8286 (reply), src/service.rs:8414-8440 (resolve), src/service.rs:15858-15935 (resolve_deferred)",
+   "recommendation": "Have stage_remote include the existing outbox state (or check outbox_state before submit_publish) in remote send, reply, and resolve: if state is 'accepted' or 'failed', immediately return messages::receipt_for_owner without submitting a PublishMessage (matching PendingAttach::poll and local publish); if state is 'uncertain', route through receipt lookup or return the uncertain receipt rather than bypassing reconciliation. Add `AND state != 'accepted'` as a defence-in-depth guard in messages::mark_state and hold_draft.",
+   "regression_risk": "low",
+   "reproduction": "1) Send a plain remote message with operation_id X (allow_queue: false) while online; server accepts at seq=7 and local outbox becomes state='accepted', remote_seq=7, payload=NULL. 2) While the remote server is temporarily unavailable (or after membership is revoked / channel archived), retry the identical send with operation_id X. stage_remote returns Ok(RemoteMessage), send calls submit_publish, the worker returns Unavailable or Remote(code), and resolve_deferred calls messages::mark_state(..., \"failed\", Some(...)) (or hold_draft if allow_queue was true), overwriting the 'accepted' row to 'failed' (or moving it to held_drafts). 3) Alternatively, stage an offline allow_queue: true send, let expire_queued mark it state='failed', result='queue_expired', payload=NULL, reconnect, and retry the identical send with operation_id X: stage_remote supplies the request payload, submit_publish publishes it, and mark_accepted flips the expired row to 'accepted'.",
+   "root_cause": "The settled-state short-circuit implemented in PendingAttach::poll for attachment sends was never applied to plain remote send/reply/resolve, and messages::mark_state lacks a monotonic guard preventing transitions out of 'accepted'.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Retrying a settled plain remote send/reply/resolve re-submits PublishMessage, corrupting accepted receipts and publishing expired sends",
+   "tradeoffs": "Returning the local receipt for already-failed rows means a caller retrying after a permanent or expired failure receives the settled failed receipt and must mint a new operation_id for a genuinely new send, which matches local, offline, and attachment send contracts.",
+   "verification": "Add unit tests in src/service.rs and src/messages.rs verifying: (1) repeating an 'accepted' plain remote send/reply/resolve returns the local accepted receipt without invoking RemoteApi::publish_message even if the remote returns errors; (2) repeating a 'failed' ('queue_expired') plain remote send while online returns the failed receipt without publishing; (3) messages::mark_state cannot downgrade an 'accepted' row to 'failed' or 'uncertain'."
+  },
+  {
+   "category": "Reliability & Resource Lifecycle (incomplete PQ-077 fix)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/service.rs::PendingUpload::resume_after_break (lines 4872-4901, added for PQ-077), after 12 retries (attempts > 12) an allow_queue: true upload returns true without failing or recording any retry_at cooldown. PendingUpload::handle_report (lines 4612-4618) only copies WorkerStatus::ReauthRequired and WorkerStatus::Locked into self.sign_in_lost and ignores WorkerStatus::Offline. In daemon_loop (lines 797-817), the finished PendingUpload is removed and resume_uploads (lines 5105-5146) runs immediately on the same tick. Whenever profile_sendable (lines 17965-17983) still returns true\u2014which holds until a sync poll fails (up to 120 s on idle channels) or for the entire 24-hour queue expiry whenever upload/proxy routes return 408/502/503/504 (mapped to WorkerFailure::Unavailable in src/workers.rs:3965,4068) while /events remains 200\u2014resume_uploads immediately pushes a fresh PendingUpload with attempts=0 and next_attempt=Instant::now(). Because pending_uploads stays non-empty, working remains true (line 1052), holding daemon_loop at WORKER_POLL (10 ms) instead of IDLE_POLL (100 ms). The PQ-077 regression test a_long_outage_keeps_a_message_that_may_be_queued (lines 23446-23466) polls PendingUpload in isolation without calling resume_uploads.",
+   "id": "LC3-03",
+   "impact": "During an upload-route outage (408/502/503/504) or between sync polls during a full outage, a consented attachment upload cycles endlessly through attempts 0..12 starting at 250 ms with zero pause between cycles for up to 24 hours, generating unnecessary network traffic and locking the daemon event loop into 10 ms busy-polling (~100 wakeups/s).",
+   "location": "src/service.rs:4612-4618 (PendingUpload::handle_report), src/service.rs:4872-4901 (PendingUpload::resume_after_break), src/service.rs:797-817 (daemon_loop), src/service.rs:5105-5146 (resume_uploads)",
+   "recommendation": "Record a bounded cooldown (using outbox.retry_at or a per-operation next-resume Instant in SyncRuntime, cleared on profile reconnect) when resume_after_break yields an allow_queue: true upload after attempt 12, and skip cooled-down operations in pending_upload_operations / resume_uploads. Also propagate WorkerStatus::Offline when an upload hits transport unavailability so profile_sendable reflects the outage consistently.",
+   "regression_risk": "low",
+   "reproduction": "1) Queue a remote attachment send with allow_queue: true on a CONNECTED profile. 2) Have the upload endpoint or proxy return 503/504/408 (or disconnect while sync has not yet polled). 3) After 13 failed upload attempts, resume_after_break returns true and daemon_loop removes the PendingUpload on line 797. 4) On line 811 of the exact same tick, resume_uploads sees profile_sendable == true and immediately appends a new PendingUpload with attempts = 0 and next_attempt = Instant::now(), restarting the 250 ms retry ramp continuously and keeping working == true (10 ms poll).",
+   "root_cause": "The PQ-077 fix relied on profile_sendable turning false to pause allow_queue: true uploads after attempt 12, but PendingUpload neither marks the profile offline on WorkerStatus::Offline nor sets any retry_at cooldown before resume_uploads runs on the same tick.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "PQ-077 fix respawns allow_queue uploads immediately on the same tick after 12 retries, causing a continuous retry storm and 10 ms polling loop",
+   "tradeoffs": "A per-operation cooldown (e.g. 60-300 s, cleared on profile reconnect) adds bounded latency before retrying after an upload-only proxy blip, while preventing continuous hammering and busy-polling.",
+   "verification": "Extend a_long_outage_keeps_a_message_that_may_be_queued in src/service.rs to call resume_uploads immediately after attempt 13 on a CONNECTED profile and assert pending_uploads remains empty until the cooldown elapses or the profile reconnects."
+  },
+  {
+   "category": "Messaging Integrity & Concurrency (incomplete PQ-064 fix)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "PQ-064 populated sync_runtime.being_sent (src/service.rs:5999-6012, 1063) and checked it in queue_discard (src/service.rs:6350) and queue_resubmit (src/service.rs:16117), but channel_detach (src/service.rs:7535-7620) never inspects sync_runtime.being_sent before calling bindings::detach. When --discard-pending is passed, bindings::discard_pending_rows (src/bindings.rs:505-532) deletes outbox rows in state IN ('queued','uncertain'), upload_progress, and spool_files and deletes the spool files on disk even while a worker thread is actively executing PublishMessage or QueueReconcile for that channel. Similarly, --keep-held moves the in-flight outbox row into held_drafts while the worker is publishing it.",
+   "id": "LC3-04",
+   "impact": "With --discard-pending, the operator is told pending messages were discarded and the channel is detached, yet the in-flight worker request can still commit the message on the server with no local receipt (mark_accepted updates 0 rows). With --keep-held, an in-flight publish that commits leaves a stale held_drafts entry for a message already published on the server.",
+   "location": "src/service.rs:7535-7620 (channel_detach), src/bindings.rs:341-480 (detach), src/bindings.rs:505-532 (discard_pending_rows)",
+   "recommendation": "In channel_detach (src/service.rs:7560), when options.discard_pending or options.keep_held is set and resolved is Some, check whether any outbox row of resolved.channel_id has an operation_id in sync_runtime.being_sent; if so, refuse with being_sent() (retryable exit 4) before cancelling wakes or calling bindings::detach.",
+   "regression_risk": "low",
+   "reproduction": "1) Start a remote send (or QueueReconcile or PendingUpload in UploadPhase::Publish) for channel C so its operation_id is in sync_runtime.being_sent while the worker thread executes POST /messages. 2) Run `channel_detach --channel C --profile P --discard-pending`. 3) channel_detach succeeds immediately, deletes the outbox row and spool files, and reports queued/uncertain discarded; meanwhile the worker's HTTP request commits on the server and resolve_deferred's mark_accepted updates 0 rows.",
+   "root_cause": "The PQ-064 in-flight guard was applied only to single-operation queue commands (queue_discard and queue_resubmit) and omitted from channel_detach, which mutates or deletes all pending outbox rows of a channel.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "channel_detach --discard-pending/--keep-held ignores sync_runtime.being_sent, allowing in-flight sends to commit after local discard",
+   "tradeoffs": "Refusing detach with retryable being_sent while a network publish is actively in flight delays local detach until the publish settles or times out, which matches queue_discard's safety guarantee.",
+   "verification": "Add a test in src/service.rs seeding a queued row in a remote channel, inserting its operation_id into harness.sync_runtime.being_sent, and asserting channel_detach with discard_pending=true (and keep_held=true) returns error code being_sent without detaching or deleting rows, then succeeds once being_sent is cleared."
+  },
+  {
+   "category": "Functional Correctness & Contract Regression (LC2-07 regression)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/bindings.rs::set_resolved_state (lines 212-254), the LC2-07 fix changed the SQL UPDATE to conditionally preserve server-observed states (archived, provisioning, detached, purged, membership_revoked) and changed the returned JSON on line 245 to `\"observed\": resolved.observed`. Because `resolved` was queried before the UPDATE, the JSON response always returns the pre-update observed_state. The LC2-07 test stopping_and_starting_keeps_what_the_server_said_about_a_channel (src/bindings.rs:2143-2167) discards the returned Value and asserts only on a subsequent SELECT.",
+   "id": "LC3-05",
+   "impact": "Every `channel start` on a stopped channel returns `{\"desired\": \"running\", \"observed\": \"stopped\"}` even though SQLite now has `observed_state = 'running'`, and every `channel stop` on a running channel returns `{\"desired\": \"stopped\", \"observed\": \"running\"}`. Callers and JSON automation inspecting the command response see an inverted/stale observed state.",
+   "location": "src/bindings.rs:212-254 (set_resolved_state)",
+   "recommendation": "Read back the updated observed_state from SQLite (e.g., via `RETURNING observed_state` or a post-UPDATE SELECT) and return it in the `\"observed\"` JSON field. Update stopping_and_starting_keeps_what_the_server_said_about_a_channel to assert on the returned JSON `\"observed\"` value as well as the stored column.",
+   "regression_risk": "low",
+   "reproduction": "1) Create a local channel `cleanroom` (desired='stopped', observed='stopped'). 2) Call `channel_start` (bindings::set_channel_state(..., \"running\")). 3) Inspect the returned JSON: `desired` is `\"running\"`, but `observed` is `\"stopped\"` while `SELECT observed_state FROM channels` returns `\"running\"`. Calling `channel_stop` next returns `desired: \"stopped\", observed: \"running\"`.",
+   "root_cause": "LC2-07 replaced `\"observed\": desired` with `\"observed\": resolved.observed` without refreshing observed_state from the database after executing the conditional UPDATE.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "LC2-07 fix causes channel_start and channel_stop to return the stale pre-update observed_state in JSON responses",
+   "tradeoffs": "None; returning the post-UPDATE observed_state matches the actual database state and preserves LC2-07's protection of server-observed states.",
+   "verification": "Assert `let result = set_channel_state(...).unwrap(); assert_eq!(result[\"observed\"].as_str(), Some(expected));` inside stopping_and_starting_keeps_what_the_server_said_about_a_channel in src/bindings.rs."
+  },
+  {
+   "category": "Messaging Integrity & Queue Accounting",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/messages.rs:1220-1226 defines `OPERATION_IN_USE` as `SELECT EXISTS(SELECT 1 FROM outbox WHERE operation_id = ?1) OR EXISTS(SELECT 1 FROM held_drafts WHERE operation_id = ?1)`, omitting `sync_quarantine`. Both stage_remote (line 715) and local publish (line 3177) rely on operation_in_use to enforce that an operation_id identifies at most one send on this device. Meanwhile, messages::discard (src/messages.rs:2264-2273) checks sync_quarantine::find first, and sync_quarantine::discard (src/sync_quarantine.rs:242-252) deletes from upload_progress by (channel_id, sender_agent_id, operation_id).",
+   "id": "LC3-06",
+   "impact": "After a server_regression moves an unsent operation X into sync_quarantine (leaving the channel live), a caller reusing operation_id X is allowed to insert a second outbox row with the same operation_id. A subsequent `queue_discard X` hits sync_quarantine first, shadowing the new outbox row and deleting any upload_progress rows belonging to the live outbox row if it shares channel_id and sender_agent_id.",
+   "location": "src/messages.rs:1220-1226 (OPERATION_IN_USE, operation_in_use), src/messages.rs:2261-2273 (discard), src/sync_quarantine.rs:242-255 (discard)",
+   "recommendation": "Extend OPERATION_IN_USE in src/messages.rs:1220 to also check `OR EXISTS(SELECT 1 FROM sync_quarantine WHERE operation_id = ?1)`.",
+   "regression_risk": "low",
+   "reproduction": "1) Quarantine a queued/held operation with operation_id X on a channel via server_regression (outbox row deleted, sync_quarantine row inserted). 2) Stage a new send in the same (or another) channel with the same operation_id X (e.g., with attachments). operation_in_use returns false and inserts into outbox + upload_progress. 3) Run `queue_discard X`: messages::discard matches sync_quarantine first and sync_quarantine::discard deletes the sync_quarantine row AND the new send's upload_progress rows, leaving the new outbox row queued without progress.",
+   "root_cause": "When sync_quarantine was added as a third queue table (schema 12), OPERATION_IN_USE was not updated alongside discard, resubmit_source, and spool::unreferenced_staged.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "OPERATION_IN_USE omits sync_quarantine, allowing operation_id reuse that collides with queue_discard and wipes live upload_progress",
+   "tradeoffs": "Adds one EXISTS check against sync_quarantine (typically empty or very small) on new sends.",
+   "verification": "Add a unit test in src/messages.rs quarantining an operation_id and asserting that staging a new local or remote send with the same operation_id returns operation_conflict."
+  }
+ ],
+ "limitations": [
+  "No code was compiled, executed, or benchmarked in this pass because the review environment is read-only and offline; all verification is based on direct inspection of source code, SQL schemas, and regression test implementations.",
+  "src/workers.rs tests (lines 5601-7811), src/sync.rs full event ingestion internals, and src/legacy/adapter.rs unit tests were not read in full as they sit outside the primary 1-local-core module list.",
+  "Windows is not supported in this release and was not reviewed."
+ ],
+ "release_blockers": [
+  "LC3-01 (P1): Retried remote attachment send/reply spawns duplicate unbounded PendingUpload tasks and republishes 'uncertain' rows without receipt reconciliation.",
+  "LC3-02 (P1): Retrying a settled ('accepted' or 'failed') plain remote send/reply/resolve re-submits PublishMessage, allowing 'accepted' receipts to be overwritten to 'failed'/'uncertain'/held and expired ('queue_expired') sends to be published."
+ ],
+ "strengths": [
+  "Nearly all cycle 1 and cycle 2 local-core fixes (PQ-005..008, PQ-011, PQ-014, PQ-016, PQ-018, PQ-021, PQ-041, PQ-058, PQ-062..063, PQ-065..068, PQ-075..076, LC-001..012, LC2-01..06, LC2-08..09, SC2-001, SC2-006, ARCH2-001) are cleanly implemented in the live codebase with substantive regression tests that genuinely exercise the original defect paths.",
+  "Strict single-writer SQLite journal discipline (BEGIN IMMEDIATE transactions, foreign_keys=ON, WAL, strict tables, explicit schema migrations and object validation) with all blocking file hashing, copying, and IPC slow-client I/O cleanly isolated onto bounded FilePool and Attendants threads.",
+  "Strong attachment durability and safety invariants in file_io.rs and spool.rs: O_NOFOLLOW + fstat identity verification before/after copy, pre-copy quota reservation, private 0700/0600 permissions, and careful protection of held/quarantined spool files across reclamation sweeps.",
+  "Thoughtful local retention and purge/retirement safety: content-free placeholders preserve event/cursor continuity and wake audit records, legacy-attached channels protect messages not confirmed on the share, and replay waits on purge tombstone and retirement feed checks."
+ ],
+ "summary": "Completed specialist pass 1-local-core for review cycle 3 across the local service, storage, IPC, spool, retention, bindings, messages, profiles, sessions, quarantine, and connected worker/sync boundaries. Verified all earlier local-core fixes and their regression tests: the vast majority are sound and properly tested, and the LC2-04 rejection holds under ARCH2-002's split transfer threads. Six defects still require changes: two P1 messaging-integrity bugs in retry handling (LC3-01: retried remote attachment sends spawn duplicate unbounded PendingUpload tasks and republish 'uncertain' rows without receipt reconciliation; LC3-02: retried settled plain remote sends re-submit PublishMessage, allowing 'accepted' receipts to be overwritten and 'queue_expired' rows to be published), three P2 defects stemming from incomplete or regressing earlier fixes (LC3-03: PQ-077 allows immediate same-tick respawn storms and 10 ms busy-polling for allow_queue uploads; LC3-04: channel_detach --discard-pending/--keep-held omits the PQ-064 being_sent guard; LC3-05: LC2-07 causes channel_start/stop JSON to return the stale pre-update observed_state), and one P3 queue-accounting gap (LC3-06: OPERATION_IN_USE omits sync_quarantine)."
+}

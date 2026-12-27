@@ -987,7 +987,16 @@ fn bearer_download_with(
 pub const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 fn bearer_post(url: &str, access_token: &str, body: &Value) -> Result<HttpResponse, ClientError> {
-    bearer_post_with(&agent(), url, access_token, body)
+    bearer_post_with(&agent(), url, access_token, body, MAX_RESPONSE_BYTES)
+}
+
+/// The same for an answer that names every item an agent holds.
+fn bearer_post_page(
+    url: &str,
+    access_token: &str,
+    body: &Value,
+) -> Result<HttpResponse, ClientError> {
+    bearer_post_with(&agent(), url, access_token, body, MAX_PAGE_RESPONSE_BYTES)
 }
 
 fn bearer_post_with(
@@ -995,6 +1004,7 @@ fn bearer_post_with(
     url: &str,
     access_token: &str,
     body: &Value,
+    maximum: usize,
 ) -> Result<HttpResponse, ClientError> {
     match agent
         .post(url)
@@ -1006,7 +1016,7 @@ fn bearer_post_with(
             Ok(HttpResponse {
                 status,
                 retry_after: read_retry_after(&response),
-                body: read_body(response)?,
+                body: read_body_with_limit(response, maximum)?,
             })
         }
         Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
@@ -1259,9 +1269,10 @@ impl RemoteApi for UreqRemoteApi {
         access_token: &str,
         operation_id: &str,
     ) -> Result<HttpResponse, ClientError> {
-        bearer_get(
+        bearer_get_with_limit(
             &format!("{origin}/v1/operations/{operation_id}"),
             access_token,
+            MAX_PAGE_RESPONSE_BYTES,
         )
     }
 
@@ -1432,7 +1443,7 @@ impl RemoteApi for UreqRemoteApi {
         channel_id: &str,
         body: &Value,
     ) -> Result<HttpResponse, ClientError> {
-        bearer_post(
+        bearer_post_page(
             &format!("{origin}/v1/channels/{channel_id}/transitions/preview"),
             access_token,
             body,
@@ -1446,7 +1457,7 @@ impl RemoteApi for UreqRemoteApi {
         channel_id: &str,
         body: &Value,
     ) -> Result<HttpResponse, ClientError> {
-        bearer_post(
+        bearer_post_page(
             &format!("{origin}/v1/channels/{channel_id}/transitions"),
             access_token,
             body,
@@ -1460,7 +1471,7 @@ impl RemoteApi for UreqRemoteApi {
         channel_id: &str,
         body: &Value,
     ) -> Result<HttpResponse, ClientError> {
-        bearer_post(
+        bearer_post_page(
             &format!("{origin}/v1/channels/{channel_id}/account-leave"),
             access_token,
             body,
@@ -1706,6 +1717,7 @@ impl RemoteApi for UreqRemoteApi {
             &format!("{origin}/v1/uploads/{upload_id}/complete"),
             access_token,
             &json!({}),
+            MAX_RESPONSE_BYTES,
         )
     }
 

@@ -137,3 +137,11 @@ test('a channel that failed to load starts with its newest messages', async () =
   expect(reads().map((path) => path.split('=')[1])).toEqual(['4800', '4800', '5000'])
   await isAccessible()
 })
+
+test('a list of channels that failed to load still has a heading', async () => {
+  answers['GET /channels'] = () => new Refusal(500, 'internal_error')
+  render(<Channels />)
+  await screen.findByRole('alert')
+  expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Channels')
+  await isAccessible()
+})

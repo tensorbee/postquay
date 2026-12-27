@@ -2681,7 +2681,7 @@ fn run_job(
             status: WorkerStatus::Connected,
             last_sync: None,
         },
-        WorkerRequest::Logout => match logout(identity, store, auth_http) {
+        WorkerRequest::Logout => match logout(cache, identity, store, auth_http) {
             Ok(()) => WorkerReport {
                 outcome: WorkerOutcome::LoggedOut,
                 status: WorkerStatus::Offline {
@@ -2865,7 +2865,6 @@ fn refresh(
         {
             WorkerFailure::Unavailable => Err(WorkerFailure::Unavailable),
             WorkerFailure::GrantRevoked => Err(WorkerFailure::GrantRevoked),
-            _ if remote_code(&response) == "account_disabled" => Err(WorkerFailure::GrantRevoked),
             _ => Err(WorkerFailure::ReauthRequired),
         },
         _ => Err(remote_failure(&response)),
@@ -2924,7 +2923,9 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
         .unwrap_or_default();
     match code {
         "" => WorkerFailure::InvalidResponse,
-        "device_revoked" | "grant_revoked" | "refresh_reuse" => WorkerFailure::GrantRevoked,
+        "device_revoked" | "grant_revoked" | "refresh_reuse" | "account_disabled" => {
+            WorkerFailure::GrantRevoked
+        }
         "invalid_token" | "token_expired" => WorkerFailure::ReauthRequired,
         other => {
             let field = |key: &str| {
@@ -3319,7 +3320,10 @@ fn coordination_transition(
                 .ok_or(WorkerFailure::InvalidResponse)?;
             let receipt = receipts
                 .iter()
-                .find(|receipt| receipt.get("event_id").and_then(Value::as_str) == Some(event_id))
+                .find(|receipt| {
+                    receipt.get("event_id").and_then(Value::as_str) == Some(event_id)
+                        && receipt_is_for(receipt, Some(agent_id))
+                })
                 .ok_or_else(|| WorkerFailure::Remote("not_found".to_owned()))?;
             let revision = receipt
                 .get("revision")
@@ -3337,6 +3341,18 @@ fn coordination_transition(
     mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
         remote.coordination_action(&identity.origin, token, channel_id, action, &body)
     })
+}
+
+/// Whether a notice was sent to this agent. The server lists the notices of
+/// every agent the account runs in the channel; an older one names none.
+pub(crate) fn receipt_is_for(receipt: &Value, agent_id: Option<&str>) -> bool {
+    match (
+        receipt.get("recipient_agent_id").and_then(Value::as_str),
+        agent_id,
+    ) {
+        (Some(recipient), Some(agent_id)) => recipient == agent_id,
+        _ => true,
+    }
 }
 
 /// Read the current revision before an admin grant; the server checks the
@@ -3538,9 +3554,24 @@ fn ensure_session(
     channel_id: &str,
     agent_id: &str,
 ) -> Result<String, WorkerFailure> {
-    let key = session_key(channel_id, agent_id);
     let starting = Arc::clone(&sessions.starting);
     let _starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
+    find_or_start_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )
+}
+
+/// The work of `ensure_session`. The caller holds `SessionCache::starting`.
+fn find_or_start_session(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<String, WorkerFailure> {
+    let key = session_key(channel_id, agent_id);
     let existing = sessions.known().get(&key).cloned();
     if let Some(existing) = existing {
         if existing.last_seen.elapsed() < SESSION_RENEW_AFTER {
@@ -3588,9 +3619,10 @@ fn ensure_session(
     Ok(session_id)
 }
 
-/// Drop the cached session for (channel, agent) and create a fresh one. The
-/// caller only uses this after the server definitively refused the old session,
-/// so there is no open session left to end first.
+/// Replace the session the server refused. Another thread of this profile may
+/// have replaced it already, and then its session is used: starting one more
+/// would end that one on the server.
+#[allow(clippy::too_many_arguments)] // The worker state is passed explicitly for testability.
 fn renew_session(
     cache: &mut TokenCache,
     sessions: &mut SessionCache,
@@ -3599,9 +3631,15 @@ fn renew_session(
     remote: &dyn RemoteApi,
     channel_id: &str,
     agent_id: &str,
+    refused: &str,
 ) -> Result<String, WorkerFailure> {
-    sessions.known().remove(&session_key(channel_id, agent_id));
-    ensure_session(
+    let starting = Arc::clone(&sessions.starting);
+    let _starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = session_key(channel_id, agent_id);
+    sessions
+        .known()
+        .retain(|known, session| *known != key || session.session_id != refused);
+    find_or_start_session(
         cache, sessions, identity, store, remote, channel_id, agent_id,
     )
 }
@@ -3617,6 +3655,9 @@ fn end_session(
     remote: &dyn RemoteApi,
     channel_id: &str,
 ) -> Result<(), WorkerFailure> {
+    // Wait for a session that is being started, so it is ended as well.
+    let starting = Arc::clone(&sessions.starting);
+    let _starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
     let keys: Vec<(String, String)> = sessions
         .known()
         .keys()
@@ -3776,6 +3817,7 @@ fn publish_message(
                 remote,
                 &request.channel_id,
                 &request.agent_id,
+                &session_id,
             )?;
             match attempt_publish(
                 cache,
@@ -3872,6 +3914,7 @@ fn reconcile_publish(
                     remote,
                     &request.channel_id,
                     &request.agent_id,
+                    &session_id,
                 ) {
                     Ok(session_id) => session_id,
                     // The first POST may still have committed; a failed session
@@ -4469,6 +4512,66 @@ fn merge_status(current: &mut WorkerStatus, failure: &WorkerFailure) {
     }
 }
 
+/// What a reconciliation pass has learned from refusals, so it does not ask the
+/// server about the rest of a barred queue.
+#[derive(Default)]
+struct Blocked {
+    /// The server or the sign-in cannot be reached. Each further attempt would
+    /// wait as long as this one did, and everything else of the profile with it.
+    unreachable: bool,
+    all: Option<&'static str>,
+    channels: HashMap<String, &'static str>,
+    /// Channels the server answered `channel_not_open` for (F-040). The service
+    /// records the archive phase so the rest of the queue is held locally.
+    archived: HashSet<String>,
+}
+
+impl Blocked {
+    /// Why a send in this channel is barred, and whether the channel is archived.
+    fn reason(&self, channel_id: &str) -> Option<(&'static str, bool)> {
+        if let Some(reason) = self.all {
+            return Some((reason, false));
+        }
+        let reason = self.channels.get(channel_id)?;
+        Some((reason, self.archived.contains(channel_id)))
+    }
+
+    /// Hold a send the server refused for a reason a person must decide about.
+    /// Any other failure is tried again later.
+    fn refuse(
+        &mut self,
+        operation_id: String,
+        channel_id: String,
+        failure: &WorkerFailure,
+    ) -> QueueOutcome {
+        let Some((reason, wide)) = held_reason(failure) else {
+            self.unreachable |= matches!(
+                failure,
+                WorkerFailure::Unavailable
+                    | WorkerFailure::ReauthRequired
+                    | WorkerFailure::Locked
+                    | WorkerFailure::MissingSecret
+            );
+            return QueueOutcome::Retry { operation_id };
+        };
+        let archived = archived_refusal(failure);
+        if wide {
+            self.all = Some(reason);
+        } else {
+            self.channels.insert(channel_id.clone(), reason);
+            if archived {
+                self.archived.insert(channel_id.clone());
+            }
+        }
+        QueueOutcome::Held {
+            operation_id,
+            channel_id,
+            reason: reason.to_owned(),
+            archived,
+        }
+    }
+}
+
 /// Reconcile queued and uncertain rows in one worker job. Each row first reads
 /// `GET /v1/operations/{id}`; a found receipt wins. A missing receipt fails a
 /// non-consented row, fails a consented row whose stored payload cannot be
@@ -4485,35 +4588,22 @@ fn queue_reconcile(
 ) -> (Vec<QueueOutcome>, WorkerStatus) {
     let mut outcomes = Vec::with_capacity(entries.len());
     let mut status = WorkerStatus::Connected;
-    let mut blocked_all: Option<&'static str> = None;
-    let mut blocked_channels: HashMap<String, &'static str> = HashMap::new();
-    // Channels the server answered `channel_not_open` for (F-040). The service
-    // records the archive phase so the rest of the queue is held locally.
-    let mut archived_channels: HashSet<String> = HashSet::new();
+    let mut blocked = Blocked::default();
 
     for entry in entries {
         let channel_id = entry.channel_id.clone();
         let operation_id = entry.operation_id.clone();
-        if let Some(reason) = blocked_all {
-            outcomes.push(if entry.allow_queue {
-                QueueOutcome::Held {
-                    operation_id,
-                    channel_id,
-                    reason: reason.to_owned(),
-                    archived: false,
-                }
-            } else {
-                QueueOutcome::Retry { operation_id }
-            });
+        if blocked.unreachable {
+            outcomes.push(QueueOutcome::Retry { operation_id });
             continue;
         }
-        if let Some(reason) = blocked_channels.get(&channel_id).copied() {
+        if let Some((reason, archived)) = blocked.reason(&channel_id) {
             outcomes.push(if entry.allow_queue {
                 QueueOutcome::Held {
-                    archived: archived_channels.contains(&channel_id),
                     operation_id,
                     channel_id,
                     reason: reason.to_owned(),
+                    archived,
                 }
             } else {
                 QueueOutcome::Retry { operation_id }
@@ -4564,25 +4654,7 @@ fn queue_reconcile(
                     Ok(session_id) => session_id,
                     Err(failure) => {
                         merge_status(&mut status, &failure);
-                        if let Some((reason, wide)) = held_reason(&failure) {
-                            let archived = archived_refusal(&failure);
-                            if wide {
-                                blocked_all = Some(reason);
-                            } else {
-                                blocked_channels.insert(channel_id.clone(), reason);
-                                if archived {
-                                    archived_channels.insert(channel_id.clone());
-                                }
-                            }
-                            outcomes.push(QueueOutcome::Held {
-                                operation_id,
-                                channel_id,
-                                reason: reason.to_owned(),
-                                archived,
-                            });
-                        } else {
-                            outcomes.push(QueueOutcome::Retry { operation_id });
-                        }
+                        outcomes.push(blocked.refuse(operation_id, channel_id, &failure));
                         continue;
                     }
                 };
@@ -4607,6 +4679,7 @@ fn queue_reconcile(
                         remote,
                         &request.channel_id,
                         &request.agent_id,
+                        &session_id,
                     ) {
                         Ok(session_id) => attempt_publish(
                             cache,
@@ -4618,7 +4691,7 @@ fn queue_reconcile(
                         ),
                         Err(failure) => {
                             merge_status(&mut status, &failure);
-                            outcomes.push(QueueOutcome::Retry { operation_id });
+                            outcomes.push(blocked.refuse(operation_id, channel_id, &failure));
                             continue;
                         }
                     };
@@ -4638,29 +4711,14 @@ fn queue_reconcile(
                     },
                     PublishAttempt::Refused(failure) => {
                         merge_status(&mut status, &failure);
-                        if let Some((reason, wide)) = held_reason(&failure) {
-                            let archived = archived_refusal(&failure);
-                            if wide {
-                                blocked_all = Some(reason);
-                            } else {
-                                blocked_channels.insert(channel_id.clone(), reason);
-                                if archived {
-                                    archived_channels.insert(channel_id.clone());
-                                }
+                        match (&failure, held_reason(&failure)) {
+                            (WorkerFailure::Remote(code), None) => {
+                                outcomes.push(QueueOutcome::Failed {
+                                    operation_id,
+                                    code: code.clone(),
+                                })
                             }
-                            outcomes.push(QueueOutcome::Held {
-                                operation_id,
-                                channel_id,
-                                reason: reason.to_owned(),
-                                archived,
-                            });
-                        } else if let WorkerFailure::Remote(code) = &failure {
-                            outcomes.push(QueueOutcome::Failed {
-                                operation_id,
-                                code: code.clone(),
-                            });
-                        } else {
-                            outcomes.push(QueueOutcome::Retry { operation_id });
+                            _ => outcomes.push(blocked.refuse(operation_id, channel_id, &failure)),
                         }
                     }
                     PublishAttempt::Ambiguous => {
@@ -4670,29 +4728,12 @@ fn queue_reconcile(
             }
             Err(failure) => {
                 merge_status(&mut status, &failure);
-                if let Some((reason, wide)) = held_reason(&failure) {
-                    let archived = archived_refusal(&failure);
-                    if wide {
-                        blocked_all = Some(reason);
-                    } else {
-                        blocked_channels.insert(channel_id.clone(), reason);
-                        if archived {
-                            archived_channels.insert(channel_id.clone());
-                        }
-                    }
-                    outcomes.push(QueueOutcome::Held {
-                        operation_id,
-                        channel_id,
-                        reason: reason.to_owned(),
-                        archived,
-                    });
-                } else if let WorkerFailure::Remote(code) = &failure {
-                    outcomes.push(QueueOutcome::Failed {
+                match (&failure, held_reason(&failure)) {
+                    (WorkerFailure::Remote(code), None) => outcomes.push(QueueOutcome::Failed {
                         operation_id,
                         code: code.clone(),
-                    });
-                } else {
-                    outcomes.push(QueueOutcome::Retry { operation_id });
+                    }),
+                    _ => outcomes.push(blocked.refuse(operation_id, channel_id, &failure)),
                 }
             }
         }
@@ -4700,7 +4741,10 @@ fn queue_reconcile(
     (outcomes, status)
 }
 
+/// Revoke the sign-in this worker was started for. No other thread may exchange
+/// its secret meanwhile, and a stopped worker must not touch a newer one.
 fn logout(
+    cache: &TokenCache,
     identity: &WorkerIdentity,
     store: &dyn CredentialStore,
     auth_http: &dyn AuthHttp,
@@ -4708,7 +4752,12 @@ fn logout(
     let Some(reference) = identity.credential_ref.as_deref() else {
         return Ok(());
     };
-    match store.load(reference) {
+    let _exchange = cache
+        .shared
+        .token
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match cache.shared.while_current(|| store.load(reference))? {
         Ok(secret) => match auth_http.logout(&identity.origin, secret.as_str()) {
             Ok(()) | Err(ClientError::InvalidToken) => Ok(()),
             Err(ClientError::ServiceUnavailable) => Err(WorkerFailure::Unavailable),
@@ -6655,6 +6704,181 @@ mod tests {
             }
         });
         assert_eq!(remote.sessions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn two_threads_replace_a_refused_session_once() {
+        let remote = ScriptedRemote {
+            session: Some(two_sessions),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        let mut renew = |refused: &str| {
+            renew_session(
+                &mut cache,
+                &mut sessions,
+                &identity(),
+                &store,
+                &remote,
+                "chan",
+                "alpha",
+                refused,
+            )
+            .expect("session")
+        };
+        let first = renew("the refused one");
+        // The other thread was refused the same session.
+        assert_eq!(renew("the refused one"), first);
+        assert_eq!(remote.sessions.load(Ordering::SeqCst), 1);
+        assert_ne!(renew(&first), first);
+    }
+
+    #[test]
+    fn a_session_that_is_being_started_is_ended_with_its_channel() {
+        static STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let remote = ScriptedRemote {
+            session: Some(|_| {
+                STARTING.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(100));
+                session_response()
+            }),
+            ..ScriptedRemote::default()
+        };
+        let sessions = SessionCache::default();
+        thread::scope(|scope| {
+            let mut starting = sessions.clone();
+            let remote = &remote;
+            scope.spawn(move || {
+                let (mut cache, _) = cached_state();
+                let store = crate::client::credential::MemoryStore::new();
+                ensure_session(
+                    &mut cache,
+                    &mut starting,
+                    &identity(),
+                    &store,
+                    remote,
+                    "chan",
+                    "alpha",
+                )
+                .expect("session");
+            });
+            while !STARTING.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let (mut cache, _) = cached_state();
+            end_session(
+                &mut cache,
+                &mut sessions.clone(),
+                &identity(),
+                &crate::client::credential::MemoryStore::new(),
+                remote,
+                "chan",
+            )
+            .expect("end");
+        });
+        assert_eq!(remote.ends.load(Ordering::SeqCst), 1);
+        assert!(sessions.known().is_empty());
+    }
+
+    /// Each attempt may wait half a minute for a server that does not answer.
+    #[test]
+    fn a_queue_asks_an_unreachable_server_only_once() {
+        let remote = ScriptedRemote {
+            fetch: Some(|| Err(ClientError::ServiceUnavailable)),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let entries = [1, 2, 3].map(|index| {
+            let operation = format!("00000000-0000-4000-8000-0000000000f{index}");
+            queue_entry(&operation, true, Some(replay_request(&operation)))
+        });
+        let (outcomes, status) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &crate::client::credential::MemoryStore::new(),
+            &remote,
+            &entries,
+        );
+        assert_eq!(outcomes.len(), 3);
+        for outcome in outcomes {
+            assert!(matches!(outcome, QueueOutcome::Retry { .. }), "{outcome:?}");
+        }
+        assert!(matches!(status, WorkerStatus::Offline { .. }));
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_refused_session_renewal_holds_the_rest_of_the_channel_queue() {
+        let remote = ScriptedRemote {
+            fetch: Some(lookup_missing),
+            publish: Some(publish_session_closed_then_ok),
+            session: Some(|call| {
+                if call == 0 {
+                    session_response()
+                } else {
+                    refused_response(409, "channel_not_open")
+                }
+            }),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let entries = [
+            "00000000-0000-4000-8000-0000000000f1",
+            "00000000-0000-4000-8000-0000000000f2",
+        ]
+        .map(|operation| queue_entry(operation, true, Some(replay_request(operation))));
+        let (outcomes, _) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &crate::client::credential::MemoryStore::new(),
+            &remote,
+            &entries,
+        );
+        assert_eq!(outcomes.len(), 2);
+        for outcome in outcomes {
+            assert!(
+                matches!(&outcome, QueueOutcome::Held { reason, archived: true, .. }
+                    if reason == "stale_generation"),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_stopped_worker_does_not_sign_out_a_newer_sign_in() {
+        struct Revokes(AtomicUsize);
+        impl AuthHttp for Revokes {
+            fn logout(&self, _: &str, _: &str) -> Result<(), ClientError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let store = crate::client::credential::MemoryStore::new();
+        store.store("postquay/profile", "pqr_NEWER").expect("store");
+        let auth = Revokes(AtomicUsize::new(0));
+        let (cache, _) = cached_state();
+        assert_eq!(logout(&cache, &identity(), &store, &auth), Ok(()));
+        assert_eq!(auth.0.load(Ordering::SeqCst), 1);
+        cache.shared.end();
+        assert_eq!(
+            logout(&cache, &identity(), &store, &auth),
+            Err(WorkerFailure::Unavailable)
+        );
+        assert_eq!(auth.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_disabled_account_ends_the_sign_in_whatever_was_asked() {
+        let failure = remote_failure(&refused_response(403, "account_disabled"));
+        assert_eq!(failure, WorkerFailure::GrantRevoked);
+        assert!(matches!(
+            status_for(&failure),
+            WorkerStatus::ReauthRequired { .. }
+        ));
     }
 
     #[test]

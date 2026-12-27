@@ -1,0 +1,377 @@
+{
+ "checks_run": [
+  "Static code and configuration audit only (read-only offline sandbox; no builds, cargo test, cargo clippy, cargo audit/deny, cargo tree, npm test, npm audit, shellcheck, or live host checks were executed).",
+  "Verified earlier Cycle 1 and Cycle 2 fixes and regression tests against current source across src/backup.rs, src/self_update.rs, src/release.rs, src/doctor.rs, src/supervisor.rs, src/service.rs, src/server/{check,fs,migrate,mod,purge,shutdown,uploads,claims,coordination,sessions}.rs, src/legacy/*, packaging/install.sh, deploy/*, scripts/*, .github/workflows/*, Cargo.toml, Cargo.lock, deny.toml, web/package.json, web/package-lock.json, docs/publishing.md, docs/release/*, and tests/{self_update,installer,doctor,server,release,exit_s11}.rs + tests/test_{installer,pipe_install,release}.py."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "PQ-001",
+   "note": "Verified fixed: src/server/mod.rs:593 initializes Signals::listen() at the start of serve_async before emitting the ready line; tests/server.rs:647-668 (a_signal_right_after_the_ready_line_still_exits_cleanly) sends SIGTERM immediately after reading the ready line across 40 iterations and asserts exit 0."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-013",
+   "note": "Verified fixed: src/server/purge.rs:861,1176-1190,1307-1340 retains message_retirements during batch deletion and removes them in the same IMMEDIATE transaction that inserts channel_tombstones; src/backup.rs:1788-1792 reads both inside unchecked_transaction() so no export snapshot can miss both."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-019",
+   "note": "Verified fixed: deny.toml defines an explicit permissive license allowlist and documents the single advisory ignore; .github/workflows/preview.yml runs SHA-256-pinned cargo-deny 0.19.6 (--locked check licenses advisories)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-061",
+   "note": "Verified fixed: packaging/install.sh:119-121 retries printf once in info() and ignores write failure; tested in tests/installer.rs::an_install_finishes_when_its_progress_cannot_be_printed."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-069",
+   "note": "Verified fixed: deploy/README.md and deploy/rollback.md run backup restore as root with --deletions followed by chown -R postquay:postquay; deploy/provision.sh:137 creates /var/lib/postquay-backups (0700 postquay:postquay); src/backup.rs:1166-1170 emits an actionable error if sibling staging dir creation fails."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-070",
+   "note": "Verified fixed: src/self_update.rs:2077-2090,2904-2910 checks may_migrate (manifest.local_schema_max > journal_schema) after stopping the daemon and takes snapshot(None); tested in tests/self_update.rs::an_update_that_may_change_the_journal_copies_it_first."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-071",
+   "note": "Verified fixed: src/service.rs:256-265 detects current_release() change or is_superseded(), drops the lock, and calls self_update::continue_as_current() (exec on Unix); tested in tests/self_update.rs::a_start_that_finishes_an_update_runs_the_new_program."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-072",
+   "note": "Verified fixed: src/self_update.rs:2082,2094,2108,2186,2403,2410,2441 restarts the prior service on update and rollback failures; tested in tests/self_update.rs::a_failed_update_starts_the_previous_service_again and a_rollback_without_its_copy_leaves_the_service_running."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-073",
+   "note": "Verified fixed: src/self_update.rs:2772-2795 stop_service_and_wait polls ipc::acquire_lock up to STOP_TIMEOUT (30s) and fails with service_still_running; tested in tests/self_update.rs::a_service_that_holds_its_lock_counts_as_running."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-078",
+   "note": "Verified fixed: src/self_update.rs:1324-1327,1641-1645 UpdateState::was_previous allows re-updating to the rolled-back release; tested in tests/self_update.rs::the_updater_knows_what_the_installer_did."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-079",
+   "note": "Verified deferral rationale: Cargo.lock pins zbus 4.4.0 via secret-service 4.0.0 / keyring 3.6.3 and deny.toml ignores RUSTSEC-2026-0724 with documented scope (per-call local same-user D-Bus connection; fix requires keyring 5 preview). Deferral reason is sound."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-01",
+   "note": "Verified fixed: src/doctor.rs:306-310 reads install.json and updates/* from self_update::managed_install_root(); tested in tests/doctor.rs::doctor_reads_the_record_of_the_installed_release."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-02",
+   "note": "Verified fixed: src/self_update.rs:3029-3068 doctor_check_bounds inspects value.get(\"data\") and validates ok, protocol_major, schema_version, and checks; tested in tests/self_update.rs::the_new_version_must_report_that_it_is_healthy."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-03",
+   "note": "Verified fixed for signature/expiry check ordering: src/self_update.rs:1647-1678 runs verify_metadata_bytes_with_rotation before returning outcome \"current\"; tested in tests/self_update.rs::old_metadata_never_passes_for_being_up_to_date. Note separate key-rotation re-application defect OPS3-01 in that call path."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-04",
+   "note": "Verified fixed: src/self_update.rs:141-145 login_executable resolves managed installs to current/postquay and src/supervisor.rs:64,151,284 uses it on both macOS and Linux; tested in tests/self_update.rs::a_login_item_follows_the_current_release."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-05",
+   "note": "Verified fixed: src/legacy/adapter.rs:1557-1565 derives recipient role via peer_role(sender_role) instead of hardcoding INFRA; tested in a_status_from_either_role_goes_to_the_other."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-06",
+   "note": "Verified fixed: packaging/install.sh:530-564 checks updates/state.json last_release_seq, line 814 preserves path_edit regardless of JSON key order, and lines 1171-1173 reject quotes/backslashes/spaces/control chars in BASE_URL; tested in tests/installer.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-07",
+   "note": "Verified fixed in code: src/self_update.rs:2338-2342 re-reads record after recover_pending_locked(); no dedicated regression test."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-08",
+   "note": "Verified fixed: src/backup.rs:483-496 throttles Lease::renew to LEASE_RENEW_SECONDS (60s) and lines 1032-1044 bound SQLite Busy/Locked retries to BUSY_LIMIT (30s); lease throttle has a unit test at src/backup.rs:3066-3086, Busy/Locked timeout verified in code only."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-09",
+   "note": "Mostly fixed: src/server/check.rs uses migrate::SCHEMA_VERSION (18) and deploy/pilot-check.sh:52 defaults EXPECTED_SCHEMA to 18; however deploy/pilot-check.sh:29 usage text still says \"(default 7)\" (reported as OPS3-05)."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-10",
+   "note": "Verified fixed: .github/workflows/preview.yml and release.yml pin actions by commit SHA, container images by SHA-256 digest, Rust 1.98.1 and rustup-init 1.28.2 by SHA-256, and cargo-deny 0.19.6 by SHA-256; default base URL is https://tensorbee.github.io/postquay. CI execution itself is untested locally."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-11",
+   "note": "Verified fixed: src/server/migrate.rs:733-735 validates events_work_transferred index when version >= 18."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-12",
+   "note": "Verified partial fix: Cargo.lock has a single tungstenite 0.29.0 and Cargo.toml enables keyring async-secret-service (not sync-secret-service). Cargo.lock still records dbus-secret-service/dbus/libdbus-sys under keyring 3.6.3; could not run cargo tree offline to independently verify Linux build exclusion, so not challenging the implementer's cargo tree observation."
+  },
+  {
+   "depth": "full",
+   "module": "BUILD-01",
+   "note": "Verified fixed: .github/workflows/release.yml gates build/publish on preview.yml, pins RUST_VERSION 1.98.1, sets SOURCE_DATE_EPOCH; docs/release/RELEASE_CANDIDATE.md and RELEASE_DECISION.md note schema 18 / local 20."
+  },
+  {
+   "depth": "full",
+   "module": "TEST-01",
+   "note": "Verified fixed: scripts/verify.py runs npm test and rebuilds web/dist to detect drift when npm and web/node_modules exist; web tests include rendered-page axe checks."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-01",
+   "note": "Verified fixed (same as PQ-071): src/service.rs:256-265 hands over to current/postquay via exec; tested in tests/self_update.rs::a_start_that_finishes_an_update_runs_the_new_program."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-02",
+   "note": "Verified fixed: src/self_update.rs:1331-1351 UpdateState::follow_installer reconciles install.json and packaging/install.sh:538-559 refuses replaying a rolled-back release_seq under another version; tested in tests/self_update.rs::the_updater_knows_what_the_installer_did."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-03",
+   "note": "Verified fixed: src/doctor.rs:1165-1180 surfaces updates/pending.json phase and updates/state.json last_outcome; tested in tests/doctor.rs::doctor_reads_the_record_of_the_installed_release."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-04",
+   "note": "Verified fixed: self_update::rollback_preview and rollback both run recover_pending_locked before inspecting or executing rollback; tested in tests/self_update.rs::an_interrupted_update_can_be_rolled_back."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-05",
+   "note": "Verified fixed: src/backup.rs:483-496 throttles Lease::renew to at most once per 60 seconds; unit-tested at src/backup.rs:3066-3086."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-06",
+   "note": "Verified fixed: src/self_update.rs:3415-3442 hashes the temporary copy before unlinking WAL/SHM or renaming, and rollback restarts the prior service on failure; tested in only_an_intact_copy_replaces_the_journal and a_rollback_without_its_copy_leaves_the_service_running. Rejection of redundant PRAGMA integrity_check is reasonable given SHA-256 verification against the snapshot index."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-07",
+   "note": "Incomplete fix: Rust self_update::uninstall (src/self_update.rs:763-770) now calls stop_service_and_wait, and the paused-service rejection is confirmed valid (src/service.rs:6394-6425 reports state: \"running\" with paused: true). However, packaging/install.sh fallback uninstall (stop_owned_service / fallback_uninstall) still does not wait for daemon exit before rm -rf \"$state\" and deletes the installation before checking --yes for --purge-data (reported as OPS3-03)."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-08",
+   "note": "Verified fixed: src/legacy/cutover.rs:1767-1790 tracks sent via share_ids || ordered_ids so replies only export after their parent and thread; tested in a_reply_leaves_after_its_parent_or_not_at_all."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-09",
+   "note": "Verified fixed: .github/workflows/preview.yml and release.yml pin RUST_VERSION 1.98.1, set SOURCE_DATE_EPOCH, and run SHA-256-pinned cargo-deny 0.19.6."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-009",
+   "note": "Verified fixed in operations scope: .github/workflows/preview.yml pins Rust 1.98.1 and runs web tests including rendered-page axe checks."
+  },
+  {
+   "depth": "full",
+   "module": "src/backup.rs",
+   "note": "Read all 4112 lines; found OPS3-02 (restore ends agent_sessions without ending claims/coordinator_leases or promoting unfinished claim_effects)."
+  },
+  {
+   "depth": "full",
+   "module": "src/self_update.rs",
+   "note": "Read all 3745 lines; found OPS3-01 (key rotation breaks subsequent --check/update and failed-health-check uninstall)."
+  },
+  {
+   "depth": "full",
+   "module": "src/release.rs",
+   "note": "Read all 978 lines; traced apply_rotation, verify_metadata_bytes_with_rotation, and verify_with_archive for OPS3-01."
+  },
+  {
+   "depth": "full",
+   "module": "src/doctor.rs",
+   "note": "Read all 1477 lines; verified OPS-01 and OPS2-03 fixes and local/install diagnostics."
+  },
+  {
+   "depth": "full",
+   "module": "src/supervisor.rs",
+   "note": "Read all 1008 lines; verified OPS-04 fix; found OPS3-04 (substring matching in uninstall_for_install_at)."
+  },
+  {
+   "depth": "full",
+   "module": "src/legacy/",
+   "note": "Read mod.rs, adapter.rs (all 3064 lines), cutover.rs (all 2672 lines), import.rs (all 2148 lines), protocol.rs (all 558 lines), share.rs (all 329 lines), writer.rs (all 336 lines), and inventory.rs (lines 1-800 of 932, production code complete). Verified OPS-05 and OPS2-08."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/check.rs",
+   "note": "Read all 575 lines; verified OPS-09 fix and read-only header/permission/headroom checks."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/shutdown.rs",
+   "note": "Read all 85 lines; verified PQ-001 signal setup."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/mod.rs",
+   "note": "Read all 1004 lines; verified startup reconciliation, signal handling, and background sweep/worker orchestration."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/purge.rs, uploads.rs, claims.rs, coordination.rs, sessions.rs, fs.rs, migrate.rs",
+   "note": "Read all production code relevant to backup/restore/purge/sweep/session-close paths (purge.rs 1-1600, uploads.rs 1-800 & 1201-2000, claims.rs 1-1400, coordination.rs 1-1700, sessions.rs 1-900, fs.rs 1-800, migrate.rs 1-800). Unit test tails omitted."
+  },
+  {
+   "depth": "partial",
+   "module": "src/service.rs & src/cli.rs",
+   "note": "Read targeted slices covering daemon startup/superseded handover (service.rs 1-1600, 2401-4000, 4801-7200) and update/uninstall/doctor/backup/help CLI commands (cli.rs 1-800, 4001-6400)."
+  },
+  {
+   "depth": "full",
+   "module": "packaging/install.sh",
+   "note": "Read all 1287 lines; found OPS3-03 (incomplete OPS2-07 fix and late --yes check in fallback_uninstall) and OPS3-04 (substring check in remove_owned_login_unit)."
+  },
+  {
+   "depth": "full",
+   "module": "deploy/",
+   "note": "Read all files: Caddyfile.template, postquay.service, server.toml.template, provision.sh, pilot-check.sh, firewall.nft, rollback.md, README.md. Found OPS3-05 (stale default 7 usage text in pilot-check.sh:29)."
+  },
+  {
+   "depth": "full",
+   "module": ".github/workflows/ & scripts/",
+   "note": "Read preview.yml, release.yml, scripts/release.py, scripts/verify.py, scripts/sprint_workflow.py, scripts/sync_agent_skills.py in full."
+  },
+  {
+   "depth": "full",
+   "module": "build.rs, Cargo.toml, Cargo.lock, deny.toml, web/package.json, web/package-lock.json",
+   "note": "Read all files in full (Cargo.lock all 3723 lines, web/package-lock.json all 4564 lines). Verified lockfile integrity hashes, registry origins, and license metadata; offline environment prevents live vulnerability database checks."
+  },
+  {
+   "depth": "full",
+   "module": "docs/publishing.md, docs/installation.md, docs/release/*, docs/hld/17-keys-and-web-app.md",
+   "note": "Read full files (plus README.md, docs/sprints/CURRENT_SPRINT.md, and docs/system.md lines 1-174) to check documented contracts and deliberate limits."
+  },
+  {
+   "depth": "partial",
+   "module": "tests/",
+   "note": "Read tests/self_update.rs, tests/installer.rs, tests/doctor.rs, tests/exit_s11.rs, tests/test_installer.py, tests/test_pipe_install.py, tests/test_release.py in full; tests/server.rs lines 1-800 of 905; tests/release.rs lines 1-800 of 1031."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Reliability and Supply Chain (Self-Update & Key Rotation)",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "src/self_update.rs:1581-1597 (update_check), src/self_update.rs:1647-1658 (update), src/self_update.rs:1985-1999 & 2099-2111 (run_update), src/self_update.rs:2173-2207 (finish_replacement), and src/release.rs:355-397,420-440,488-496 (apply_rotation, verify_metadata_bytes_with_rotation, verify_with_archive). Unlike resume_replaced_update (src/self_update.rs:1886-1895) and self_update::apply_rotation (src/self_update.rs:3379-3383), which skip rotations with rotation_seq <= store.rotation_seq, update_check, update, and run_update pass rotation.json unconditionally into release::verify_metadata_bytes_with_rotation / verify_release, which unconditionally call release::apply_rotation. In addition, run_update overwrites trust/keys.json on disk at line 2099 before finish_replacement runs health checks (lines 2158-2207); on health-check failure, finish_replacement restores current and the journal snapshot but neither restores trust/keys.json nor updates install.json's owned_files digest (only updated on success at line 2248). tests/self_update.rs:745 masks the post-rotation defect by calling remove_rotation(&mirror) immediately after the update.",
+   "id": "OPS3-01",
+   "impact": "Once any signing-key rotation is published to stable/, every client that updates to that release immediately fails all subsequent `postquay self update --check` and `postquay self update` calls (and cannot re-update after a rollback) for as long as rotation.json remains on the mirror for older clients\u2014forcing operators to choose between breaking updated clients or breaking un-updated clients. Furthermore, if a release carrying a key rotation fails its post-replacement health check, `trust/keys.json` is left mutated while `install.json` retains the old SHA-256, permanently breaking `postquay uninstall` and `install.sh --uninstall` with `uninstall_conflict` (exit 6) and breaking retry of `postquay self update`.",
+   "location": "src/self_update.rs:1581-1597, 1647-1658, 1985-1999, 2099-2111, 2173-2207; src/release.rs:355-397, 420-440, 488-496",
+   "recommendation": "1. In release::verify_metadata_bytes_with_rotation and verify_with_archive (or in self_update before passing rotation files), check parsed.rotation_seq against store.rotation_seq: if parsed.rotation_seq <= store.rotation_seq, skip calling apply_rotation and verify the manifest directly against the already-updated pinned trust store (which still rejects any revoked, untrusted, or replayed release). 2. Move persisting trust/keys.json (self_update::apply_rotation) inside finish_replacement immediately before update_install_record (after health checks pass), or save the prior trust/keys.json bytes and restore them atomically in finish_replacement's health-check failure branch so install.json owned_files and trust/keys.json never diverge.",
+   "regression_risk": "medium",
+   "reproduction": "Part A: (1) Install release 0.1.0 signed by key K1 (rotation_seq 0). (2) Publish release 0.1.1 in stable/ signed by K2 alongside rotation.json (rotation_seq 1, add K2, revoke K1) and rotation.json.sig (signed by K1). (3) Run `postquay self update --yes` (succeeds and writes trust/keys.json with rotation_seq 1 and K1 revoked). (4) Leave rotation.json in stable/ (as required for clients still on 0.1.0) and run `postquay self update --check` or `postquay self update --yes`. Both fail with exit 8 `release_unverified` (or exit 6 `release_replay` if K1 was not revoked). Part B: (1) Repeat with a 0.1.1 binary whose `doctor --json` returns ok:false. (2) `postquay self update --yes` writes rotated trust/keys.json at line 2099, fails health check in finish_replacement, restores current to 0.1.0, and exits non-zero without restoring trust/keys.json or updating install.json. (3) Running `postquay uninstall --yes` fails with exit 6 `uninstall_conflict` due to trust/keys.json SHA-256 mismatch, and retrying `postquay self update --yes` fails per Part A.",
+   "root_cause": "Inconsistent idempotency handling for already-applied key rotations between recovery (resume_replaced_update) and normal check/update paths, combined with mutating trust/keys.json on disk before the post-replacement health-check gate commits the update and refreshes install.json.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Key rotation breaks subsequent self update --check, self update, and failed-health-check uninstall",
+   "tradeoffs": "Skipping apply_rotation when parsed.rotation_seq <= store.rotation_seq means a mirror hosting an older already-applied rotation file alongside a new manifest does not re-verify the old rotation signature (which may have been signed by an already-revoked key); security is preserved because the manifest itself must still verify under the current pinned trust store and a strictly newer rotation_seq still requires a valid signature from a currently active trusted key. Deferring trust/keys.json write until after health checks assumes doctor_check does not require the rotated key store (verified: src/doctor.rs does not read trust/keys.json).",
+   "verification": "Add regression tests in tests/self_update.rs: (1) without removing rotation.json from the mirror after a rotated update, assert `self update --check` reports current=true (exit 0) and `self update --yes` returns outcome=\"current\" (exit 0); (2) with a rotated release whose binary fails `doctor --json`, assert trust/keys.json matches its pre-update digest, `postquay uninstall --yes` succeeds, and retrying `self update --yes` with a fixed release succeeds."
+  },
+  {
+   "category": "Reliability and Recovery (Backup & Restore)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/backup.rs:1382-1388 runs `UPDATE agent_sessions SET ended_at = ?1 WHERE ended_at IS NULL` during restore_into, without calling claims::end_claims_of_closed_sessions or updating claims, claim_effects, or coordinator_leases. Compare with src/server/sessions.rs:463-475 (end_session), which explicitly calls coordination::end_lease_for_session and claims::end_claims_of_closed_sessions whenever a session ends. Startup reconciliation in src/server/mod.rs:547 only applies pending deletion records. Neither claims::claim (src/server/claims.rs:856-898) nor coordination::lease (src/server/coordination.rs:1349-1356) checks agent_sessions.ended_at before rejecting callers with ClaimHeld / CoordinatorLeaseConflict when expires_at > now.",
+   "id": "OPS3-02",
+   "impact": "After restoring a server backup taken while agents held work claims, unfinished external effects, or a coordinator role lease: (1) any newly enrolled session attempting to claim that work within the remaining 120 s lease window is refused 409 `claim_held` by a dead pre-restore session that can never renew or release; (2) unfinished `intent`/`started` rows in `claim_effects` are not promoted to `uncertain` on restore, delaying visibility of interrupted external actions until a later write triggers lazy promotion after lease expiry; (3) the coordinator agent re-enrolling on the restored server within the remaining 300 s role-lease window is refused 409 `coordinator_lease_conflict` against its own ended pre-restore session.",
+   "location": "src/backup.rs:1382-1388",
+   "recommendation": "Inside restore_into's SQLite transaction immediately after ending open agent_sessions (guarded by table_exists for older backup schemas): (1) if `claims` exists, call `crate::server::claims::end_claims_of_closed_sessions(&transaction, \"1 = 1\", &[], &now_text)` (or mark all `state = 'active'` claims ended/revoked and promote all `intent`/`started` `claim_effects` rows to `uncertain`); (2) if `coordinator_leases` exists, execute `UPDATE coordinator_leases SET state = 'ended' WHERE state = 'active'`.",
+   "regression_risk": "low",
+   "reproduction": "(1) On a running server, open an agent session S1, acquire a work claim (expires T+120s), record a claim_effect in phase 'started', and acquire a coordinator_lease (expires T+300s). (2) Run `postquay backup create` at time T. (3) Run `postquay backup restore` at T+10s and start the restored server. (4) Inspect SQLite or call the API at T+20s: S1 has ended_at set, but claims.state is still 'active', claim_effects.phase is still 'started', and coordinator_leases.state is still 'active'. A newly enrolled session S2 receives 409 `claim_held` on POST claim and 409 `coordinator_lease_conflict` on POST coordination lease.",
+   "root_cause": "The Cycle 2 fix for 3SM2-04 added claims::end_claims_of_closed_sessions to live session-closing paths (sessions::end_session, etc.), and coordination::end_lease_for_session already existed for session end, but backup::restore_into directly updates agent_sessions.ended_at via raw SQL without invoking those cleanup invariants.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "backup restore ends agent_sessions without closing active claims, promoting unfinished claim_effects, or ending coordinator_leases",
+   "tradeoffs": "Promoting all `intent`/`started` claim_effects to `uncertain` on restore matches the crash/interruption safety contract (a restored server cannot know whether an external side effect completed before or after the snapshot) and requires operators/agents to reconcile those effects explicitly, which is strictly safer than leaving them appearing active under a closed session.",
+   "verification": "Extend src/backup.rs restore tests (e.g. restore_applies_revocations_ends_sessions_and_expires_uploads) with an active claim, a 'started' claim_effect, and an active coordinator_lease, and assert that after restore_into: claims.state != 'active', claim_effects.phase == 'uncertain', and coordinator_leases.state == 'ended'."
+  },
+  {
+   "category": "Reliability and Packaging (Installer Fallback Uninstall \u2014 incomplete fix of OPS2-07)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "packaging/install.sh:945-952, 956-983, 1020-1037, 1072-1097. For OPS2-07, Rust self_update::uninstall (src/self_update.rs:763-770) was updated to call stop_service_and_wait, but packaging/install.sh's fallback uninstall path (used when current/postquay is missing, broken, or non-executable) still runs `POSTQUAY_HOME=$state \"$stop_bin\" service stop >/dev/null 2>&1 || true` in stop_owned_service() without waiting for the daemon process to exit or release service.lock, and immediately calls fallback_uninstall() which runs `rm -rf \"$state\"`. Worse, fallback_uninstall() deletes every owned binary, symlink, directory, and install.json (lines 919-943) BEFORE checking `if [ \"$YES\" -eq 0 ]; then fail confirmation_required 2 ...` for `--purge-data` at lines 945-948, and do_uninstall() never checks `--yes` up front on the fallback path.",
+   "id": "OPS3-03",
+   "impact": "(1) On the fallback uninstall path with `--purge-data --yes`, `rm -rf \"$state\"` races with a still-draining local daemon holding journal.sqlite/WAL/lock files, risking partial deletion (`uninstall_conflict` after the binaries and install.json are already gone) or leaving an orphaned process writing into a deleted/recreated state directory (same defect class as OPS2-07). (2) Running `install.sh --uninstall --purge-data` without `--yes` when `current/postquay` is broken stops the daemon, removes the login unit, wipes all binaries and `install.json`, and then fails with exit 2 `confirmation_required`\u2014leaving the install destroyed so a subsequent retry with `--yes` fails with `uninstall_conflict` (\"no managed install was found\").",
+   "location": "packaging/install.sh:919-952, 1020-1037, 1072-1097",
+   "recommendation": "1. Check `if [ \"$PURGE_DATA\" -eq 1 ] && [ \"$YES\" -eq 0 ]` (or prompt interactively when TTY is available) in `do_uninstall` BEFORE calling `stop_owned_service`, `remove_owned_login_unit`, or deleting any files in `fallback_uninstall`. 2. In `stop_owned_service`, poll `service status` (and/or check lock/process exit) with a bounded timeout after `service stop` and fail with `service_still_running` (exit 1) if the daemon does not exit\u2014and refuse `--purge-data` when a running daemon cannot be confirmed stopped (e.g., no executable binary remains to stop it). Also guard against `$state` equaling or containing `$INSTALL_ROOT` before `rm -rf \"$state\"` to match src/self_update.rs:746-757.",
+   "regression_risk": "low",
+   "reproduction": "Scenario A: (1) Install Postquay with a managed install root, then remove or corrupt `$INSTALL_ROOT/current/postquay` while leaving `$INSTALL_ROOT/releases/<ver>/postquay` intact. (2) Run `sh packaging/install.sh --dir \"$INSTALL_ROOT\" --uninstall --purge-data` (omitting `--yes`). (3) Observe exit 2 `confirmation_required`, yet `$INSTALL_ROOT/install.json` and all binaries have already been deleted, and re-running with `--yes` fails with exit 6 `uninstall_conflict`. Scenario B: (1) Start the daemon, remove `$INSTALL_ROOT/current/postquay` (leaving a release binary in `releases/`), and run `sh packaging/install.sh --dir \"$INSTALL_ROOT\" --uninstall --purge-data --yes`. (2) `stop_owned_service` sends `service stop` and returns immediately without waiting for daemon shutdown before `fallback_uninstall` runs `rm -rf \"$state\"`.",
+   "root_cause": "The OPS2-07 wait-for-stop fix was implemented only in src/self_update.rs and not mirrored in packaging/install.sh's fallback uninstall path, and the `--purge-data` confirmation gate in `fallback_uninstall` was placed at the end of the function after destructive removal steps.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "install.sh fallback uninstall skips waiting for daemon exit before deleting state and wipes the install before checking --yes for --purge-data (incomplete OPS2-07)",
+   "tradeoffs": "Polling `service status` in POSIX sh is slightly coarser than Rust's `ipc::acquire_lock` check because a hung daemon might fail to answer `service status`; failing closed when `service stop` fails or when no binary is available to verify shutdown avoids corrupting live state, at the cost of requiring the operator to stop a wedged daemon manually before `--purge-data`.",
+   "verification": "Add tests in tests/installer.rs covering the fallback uninstall path (broken/missing `current/postquay`): (1) `--uninstall --purge-data` without `--yes` exits 2 and leaves `install.json` and owned files untouched; (2) `--uninstall --purge-data --yes` waits until a slow-stopping fake daemon exits before removing `POSTQUAY_HOME`, and refuses if the daemon never stops."
+  },
+  {
+   "category": "Operations and Service Supervision (Uninstall Safety)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/supervisor.rs:254-255 (macOS) and src/supervisor.rs:687-688 (Linux) check ownership of the login unit/plist via `String::from_utf8_lossy(&content).contains(root)`, and packaging/install.sh:1049-1055 uses `grep -Fq \"$INSTALL_ROOT\" \"$unit\"` / `\"$plist\"`. Neither checks path boundaries or escaping.",
+   "id": "OPS3-04",
+   "impact": "If two managed installs exist under prefix-overlapping directories (for example `/opt/postquay` and `/opt/postquay-staging`) and the login item is registered to `/opt/postquay-staging`, uninstalling `/opt/postquay` matches `/opt/postquay` as a substring and removes `/opt/postquay-staging`'s login unit/plist. Conversely, if `install_root` contains characters that `supervisor.rs` escapes when writing the unit/plist (such as spaces, `%`, `$`, `\"`, or `&`), `.contains(root)` fails to match its own unit and leaves a broken login item pointing at a deleted binary.",
+   "location": "src/supervisor.rs:246-272, 679-708; packaging/install.sh:1041-1064",
+   "recommendation": "Match against the exact rendered executable path (using the same systemd/XML escaping used when generating the unit/plist, e.g., `<string>{escaped_exec}</string>` on macOS and `ExecStart={escaped_exec} service start` on Linux, or recording the exact `install_root` in a dedicated comment header line `# Install-Root: ...` / XML comment and comparing line equality). Apply the same exact-line match in packaging/install.sh::remove_owned_login_unit.",
+   "regression_risk": "low",
+   "reproduction": "(1) Register a login item for a managed install at `/tmp/pq-staging` (writing `/tmp/pq-staging/current/postquay` into the plist/systemd unit). (2) Call `supervisor::uninstall_for_install_at(Path::new(\"/tmp/pq\"))` (or uninstall an install at `/tmp/pq`). (3) `content.contains(\"/tmp/pq\")` evaluates to true and removes `/tmp/pq-staging`'s login unit. Alternatively, install to a path containing `&` (macOS) or a space (Linux): the written plist/unit escapes the path, so `.contains(root)` returns false and leaves the unit behind.",
+   "root_cause": "Raw substring matching on the unescaped `install_root` string instead of matching a delimited or escaped executable/root field.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "Login-item ownership check uses bare substring match on install_root in supervisor and install.sh",
+   "tradeoffs": "Matching the exact escaped `current/postquay` line or an explicit metadata header is slightly more coupled to the unit template format, so legacy units written by earlier versions should also match exact escaped `ExecStart=` / `<string>` values bounded by delimiter/quote/tag.",
+   "verification": "Add unit tests in src/supervisor.rs verifying that (1) uninstall_for_install_at(\"/tmp/pq\") does NOT remove a unit/plist registered to \"/tmp/pq-staging\", and (2) uninstall_for_install_at removes a unit/plist whose install root contains spaces or XML/systemd-escaped characters."
+  },
+  {
+   "category": "Operations Documentation (Incomplete fix of OPS-09)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "deploy/pilot-check.sh:29 states `--expected-schema N    Expected server schema version (default 7)`, whereas deploy/pilot-check.sh:52 actually sets `EXPECTED_SCHEMA=\"18\"` (matching src/server/migrate.rs::SCHEMA_VERSION).",
+   "id": "OPS3-05",
+   "impact": "Operators reading `deploy/pilot-check.sh --help` are told the script checks schema version 7 by default, contradicting the actual default (18) and potentially leading them to pass an incorrect `--expected-schema` flag or misinterpret pilot verification output.",
+   "location": "deploy/pilot-check.sh:29",
+   "recommendation": "Update line 29 of deploy/pilot-check.sh from `(default 7)` to `(default 18)` (or interpolate `$EXPECTED_SCHEMA` into the usage text so the default cannot drift again).",
+   "regression_risk": "low",
+   "reproduction": "Run `deploy/pilot-check.sh --help` and compare line 29 (`default 7`) with line 52 (`EXPECTED_SCHEMA=\"18\"`).",
+   "root_cause": "When OPS-09 updated EXPECTED_SCHEMA from 7 to 18 on line 52, the hardcoded default in the usage heredoc on line 29 was missed.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "deploy/pilot-check.sh usage help still states default schema 7 instead of 18 (incomplete OPS-09)",
+   "tradeoffs": "None.",
+   "verification": "Update the usage text and add an assertion in tests/test_release.py (or the deploy static test) that pilot-check.sh's `--help` default matches `EXPECTED_SCHEMA` / `SCHEMA_VERSION`."
+  }
+ ],
+ "limitations": [
+  "The review sandbox is strictly read-only, offline, and prohibits shell execution: no cargo build/test/clippy, cargo tree, cargo audit/deny, npm test/audit, shellcheck, caddy validate, systemd-analyze verify, or live pilot/container runs were executed by this reviewer.",
+  "Because cargo tree and online advisory databases could not be executed, Rust/npm CVE status (beyond inspecting Cargo.lock, web/package-lock.json, and deny.toml) and Linux target exclusion of keyring's dbus-secret-service/libdbus-sys entry in Cargo.lock could not be independently verified at runtime.",
+  "GitHub Actions workflows (.github/workflows/preview.yml and release.yml) and the live Linux Droplet deployment runbook (deploy/provision.sh, deploy/pilot-check.sh, TLS, firewall, backup/restore drill) have not yet executed on this commit/branch.",
+  "Windows is documented as unsupported in this release and compiled/tested only in CI."
+ ],
+ "release_blockers": [
+  "OPS3-01 (P1): Key rotation breaks subsequent `self update --check` and `self update` while `rotation.json` remains published on the mirror, and a health-check failure during a rotated update leaves `trust/keys.json` out of sync with `install.json`, breaking `postquay uninstall`. Must be fixed before relying on key rotation in production releases.",
+  "External verification gates not yet executed on this branch: CI workflows (.github/workflows/preview.yml including cargo-deny and pinned Rust 1.98.1 builds, and release.yml rehearsal) and the operator-run live pilot / restore drill (deploy/pilot-check.sh)."
+ ],
+ "strengths": [
+  "Strong Cycle 1 and Cycle 2 fix execution across operations: 31 of 34 earlier ops-area findings and cross-pass items (PQ-001, PQ-013, PQ-019, PQ-061, PQ-069..073, PQ-078, OPS-01..08, OPS-10..11, OPS2-01..06, OPS2-08..09, BUILD-01, TEST-01, ARCH2-009) are cleanly fixed in code, with well-designed regression tests covering crash recovery, superseded-process exec handover, snapshot SHA-256 verification before WAL/SHM removal, atomic purge tombstone/retirement handoff, and early signal registration.",
+  "Supply-chain hardening in CI is now thorough: GitHub Actions pinned by full commit SHA, container images pinned by SHA-256 digest, Rust toolchain pinned to 1.98.1 with SHA-256-verified rustup-init 1.28.2 and cargo-deny 0.19.6, SOURCE_DATE_EPOCH set for release builds, release.yml gated on preview.yml, and web/package-lock.json contains only https://registry.npmjs.org tarballs with sha512 integrity hashes and permissive/compatible licenses.",
+  "Backup and restore architecture is thoughtful and defensive: online SQLite backup API with bounded busy retries and throttled maintenance leases, atomic staging with full SHA-256 manifest verification, content-free logs/checkpoints, deletion-log owner consistency validation, and pre-readiness startup deletion reconciliation.",
+  "Deployment templates (deploy/postquay.service, Caddyfile.template, firewall.nft, provision.sh, server.toml.template) follow least-privilege hardening (NoNewPrivileges, ProtectSystem=strict, loopback-only backend, redacted Caddy access logs, default-drop nftables, and read-only pre-flight checks)."
+ ],
+ "summary": "Cycle 3 specialist operations and supply-chain review (pass 5-operations). Almost all Cycle 1 and Cycle 2 operations fixes are confirmed solid in the current code and backed by strong regression tests, and CI/supply-chain pinning (actions, containers, Rust 1.98.1, cargo-deny 0.19.6, SOURCE_DATE_EPOCH, web/dist verification) is cleanly implemented. A fresh end-to-end audit uncovered five remaining defects: one P1 bug in key rotation (`OPS3-01`) where `self update --check`, `self update`, and failed-health-check `uninstall` break when `rotation.json` is published; one P2 recovery consistency gap in `backup::restore` (`OPS3-02`) that closes `agent_sessions` without closing active `claims`, promoting unfinished `claim_effects`, or ending `coordinator_leases`; one P2 incomplete fix of `OPS2-07` in `packaging/install.sh` (`OPS3-03`) where the fallback uninstall path does not wait for daemon exit before `rm -rf` and deletes the managed installation before checking `--yes` for `--purge-data`; one P3 substring-matching bug in login-unit ownership checks (`OPS3-04`); and one P3 stale default (`default 7` vs `18`) in `deploy/pilot-check.sh` usage text (`OPS3-05`, incomplete doc update from `OPS-09`). No builds, tests, or live commands were run because this review environment is read-only and offline."
+}

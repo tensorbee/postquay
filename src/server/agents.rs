@@ -54,7 +54,7 @@ pub struct AssignResult {
 /// The key of a receipt in the shared table, which only holds UUIDs. These two
 /// requests have always accepted other operation IDs as well.
 fn receipt_id(operation_id: &str) -> String {
-    if operation_id.len() == 36 {
+    if operation_id.len() == 36 && Uuid::parse_str(operation_id).is_ok() {
         return operation_id.to_owned();
     }
     let digest = Sha256::digest(operation_id.as_bytes());
@@ -108,9 +108,9 @@ pub fn rename(
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    if agent.is_none() {
+    let Some((_, agent_state)) = agent else {
         return Err(AuthError::NotFound);
-    }
+    };
 
     if let Some(stored) = coordination::stored_receipt(
         &transaction,
@@ -146,6 +146,10 @@ pub fn rename(
         });
     }
 
+    // The name of an agent that left stays reserved for its history.
+    if agent_state != "active" {
+        return Err(AuthError::MembershipRevoked);
+    }
     let current = sessions::current_agent_name(&transaction, &channel.channel_id, agent_id)?;
     if current == input.name {
         // Remember the answer although nothing changed. A late retry must get it
@@ -1740,5 +1744,49 @@ mod tests {
         }
         let name = sessions::current_agent_name(&connection, channel, agent).expect("name");
         assert_eq!(name, "sam-two");
+    }
+
+    #[test]
+    fn any_accepted_operation_id_can_be_remembered() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        // As long as a UUID in bytes, but not in characters.
+        for operation in ["\u{e9}".repeat(18), "x".repeat(36), "short".to_owned()] {
+            for _ in 0..2 {
+                let renamed = rename(
+                    &mut connection,
+                    &fixture.admin,
+                    &fixture.channel_id,
+                    &fixture.member_agent,
+                    &rename_input("sam", &operation),
+                    FixedClock::at(T0 + 10).now(),
+                )
+                .expect("a rename that changes nothing");
+                assert_eq!(renamed.agent, "sam", "{operation}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_agent_that_left_keeps_its_name() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        connection
+            .execute(
+                "UPDATE channel_agents SET state = 'retired' WHERE agent_id = ?1",
+                params![fixture.member_agent],
+            )
+            .expect("leave");
+        for name in ["sam", "ops"] {
+            let refused = rename(
+                &mut connection,
+                &fixture.admin,
+                &fixture.channel_id,
+                &fixture.member_agent,
+                &rename_input(name, &Uuid::new_v4().to_string()),
+                FixedClock::at(T0 + 10).now(),
+            );
+            assert_eq!(refused.err(), Some(AuthError::MembershipRevoked), "{name}");
+        }
     }
 }

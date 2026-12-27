@@ -602,6 +602,24 @@ fn short_name(value: &str, fallback: &str) -> String {
     }
 }
 
+/// The name with something added that tells it apart, still short enough.
+fn with_suffix(name: &str, suffix: &str) -> String {
+    let suffix: String = suffix.chars().take(15).collect();
+    let suffix = suffix.trim_end_matches(['-', '_']);
+    let kept: String = name.chars().take(31 - suffix.len()).collect();
+    format!("{}-{suffix}", kept.trim_end_matches(['-', '_']))
+}
+
+/// Another name to suggest for one that is taken.
+fn next_name(name: &str) -> String {
+    let second = with_suffix(name, "2");
+    if second == name {
+        with_suffix(name, "3")
+    } else {
+        second
+    }
+}
+
 pub(super) fn here(options: HereOptions) -> ExitCode {
     run_here(options).unwrap_or_else(|code| code)
 }
@@ -689,16 +707,16 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
                 eprintln!(
                     "Someone already uses that agent name in {channel}, or you have another one there."
                 );
-                agent = ask_name("Another name?", &format!("{agent}-2"))?;
+                agent = ask_name("Another name?", &next_name(&agent))?;
             }
             "agent_name_taken" | "agent_name_conflict" if !tried_with_name => {
                 tried_with_name = true;
                 let host = short_name(&client::suggested_hostname(), "agent");
-                agent = short_name(&format!("{agent}-{host}"), "agent");
+                agent = with_suffix(&agent, &host);
             }
             "channel_not_open" if interactive => {
                 eprintln!("{channel} is private or archived.");
-                channel = ask_name("Another channel?", &format!("{channel}-2"))?;
+                channel = ask_name("Another channel?", &next_name(&channel))?;
             }
             "channel_not_open" => {
                 return Err(failure(ErrorBody::new(
@@ -832,6 +850,16 @@ mod tests {
             assert_eq!(name, expected, "{value}");
         }
         assert_eq!(profile_name_for("Acme, Inc."), "acme-inc");
+        assert_eq!(with_suffix("web", "laptop"), "web-laptop");
+        assert_eq!(next_name("web"), "web-2");
+        let long = "a".repeat(32);
+        let hyphens = format!("{}-----", "a".repeat(27));
+        for name in [&long, &hyphens, &format!("{}-2", "a".repeat(30))] {
+            for other in [next_name(name), with_suffix(name, &long)] {
+                assert!(is_valid_short_name(&other), "{other}");
+                assert_ne!(&other, name);
+            }
+        }
         assert!(client::validate_profile_name(&profile_name_for(
             &"Very Long Organisation Name ".repeat(5)
         )));

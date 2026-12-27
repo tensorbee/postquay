@@ -290,6 +290,12 @@ pub struct SyncRuntime {
     /// Profiles whose stream paused on a lapsed credential, grant or
     /// membership. Process-local; re-login clears it.
     pub paused_streams: std::collections::HashSet<String>,
+    /// When a waiting upload may be tried again after a long outage, by
+    /// operation. Its next failure sets it aside again at once.
+    pub upload_retry_at: HashMap<String, std::time::Instant>,
+    /// How often each profile was signed in since this service started. An
+    /// answer that belongs to an earlier sign-in must not end the current one.
+    pub sign_ins: HashMap<String, u64>,
     /// The highest hinted head per channel, coalescing repeated hints.
     pub hint_heads: HashMap<String, i64>,
     pub hint_generations: HashMap<String, i64>,
@@ -316,6 +322,8 @@ pub struct SyncRuntime {
     pub remote_full: bool,
     /// The same for attachment downloads.
     pub downloads_full: bool,
+    /// No more sends with files may start: their files would be read for nothing.
+    pub attachments_full: bool,
     /// The same for imports and cutovers from the old message folder.
     pub imports_full: bool,
     /// Checksums the file pool made for the command being answered now.
@@ -370,6 +378,8 @@ impl Default for SyncRuntime {
             streams: HashMap::new(),
             stream_started: std::collections::HashSet::new(),
             paused_streams: std::collections::HashSet::new(),
+            upload_retry_at: HashMap::new(),
+            sign_ins: HashMap::new(),
             hint_heads: HashMap::new(),
             hint_generations: HashMap::new(),
             poll_due: HashMap::new(),
@@ -381,6 +391,7 @@ impl Default for SyncRuntime {
             being_sent: std::collections::HashSet::new(),
             remote_full: false,
             downloads_full: false,
+            attachments_full: false,
             imports_full: false,
             checksums: HashMap::new(),
             purge_due: std::collections::HashSet::new(),
@@ -407,6 +418,10 @@ pub const MAX_CONSECUTIVE_REFUSALS: u32 = 3;
 pub const ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl SyncRuntime {
+    pub fn sign_in(&self, profile_id: &str) -> u64 {
+        self.sign_ins.get(profile_id).copied().unwrap_or(0)
+    }
+
     pub fn is_inflight(&self, channel_id: &str) -> bool {
         self.inflight.contains(channel_id)
     }

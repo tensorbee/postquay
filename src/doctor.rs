@@ -311,7 +311,7 @@ pub fn run(options: &Options) -> Result<Report, DoctorError> {
     let mut schema_version = None;
     let mut journal_connection: Option<Connection> = None;
     let journal_path = state_path.as_ref().map(|path| path.join("journal.sqlite"));
-    let state_present = state_path.as_ref().is_some_and(|path| path.is_dir());
+    let state_present = state_path.as_deref().is_some_and(holds_state);
     match journal_path.as_deref() {
         Some(path) if path.exists() => match journal::diagnose(path) {
             Ok(diagnosis) => {
@@ -366,6 +366,16 @@ pub fn run(options: &Options) -> Result<Report, DoctorError> {
         schema_version,
         protocol_major: PROTOCOL_VERSION,
     })
+}
+
+/// Whether the service ever ran here. An update leaves its own notes in this
+/// folder, also on a computer where nobody started the service yet.
+fn holds_state(path: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return path.is_dir();
+    };
+    let names: Vec<_> = entries.flatten().map(|entry| entry.file_name()).collect();
+    names != ["updates"]
 }
 
 fn journal_error_class(error: &journal::JournalError) -> &'static str {

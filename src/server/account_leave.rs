@@ -257,6 +257,17 @@ pub fn account_leave(
         }
     }
 
+    for agent_id in &agent_ids {
+        if let Some((effect_id, effect_ref)) =
+            claims::unreconciled_effect_of_agent(&transaction, &channel.channel_id, agent_id)?
+        {
+            return Err(AuthError::EffectUncertain {
+                effect_id,
+                effect_ref,
+            });
+        }
+    }
+
     // Return held work and duties to unassigned with revision + 1 while the
     // memberships are still active, so a human departure never leaves work on a
     // retired agent.

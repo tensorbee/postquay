@@ -1,0 +1,529 @@
+{
+ "checks_run": [
+  "Static source audit of review-context/findings.md, evidence.md, baseline.md, coverage.md, docs/hld/17-keys-and-web-app.md, docs/system.md (partial), and the full client-side remote messaging code paths across src/sync.rs, src/workers.rs, src/client/{mod,credential,http,ws}.rs, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/sync_quarantine.rs, src/file_io.rs, src/spool.rs, src/bindings.rs, src/claims.rs, src/messages.rs, src/service.rs, src/cli.rs, src/cli/onboard.rs, and cross-checked server error/auth/stream contracts in src/server/{mod,error,stream}.rs and src/server/auth/{mod,tokens}.rs.",
+  "No build, cargo test, live server, or runtime execution was run because the review sandbox is read-only and offline with shell commands prohibited."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "src/client/mod.rs",
+   "note": "Read all 410 lines: origin/profile validation, invitation URL parsing, hostname/platform helpers, browser opening."
+  },
+  {
+   "depth": "full",
+   "module": "src/client/credential.rs",
+   "note": "Read all 274 lines: CredentialStore trait, MemoryStore, OS keyring adapter, redaction, credential_ref formatting."
+  },
+  {
+   "depth": "full",
+   "module": "src/client/http.rs",
+   "note": "Read all 2092 lines including tests: kept_agent 10s cache (PERF-02), MAX_PAGE_RESPONSE_BYTES 1 MiB for channel list/roster (PQ-056), bearer_download_with non-200/206 handling (SYNC-002), upload/download/auth endpoints."
+  },
+  {
+   "depth": "full",
+   "module": "src/client/ws.rs",
+   "note": "Read all 768 lines including tests: POLL_TIMEOUT 1ms (PQ-024), frame parsing, close-code mapping (1008/4001/1011/1012/1013), backoff and poll intervals."
+  },
+  {
+   "depth": "full",
+   "module": "src/profiles.rs",
+   "note": "Read all 889 lines including tests: upsert_signed_in clearing last_error, pause/resume_profile_channels skipping gone states (LC-001)."
+  },
+  {
+   "depth": "full",
+   "module": "src/sync_quarantine.rs",
+   "note": "Read all 608 lines including tests: quarantine_rows preserving staged_files from held_drafts.payload (SYNC-011)."
+  },
+  {
+   "depth": "full",
+   "module": "src/attachments.rs",
+   "note": "Read all 1349 lines including tests: portable naming, digests, evidence parsing, hydration state transitions, orphan cache sweep."
+  },
+  {
+   "depth": "full",
+   "module": "src/claims.rs",
+   "note": "Read all 546 lines including tests: claim lease projection and interrupted effect promotion."
+  },
+  {
+   "depth": "full",
+   "module": "src/workers.rs",
+   "note": "Read all 7811 lines (production code and tests): worker threads, SignIn/TokenCache/SessionCache, refresh/call_with_token/remote_failure, stream loop, publish/reconcile/upload/download/logout handlers, and regression tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/service.rs",
+   "note": "Read production code (lines 1-20300) and all relevant test suites (lines 21601-30471): daemon_loop, PendingAttach, PendingUpload, PendingHydration, PendingChecksums, PendingRemote, keep_for_a_late_result, resolve_deferred, mark_profile_reauth, login_complete, apply_tombstone, poll_sync, background_queue_reconcile, resume_uploads."
+  },
+  {
+   "depth": "full",
+   "module": "src/bindings.rs",
+   "note": "Read all 2296 lines including tests: adopt_remote_channel, remote_session_target/running_remote_targets (SYNC-003), detach/reattach, apply_purged."
+  },
+  {
+   "depth": "partial",
+   "module": "src/sync.rs",
+   "note": "Read all production code (lines 1-2545) and tail regression tests (lines 4000-4793) covering PQ-004, SYNC-013, retirement pagination, and rehydration; skipped middle unit tests lines 3201-3999."
+  },
+  {
+   "depth": "partial",
+   "module": "src/snapshot.rs",
+   "note": "Read all production code (lines 1-1270) and first test block (1271-1600); skipped remaining tests lines 1601-2024."
+  },
+  {
+   "depth": "partial",
+   "module": "src/wake.rs",
+   "note": "Read all production code (lines 1-1450) and initial tests (1451-1600) verifying WakeSupervisor park/unpark (SC2-007) and cancellation paths; skipped tests lines 1601-2190."
+  },
+  {
+   "depth": "partial",
+   "module": "src/file_io.rs",
+   "note": "Read all production code (lines 1-650) and initial tests (651-800); skipped tests lines 801-1451."
+  },
+  {
+   "depth": "partial",
+   "module": "src/spool.rs",
+   "note": "Read all production code (lines 1-530) and initial tests (531-800) verifying unreferenced_staged checks sync_quarantine (SYNC-011); skipped tests lines 801-1171."
+  },
+  {
+   "depth": "partial",
+   "module": "src/messages.rs",
+   "note": "Read lines 1-3200, 4001-4800, 5400-5936 covering outbox, upload_progress, complete_progress (PQ-005), barrier_for, resubmit_commit (PQ-063), accept_held, discard (PQ-065), and tests; skipped lines 3201-4000 and 4801-5399."
+  },
+  {
+   "depth": "partial",
+   "module": "src/cli/onboard.rs",
+   "note": "Read lines 1-800 of 839: connect/login_complete flow, checked_profiles, credential revocation on login_complete failure."
+  },
+  {
+   "depth": "skimmed",
+   "module": "src/cli.rs",
+   "note": "Read lines 1-800 for command routing; rest outside sync-client core."
+  },
+  {
+   "depth": "skimmed",
+   "module": "src/server/error.rs",
+   "note": "Read lines 1-800 to verify exact HTTP status codes for AuthError::AccountDisabled (403), DeviceRevoked/GrantRevoked/RefreshReuse (401), etc."
+  },
+  {
+   "depth": "skimmed",
+   "module": "src/server/auth/tokens.rs",
+   "note": "Read lines 1-350 to verify lookup_context and refresh error codes and rotation/logout semantics."
+  },
+  {
+   "depth": "skimmed",
+   "module": "src/server/stream.rs",
+   "note": "Read lines 1-800 to verify WebSocket close codes (1008, 4001, 1011, 1012, 1013) and ready/hint framing."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-004",
+   "note": "Verified fixed in src/sync.rs: parse_message parses attachments via parse_attachments and insert_message calls insert_attachments when live; regression tests at src/sync.rs:4061 and 4100 assert message_attachments persistence on both events and snapshot pages."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-005",
+   "note": "Verified fixed in src/messages.rs:1060-1071: complete_progress filters by AND manifest_index = ?4 so completing one attachment does not mark sibling entries complete."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-006",
+   "note": "Verified fixed in src/service.rs:4339-4386: PendingUpload::poll no longer requires an active agent session; transfers continue after session expiry subject to profile/channel/barrier checks."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-017",
+   "note": "Verified fixed in src/workers.rs:1384: run_worker yields from draining jobs once WORKER_SOCKET_POLL elapses so socket hints/pings are serviced; regression test a_long_run_of_jobs_does_not_delay_change_hints at src/workers.rs:5074."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-018",
+   "note": "Verified fixed across src/service.rs (IDLE_POLL 100ms), src/workers.rs (WORKER_SOCKET_POLL 100ms), and src/wake.rs (thread::park when idle)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-022",
+   "note": "Verified fixed in src/workers.rs: run_worker drains up to MAX_FRAMES_PER_VISIT (256) frames per visit; regression test a_burst_of_change_hints_is_read_at_once at src/workers.rs:5047."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-024",
+   "note": "Verified fixed in src/client/ws.rs: POLL_TIMEOUT reduced to 1ms."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-041",
+   "note": "Verified fixed in src/workers.rs and src/service.rs: fetch_operation uses channel/agent-scoped receipt route and rejects mismatched message_id."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-056",
+   "note": "Verified fixed in src/client/http.rs: list_channels and channel_roster accept MAX_PAGE_RESPONSE_BYTES (1 MiB); regression test at src/client/http.rs:2077."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-062",
+   "note": "Verified fixed in src/service.rs: sync_runtime.remote_full checked before handle_request via needs_a_remote_slot, and downloads_full checked before mark_hydrating; regression tests at src/service.rs:21652 and 21677."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-063",
+   "note": "Verified fixed in src/messages.rs:2548-2590: resubmit_commit deletes the source held_drafts or queued outbox row with taken == 1 guard inside the commit transaction; regression test at src/messages.rs:5874."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-064",
+   "note": "Verified fixed in src/service.rs: sync_runtime.being_sent tracks operations in pending and pending_uploads and refuses discard/resubmit with retryable being_sent; regression test at src/service.rs:21627."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-065",
+   "note": "Verified fixed in src/messages.rs (discard deletes upload_progress) and src/service.rs (calls spool::reclaim); regression test at src/service.rs:24378."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-067",
+   "note": "Verified fixed in src/service.rs:19606-19665: sync_runtime.reconcile_waiting re-queues profile_id into reconcile_due once purge and retirement checks finish for delayed channels; regression test at src/service.rs:21580."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-068",
+   "note": "Verified fixed in src/service.rs:5938-5956: keep_for_a_late_result retains server-mutating deferred jobs for LATE_RESULT_TIMEOUT (600s) after answering the caller; regression test at src/service.rs:21712."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-077",
+   "note": "Incomplete fix (reported as SC3-005): PendingUpload::resume_after_break preserves allow_queue=true rows after 12 attempts, but PendingUpload ignores WorkerStatus::Offline and resume_uploads immediately respawns it on the same tick with attempts=0 when profile_sendable stays true."
+  },
+  {
+   "depth": "full",
+   "module": "LC-001",
+   "note": "Verified fixed in src/profiles.rs: pause_profile_channels and resume_profile_channels skip purged, membership_revoked, archived, detached, and provisioning channels; test signing_in_again_never_revives_a_channel_that_is_gone passes by inspection."
+  },
+  {
+   "depth": "full",
+   "module": "LC-003",
+   "note": "Verified fixed in src/service.rs:4339-4375 and 4568-4573 (barriers, waiting_upload, channel_running, may_replay, sign_in_lost), though SC3-001 documents the remaining revocation-hold gap across mark_profile_reauth and login_complete."
+  },
+  {
+   "depth": "full",
+   "module": "LC-004",
+   "note": "Verified fixed in src/service.rs:5160-5208: PendingChecksums hashes files asynchronously on FilePool; regression test at src/service.rs:28530."
+  },
+  {
+   "depth": "full",
+   "module": "LC-005",
+   "note": "Verified fixed in src/service.rs:5944 and settle_unanswered: unanswered publishes become uncertain and mark profile reconcile_due; regression tests at src/service.rs:28460 and 28496."
+  },
+  {
+   "depth": "full",
+   "module": "LC-006",
+   "note": "Verified fixed in src/service.rs: downloads_full checked before mark_hydrating and remote_full checked before dispatch."
+  },
+  {
+   "depth": "full",
+   "module": "LC-008",
+   "note": "Verified fixed in src/service.rs:15610: DeferredKind::Roster carries and queries local_channel_id for binding_count."
+  },
+  {
+   "depth": "full",
+   "module": "LC-010",
+   "note": "Verified fixed in src/service.rs:5093-5104: resume_uploads caps pending_uploads against limit (note SC3-003 finds a separate uncapped/undeduped push from PendingAttach)."
+  },
+  {
+   "depth": "full",
+   "module": "LC-012",
+   "note": "Verified fixed in src/service.rs daemon_loop exit: drains pending, calls settle_unanswered, replies to callers, calls ANSWERING.finish and workers.stop_all()."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-001",
+   "note": "Verified fixed in src/service.rs:4339-4375 and 4568-4573: PendingUpload propagates sign_in_lost and honors may_replay/waiting_upload/barriers; see SC3-001 for the remaining mark_profile_reauth gap."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-002",
+   "note": "Verified fixed in src/client/http.rs (bearer_download_with skips sink on non-200/206) and src/workers.rs:4196 (download_attachment refreshes once on 401); regression test at src/workers.rs:7535."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-003",
+   "note": "Verified fixed in src/bindings.rs: remote_session_target and running_remote_targets filter AND m.origin = 'remote_self'."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-004",
+   "note": "Mostly fixed, minor gap reported as SC3-008: queue_reconcile renews closed session once (src/workers.rs:4610-4625, test at 6565), but renew_session errors push Retry instead of applying held_reason and blocking remaining entries."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-005",
+   "note": "Verified fixed in src/service.rs:5944 and settle_unanswered; regression tests at src/service.rs:28460 and 28496."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-006",
+   "note": "Verified fixed in src/workers.rs:3897-3912: reconcile_publish checks fetch_operation before returning Remote refusal; regression test at src/workers.rs:6591."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-007",
+   "note": "Verified fixed in src/workers.rs: WorkerHandle splits downloads and uploads onto dedicated threads sharing SignIn and SessionCache; test at src/workers.rs:5475."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-008",
+   "note": "Verified fixed via PendingChecksums (see LC-004)."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-009",
+   "note": "Verified fixed in src/service.rs and src/workers.rs: WorkerEvent::DownloadProgress carries local channel_id."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-010",
+   "note": "Verified fixed in src/service.rs: settle_hydration checks message existence, evicted_at IS NULL, and not detached, deleting orphan cache file otherwise; test at src/service.rs:28393."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-011",
+   "note": "Verified fixed in src/sync_quarantine.rs, src/spool.rs, and src/bindings.rs: staged_files survive quarantine and are included in spool reference protection and detach export/discard."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-013",
+   "note": "Verified fixed in src/sync.rs and src/workers.rs: MAX_RETRIEVE_PAGES=500 returns preview_too_large instead of truncating, and rehydrate_thread preserves server_retirement placeholders (test at src/sync.rs:4378)."
+  },
+  {
+   "depth": "full",
+   "module": "SYNC-014",
+   "note": "Verified fixed in src/service.rs: Tombstone and Retirements parse/Err paths schedule 30s retry."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-02",
+   "note": "Verified fixed in src/client/http.rs: kept_agent reuses ureq::Agent for KEEP_CONNECTIONS (10s)."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-001",
+   "note": "Verified fixed in src/service.rs:4775-4810 and 5030-5050: PendingUpload retries not_found once, uses held_reason, and guards fail() with waiting_upload; tests at src/service.rs:23451 and 23480."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-002",
+   "note": "Incomplete fix (reported as SC3-002): SignIn::while_current protects refresh() (test at src/workers.rs:5422), but logout() bypasses while_current and shared.token lock, and late DeferredKind::Logout completion in resolve_deferred does not verify sign-in epoch before deleting the credential store entry."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-003",
+   "note": "Incomplete fix (reported as SC3-001): refresh() classifies device_revoked/grant_revoked/refresh_reuse/account_disabled as GrantRevoked (test at src/workers.rs:5452), but remote_failure omits account_disabled (403 on active token keeps profile connected) and mark_profile_reauth never holds queued outbox rows before login_complete clears last_error and auto-replays them."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-004",
+   "note": "Verified fixed in src/service.rs:5944 (record_unanswered runs at 75s timeout; test at 28460). Partial rejection regarding queue-reconcile race is valid for plain sends because PublishMessage and QueueReconcile execute FIFO on WorkerHandle.sender."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-005",
+   "note": "Verified fixed in src/service.rs:5175-5186 and 1063-1068: PendingChecksums has WORKER_RESULT_TIMEOUT deadline and request_id from value; test at src/service.rs:28530."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-006",
+   "note": "Verified fixed in src/service.rs:3882-3993: PendingHydration::apply resets to remote on sign_in_lost and answer_timeout leaves row hydrating while download continues; test at src/service.rs:28067."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-007",
+   "note": "Verified fixed in src/wake.rs: WakeSupervisor::supervise parks when running is empty and unparks on submit/cancel/stop."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-002",
+   "note": "Incomplete fix (reported as SC3-006): ensure_session serializes creation under sessions.starting (test at src/workers.rs:6624), but end_session and renew_session access sessions.known() without holding sessions.starting."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Messaging integrity and authorization (incomplete fix for SC2-003)",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "1) src/service.rs:17704-17745 (`mark_profile_reauth`) sets `profiles.observed_state = 'reauth_required'` and `profiles.last_error = error` (e.g. `\"device_revoked\"`), pauses channels, and cancels wakes, but never moves queued `outbox` rows to `held_drafts`. Meanwhile `background_queue_reconcile` (src/service.rs:19630-19638) skips profiles in `REAUTH_REQUIRED` and `PendingUpload::poll` (src/service.rs:4339-4343) returns `true` before calling `messages::barrier_for` (line 4357). On re-login, `login_complete` (src/service.rs:7952-8003) calls `profiles::upsert_signed_in` (src/profiles.rs:163), which sets `observed_state = 'connected', last_error = NULL`, resumes channels, and inserts `profile_id` into `sync_runtime.reconcile_due`. Subsequent reconciliation sees `barrier_for(...) == Ok(None)` and replays the previously queued rows. 2) Server returns HTTP 403 `code: \"account_disabled\"` on active access tokens (`src/server/auth/tokens.rs:334`, `src/server/error.rs:403`). `call_with_token` (src/workers.rs:2879) only refreshes on 401 and returns the 403 to callers, which call `remote_failure` (src/workers.rs:2896-2905). Unlike `refresh()` (line 2861), `remote_failure` omits `\"account_disabled\"`, returning `WorkerFailure::Remote(\"account_disabled\")`, for which `status_for` (src/workers.rs:885-907) returns `WorkerStatus::Connected` instead of `ReauthRequired`.",
+   "id": "SC3-001",
+   "impact": "Violates S4-R3 and defeats SC2-003: queued messages accumulated before an administrator revoked the device/grant or disabled the account are silently auto-replayed as soon as the user reconnects via `postquay connect`, without operator review or explicit `queue resubmit`. Additionally, when an account is disabled while an access token is still unexpired (up to 15 min), HTTP 403 `account_disabled` responses do not pause the profile, do not cancel pending wakes, and leave the profile `connected` (even when `PendingUpload::handle_failure` holds one upload, `sign_in_lost` is never set).",
+   "location": "src/service.rs:17704-17745 (mark_profile_reauth), src/service.rs:7952-8003 (login_complete), src/workers.rs:2896-2905 (remote_failure)",
+   "recommendation": "1) In `src/workers.rs::remote_failure`, match `\"account_disabled\"` alongside `\"device_revoked\" | \"grant_revoked\" | \"refresh_reuse\"` so every API path returns `WorkerFailure::GrantRevoked` (pausing the profile, cancelling wakes, and holding drafts uniformly). 2) In `src/service.rs::mark_profile_reauth`, when `error` is a revocation/disable barrier (`\"device_revoked\" | \"grant_revoked\" | \"account_disabled\"`), atomically move all consented queued `outbox` rows for that profile into `held_drafts` with reason `\"grant_revoked\"` (and also enforce the same check before `profiles::upsert_signed_in` clears `last_error` in `login_complete`).",
+   "regression_risk": "low",
+   "reproduction": "1. Queue a consented remote message (`allow_queue: true`) while offline or before reconciliation.\n2. Revoke the device or disable the account on the server.\n3. Let any non-publish worker job (e.g., `FetchEvents`, `FetchTombstone`, `Heartbeat`, `DownloadAttachment`, `ListChannels`, or `OpenStream` refresh) hit `/v1/auth/refresh` and receive 401 `device_revoked` or 403 `account_disabled`; `mark_profile_reauth` sets `observed_state = 'reauth_required', last_error = 'device_revoked'` without moving the `outbox` row to `held_drafts`.\n4. Reconnect with `postquay connect LINK` (`login_complete`). `upsert_signed_in` clears `last_error = NULL` and schedules `reconcile_due`.\n5. After the purge/retirement probe completes, `background_queue_reconcile` calls `barrier_for` -> `Ok(None)` and replays the queued message automatically.\n(Separately, disable an account while an access token is still valid and issue a sync fetch or upload: the 403 `account_disabled` response maps to `WorkerFailure::Remote(\"account_disabled\")` with `WorkerStatus::Connected`, leaving the profile unpaused.)",
+   "root_cause": "Two gaps left in the SC2-003 fix: `barrier_for` is only evaluated by `prepare_queue_entries` and `PendingUpload::poll` when a profile is active/connected, yet `mark_profile_reauth` pauses the profile without holding its outbox rows and `login_complete` clears `last_error` before reconciliation runs; and `account_disabled` was added only to `refresh()` rather than `remote_failure()`. The existing tests missed both because `a_renewal_refused_by_an_administrator_is_not_an_expired_sign_in` only tests `refresh()`, and `a_revoked_grant_holds_a_consented_row_before_any_publish` mutates SQLite to `reauth_required` while keeping `ProfileRuntime.status = CONNECTED`.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "SC2-003 incomplete: revoked grant/disabled account fails to hold queued rows before re-login auto-replays them, and 403 account_disabled does not pause profile",
+   "tradeoffs": "Holding all consented queued rows for a profile inside `mark_profile_reauth` adds one short SQLite transaction on revocation/disable events, which are rare; non-consented rows remain in `outbox` for receipt-only reconciliation.",
+   "verification": "Add an end-to-end service test that queues a consented message, triggers `apply_worker_status_guarded` with `WorkerStatus::ReauthRequired { error: \"device_revoked\" }`, runs `login_complete` for the same profile, runs `background_queue_reconcile`, and asserts the message is in `held_drafts` with `reason = \"grant_revoked\"` and zero publishes occur. Add a unit test in `src/workers.rs` asserting `remote_failure` maps HTTP 403 `account_disabled` to `WorkerFailure::GrantRevoked` and `status_for` returns `ReauthRequired`."
+  },
+  {
+   "category": "Concurrency and credential lifecycle (incomplete fix for SC2-002)",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "1) `src/workers.rs:4696-4712` (`logout`) takes `(identity, store, auth_http)` and calls `store.load(reference)` directly without locking `cache.shared.token` or calling `cache.shared.while_current(...)`, unlike `refresh()` at `src/workers.rs:2833, 2844`. 2) `src/service.rs:5916-5956` (`changes_the_server` / `keep_for_a_late_result`) keeps a timed-out `DeferredKind::Logout` alive for `LATE_RESULT_TIMEOUT` (600s) after replying to the caller. When `WorkerOutcome::LoggedOut` arrives in `resolve_deferred` (`src/service.rs:15709-15758`), it unconditionally calls `workers.stop(&row.profile_id)`, `store.delete(reference)`, sets `SIGNED_OUT`/`LOGGED_OUT`, pauses channels, cancels wakes, and removes the profile from `ProfileRuntime` without checking whether a newer `login_complete` superseded that logout.",
+   "id": "SC3-002",
+   "impact": "1) A `logout()` racing with an in-flight `refresh()` on the `downloads` or `uploads` thread can read the pre-rotation refresh secret (leaving the rotated secret active on the server or triggering `refresh_reuse`). 2) If a slow `profile_logout` times out at 75s (kept 600s in `pending`), and the profile enters `reauth_required` and is reconnected via `login_complete` (which calls `workers.stop` and writes the new refresh secret under the same `postquay/<profile_id>` reference), the old worker's queued `logout()` can load and revoke the new sign-in's secret on the server, and its late `WorkerOutcome::LoggedOut` completion then stops the new worker, deletes the new refresh secret from the keyring, and signs the profile out locally.",
+   "location": "src/workers.rs:2700-2709, 4696-4712 (logout), src/service.rs:15709-15758 (resolve_deferred Logout), src/service.rs:7916-7985 (login_complete)",
+   "recommendation": "1) Pass `&TokenCache` into `logout()`, lock `cache.shared.token`, and guard `store.load(reference)` (and the check before calling `auth_http.logout`) with `cache.shared.while_current(...)`, returning `WorkerFailure::Unavailable` if stopped. 2) Track a monotonic sign-in epoch per `profile_id` (incremented in `login_complete` and stored in `DeferredKind::Logout`), and ignore `WorkerOutcome::LoggedOut` (or cancel pending `DeferredKind::Logout` entries on `login_complete`) when the epoch no longer matches.",
+   "regression_risk": "low",
+   "reproduction": "1. Trigger `profile_logout` while the server is slow or while the profile's `downloads`/`uploads` thread is refreshing the token.\n2. Case A (concurrent refresh): `logout()` loads secret `S1` without holding `shared.token` while `downloads` rotates `S1 -> S2` and stores `S2`; `logout()` posts `S1` (already consumed).\n3. Case B (late logout): `profile_logout` exceeds 75s (`keep_for_a_late_result` keeps it for 600s). The profile moves to `reauth_required` and `login_complete` reconnects the same `profile_id`, stopping the old worker and writing new secret `S_new` to `postquay/<profile_id>`. The old worker runs queued `logout()`, reads `S_new` without `while_current`, revokes `S_new` on the server, and `resolve_deferred` deletes `S_new` from the keyring and marks the profile `logged_out`.",
+   "root_cause": "SC2-002 guarded `refresh()` with `SignIn::while_current` and `shared.token`, but omitted the same guard and mutex from `logout()`, and `resolve_deferred` lacks a sign-in generation/epoch check when applying a late `DeferredKind::Logout`.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "SC2-002 incomplete: logout() bypasses SignIn stop-guard and token lock, and late DeferredKind::Logout can wipe a newer sign-in",
+   "tradeoffs": "Acquiring `shared.token` during `logout()` means a logout waits for an in-progress refresh HTTP call on another thread of the same profile (bounded by HTTP timeout) before revoking the rotated secret, which is strictly safer than racing rotation.",
+   "verification": "Add a unit test in `src/workers.rs` verifying `logout()` returns `Err(WorkerFailure::Unavailable)` without calling `auth_http.logout` or touching `store` once `SignIn::end()` has been called, and a test verifying `logout()` serializes with `refresh()`. Add a service test verifying a late `DeferredKind::Logout` completion after `login_complete` leaves the newer sign-in, worker, and keyring entry intact."
+  },
+  {
+   "category": "Messaging integrity and concurrency",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/service.rs:3655-3724`, when `PendingAttach::poll` commits a remote attachment send whose `operation_id` already exists in `outbox` with state `'queued'`, the check at line 3672 (`matches!(settled.as_deref(), Some(\"accepted\") | Some(\"failed\"))`) is false, so line 3709 constructs a fresh `PendingUpload` in `self.upload`. In `daemon_loop` (`src/service.rs:780-782`), `if let Some(upload) = entry.upload { pending_uploads.push(*upload); }` appends it unconditionally without deduplicating by `operation_id` and without checking `MAX_PENDING_ATTACHMENTS` (unlike `resume_uploads` at lines 5099-5114).",
+   "id": "SC3-003",
+   "impact": "Idempotent retries of an in-flight remote attachment send (e.g., after a CLI timeout or agent restart) spawn multiple concurrent `PendingUpload` state machines for the exact same `operation_id`, bypassing `MAX_PENDING_ATTACHMENTS`. Both state machines submit overlapping `ReserveUpload`/`UploadChunk`/`CompleteUpload`/`PublishMessage` requests and mutate the same `upload_progress` rows with divergent in-memory offsets. If one duplicate hits a server error (e.g., `400`/`409` after the other completes the upload) before the first completes `PublishMessage`, `waiting_upload` is still true, so the duplicate calls `PendingUpload::fail`, marking the outbox row `failed` and deleting the `spool_files` and `upload_progress` rows for the active upload.",
+   "location": "src/service.rs:780-782 (daemon_loop), src/service.rs:3655-3724 (PendingAttach::poll)",
+   "recommendation": "In `daemon_loop` (src/service.rs:780-782), only push `*upload` into `pending_uploads` if `pending_uploads.len() < MAX_PENDING_ATTACHMENTS` AND `!pending_uploads.iter().any(|existing| existing.operation_id == upload.operation_id)` (if already at capacity, `resume_uploads` will pick up the durable `queued` row once a slot opens). Also check whether `settled.as_deref() == Some(\"uncertain\")` in `PendingAttach::poll` so a replay of an `uncertain` row does not construct a `PendingUpload` at all.",
+   "regression_risk": "low",
+   "reproduction": "1. Send a remote message with a multi-MiB attachment using `operation_id = X`. `PendingAttach` finishes and pushes `PendingUpload(X)` into `pending_uploads`.\n2. While `PendingUpload(X)` is uploading chunks (`outbox.state = 'queued'`), retry the identical send command with `operation_id = X`.\n3. `PendingAttach::poll` sees `settled == Some(\"queued\")`, sets `self.upload = Some(PendingUpload(X))`, and `daemon_loop:781` pushes a second `PendingUpload(X)` into `pending_uploads`.\n4. Both instances concurrently drive chunks/completion/publish for `X` against the same `upload_progress` rows and spool files; if the lagging duplicate receives a terminal upload error while `outbox.state` is still `'queued'`, it marks `X` failed and deletes the spool files.",
+   "root_cause": "`resume_uploads` deduplicates against `pending_uploads` by `operation_id` and enforces `MAX_PENDING_ATTACHMENTS`, but the direct handoff from `PendingAttach` at `src/service.rs:780-782` omits both checks. The test `a_repeated_queued_attachment_send_keeps_one_spool_copy` (`src/service.rs:24447`) missed this because `Harness::send` uses synchronous `dispatch_with`, which never inserts `entry.upload` into `pending_uploads`.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "Idempotent retry of an in-flight remote attachment send spawns duplicate PendingUpload state machines",
+   "tradeoffs": "No functional downside; when `pending_uploads` is full, the durable outbox/progress rows are already persisted and will be resumed by `resume_uploads` as soon as a slot frees.",
+   "verification": "Add a test exercising the `PendingAttach` -> `pending_uploads` handoff twice with the same `operation_id` while the first upload is still in progress and assert `pending_uploads.len() == 1` and that `pending_uploads.len()` never exceeds `MAX_PENDING_ATTACHMENTS`."
+  },
+  {
+   "category": "Messaging integrity and delivery semantics",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "1) In `PendingUpload::handle_report` (`src/service.rs:4652-4700`), when `WorkerOutcome::UploadStatus` reports `state == \"complete\"`, it calls `messages::reserve_progress` (line 4677), which unconditionally writes `state = 'uploading'` to SQLite (`src/messages.rs:942-955`), sets in-memory `entry.state = \"complete\"`, and sets `self.phase = UploadPhase::Complete`. On the next tick (`src/service.rs:4549-4557`), `if entry.complete()` calls `self.advance_entry()` without calling `CompleteUpload` or `messages::complete_progress`. Thus `upload_progress.state` remains `'uploading'` in SQLite when `UploadPhase::Publish` runs. 2) If `PublishMessage` then returns `WorkerFailure::Uncertain`, `PendingUpload::handle_failure` (`src/service.rs:4846-4859`) sets `outbox.state = 'uncertain'` and exits. 3) `prepare_queue_entries` (`src/service.rs:19355-19366`) skips any operation where any `upload_progress.state != 'complete'`, so `QueueReconcile` never reconciles the `uncertain` row by receipt. Meanwhile `messages::pending_upload_operations` (`src/messages.rs:857-880`) selects `o.state = 'uncertain' AND EXISTS (... up.state IN ('reserved','uploading'))`, handing the `uncertain` row back to `resume_uploads` -> `PendingUpload`. `PendingUpload::poll` checks `waiting_upload` (which matches `state IN ('queued','uncertain')` regardless of `allow_queue`) and directly submits `WorkerRequest::PublishMessage` without checking `GET /v1/operations/{id}` or `allow_queue`.",
+   "id": "SC3-004",
+   "impact": "Violates S4-R1/S4-R2: an unconsented (`allow_queue = false`) attachment send whose `CompleteUpload` response was dropped (recovered via `UploadStatus` returning `\"complete\"`) and whose `PublishMessage` outcome then became `uncertain` is never reconciled by receipt in `QueueReconcile`; instead `resume_uploads` immediately respawns `PendingUpload` and automatically re-publishes the unconsented message on the server. Even for consented sends, SQLite `upload_progress.state` stays permanently `'uploading'` after `UploadStatus` reports `\"complete\"`, preventing `prepare_queue_entries` from ever taking ownership after a restart.",
+   "location": "src/service.rs:4652-4700 (PendingUpload::handle_report UploadStatus), src/messages.rs:857-880 (pending_upload_operations), src/service.rs:4339-4455 (PendingUpload::poll)",
+   "recommendation": "1) In `PendingUpload::handle_report` for `WorkerOutcome::UploadStatus`, when `state == \"complete\"`, persist `upload_id` and immediately call `messages::complete_progress(...)` so SQLite records `state = 'complete'` and `offset = size_bytes`. 2) Guard `PendingUpload::poll` (and `pending_upload_operations`) so an `uncertain` outbox row is never directly re-published by `PendingUpload` \u2014 once all entries are complete, `prepare_queue_entries` / `QueueReconcile` owns receipt-first reconciliation (and for `allow_queue = false`, fails `not_committed` if the receipt is absent).",
+   "regression_risk": "low",
+   "reproduction": "1. Stage a remote attachment send with `allow_queue: false` (default).\n2. Let `CompleteUpload` time out (408/502/network drop) after the server commits the blob. `PendingUpload` moves to `UploadPhase::Status`.\n3. `UploadStatus` returns `state: \"complete\"`. `handle_report` calls `reserve_progress` (writing `state = 'uploading'` in SQLite), sets in-memory `entry.state = \"complete\"`, and advances to `UploadPhase::Publish` without calling `complete_progress`.\n4. Let `PublishMessage` return `WorkerFailure::Uncertain` -> `outbox.state` becomes `'uncertain'` while `upload_progress.state` is still `'uploading'`.\n5. On the next daemon tick, `resume_uploads` queries `pending_upload_operations`, picks up the `uncertain` `allow_queue = false` row, creates a new `PendingUpload`, sees `UploadStatus` `\"complete\"`, and calls `PublishMessage` again without consent or receipt-only reconciliation.",
+   "root_cause": "`PendingUpload::handle_report` called `messages::reserve_progress` (which hardcodes `state = 'uploading'`) for all non-terminal `UploadStatus` responses including `state == \"complete\"`, and `UploadPhase::Complete` then bypassed `complete_progress` because the in-memory `entry.state` was already `\"complete\"`. Combined with `pending_upload_operations` selecting `uncertain` rows with `'uploading'` progress, this routes uncertain publishes back into unconditional `PublishMessage` instead of `QueueReconcile`.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "UploadStatus 'complete' leaves upload_progress 'uploading', causing automatic replay of unconsented uncertain attachment sends",
+   "tradeoffs": "Calling `complete_progress` when `UploadStatus` returns `\"complete\"` adds one lightweight local SQLite update and aligns durable progress state with in-memory state.",
+   "verification": "Add a test in `src/service.rs` where `CompleteUpload` times out after server completion, `UploadStatus` answers `state = \"complete\"`, and assert `upload_progress.state == \"complete\"` in SQLite before `PublishMessage`. Also test that an `allow_queue = false` attachment send whose `PublishMessage` returns `Uncertain` is reconciled via `QueueReconcile` receipt lookup and never re-published by `resume_uploads`."
+  },
+  {
+   "category": "Reliability and resource lifecycle (incomplete fix for PQ-077)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "1) `PendingUpload::handle_report` (`src/service.rs:4568-4573`) only records `WorkerStatus::ReauthRequired | Locked` in `self.sign_in_lost`; it ignores `WorkerStatus::Offline`. 2) In `PendingUpload::resume_after_break` (`src/service.rs:4875-4890`), after `self.attempts > 12`, if `waiting_upload` returns `Ok(Some(true))` (`allow_queue = true`), it leaves the row `'queued'` and returns `true` so `daemon_loop` removes it at `src/service.rs:798`. 3) On the exact same loop tick (`src/service.rs:817`), `resume_uploads` (`src/service.rs:5093-5140`) queries `pending_upload_operations`, checks `profile_sendable` (`src/service.rs:17959-17976` \u2014 which returns `true` if `status == CONNECTED` or `status == OFFLINE && last_error.is_none()`), and immediately pushes a brand-new `PendingUpload::from_operation` with `attempts = 0` and `next_attempt = Instant::now()`.",
+   "id": "SC3-005",
+   "impact": "During a prolonged outage of the upload route (or whenever no other job has marked the profile `OFFLINE` with a `last_error`, e.g., when sync/stream is idle or right after daemon startup), a consented attachment upload never stays backed off after 12 attempts: `resume_uploads` respawns it immediately on the same tick with `attempts = 0`, resetting backoff from 32s back to 0ms/250ms/500ms in an endless burst loop for up to 24 hours, wasting CPU, worker threads, and server/proxy load.",
+   "location": "src/service.rs:4568-4573 (PendingUpload::handle_report), src/service.rs:4875-4890 (resume_after_break), src/service.rs:796-822 (daemon_loop), src/service.rs:5093-5140 (resume_uploads)",
+   "recommendation": "1) Propagate `WorkerStatus::Offline` from `PendingUpload` to `apply_worker_status_guarded` when an upload hits transport unavailability (or after `attempts > 12`), so `profile_sendable` accurately reflects the offline profile until reconnect. 2) Track a capped per-operation `next_attempt` cooldown in `SyncRuntime` (or keep the `PendingUpload` at the 32s/60s cap rather than dropping and respawning at `attempts = 0`) so upload-route-specific 502/503/504/408 errors cannot reset backoff to zero while the profile stays `connected`.",
+   "regression_risk": "low",
+   "reproduction": "1. Queue a consented remote attachment send (`allow_queue = true`) on a `CONNECTED` profile.\n2. Make the upload route (`POST/PATCH /v1/uploads/*`) return 503/502/408 while the profile remains `CONNECTED` (or fail all network requests before any other job updates profile status).\n3. After 12 retries (~3 min), `resume_after_break` returns `true`, `daemon_loop` removes the `PendingUpload` at line 798, and `resume_uploads` at line 817 immediately re-adds it with `attempts = 0` and `next_attempt = Instant::now()`, restarting rapid retries immediately.",
+   "root_cause": "PQ-077 changed `resume_after_break` to return `true` without failing consented rows, relying on `resume_uploads` to retry later, but neither `PendingUpload` nor `resume_uploads` updates `profile_sendable` or remembers the exhausted backoff across respawns. The regression test `a_long_outage_keeps_a_message_that_may_be_queued` (`src/service.rs:23494`) only polled `PendingUpload` directly and never called `resume_uploads`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "PQ-077 incomplete: PendingUpload + resume_uploads reset backoff to zero on the same tick after 12 outage retries",
+   "tradeoffs": "Keeping a capped retry interval (e.g., 32s\u201360s) slightly delays recovery by at most one interval after an upload-route outage clears, which is standard and prevents tight retry storms.",
+   "verification": "Add a test calling `PendingUpload::poll` through attempt 13 followed by `resume_uploads` on a `CONNECTED` profile and assert it does not immediately respawn at `attempts = 0` / `Instant::now()` (or that `profile_sendable` becomes false via `WorkerStatus::Offline`)."
+  },
+  {
+   "category": "Concurrency and session lifecycle (incomplete fix for ARCH2-002)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/workers.rs:3542-3588`, `ensure_session` acquires `sessions.starting` across `heartbeat_session` and `create_session` so `sender` and `uploads` threads do not concurrently open two sessions for the same `(channel_id, agent_id)`. However: 1) `end_session` (`src/workers.rs:3613-3645`) reads and removes from `sessions.known()` without acquiring `sessions.starting`. 2) `renew_session` (`src/workers.rs:3594-3608`) calls `sessions.known().remove(&session_key(channel_id, agent_id))` before acquiring `sessions.starting` inside `ensure_session`.",
+   "id": "SC3-006",
+   "impact": "1) If `channel stop` or `channel detach` runs `EndSession` on `sender` while `uploads` is inside `ensure_session` (`create_session`), `end_session` completes without seeing the in-flight creation, and `uploads` then inserts the newly created server session into `sessions.known()`, leaving an active server session orphaned on a stopped/detached channel. 2) If `sender` and `uploads` both observe `session_closed` for session S1 and call `renew_session`, thread 1 creates S2 while holding `starting`, and thread 2 then executes `sessions.known().remove()` outside `starting` \u2014 removing S2 and creating S3, which terminates S2 on the server while thread 1 is using S2 for its single `session_closed` retry, causing thread 1's operation to fail with `session_closed`.",
+   "location": "src/workers.rs:3594-3645 (renew_session, end_session)",
+   "recommendation": "Acquire `sessions.starting` in `end_session` before reading/ending/removing sessions, and pass the rejected `failed_session_id` into `renew_session` so it acquires `sessions.starting` and removes the cached entry only if `cached.session_id == failed_session_id` (otherwise returning the already-renewed session without creating a second one).",
+   "regression_risk": "low",
+   "reproduction": "1. Thread A (`uploads`) calls `ensure_session(chan, agent)` and blocks inside `remote.create_session`.\n2. Thread B (`sender`) handles `EndSession(chan)` after `channel stop`: `end_session` does not lock `sessions.starting`, sees no cached entry, and returns `Ok(())`.\n3. Thread A receives `session_id = S1` and inserts it into `sessions.known()`, leaving S1 open on the server and cached locally for a stopped channel.\n(For `renew_session`: Thread A and B both observe `session_closed` on S1; A creates S2; B's `sessions.known().remove()` outside `starting` deletes S2 and creates S3, closing S2 on the server.)",
+   "root_cause": "ARCH2-002 introduced `SessionCache.starting` only inside `ensure_session`, leaving the sibling mutators `renew_session` and `end_session` unsynchronized with session creation.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "ARCH2-002 incomplete: end_session and renew_session bypass SessionCache.starting across sender and uploads threads",
+   "tradeoffs": "Holding `sessions.starting` during `end_session` serializes channel stop/detach session teardown with concurrent session creation on the same profile, preventing orphaned or clobbered sessions at negligible latency cost.",
+   "verification": "Add concurrency tests in `src/workers.rs` (mirroring `two_threads_of_a_profile_start_one_session`) exercising concurrent `ensure_session` + `end_session` and two concurrent `renew_session` calls for the same stale `session_id`, asserting no session is orphaned and only one replacement session is created."
+  },
+  {
+   "category": "Resource lifecycle and wake cancellation",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/service.rs:18606-18666` (`apply_tombstone`), the `404` (`membership_revoked`) branch (lines 18648-18659) collects `wake::pending_bindings_for_channel`, calls `wake::cancel_channel`, and calls `supervisor.cancel(&bindings)` to kill any in-flight wake launcher. In contrast, the `200 removed` (`purged`) branch (lines 18629-18636) calls `bindings::apply_purged(...)` (which deletes all `bindings` rows for the channel, cascading `wake_records`/`wake_settings`) without collecting binding IDs or calling `supervisor.cancel(&bindings)` on the `wake` parameter already passed into `apply_tombstone`.",
+   "id": "SC3-007",
+   "impact": "When a channel is confirmed purged by a `200 removed` tombstone while a host wake launcher subprocess is running for a binding on that channel, the launcher subprocess is not terminated and keeps executing (up to `max_runtime_seconds`) against a purged channel whose local bindings have already been deleted.",
+   "location": "src/service.rs:18629-18636 (apply_tombstone)",
+   "recommendation": "Before calling `bindings::apply_purged(journal.connection_mut(), channel_id, generation)?` in `apply_tombstone`, query the channel's binding IDs (e.g., all bindings or `wake::pending_bindings_for_channel`), cancel any pending wake records, and call `if let Some(supervisor) = wake { supervisor.cancel(&bindings); }`, matching `channel_detach` (`src/service.rs:7541-7552`) and the `404` branch.",
+   "regression_risk": "low",
+   "reproduction": "1. Configure and trigger an active wake launcher subprocess on a binding of a running remote channel.\n2. Purge the channel on the server and deliver a `200` `outcome: \"removed\"` tombstone response to `apply_tombstone(..., Some(wake))`.\n3. `apply_purged` deletes the binding rows from SQLite while `WakeSupervisor::cancel` is never invoked, leaving the launcher process running until it exits or hits its runtime timeout.",
+   "root_cause": "`apply_tombstone` accepts `wake: Option<&WakeSupervisor>` and cancels launchers in its `404` branch, but omits the corresponding pre-delete cancellation in its `200 removed` (`purged`) branch.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "apply_tombstone 'purged' branch deletes bindings without cancelling running WakeSupervisor launchers",
+   "tradeoffs": "Minimal: one indexed lookup on `bindings`/`wake_records` before purging a channel.",
+   "verification": "Add a test in `src/service.rs` passing a `WakeSupervisor` (or verifying cancellation call) into `apply_tombstone` with a `200 removed` payload for a channel with a running wake launcher and assert the launcher is stopped."
+  },
+  {
+   "category": "Messaging integrity (minor gap in SYNC-004)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/workers.rs:4610-4625`, when `attempt_publish` inside `queue_reconcile` fails with `session_closed`, `renew_session` is called once. If `renew_session` returns `Err(failure)`, lines 4620-4623 only call `merge_status(&mut status, &failure)` and push `QueueOutcome::Retry { operation_id }`, unlike the initial `ensure_session` error handler at lines 4581-4601 which checks `held_reason(&failure)` to set `blocked_all`/`blocked_channels`/`archived_channels` and emit `QueueOutcome::Held`.",
+   "id": "SC3-008",
+   "impact": "If a channel is archived (`channel_not_open`), membership revoked (`not_found`/`membership_revoked`), or device grant revoked (`GrantRevoked`) between the initial cached session and the `session_closed` renewal inside `queue_reconcile`, the refused row is returned as `Retry` instead of `Held` and subsequent queued entries in the same batch continue issuing avoidable requests to the server.",
+   "location": "src/workers.rs:4610-4625 (queue_reconcile)",
+   "recommendation": "Handle `Err(failure)` from `renew_session` in `queue_reconcile` with the same `held_reason` / `archived_refusal` / `blocked_all` / `blocked_channels` logic used for `ensure_session` at `src/workers.rs:4581-4601`.",
+   "regression_risk": "low",
+   "reproduction": "1. Run `queue_reconcile` with two consented entries for a channel with a cached session.\n2. First `attempt_publish` returns 409 `session_closed`, and the subsequent `renew_session` (`POST /v1/sessions`) returns 409 `channel_not_open` or 404 `not_found`.\n3. `queue_reconcile` pushes `QueueOutcome::Retry` instead of `QueueOutcome::Held`, does not populate `blocked_channels`, and proceeds to probe/replay the second entry.",
+   "root_cause": "The SYNC-004 `renew_session` retry block added at `src/workers.rs:4610-4625` only mirrored the `Retry` fallback and omitted the S4-R3 `held_reason` classification present in the surrounding `ensure_session` and `PublishAttempt::Refused` arms.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "SYNC-004 minor gap: queue_reconcile renew_session failure returns Retry instead of Held on barrier refusals",
+   "tradeoffs": "None; extracting a small helper for session/publish hold handling reduces duplication and keeps all three arms consistent.",
+   "verification": "Add a unit test in `src/workers.rs` where `publish` returns `session_closed` and the second `create_session` returns 409 `channel_not_open` or 401 `device_revoked`, asserting both entries in the batch return `QueueOutcome::Held` and the second entry makes no network call."
+  },
+  {
+   "category": "Sync latency and reconnect behavior",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/service.rs:19125-19145` (`poll_sync`), when `WorkerEvent::Ready` arrived for a channel that already had a catch-up fetch in flight, `note_ready` placed the channel in `ready_due` and set `poll_due = now`. On the next tick, `poll_sync` sees `poll_ready == true`, unconditionally advances `poll_due = now + interval` (30\u2013120s) at line 19136, then sees `is_inflight == true` at line 19137 and `continue`s without submitting or taking `ready_due`. When the in-flight fetch finishes in `resolve_deferred` (`src/service.rs:17615-17618`), it only checks `sync_runtime.take_hint(&channel_id)` (not `take_ready`), and subsequent `poll_sync` ticks see `poll_ready == false` (`has_hint` is false and `poll_due` is 30\u2013120s in the future).",
+   "id": "SC3-009",
+   "impact": "When a WebSocket reconnects and delivers a `Ready` frame while an older catch-up fetch is already in flight on a channel, the post-reconnect fetch is delayed by the full 30\u2013120s baseline poll interval instead of running immediately after the in-flight request completes, delaying message discovery after reconnect.",
+   "location": "src/service.rs:19125-19145 (poll_sync), src/service.rs:17615-17618 (resolve_deferred Sync)",
+   "recommendation": "In `resolve_deferred` for `DeferredKind::Sync` (`src/service.rs:17615-17618`), also check `sync_runtime.take_ready(&channel_id)` (e.g., `if sync_runtime.take_hint(&channel_id).is_some() || sync_runtime.take_ready(&channel_id) { sync_runtime.continue_with(&channel_id); }`), or treat `has_ready(channel_id)` like `has_hint(channel_id)` in `SyncRuntime::poll_ready`.",
+   "regression_risk": "low",
+   "reproduction": "1. Start a catch-up `FetchEvents` request for channel C (`is_inflight(C) == true`).\n2. While that request is in flight, the WebSocket reconnects and delivers `WorkerEvent::Ready` containing C (`note_ready` sets `ready_due` and `poll_due = now`).\n3. `poll_sync` runs while C is still inflight, overwrites `poll_due = now + 30..120s`, and skips C.\n4. The old `FetchEvents` completes; `resolve_deferred` only checks `take_hint` (which is None), leaving `ready_due` waiting for the 30\u2013120s `poll_due` timer.",
+   "root_cause": "`SyncRuntime::poll_ready` and `resolve_deferred` special-case `hint_heads` for immediate follow-up after an in-flight fetch, but `ready_due` relies solely on `poll_due`, which `poll_sync` pushes 30\u2013120s forward before checking `is_inflight`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "WebSocket Ready reconnect fetch delayed 30-120s when channel already has an in-flight catch-up request",
+   "tradeoffs": "At most one extra follow-up fetch on a reconnect that overlapped an in-flight catch-up page, bounded by existing single-flight and cursor checks.",
+   "verification": "Add a unit test in `src/service.rs` simulating `note_ready` while `is_inflight(channel)` is true, running `poll_sync`, completing the in-flight sync in `resolve_deferred`, and asserting `sync_runtime.more` contains the channel immediately."
+  }
+ ],
+ "limitations": [
+  "Read-only, offline review sandbox with shell execution prohibited: could not compile the crate, run `cargo test`, execute live daemon/server integration tests, or measure runtime latency/RSS/CPU. All findings and fix verifications are based on thorough static code tracing across client, service, and server modules.",
+  "Some unit-test-only regions of src/sync.rs (lines 3201-3999), src/snapshot.rs (1601-2024), src/wake.rs (1601-2190), src/file_io.rs (801-1451), src/spool.rs (801-1171), and src/messages.rs (3201-4000, 4801-5399) were not read after verifying all production code and relevant regression tests."
+ ],
+ "release_blockers": [
+  "SC3-001 (P1): Incomplete SC2-003 fix \u2014 device/grant revocation and account disable fail to hold already-queued outbox rows before login_complete clears last_error and auto-replays them (violating S4-R3), and HTTP 403 account_disabled on a live access token leaves the profile connected.",
+  "SC3-002 (P1): Incomplete SC2-002 fix \u2014 logout() bypasses SignIn::while_current and shared.token serialization, and a late DeferredKind::Logout completion can stop a newer worker, delete the new refresh secret, and sign out a newer sign-in.",
+  "SC3-003 (P1): Idempotent retry of an in-flight remote attachment send pushes duplicate PendingUpload state machines into pending_uploads (bypassing dedup and MAX_PENDING_ATTACHMENTS), enabling concurrent upload races that can abort the send and delete its spool files.",
+  "SC3-004 (P1): PendingUpload writes upload_progress.state = 'uploading' when UploadStatus reports 'complete', allowing resume_uploads to bypass receipt-only QueueReconcile and automatically re-publish an uncertain allow_queue = false attachment send."
+ ],
+ "strengths": [
+  "Strong separation of duties: the service loop owns all SQLite journal mutations while per-profile worker threads (with dedicated download and upload threads) own network I/O and FilePool owns hashing/copying/cache finalization off the accept loop.",
+  "Solid defensive discipline on sync correctness: contiguous sequence enforcement, regression quarantine with staged_files preservation (SYNC-011), split-group retirement pagination, detachment discarding in-flight pages/hydrations, and strict bounded JSON/stream/page sizes.",
+  "Most Cycle 1 and Cycle 2 fixes (PQ-004..068, LC-001..012, SYNC-001..014, PERF-02, SC2-001, SC2-004..007) are cleanly implemented with targeted regression tests that genuinely exercise the fixed invariants.",
+  "Credential hygiene is consistently enforced across client HTTP/WS/log/error layers: opaque credential references, zeroized secrets in memory, no plaintext fallback when the OS keyring is locked, and content-free hints/receipts."
+ ],
+ "summary": "Completed cycle 3 specialist review (pass 2-sync-client) of Postquay's remote messaging client stack (src/sync.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/sync_quarantine.rs, src/messages.rs, and src/service.rs). Most earlier Cycle 1 and Cycle 2 fixes verified cleanly in production code and regression tests. However, five earlier fixes are incomplete (SC2-003 -> SC3-001, SC2-002 -> SC3-002, PQ-077 -> SC3-005, ARCH2-002 -> SC3-006, SYNC-004 -> SC3-008), and a fresh audit uncovered four additional defects including two P1 attachment upload integrity bugs (SC3-003 duplicate PendingUpload on idempotent retry; SC3-004 UploadStatus 'complete' leaving DB 'uploading' and causing automatic replay of unconsented uncertain attachment sends), one P2 wake-cancellation omission on channel purge (SC3-007), and one P3 reconnect-ready delay (SC3-009). Four P1 findings (SC3-001 through SC3-004) are release blockers."
+}

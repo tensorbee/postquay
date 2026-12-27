@@ -32,6 +32,7 @@ use crate::server::membership::{
     ChannelRole, channel_membership, require_active_member, require_channel_admin,
     resolve_channel_any,
 };
+use crate::server::retention::{delete_for_messages, messages_of_thread};
 use crate::server::stream::StreamHub;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -870,6 +871,8 @@ const DELETE_TABLES: &[&str] = &[
     "trim_items",
     "trim_jobs",
     RETIREMENTS,
+    // A question to an administrator quotes the channel's name.
+    "approvals",
     "channel_lifecycle",
     "channels",
 ];
@@ -915,6 +918,8 @@ fn revoke_all(
          WHERE channel_id = ?1 AND state = 'active'",
         true,
     )?;
+    // Nobody may be asked about this channel any more.
+    update("DELETE FROM approvals WHERE channel_id = ?1", false)?;
     let previews = update(
         "UPDATE transition_previews SET consumed_at = COALESCE(consumed_at, ?2)
          WHERE channel_id = ?1",
@@ -2005,61 +2010,15 @@ fn reconcile_message_retired(
         .map_err(|_| AuthError::Internal)?;
     // FK-safe order: effects, claims, the root's work assignment, attachments,
     // then replies before the root (the trim routine's order).
-    transaction
-        .execute(
-            "DELETE FROM claim_effects
-             WHERE channel_id = ?1 AND message_id IN (
-                 SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2
-             )",
-            params![channel_id, thread_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    transaction
-        .execute(
-            "DELETE FROM claims
-             WHERE channel_id = ?1 AND message_id IN (
-                 SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2
-             )",
-            params![channel_id, thread_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    transaction
-        .execute(
-            "DELETE FROM work_assignments
-             WHERE channel_id = ?1 AND work_id IN (
-                 SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2
-             )",
-            params![channel_id, thread_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    transaction
-        .execute(
-            "DELETE FROM message_attachments
-             WHERE channel_id = ?1 AND message_id IN (
-                 SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2
-             )",
-            params![channel_id, thread_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let message_ids: Vec<String> = {
-        let mut statement = transaction
-            .prepare(
-                "SELECT message_id FROM messages
-                 WHERE channel_id = ?1 AND thread_id = ?2 ORDER BY rowid DESC",
-            )
-            .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![channel_id, thread_id], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(|_| AuthError::Internal)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| AuthError::Internal)?
-    };
+    let message_ids = messages_of_thread(&transaction, channel_id, thread_id)?;
+    for sql in [
+        "DELETE FROM claim_effects WHERE channel_id = ?1 AND message_id = ?2",
+        "DELETE FROM claims WHERE channel_id = ?1 AND message_id = ?2",
+        "DELETE FROM work_assignments WHERE channel_id = ?1 AND work_id = ?2",
+        "DELETE FROM message_attachments WHERE channel_id = ?1 AND message_id = ?2",
+    ] {
+        delete_for_messages(&transaction, sql, channel_id, &message_ids)?;
+    }
     for local_message_id in &message_ids {
         transaction
             .execute(
@@ -3191,6 +3150,31 @@ mod reference_tests {
                 params![job, channel, org, account],
             )
             .unwrap();
+        let approval = |connection: &Connection| {
+            connection
+                .execute(
+                    "INSERT INTO approvals
+                     (approval_id, org_id, account_id, channel_id, action, digest, summary_json,
+                      created_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, 'purge', ?5, '{\"channel\":\"infra\"}',
+                             '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        org,
+                        account,
+                        channel,
+                        "a".repeat(64)
+                    ],
+                )
+                .unwrap();
+        };
+        // Nobody can approve anything for the channel once its deletion began.
+        approval(&connection);
+        let transaction = connection.transaction().unwrap();
+        revoke_all(&transaction, &channel, "2026-01-01T00:00:00Z").expect("revoke");
+        transaction.commit().unwrap();
+        assert_eq!(channel_rows(&connection, "approvals", &channel), 0);
+        approval(&connection);
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         delete_channel_rows(&mut connection, &channel, &job, now).expect("deletion");
         for table in DELETE_TABLES {
@@ -3200,6 +3184,7 @@ mod reference_tests {
                 "{table} must be empty"
             );
         }
+        assert!(DELETE_TABLES.contains(&"approvals"));
     }
 
     #[test]

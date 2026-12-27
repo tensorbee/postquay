@@ -867,6 +867,20 @@ fn an_uncertain_effect_refuses_the_account_leave() {
         "active"
     );
     assert_eq!(active_claims(server, channel_id, &world.member_agent), 1);
+
+    // It stays the agent's to settle when the work is no longer in its hands.
+    rusqlite::Connection::open(server.database())
+        .expect("database")
+        .execute("UPDATE work_assignments SET holder_agent_id = NULL", [])
+        .expect("work without a holder");
+    let (status, refused) = account_leave(
+        server,
+        &world.member_token,
+        channel_id,
+        &leave_body(&uuid::Uuid::new_v4().to_string(), None),
+    );
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("effect_uncertain"));
 }
 
 #[test]

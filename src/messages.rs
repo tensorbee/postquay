@@ -1117,6 +1117,7 @@ pub fn mark_accepted(
 /// became unknown; `failed` stores the server error code without any message
 /// content and clears the replay payload, because a failed row is never
 /// replayed or resubmitted. A queued row keeps its consent, expiry and payload.
+/// An accepted row stays accepted: the server has the message.
 pub fn mark_state(
     connection: &Connection,
     channel_id: &str,
@@ -1134,7 +1135,8 @@ pub fn mark_state(
                      THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                      ELSE NULL END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+               AND state != 'accepted'",
             params![channel_id, agent_id, operation_id, state, detail],
         )
         .map_err(|_| journal_error())?;
@@ -1162,21 +1164,34 @@ pub fn mark_unanswered(
     Ok(())
 }
 
-/// Whether a send still waits for its files, and whether its sender agreed to
-/// have it queued. `None` means it was discarded, held or settled.
+/// A send that still waits for its files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitingUpload {
+    /// Its sender agreed to have it queued.
+    pub allow_queue: bool,
+    /// It was sent once without an answer, so only its receipt may settle it.
+    pub uncertain: bool,
+}
+
+/// `None` means the send was discarded, held or settled.
 pub fn waiting_upload(
     connection: &Connection,
     channel_id: &str,
     agent_id: &str,
     operation_id: &str,
-) -> Result<Option<bool>, ErrorBody> {
+) -> Result<Option<WaitingUpload>, ErrorBody> {
     connection
         .query_row(
-            "SELECT allow_queue FROM outbox
+            "SELECT allow_queue, state = 'uncertain' FROM outbox
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
                AND state IN ('queued', 'uncertain')",
             params![channel_id, agent_id, operation_id],
-            |row| row.get(0),
+            |row| {
+                Ok(WaitingUpload {
+                    allow_queue: row.get(0)?,
+                    uncertain: row.get(1)?,
+                })
+            },
         )
         .optional()
         .map_err(|_| journal_error())
@@ -1218,7 +1233,8 @@ pub fn sent_message_id(
 }
 
 const OPERATION_IN_USE: &str = "SELECT EXISTS(SELECT 1 FROM outbox WHERE operation_id = ?1)
-     OR EXISTS(SELECT 1 FROM held_drafts WHERE operation_id = ?1)";
+     OR EXISTS(SELECT 1 FROM held_drafts WHERE operation_id = ?1)
+     OR EXISTS(SELECT 1 FROM sync_quarantine WHERE operation_id = ?1)";
 
 /// Whether any send on this computer, in any channel, has used this ID.
 fn operation_in_use(connection: &Connection, operation_id: &str) -> Result<bool, ErrorBody> {
@@ -1873,6 +1889,10 @@ fn move_to_held(
     entry: &QueueEntry,
     reason: &str,
 ) -> Result<(), ErrorBody> {
+    // The server has an accepted message, so there is nothing left to hold.
+    if entry.state == "accepted" {
+        return Ok(());
+    }
     let payload = entry.payload.clone().unwrap_or_default();
     // Read the stored manifest from the outbox row, so a caller that built a
     // QueueEntry without the staged files still keeps the spool references.
@@ -1924,6 +1944,25 @@ fn move_to_held(
         )
         .map_err(|_| journal_error())?;
     Ok(())
+}
+
+/// Move what one profile still wants to send to `held_drafts`, because an
+/// administrator ended its sign-in (S4-R3). A send that is on its way is left to
+/// its own answer, and one without consent is settled by its receipt.
+pub fn hold_profile_drafts(
+    connection: &mut Connection,
+    profile_id: &str,
+    being_sent: &std::collections::HashSet<String>,
+) -> Result<(), ErrorBody> {
+    let entries = reconciliation_entries(connection, profile_id)?;
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    for entry in &entries {
+        let waits_for_files = entry.state == "queued" && entry.staged_files != "[]";
+        if (entry.allow_queue || waits_for_files) && !being_sent.contains(&entry.operation_id) {
+            move_to_held(&transaction, entry, "grant_revoked")?;
+        }
+    }
+    transaction.commit().map_err(|_| journal_error())
 }
 
 fn mark_membership_revoked(
@@ -3994,7 +4033,7 @@ mod tests {
     #[test]
     fn an_inbox_stays_cheap_in_a_busy_channel() {
         use std::sync::atomic::{AtomicI64, Ordering};
-        const HISTORY: i64 = 4000;
+        const HISTORY: i64 = 16_000;
         let mut journal = crate::journal::Journal::open_in_memory().unwrap();
         let (mut context, _) = remote_fixture(&mut journal);
         let created_at = "2026-01-01T00:00:00.000Z";
@@ -4068,10 +4107,14 @@ mod tests {
             let (channel, agent) = (&context.channel_id, &context.agent_id);
             let next = addressed_item_above(connection, channel, agent, head).unwrap();
             assert!(next.is_none());
-            let waiting = steps.load(Ordering::Relaxed);
-            // Walking the channel once takes more than ten steps for each message.
-            assert!(listing < 10 * HISTORY, "{count} listed in {listing} steps");
-            assert!(waiting < 3 * HISTORY, "{count}: waited for {waiting} steps");
+            let waiting = steps.swap(0, Ordering::Relaxed);
+            assert_eq!(addressed_head(connection, channel, agent).unwrap(), head);
+            let newest = steps.load(Ordering::Relaxed);
+            // Fixed limits: a longer history must not cost more. Reading every
+            // message once would take more than ten steps for each.
+            assert!(newest < 12_000, "{count}: the newest took {newest} steps");
+            assert!(listing < 40_000, "{count} listed in {listing} steps");
+            assert!(waiting < 12_000, "{count}: waited for {waiting} steps");
         }
     }
 
@@ -4928,6 +4971,61 @@ mod tests {
             )
             .unwrap();
         assert_eq!(allow_queue, 1);
+    }
+
+    #[test]
+    fn a_quarantined_operation_id_is_not_free_for_another_send() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO sync_quarantine
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, source_state, original_reason, reason, quarantined_at)
+                 VALUES (?1, ?2, ?3, ?3, 1, 'digest', 'queued', '', 'server_regression',
+                         '2026-01-01T00:00:00Z')",
+                params![&context.channel_id, &context.agent_id, &operation_id],
+            )
+            .unwrap();
+        let refused = send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&operation_id, true, "one"),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, operation_conflict().code);
+    }
+
+    #[test]
+    fn an_accepted_message_stays_accepted() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        let fields = send_fields(&operation_id, true, "one");
+        send_remote(journal.connection_mut(), &context, &fields).unwrap();
+        let (channel, agent) = (&context.channel_id, &context.agent_id);
+        mark_accepted(journal.connection(), channel, agent, &operation_id, 7).unwrap();
+        for state in ["failed", "uncertain"] {
+            mark_state(
+                journal.connection(),
+                channel,
+                agent,
+                &operation_id,
+                state,
+                Some("late"),
+            )
+            .unwrap();
+        }
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .unwrap();
+        hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+        let receipt = receipt_for_owner(journal.connection(), channel, agent, &operation_id);
+        let receipt = receipt.expect("it is still in the outbox");
+        assert_eq!(receipt["state"], "accepted");
+        assert_eq!(receipt["remote_seq"], 7);
     }
 
     #[test]

@@ -383,6 +383,48 @@ fn a_channel_joined_while_connected_gets_hints_at_once() {
 
 /// A stopping server says so, so that a client connects again instead of
 /// waiting for a connection that is gone.
+/// How often the server process has the main database file open.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_databases(pid: u32) -> usize {
+    #[cfg(target_os = "linux")]
+    let files: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("open files")
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    #[cfg(target_os = "macos")]
+    let files: Vec<String> = {
+        let output = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-n", "-P", "-F", "n", "-p", &pid.to_string()])
+            .output()
+            .expect("lsof");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let databases = files.iter().filter(|name| name.ends_with(".sqlite3"));
+    databases.count()
+}
+
+/// Each open database file costs a few descriptors, and there may be a hundred
+/// quiet sockets for every person.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn quiet_sockets_keep_no_database_open() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-a", ORG_A));
+    let mut sockets: Vec<_> = (0..40)
+        .map(|_| connect(&server, Some(&token)).expect("connect"))
+        .collect();
+    for socket in &mut sockets {
+        assert_eq!(read_json(socket)["type"], "ready");
+    }
+    let open = open_databases(server.pid());
+    // The writer, and at most eight idle readers.
+    assert!((1..=12).contains(&open), "{open} for 40 sockets");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_stopping_server_says_goodbye_to_open_sockets() {

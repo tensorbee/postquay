@@ -89,6 +89,11 @@ impl TestServer {
         }
     }
 
+    #[allow(dead_code)] // Not every suite needs it.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn database(&self) -> PathBuf {
         self.directory
             .as_ref()

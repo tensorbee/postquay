@@ -924,6 +924,36 @@ finish() {
   fi
 }
 
+# Erasing local data cannot be undone. Ask for --yes before anything is removed.
+require_purge_consent() {
+  [ "$PURGE_DATA" -eq 1 ] || return 0
+  if [ "$YES" -eq 0 ]; then
+    fail confirmation_required 2 "erasing local data requires --yes"
+  fi
+  state=$(state_dir)
+  case $INSTALL_ROOT/ in
+    "${state%/}"/*) fail uninstall_conflict 6 "the install directory is inside the state directory" ;;
+  esac
+  case ${state%/}/ in
+    "$INSTALL_ROOT"/*) fail uninstall_conflict 6 "the state directory is inside the install directory" ;;
+  esac
+}
+
+# True while a daemon still holds the lock of the state directory.
+state_in_use() {
+  lock=$1/service.lock
+  [ -f "$lock" ] || return 1
+  if command -v flock >/dev/null 2>&1; then
+    flock -n "$lock" true 2>/dev/null && return 1
+    return 0
+  fi
+  if command -v lockf >/dev/null 2>&1; then
+    lockf -k -s -t 0 "$lock" true 2>/dev/null && return 1
+    return 0
+  fi
+  return 1
+}
+
 fallback_uninstall() {
   record=$INSTALL_ROOT/install.json
   [ -f "$record" ] || return 0
@@ -995,9 +1025,6 @@ fallback_uninstall() {
   rm -f "$record" || fail uninstall_conflict 6 "could not remove the install record"
   rmdir "$INSTALL_ROOT" 2>/dev/null || true
   if [ "$PURGE_DATA" -eq 1 ]; then
-    if [ "$YES" -eq 0 ]; then
-      fail confirmation_required 2 "erasing local data requires --yes"
-    fi
     state=$(state_dir)
     if [ -n "$state" ] && [ -d "$state" ]; then
       rm -rf "$state" || fail uninstall_conflict 6 "could not erase the state directory"
@@ -1022,6 +1049,9 @@ stop_owned_service() {
     done
   fi
   if [ -z "$stop_bin" ]; then
+    if [ "$PURGE_DATA" -eq 1 ] && state_in_use "$state"; then
+      fail service_still_running 1 "the local service is running and no installed binary remains to stop it"
+    fi
     info "service: no installed binary remains; a running daemon cannot be stopped"
     return 0
   fi
@@ -1029,13 +1059,33 @@ stop_owned_service() {
   case $status_output in
     *'"state":"running"'*)
       POSTQUAY_HOME=$state "$stop_bin" service stop >/dev/null 2>&1 || true
-      info "service: stopped a running daemon owned by this install" ;;
+      stopped="stopped a running daemon owned by this install" ;;
     *)
-      info "service: not running" ;;
+      stopped="not running" ;;
   esac
+  # It still writes its journal while it ends.
+  waited=0
+  while state_in_use "$state"; do
+    if [ "$waited" -ge 30 ]; then
+      fail service_still_running 1 "the local service did not stop in time; nothing was removed"
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  info "service: $stopped"
 }
 
-# Remove only an owned login unit or plist that points at this install.
+# The install path as the login unit and the plist spell it (src/supervisor.rs).
+systemd_escape() {
+  printf '%s\n' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g' -e 's/\$/$$/g'
+}
+
+xml_escape() {
+  printf '%s\n' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
+    -e 's/"/\&quot;/g' -e "s/'/\\&apos;/g"
+}
+
+# Remove only an owned login unit or plist that starts this install.
 remove_owned_login_unit() {
   removed=0
   if [ "$OS_KIND" = linux ]; then
@@ -1044,14 +1094,15 @@ remove_owned_login_unit() {
     wants=$config/systemd/user/default.target.wants/postquay.service
     if [ -f "$unit" ] \
       && head -n 1 "$unit" 2>/dev/null | grep -Fq "# Managed by Postquay" \
-      && grep -Fq "$INSTALL_ROOT" "$unit" 2>/dev/null; then
+      && grep -Fq "ExecStart=\"$(systemd_escape "$INSTALL_ROOT")/" "$unit" 2>/dev/null; then
       rm -f "$wants" "$unit" && removed=1
     fi
   elif [ "$OS_KIND" = macos ]; then
     plist=${HOME:-}/Library/LaunchAgents/dev.postquay.service.plist
     if [ -f "$plist" ] \
       && grep -Fq "Managed by Postquay" "$plist" 2>/dev/null \
-      && grep -Fq "$INSTALL_ROOT" "$plist" 2>/dev/null; then
+      && grep -Fq -e "<string>$(xml_escape "$INSTALL_ROOT")/current/" \
+        -e "<string>$(xml_escape "$INSTALL_ROOT")/releases/" "$plist" 2>/dev/null; then
       rm -f "$plist" && removed=1
     fi
   fi
@@ -1093,6 +1144,7 @@ do_uninstall() {
       exit "$status"
     fi
     if [ -f "$record" ]; then
+      require_purge_consent
       stop_owned_service
       remove_owned_login_unit
       fallback_uninstall
@@ -1101,6 +1153,7 @@ do_uninstall() {
     info "Postquay uninstalled; local data was kept unless --purge-data was used."
     exit 0
   fi
+  require_purge_consent
   stop_owned_service
   remove_owned_login_unit
   fallback_uninstall

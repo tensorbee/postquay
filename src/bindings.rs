@@ -88,7 +88,6 @@ pub struct ChannelRef {
     pub name: String,
     pub generation: i64,
     pub desired: String,
-    pub observed: String,
     pub profile_id: Option<String>,
     pub profile: Option<String>,
     pub remote_channel_id: Option<String>,
@@ -190,7 +189,6 @@ fn channel_ref_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRef> {
         name: row.get(1)?,
         generation: row.get(2)?,
         desired: row.get(3)?,
-        observed: row.get(4)?,
         profile_id: row.get(5)?,
         profile: row.get(6)?,
         remote_channel_id: row.get(7)?,
@@ -226,8 +224,8 @@ pub fn set_resolved_state(
     // What the server said about the channel stays visible. A start is still
     // allowed on an archived channel, because a stopped one does not sync: it is
     // how this computer learns that somebody restored it.
-    connection
-        .execute(
+    let observed: String = connection
+        .query_row(
             "UPDATE channels
              SET desired_state = ?1,
                  observed_state = CASE
@@ -237,8 +235,10 @@ pub fn set_resolved_state(
                           AND ?1 = 'stopped' THEN observed_state
                      ELSE ?1 END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE channel_id = ?2",
+             WHERE channel_id = ?2
+             RETURNING observed_state",
             params![desired, &resolved.channel_id],
+            |row| row.get(0),
         )
         .map_err(|_| journal_error())?;
     Ok(json!({
@@ -246,7 +246,7 @@ pub fn set_resolved_state(
         "channel": resolved.name,
         "generation": resolved.generation,
         "desired": desired,
-        "observed": resolved.observed,
+        "observed": observed,
         "profile": resolved.profile,
         "profile_id": resolved.profile_id,
         "remote_channel_id": resolved.remote_channel_id,
@@ -2084,7 +2084,8 @@ mod tests {
                 connection
                     .execute("UPDATE channels SET observed_state = ?1", [observed])
                     .unwrap();
-                set_channel_state(connection, "cleanroom", None, desired).unwrap();
+                let answer = set_channel_state(connection, "cleanroom", None, desired).unwrap();
+                assert_eq!(answer["observed"], expected, "{observed} to {desired}");
                 let states: (String, String) = connection
                     .query_row(
                         "SELECT desired_state, observed_state FROM channels",

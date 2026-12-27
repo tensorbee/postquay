@@ -693,6 +693,27 @@ pub fn end_claims_of_closed_sessions(
     Ok(())
 }
 
+/// The first effect one agent recorded that nobody settled yet, whichever work
+/// it belongs to. Only that agent knows what happened, so it cannot leave first.
+pub fn unreconciled_effect_of_agent(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<Option<(String, String)>, AuthError> {
+    connection
+        .query_row(
+            "SELECT effect_id, effect_ref FROM claim_effects
+             WHERE channel_id = ?1 AND holder_agent_id = ?2
+               AND ((phase = 'uncertain' AND resolution IS NULL)
+                    OR phase IN ('intent','started'))
+             ORDER BY created_at, effect_id LIMIT 1",
+            params![channel_id, agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)
+}
+
 /// The first effect on one work item that must hold a transfer commit: an
 /// unresolved `uncertain` effect, or an `intent`/`started` effect that may still
 /// be running. It covers the work message itself and every reply in its thread.
@@ -1133,6 +1154,9 @@ pub fn release(
     require_active_member(&transaction, context)?;
     let channel = resolve_channel(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
+    if channel.state != ChannelState::Open {
+        return Err(AuthError::ChannelNotOpen);
+    }
     let (agent_id, _device_id, _visible) = open_session(
         &transaction,
         context,
@@ -1424,18 +1448,23 @@ pub fn resolve_effect(
         return Err(AuthError::InvalidEffectState);
     }
 
-    let caller_agent =
-        membership::caller_channel_agent(&transaction, &channel.channel_id, &context.account_id)?.0;
-    let live_recorder = match &caller_agent {
-        Some(agent) if agent == &holder_agent_id => crate::server::sessions::active_session_id(
+    // An account may run several agents here; the one that recorded the effect
+    // may resolve it while it works on this computer.
+    let agents =
+        membership::caller_channel_agents(&transaction, &channel.channel_id, &context.account_id)?;
+    let live_recorder = agents.contains(&holder_agent_id)
+        && crate::server::sessions::active_session_id(
             &transaction,
             &channel.channel_id,
-            agent,
+            &holder_agent_id,
             &context.device_id,
             &context.account_id,
         )?
-        .is_some(),
-        _ => false,
+        .is_some();
+    let caller_agent = if live_recorder {
+        Some(holder_agent_id)
+    } else {
+        agents.into_iter().next()
     };
     let admin = crate::server::membership::is_org_admin(&transaction, context)?
         || membership.role == membership::ChannelRole::Admin;
@@ -3048,5 +3077,104 @@ mod tests {
         );
         let (phase, _) = effect_state(&connection, &fixture.channel_id, &effect);
         assert_eq!(phase, "uncertain", "the hold outlives the refusal");
+    }
+
+    /// Give the member a second agent that started working before the first.
+    fn older_agent(connection: &Connection, fixture: &Fixture) -> String {
+        let agent = Uuid::new_v4().to_string();
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES ('{agent}', '{channel}', '{account}', 'active', '2025-01-01T00:00:00Z');
+                 INSERT INTO channel_agent_names (channel_id, name, agent_id, retired_at)
+                 VALUES ('{channel}', 'sam-two', '{agent}', NULL);
+                 INSERT INTO channel_memberships
+                 (channel_id, agent_id, account_id, device_id, role, visible_from_seq, state,
+                  joined_at)
+                 VALUES ('{channel}', '{agent}', '{account}', '{device}', 'member', 1, 'active',
+                         '2025-01-01T00:00:00Z');",
+                channel = fixture.channel_id,
+                account = fixture.member_account,
+                device = fixture.member.device_id,
+            ))
+            .expect("second agent");
+        agent
+    }
+
+    #[test]
+    fn any_agent_of_an_account_resolves_what_it_recorded_itself() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        older_agent(&connection, &fixture);
+        let message_id = question(&mut connection, &fixture, Some("sam"));
+        let granted = claim(
+            &mut connection,
+            &fixture.member,
+            &claim_input(&fixture, &message_id, &fixture.member_session.session_id),
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("claim");
+        let effect_id = Uuid::new_v4().to_string();
+        let phases = [PHASE_UNCERTAIN];
+        record_phases(
+            &mut connection,
+            &fixture,
+            &granted,
+            &effect_id,
+            &phases,
+            T0 + 11,
+        );
+        resolve_effect(
+            &mut connection,
+            &fixture.member,
+            &EffectResolveInput {
+                channel_id: fixture.channel_id.clone(),
+                effect_id: effect_id.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+                resolution: RESOLUTION_COMPLETED.to_owned(),
+            },
+            FixedClock::at(T0 + 12).now(),
+        )
+        .expect("the recorder resolves");
+        let by: String = connection
+            .query_row(
+                "SELECT resolved_by_agent_id FROM claim_effects WHERE effect_id = ?1",
+                params![effect_id],
+                |row| row.get(0),
+            )
+            .expect("resolver");
+        assert_eq!(by, fixture.member_agent);
+    }
+
+    #[test]
+    fn a_claim_in_an_archived_channel_is_not_released() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let message_id = question(&mut connection, &fixture, Some("sam"));
+        let granted = claim(
+            &mut connection,
+            &fixture.member,
+            &claim_input(&fixture, &message_id, &fixture.member_session.session_id),
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("claim");
+        connection
+            .execute("UPDATE channels SET state = 'archived'", [])
+            .expect("archive");
+        let refused = release(
+            &mut connection,
+            &fixture.member,
+            &ReleaseInput {
+                channel_id: fixture.channel_id.clone(),
+                lease_id: granted.lease_id.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+                session_id: fixture.member_session.session_id.clone(),
+                fencing: granted.fencing,
+            },
+            FixedClock::at(T0 + 11).now(),
+        );
+        assert_eq!(refused.err(), Some(AuthError::ChannelNotOpen));
+        let state = lease_state(&connection, &fixture.channel_id, &granted.lease_id);
+        assert_eq!(state, "active");
     }
 }

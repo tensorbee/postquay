@@ -1849,8 +1849,8 @@ fn fail_pending(root: &Path, pending: &mut PendingUpdate) {
 }
 
 /// Resume a `replaced` or later phase from the staged metadata and archive. The
-/// binary is already active; re-verify the staged bytes, apply a rotation that
-/// was not yet written, then finish the health check and commit or roll back.
+/// binary is already active; re-verify the staged bytes, then finish the health
+/// check and commit or roll back.
 #[allow(clippy::too_many_arguments)]
 fn resume_replaced_update(
     root: &Path,
@@ -1876,21 +1876,11 @@ fn resume_replaced_update(
         allow_downgrade: true,
         ..release::VerifyOptions::default()
     };
-    if let Some((rotation_bytes, _)) = &rotation {
-        let store_bytes = fs::read(root.join("trust/keys.json")).map_err(|_| invalid_record())?;
-        let store = release::parse_trust_store(&store_bytes)?;
-        let parsed = release::parse_rotation(rotation_bytes)?;
-        if parsed.rotation_seq > store.rotation_seq {
-            verify.rotation = Some(staging.join("rotation.json"));
-            verify.rotation_signature = Some(staging.join("rotation.json.sig"));
-        }
+    if rotation.is_some() {
+        verify.rotation = Some(staging.join("rotation.json"));
+        verify.rotation_signature = Some(staging.join("rotation.json.sig"));
     }
     release::verify_release(&verify)?;
-
-    let sequence = apply_rotation(root, &rotation, state)?;
-    pending.trust_rotation_seq = Some(sequence);
-    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
-    write_pending(root, pending)?;
 
     finish_replacement(
         root,
@@ -2063,21 +2053,6 @@ fn run_update(
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
     write_pending(root, pending)?;
 
-    match apply_rotation(root, &rotation, state) {
-        Ok(sequence) => {
-            pending.trust_rotation_seq = Some(sequence);
-            pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
-            write_pending(root, pending)?;
-        }
-        Err(error) => {
-            // The rotation is independent of the release; report it but keep
-            // the previous release active.
-            restore_current(root, &pending.from_version)?;
-            let _ = restart_prior_service(&prior, paused, spawn_service);
-            return Err(error);
-        }
-    }
-
     finish_replacement(
         root,
         state_dir,
@@ -2180,6 +2155,16 @@ fn finish_replacement(
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
     write_pending(root, pending)?;
     let _ = write_health(state_dir, manifest, "ok", None);
+
+    // The new keys are kept only with the release that brought them. Written
+    // earlier, a release that fails its checks would leave them behind without
+    // an install record that knows them.
+    pending.trust_rotation_seq = Some(apply_rotation(
+        root,
+        &rotation_from_staging(staging)?,
+        state,
+    )?);
+    write_pending(root, pending)?;
 
     if spawn_service && prior == "running" {
         let _ = service::resume();
@@ -3274,6 +3259,10 @@ fn write_health(
     status: &str,
     error: Option<&ErrorBody>,
 ) -> Result<(), ErrorBody> {
+    // This may be the first thing ever written there.
+    if !state_dir.exists() {
+        prepare_directory(state_dir)?;
+    }
     let directory = state_dir.join(UPDATE_DIR);
     prepare_directory(&directory)?;
     let check = error

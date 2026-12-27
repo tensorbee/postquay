@@ -1156,6 +1156,82 @@ fn agent_account(
         .map_err(|_| AuthError::Internal)
 }
 
+/// The most items one `work_transferred` event names. An agent may leave more
+/// work than one event can hold; then the channel gets several.
+const TRANSFER_EVENT_ITEMS: usize = 500;
+
+/// Say in the channel what a departing agent handed over, or gave back when
+/// there is no successor, and tell everybody it concerns.
+#[allow(clippy::too_many_arguments)]
+fn append_transfers(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    attribution: &events::AttributionSnapshot,
+    from_agent_id: &str,
+    to_agent_id: Option<&str>,
+    work: &[WorkRevisionView],
+    duties: &[DutyRevisionView],
+    coordinator_revision: Option<i64>,
+    reconcile_required: bool,
+    now_text: &str,
+    seqs: &mut Vec<i64>,
+) -> Result<(), AuthError> {
+    let items: Vec<(&str, &str, i64)> = work
+        .iter()
+        .map(|item| (ITEM_WORK, item.work_id.as_str(), item.revision))
+        .chain(
+            duties
+                .iter()
+                .map(|item| (ITEM_DUTY, item.duty_id.as_str(), item.revision)),
+        )
+        .collect();
+    for items in items.chunks(TRANSFER_EVENT_ITEMS) {
+        let payload = json!({
+            "to_agent_id": to_agent_id,
+            "items": items
+                .iter()
+                .map(|(kind, id, revision)| json!({
+                    "kind": kind,
+                    "id": id,
+                    "revision": revision,
+                }))
+                .collect::<Vec<Value>>(),
+            "coordinator_revision": coordinator_revision,
+            "reconcile_required": reconcile_required,
+        })
+        .to_string();
+        let event = append_in_transaction(
+            transaction,
+            channel_id,
+            events::WORK_TRANSFERRED,
+            &payload,
+            Some(attribution),
+            now_text,
+        )
+        .map_err(append_error)?;
+        seqs.push(event.seq);
+        let mut recipients: Vec<String> = to_agent_id.map(str::to_owned).into_iter().collect();
+        recipients.push(from_agent_id.to_owned());
+        for (_, work_id, _) in items.iter().filter(|(kind, _, _)| *kind == ITEM_WORK) {
+            if let Some(sender) = root_sender(transaction, channel_id, work_id)?
+                && !recipients.contains(&sender)
+            {
+                recipients.push(sender);
+            }
+        }
+        for recipient in recipients {
+            insert_work_notice(
+                transaction,
+                channel_id,
+                &event.event_id,
+                &recipient,
+                now_text,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn insert_work_notice(
     transaction: &Transaction<'_>,
     channel_id: &str,
@@ -2394,6 +2470,14 @@ fn commit_leave(
             });
         }
     }
+    if let Some((effect_id, effect_ref)) =
+        claims::unreconciled_effect_of_agent(transaction, channel_id, agent_id)?
+    {
+        return Err(AuthError::EffectUncertain {
+            effect_id,
+            effect_ref,
+        });
+    }
 
     let reconcile_required = proposal
         .and_then(|value| value.proposal.override_id.as_deref())
@@ -2595,113 +2679,33 @@ fn commit_leave(
 
     let mut seqs = Vec::new();
     let attribution = sessions::attribution_as(transaction, context, channel_id, Some(agent_id))?;
-    if !transferred_work.is_empty() || !transferred_duty.is_empty() {
-        let items: Vec<Value> = work_transfer_revisions
-            .iter()
-            .map(|item| {
-                json!({
-                    "kind": ITEM_WORK,
-                    "id": item.work_id,
-                    "revision": item.revision,
-                })
-            })
-            .chain(duty_transfer_revisions.iter().map(|item| {
-                json!({
-                    "kind": ITEM_DUTY,
-                    "id": item.duty_id,
-                    "revision": item.revision,
-                })
-            }))
-            .collect();
-        let payload = json!({
-            "to_agent_id": successor,
-            "items": items,
-            "coordinator_revision": coordinator_revision.as_ref().map(|value| value.revision),
-            "reconcile_required": reconcile_required,
-        })
-        .to_string();
-        let event = append_in_transaction(
-            transaction,
-            channel_id,
-            events::WORK_TRANSFERRED,
-            &payload,
-            Some(&attribution),
-            now_text,
-        )
-        .map_err(append_error)?;
-        seqs.push(event.seq);
-        let mut recipients: Vec<String> = successor.iter().cloned().collect();
-        recipients.push(agent_id.to_owned());
-        for work_id in &transferred_work_ids {
-            if let Some(sender) = root_sender(transaction, channel_id, work_id)?
-                && !recipients.iter().any(|id| id == &sender)
-            {
-                recipients.push(sender);
-            }
-        }
-        for recipient in recipients {
-            insert_work_notice(
-                transaction,
-                channel_id,
-                &event.event_id,
-                &recipient,
-                now_text,
-            )?;
-        }
-    }
-    if !unassigned_work.is_empty() || !unassigned_duty.is_empty() {
-        let items: Vec<Value> = work_unassign_revisions
-            .iter()
-            .map(|item| {
-                json!({
-                    "kind": ITEM_WORK,
-                    "id": item.work_id,
-                    "revision": item.revision,
-                })
-            })
-            .chain(duty_unassign_revisions.iter().map(|item| {
-                json!({
-                    "kind": ITEM_DUTY,
-                    "id": item.duty_id,
-                    "revision": item.revision,
-                })
-            }))
-            .collect();
-        let payload = json!({
-            "to_agent_id": Value::Null,
-            "items": items,
-            "coordinator_revision": coordinator_revision.as_ref().map(|value| value.revision),
-            "reconcile_required": false,
-        })
-        .to_string();
-        let event = append_in_transaction(
-            transaction,
-            channel_id,
-            events::WORK_TRANSFERRED,
-            &payload,
-            Some(&attribution),
-            now_text,
-        )
-        .map_err(append_error)?;
-        seqs.push(event.seq);
-        let mut recipients = vec![agent_id.to_owned()];
-        for work_id in unassigned_work.iter().map(|(id, _)| id) {
-            if let Some(sender) = root_sender(transaction, channel_id, work_id)?
-                && !recipients.iter().any(|id| id == &sender)
-            {
-                recipients.push(sender);
-            }
-        }
-        for recipient in recipients {
-            insert_work_notice(
-                transaction,
-                channel_id,
-                &event.event_id,
-                &recipient,
-                now_text,
-            )?;
-        }
-    }
+    let role_revision = coordinator_revision.as_ref().map(|value| value.revision);
+    append_transfers(
+        transaction,
+        channel_id,
+        &attribution,
+        agent_id,
+        successor.as_deref(),
+        &work_transfer_revisions,
+        &duty_transfer_revisions,
+        role_revision,
+        reconcile_required,
+        now_text,
+        &mut seqs,
+    )?;
+    append_transfers(
+        transaction,
+        channel_id,
+        &attribution,
+        agent_id,
+        None,
+        &work_unassign_revisions,
+        &duty_unassign_revisions,
+        role_revision,
+        false,
+        now_text,
+        &mut seqs,
+    )?;
 
     let transfer_events = seqs.len();
     if let Some(disposition) = coordinator_disposition.as_deref()
@@ -4024,7 +4028,7 @@ pub(crate) fn reconcile_required_for_work(
 pub(crate) fn read_state(
     connection: &Connection,
     channel_id: &str,
-    caller_agent: Option<&str>,
+    caller_agents: &[String],
     now: SystemTime,
 ) -> Result<Value, AuthError> {
     let now_text = rfc3339_utc(now);
@@ -4133,21 +4137,17 @@ pub(crate) fn read_state(
                 derived.as_str(),
                 "expired" | "declined" | "cancelled" | "committed" | "superseded"
             );
-            let caller_side = caller_agent.and_then(|caller| {
-                if caller == target_agent_id {
-                    Some(SIDE_INCOMING)
-                } else if outgoing.as_deref() == Some(caller) {
-                    Some(SIDE_OUTGOING)
-                } else {
-                    None
-                }
+            // One account may stand on both sides with different agents.
+            let answers = [
+                (SIDE_INCOMING, Some(&target_agent_id)),
+                (SIDE_OUTGOING, outgoing.as_ref()),
+            ]
+            .into_iter()
+            .any(|(side, agent)| {
+                agent.is_some_and(|agent| caller_agents.contains(agent))
+                    && !approved.iter().any(|existing| existing == side)
             });
-            if live
-                && let Some(side) = caller_side
-                && !approved.iter().any(|existing| existing == side)
-            {
-                can_accept = true;
-            }
+            can_accept |= live && answers;
             proposals.push(json!({
                 "proposal_id": proposal_id,
                 "action": action,
@@ -4168,7 +4168,7 @@ pub(crate) fn read_state(
         "pending_proposals": proposals,
         "duties": duties,
         "permissions": {
-            "can_offer": caller_agent.is_some(),
+            "can_offer": !caller_agents.is_empty(),
             "can_accept": can_accept,
         },
     }))
@@ -6469,7 +6469,13 @@ mod tests {
 
     #[test]
     fn leaving_works_however_much_is_held_and_replays_exactly() {
-        for held in [0, MAX_RECEIPT_ITEMS, MAX_RECEIPT_ITEMS + 1, 300] {
+        let more_than_one_event = TRANSFER_EVENT_ITEMS + 1;
+        for held in [
+            0,
+            MAX_RECEIPT_ITEMS,
+            MAX_RECEIPT_ITEMS + 1,
+            more_than_one_event,
+        ] {
             let mut connection = migrated_connection();
             let fixture = fixture(&mut connection);
             for _ in 0..held {
@@ -6497,6 +6503,19 @@ mod tests {
             };
             assert!(again.replayed);
             assert_eq!(items(&left).len(), held);
+            // Every item, the duty included, is named in one of the events.
+            let named: Vec<i64> = connection
+                .prepare(
+                    "SELECT json_array_length(payload, '$.items') FROM events
+                     WHERE kind = 'work_transferred' ORDER BY seq",
+                )
+                .expect("events")
+                .query_map([], |row| row.get(0))
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("items");
+            assert_eq!(named.iter().sum::<i64>(), held as i64 + 1);
+            assert_eq!(named.len(), 1 + held / TRANSFER_EVENT_ITEMS);
             assert_eq!(items(&left), items(&again));
             // Looking the operation up gives the same answer as repeating it.
             let looked_up = |channel: Option<&str>| {
@@ -6520,5 +6539,47 @@ mod tests {
                 .expect("kept");
             assert_eq!(kept, 0);
         }
+    }
+
+    #[test]
+    fn an_agent_settles_its_own_actions_before_it_leaves() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        // The question was for everybody, so the work has no holder.
+        let message_id = question(&mut connection, &fixture, None);
+        let now = FixedClock::at(T0 + 20).now();
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO claims
+                 (channel_id, lease_id, message_id, holder_agent_id, session_id, device_id,
+                  fencing, granted_at, expires_at, state)
+                 VALUES ('{channel}', '{lease}', '{message_id}', '{agent}', '{session}',
+                         '{device}', 1, '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', 'active');
+                 INSERT INTO claim_effects
+                 (channel_id, effect_id, message_id, lease_id, fencing, holder_agent_id,
+                  effect_ref, phase, created_at, updated_at)
+                 VALUES ('{channel}', '{effect}', '{message_id}', '{lease}', 1, '{agent}',
+                         'job-7', 'started', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+                channel = fixture.channel_id,
+                agent = fixture.member_agent,
+                session = fixture.member_session.session_id,
+                device = fixture.member.device_id,
+                lease = Uuid::new_v4(),
+                effect = Uuid::new_v4(),
+            ))
+            .expect("an action under way");
+        let leave = preview_input(&fixture, ACTION_LEAVE, None, vec![], vec![], false, None);
+        let shown =
+            make_preview(&mut connection, &fixture.member, &leave, now, None).expect("preview");
+        let input = apply_input(&fixture, ACTION_LEAVE, &shown.preview_id, None);
+        let refused = apply(&mut connection, &fixture.member, &input, now, None);
+        assert!(
+            matches!(refused, Err(AuthError::EffectUncertain { .. })),
+            "{refused:?}"
+        );
+        connection
+            .execute("UPDATE claim_effects SET phase = 'completed'", [])
+            .expect("settle");
+        apply(&mut connection, &fixture.member, &input, now, None).expect("leave");
     }
 }

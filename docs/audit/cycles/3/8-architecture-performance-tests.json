@@ -1,0 +1,353 @@
+{
+ "checks_run": [
+  "Static code, schema, test, script, and CI inspection only (read-only, networkless sandbox). No cargo build/test, npm test/build, scripts/verify.py, cargo deny, or docs/audit/bench.py execution was performed."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "CONC-01",
+   "note": "Verified fixed: src/service.rs:1318-1370 bounds slow IPC readers/writers via Attendants (READING/ANSWERING capped at MAX_SLOW_CLIENTS = 32) and src/ipc/unix.rs enforces total IO_TIMEOUT per request. Regression tests a_slow_client_keeps_nobody_else_waiting and a_request_sent_byte_by_byte_cannot_hold_up_the_service cover both slow read and slow write."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-001",
+   "note": "Verified fixed alongside CONC-01: Attendants drops connections cleanly and enforces total deadlines in src/ipc/unix.rs. Inline fallback when >32 slow local clients connect is intentional backpressure."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-02",
+   "note": "Verified fixed: PendingChecksums (src/service.rs:5172-5215) offloads SHA-256 checks to FilePool, tracks request_id and deadline = Instant::now() + WORKER_RESULT_TIMEOUT, and daemon_loop (src/service.rs:1066-1071) fails overdue entries with files_unread(). Verified test files_are_checked_away_from_the_thread_that_answers."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-08",
+   "note": "Verified fixed alongside CONC-02: checksum offloading and timeout handling remove synchronous file hashing from the service thread."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-004",
+   "note": "Verified fixed: PendingChecksums carries explicit deadline and daemon_loop expires stalled file-pool checksum requests with files_unread() (src/service.rs:1066-1071)."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-03",
+   "note": "Partially fixed \u2014 see ARCH3-002. Downloads and uploads were split onto dedicated per-profile threads (src/workers.rs:979-1000) sharing SessionCache and SharedToken (tested by transfers_do_not_queue_with_the_other_work_of_a_profile, two_threads_of_a_profile_start_one_session, two_threads_of_a_profile_renew_a_refused_token_once). However, QueueReconcile remains on self.sender without short-circuiting on Unavailable/ReauthRequired/Locked or batching entries, and HistoryRetrieve shares self.uploads with 600s CompleteUpload."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-002",
+   "note": "Partially fixed \u2014 see ARCH3-002. Separate download/upload threads resolve attachment transfer blocking of regular RPCs, but QueueReconcile still head-of-line blocks self.sender for K * 30s on unreachable/reauth profiles, and HistoryRetrieve queues behind CompleteUpload on self.uploads."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-04",
+   "note": "Verified fixed for background workers and blocking disk/DB calls: src/server/mod.rs:740-805 tracks all background tasks in a JoinSet, stops StreamHub (CLOSE_RESTART), awaits background.shutdown(), closes Readers, and shuts down Writer; src/server/routes/uploads.rs, purge.rs, and retention.rs offload blocking work via spawn_blocking/tokio::fs. A remaining shutdown/resource coupling in StreamHub (SocketReader pinned per WS + 10s SEND_TIMEOUT vs 500ms goodbye wait) is reported separately in ARCH3-004."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-07",
+   "note": "Verified fixed alongside CONC-04: server background workers use JoinSet and cooperative shutdown via shutdown_flag; blocking file I/O in upload/purge/retention handlers is offloaded."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-003",
+   "note": "Verified fixed alongside CONC-04: StreamHub::stop(), JoinSet drain, Readers::close(), and Writer::shutdown() run in order on shutdown. Residual SocketReader/goodbye-wait mismatch reported in ARCH3-004."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-01",
+   "note": "Partially fixed \u2014 see ARCH3-001. PQ-021 (events_by_message) and PQ-076 (outbox_by_operation) indexes are in src/schema_020.sql and verified. However, PQ-075 remains incomplete: addressed_head() (src/messages.rs:2771-2786) runs SELECT COALESCE(MAX(e.sequence), 0) over a 2-table CROSS JOIN (FROM_EVENTS) when an agent has >500 addressed messages, defeating SQLite's min/max optimization and scanning the entire channel O(N)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-021",
+   "note": "Verified fixed: events_by_message expression index added in src/schema_020.sql:14-16; thread() uses it and regression test a_thread_is_read_without_scanning_the_channel (src/messages.rs:3977-3994) verifies O(thread size) steps."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-075",
+   "note": "Incomplete fix \u2014 see ARCH3-001. addressed_from() switches between FROM_MESSAGES and FROM_EVENTS, fixing addressed_item_above() and quiet-agent inbox, but addressed_head() executes COALESCE(MAX(e.sequence), 0) over FROM_EVENTS (O(N) full-channel scan for >500 addressed messages), inbox() calls addressed_from() twice, and regression test an_inbox_stays_cheap_in_a_busy_channel uses an O(HISTORY) threshold (< 10 * HISTORY) that hides the scan."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-076",
+   "note": "Verified fixed: outbox_by_operation index added in src/schema_020.sql:18 and verified by an_operation_id_is_checked_without_reading_every_send (src/messages.rs:3960-3974)."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-02",
+   "note": "Verified fixed: src/client/http.rs caches a ureq::Agent in static KEPT for KEEP_CONNECTIONS = 10s with SystemTime wall-clock invalidation across sleep, tested by a_connection_is_kept_only_for_a_short_pause."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-03",
+   "note": "Verified fixed for HTTP/SSE pooling and incremental web follow: src/server/db.rs adds Readers pool (up to 8 idle connections, closed on shutdown, tested by a_reader_is_used_again_until_the_server_stops); src/server/web/api.rs::live() uses StreamHub::open(), bounded mpsc(4) with SEND_TIMEOUT, 30s sleep when quiet, and hidden channel cache; web/src/pages/channels.tsx fetches incrementally via after_seq. Per-WS SocketReader and missing global stream cap remain and are reported in ARCH3-004."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-08",
+   "note": "Verified fixed alongside PERF-03: Readers pool eliminates per-request SQLite open/close on HTTP reads and web SSE."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-006",
+   "note": "Verified fixed alongside PERF-03: StreamHub caps streams per account (MAX_STREAMS_PER_ACCOUNT = 100, tested by one_account_cannot_hold_every_connection) and web/src/pages/channels.tsx uses incremental after_seq fetch. Remaining cross-account cap and per-socket SQLite connection issue reported in ARCH3-004."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-04",
+   "note": "Verified fixed: running_targets, pending_upload_operations, and settled_upload_operations use prepare_cached; daemon_loop queries targets once per round and shares it between start_streams and poll_sync; src/legacy/adapter.rs sleeps IDLE = 3600s when no legacy channels are attached. Baseline measurements show idle CPU dropped from 3.65-5.5% to 0.15-0.3% and wakeups from 116-118/s to 9.8/s."
+  },
+  {
+   "depth": "full",
+   "module": "SC2-007",
+   "note": "Verified fixed: src/wake.rs WakeSupervisor parks indefinitely (thread::park) when running.is_empty() and only uses 50ms park_timeout while child launchers are active, unparking on submit/cancel/stop."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-007",
+   "note": "Verified fixed alongside SC2-007: WakeSupervisor eliminates idle wakeups when no wake launchers are running."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-09",
+   "note": "Verified fixed: src/service.rs:5880-5918 (needs_a_remote_slot) exempts local channels and local-only history_* scopes from remote_full, covered by a_hung_server_does_not_stop_a_local_channel (src/service.rs:21687-21721)."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-009",
+   "note": "Verified fixed: src/service.rs:2820-2890 (client_read_timeout) includes legacy_cutover_activate and all worker-answered deferred commands; verified by only_worker_answered_commands_use_the_longer_client_budget (src/service.rs:26569-26625)."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-005",
+   "note": "Verified fixed alongside CLI2-009: client read budgets match daemon deferred command handling."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-017",
+   "note": "Verified fixed: src/workers.rs checks serviced.elapsed() < WORKER_SOCKET_POLL between jobs and drains up to MAX_FRAMES_PER_VISIT = 256 frames; src/client/ws.rs sets POLL_TIMEOUT = 1ms; covered by a_long_run_of_jobs_does_not_delay_change_hints and a_burst_of_change_hints_is_read_at_once (src/workers.rs:5055-5115)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-022",
+   "note": "Verified fixed alongside PQ-017: worker socket polling interleaves with queued jobs and drains bursts promptly."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-024",
+   "note": "Verified fixed alongside PQ-017: POLL_TIMEOUT reduced to 1ms in src/client/ws.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-023",
+   "note": "Verified fixed: web/vite.config.ts sets apply: 'build' on the fontLicence plugin so npm test does not rewrite web/dist/licences.txt."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-019",
+   "note": "Verified fixed: .github/workflows/preview.yml and release.yml pin RUST_VERSION 1.98.1, pin all actions by full SHA and container images by sha256 digest, pin rustup-init 1.28.2 and cargo-deny 0.19.6 by sha256, and run cargo deny check advisories licenses bans sources."
+  },
+  {
+   "depth": "full",
+   "module": "BUILD-01",
+   "note": "Verified fixed alongside PQ-019: reproducible build environment with pinned toolchain, SOURCE_DATE_EPOCH, and release.yml build gated on preview.yml check job."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-09",
+   "note": "Verified fixed: scripts/release.py sets DEFAULT_LOCAL_SCHEMA_MAX = 20 matching schema_020.sql; tests/server.rs checks server schema 18; tests/release.rs checks local schema 20."
+  },
+  {
+   "depth": "full",
+   "module": "TEST-01",
+   "note": "Verified fixed: scripts/verify.py runs npm test, npm run build, and checks web/dist drift; web/src/pages/pages.test.tsx exercises Setup, Settings, and Channels with jsdom + axe-core; review-context/baseline.md records before/after benchmark metrics."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-009",
+   "note": "Verified fixed alongside TEST-01: web page tests with axe accessibility assertions and dist drift check are integrated into verify.py."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH2-008",
+   "note": "Verified fixed: docs/audit/bench.py is self-contained (inlines SESSION) and accepts an optional folder argument. (Minor hygiene note: User.__init__ starts dbus-daemon/gnome-keyring-daemon without teardown, acceptable inside the documented disposable container.)"
+  },
+  {
+   "depth": "full",
+   "module": "ARCH-01",
+   "note": "Deferral verified reasonable: src/service.rs remains 30,471 lines, but splitting it into a multi-file module is a large structural refactor appropriately deferred to a dedicated post-release story rather than late release hardening."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-079",
+   "note": "Deferral verified reasonable: RUSTSEC-2026-0724 in transitive zbus via keyring; documented and appropriately deferred pending upstream dependency resolution."
+  },
+  {
+   "depth": "full",
+   "module": "src/messages.rs",
+   "note": "Read in full (lines 1-5936): local journal message writes, inbox/thread/wait queries, outbox reconciliation, and SQLite step-count regression tests. Found ARCH3-001 in addressed_head(), inbox(), and an_inbox_stays_cheap_in_a_busy_channel."
+  },
+  {
+   "depth": "full",
+   "module": "src/workers.rs",
+   "note": "Read in full (lines 1-7811): per-profile worker architecture, download/upload/main threads, SharedToken/SessionCache, WebSocket hint servicing, queue_reconcile, and concurrency tests. Found ARCH3-002 in queue_reconcile() and WorkerHandle::queue()."
+  },
+  {
+   "depth": "partial",
+   "module": "src/service.rs",
+   "note": "Read ~29,600 of 30,471 lines covering daemon_loop, Attendants, PendingRemote/Attach/Upload/Hydration/Checksums/Wait, dispatch, sync/purge/retirement/reconcile schedulers, start_attachment, client_read_timeout, and test suite. Found ARCH3-005 in daemon_loop/start_attachment and verified CONC-01/02, LC2-08/09, CLI2-009, ARCH2-001/004/005. Skimmed ~800 lines in middle helper/test section (22401-23199)."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/mod.rs & src/server/shutdown.rs",
+   "note": "Read in full (1004 and 85 lines): listener, JoinSet background workers, StreamHub goodbye wait, Readers::close(), Writer::shutdown(). Found shutdown/goodbye coupling in ARCH3-004."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/db.rs & src/server/http.rs",
+   "note": "Read in full (3113 and 1893 lines): single-writer channel, Readers connection pool, HTTP middleware, rate limits, and error contracts."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/stream.rs & src/server/web/api.rs",
+   "note": "Read in full (1255 and 1472 lines): StreamHub, MAX_STREAMS_PER_ACCOUNT, SocketReader per-WS connection, SEND_TIMEOUT, and web SSE live() stream. Found ARCH3-004."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/retention.rs, purge.rs, uploads.rs, routes/uploads.rs, coordination.rs",
+   "note": "Read routes/uploads.rs in full (904 lines); read core execution paths of retention.rs (lines 1-800, 1700-4600 of 6269), purge.rs (1-800, 1600-2950 of 4452), uploads.rs (1-1600 of 3570), coordination.rs (1-800 of 3837). Found ARCH3-003 in retention.rs::retire_batch(). Remaining test/helper tails not read."
+  },
+  {
+   "depth": "partial",
+   "module": "src/journal.rs, schema.sql, schema_020.sql, sync.rs, retention.rs, snapshot.rs, file_io.rs, wake.rs, legacy/*, ipc/*, client/*, main.rs, contract.rs",
+   "note": "Read main.rs, schema.sql, schema_020.sql, ipc/*, client/*, legacy/mod.rs in full; read core non-test implementations of journal.rs, sync.rs, retention.rs, snapshot.rs, file_io.rs, wake.rs, legacy/adapter.rs, contract.rs. Remaining trailing unit test blocks not read."
+  },
+  {
+   "depth": "full",
+   "module": "web/package.json, vite.config.ts, src/pages/channels.tsx, src/lib/live.ts, src/pages/pages.test.tsx, src/lib/threads.test.ts",
+   "note": "Read in full: Vite build config, incremental channel follow, live SSE client, jsdom+axe page tests, and thread helper tests. Other web pages/components belong to UI/web specialist pass and were not read."
+  },
+  {
+   "depth": "partial",
+   "module": "tests/server.rs, tests/release.rs, docs/audit/bench.py",
+   "note": "Read docs/audit/bench.py in full (122 lines) and first 800 lines each of tests/server.rs (905 lines) and tests/release.rs (1031 lines). Other integration test files in tests/ were not enumerated/read due to read-only file-view tool constraints."
+  },
+  {
+   "depth": "full",
+   "module": "Cargo.toml, build.rs, deny.toml, scripts/verify.py, scripts/release.py, .github/workflows/preview.yml, .github/workflows/release.yml",
+   "note": "Read in full: dependency pinning, build script, cargo-deny policy, local verification pipeline, release packaging script, and GitHub Actions workflows."
+  },
+  {
+   "depth": "partial",
+   "module": "review-context/*, docs/hld/17-keys-and-web-app.md, docs/system.md",
+   "note": "Read findings.md, evidence.md, baseline.md, coverage.md, and docs/hld/17-keys-and-web-app.md in full; read first 46 KiB of docs/system.md."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Performance & Scalability (Incomplete Fix of PQ-075 / PERF-01)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/messages.rs:2771-2786, addressed_head() executes `SELECT COALESCE(MAX(e.sequence), 0) {from} WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2`. When an agent has more than FEW_MESSAGES (500) addressed messages, addressed_from() (src/messages.rs:2743-2765) returns FROM_EVENTS (`FROM events e CROSS JOIN messages m ON m.channel_id = e.channel_id AND e.kind = 'message_published' AND m.message_id = json_extract(e.payload, '$.message_id')`). SQLite's min/max index optimization (`minMaxQuery`) only applies to single-table queries without joins; over this 2-table CROSS JOIN, SQLite scans every `events` row in the channel from sequence 1..N, evaluates `json_extract`, and probes `messages` PK for each `message_published` event (strictly O(N) in channel history). Additionally, inbox() (src/messages.rs:2866-2880) calls addressed_head() (which runs addressed_from() counting up to 501 rows) and then calls addressed_from() a second time on line 2878. The regression test an_inbox_stays_cheap_in_a_busy_channel (src/messages.rs:3995-4075) asserts `listing < 10 * HISTORY` (line 4073)\u2014an O(HISTORY) bound that explicitly tolerates a full-channel scan.",
+   "id": "ARCH3-001",
+   "impact": "Every `inbox` call (and every `wait` command started without `--after-seq`) for an agent with >500 addressed messages performs a full O(N) scan of all events in the channel on the single-threaded daemon_loop, degrading local IPC responsiveness linearly as channel history grows (e.g., tens of thousands of messages). Because the test asserts a linear O(HISTORY) step ceiling, the regression goes undetected.",
+   "location": "src/messages.rs:2771-2786 (addressed_head), src/messages.rs:2866-2880 (inbox), src/messages.rs:3995-4075 (tests::an_inbox_stays_cheap_in_a_busy_channel)",
+   "recommendation": "In addressed_head(), pass or branch on `from`: when `from == FROM_EVENTS`, run `SELECT e.sequence {FROM_EVENTS} WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2 ORDER BY e.sequence DESC LIMIT 1` (with `.optional()?.unwrap_or(0)`), which walks the `events` PRIMARY KEY `(channel_id, sequence)` backwards and stops at the first matching message addressed to the agent (O(1) for a busy agent). Compute `from` once in inbox() and pass it to an internal helper `addressed_head_with(connection, channel_id, agent_id, from)` to avoid the duplicate LIMIT 501 count query. Tighten an_inbox_stays_cheap_in_a_busy_channel to assert a constant (history-independent) VM step budget\u2014or run at two channel sizes (e.g., 2,000 and 16,000) and assert steps do not scale linearly with HISTORY.",
+   "regression_risk": "low",
+   "reproduction": "1. Populate a channel with 20,000 messages where >500 are addressed to agent A.\n2. Call `inbox` (or `wait` without `--after-seq`) as agent A.\n3. Inspect `EXPLAIN QUERY PLAN` or SQLite VM steps for addressed_head(): SQLite scans all 20,000 rows in `events` for `channel_id = ?1` and joins each to `messages` instead of stopping at the highest matching `e.sequence`.\n4. Compare SQLite VM steps in `an_inbox_stays_cheap_in_a_busy_channel` at HISTORY=4000 vs HISTORY=16000: `listing` scales linearly (~4x) with HISTORY because of addressed_head().",
+   "root_cause": "The PQ-075 fix introduced addressed_from() to switch between FROM_MESSAGES and FROM_EVENTS, assuming COALESCE(MAX(e.sequence), 0) over FROM_EVENTS would be fast, and wrote a linear `10 * HISTORY` assertion that did not catch the O(N) join aggregate scan.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "addressed_head() performs an O(N) full-channel scan for agents with >500 messages and its regression test masks it (incomplete PQ-075 / PERF-01 fix)",
+   "tradeoffs": "For a pathological case where an agent has >500 old messages followed by 50,000 messages exclusively to other agents, `ORDER BY e.sequence DESC LIMIT 1` still scans backwards past the 50,000 non-matching events, though it is strictly no worse than MAX() and turns the common busy-agent case from O(N) into O(1). A dedicated covering index or denormalized `published_seq` column on `messages(channel_id, recipient_agent_id, published_seq)` would guarantee O(log N) in all distributions at a small write/schema cost if needed later.",
+   "verification": "Run `EXPLAIN QUERY PLAN` on the revised `ORDER BY e.sequence DESC LIMIT 1` query to verify `SCAN e USING PRIMARY KEY` in reverse with `LIMIT 1` and no temp B-tree; update `an_inbox_stays_cheap_in_a_busy_channel` to test both HISTORY=2000 and HISTORY=16000 and verify `listing` steps stay within a small constant factor (<1.5x) rather than scaling linearly."
+  },
+  {
+   "category": "Concurrency & Reliability (Incomplete Fix of ARCH2-002 / CONC-03)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/workers.rs:979-1000 (`WorkerHandle::queue`), `WorkerRequest::QueueReconcile` is routed to the main profile worker thread `self.sender`, and `WorkerRequest::HistoryRetrieve` is routed to `self.uploads`. In src/service.rs:19640-19685 (`background_queue_reconcile`), all ready rows returned by `messages::reconciliation_entries()` are sent in a single unbounded `WorkerRequest::QueueReconcile { entries: prepared }` job. Inside `queue_reconcile()` (src/workers.rs:4475-4703), only `held_reason(&failure)` (revocations/disabled account/archived channel) sets `blocked_all` or `blocked_channels`. On `WorkerFailure::Unavailable` (30s HTTP timeout per request in src/client/http.rs), `WorkerFailure::ReauthRequired`, `WorkerFailure::Locked`, or `WorkerFailure::MissingSecret`, every branch (lines 4577-4580, 4620-4624, 4660-4663, 4688-4691) pushes `QueueOutcome::Retry` and continues iterating through every remaining entry in `entries`. Separately, `self.uploads` executes both `CompleteUpload` (server hash timeout up to 600s) and `HistoryRetrieve` (interactive command with 75s daemon / 80s CLI budget, up to 500 pages) serially on one thread.",
+   "id": "ARCH3-002",
+   "impact": "If a profile accumulates K queued/uncertain sends while offline (e.g., 20 messages) and the server blackholes packets (30s timeout) or sign-in/keychain fails during reconciliation, `queue_reconcile()` stalls the profile's main worker thread for K * 30s (10+ minutes for 20 rows). During that stall, the worker cannot service its WebSocket stream (triggering 45s dead-socket disconnects), cannot sync incoming messages, and cannot answer interactive RPCs for that profile, causing `PendingRemote` timeouts (`WORKER_RESULT_TIMEOUT = 75s`). Separately, an active large `CompleteUpload` on `self.uploads` head-of-line blocks `HistoryRetrieve` past its 75s/80s timeout (and vice versa).",
+   "location": "src/workers.rs:4475-4703 (queue_reconcile), src/workers.rs:988-1000 (WorkerHandle::queue), src/service.rs:19640-19695 (background_queue_reconcile)",
+   "recommendation": "1. In `queue_reconcile()`, immediately short-circuit the loop (marking all remaining entries `QueueOutcome::Retry`) on profile-wide transport/auth/credential failures (`WorkerFailure::Unavailable`, `WorkerFailure::ReauthRequired`, `WorkerFailure::Locked`, `WorkerFailure::MissingSecret`) so a dead server or locked keychain causes at most one failed attempt per pass.\n2. Bound the number of entries submitted per `background_queue_reconcile` pass (e.g., 16-32 entries) and re-mark `sync_runtime.reconcile_due` if more entries remain, so the main worker interleaves WebSocket hint servicing, sync, and interactive RPCs between batches.\n3. Avoid queueing `HistoryRetrieve` behind 600s `CompleteUpload` jobs on `self.uploads` (e.g., route `HistoryRetrieve` to its own worker thread or a small transfer pool, or allow concurrent history retrieval).",
+   "regression_risk": "low",
+   "reproduction": "1. Queue 10 offline messages on a signed-in remote profile.\n2. Trigger `background_queue_reconcile` while the remote endpoint blackholes connections (or returns `ReauthRequired` / keychain `Locked`).\n3. Observe `queue_reconcile()` issuing 10 sequential `fetch_operation` requests (10 * 30s = 300s) on `self.sender` while interactive RPCs and WebSocket pings for that profile time out after 75s / 45s.\n4. Independently, start a slow `CompleteUpload` (>80s server hash) on `self.uploads` and issue `history retrieve`; the history request sits queued behind `CompleteUpload` and fails with timeout.",
+   "root_cause": "`ARCH2-002` separated attachment downloads/uploads onto dedicated threads but left unbounded `QueueReconcile` on `self.sender` with short-circuiting implemented only for policy revocations (`held_reason`), not for transport unavailability or auth/credential lockouts, and colocated `HistoryRetrieve` on the single `uploads` thread.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "queue_reconcile() does not short-circuit on Unavailable/Reauth/Locked or batch entries, stalling the profile worker thread; HistoryRetrieve queues behind CompleteUpload (gap in ARCH2-002 / CONC-03)",
+   "tradeoffs": "Batching reconciliation adds a few extra short worker round-trips when draining large offline queues (e.g., 100 messages -> 4-6 passes), which is negligible compared to network RTTs and preserves low-latency WebSocket and interactive RPC responsiveness. Short-circuiting on `Unavailable` avoids redundant retries against a down server; per-message transient server 5xx errors still map to `Unavailable` and will retry on the next reconnect/backoff pass.",
+   "verification": "Add worker unit tests in `src/workers.rs` verifying that (a) a 20-entry `QueueReconcile` where entry 1 returns `WorkerFailure::Unavailable` or `ReauthRequired` invokes `RemoteApi` exactly once and returns 20 `Retry` outcomes, (b) `background_queue_reconcile` batches large queues and drains them across passes while interactive RPCs complete promptly, and (c) `HistoryRetrieve` is not blocked by an in-flight `CompleteUpload`."
+  },
+  {
+   "category": "Scalability & Server Write Contention",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "In `src/server/retention.rs:1886-1990` (`retire_batch`), the server explicitly batches trim retirement to `TRIM_BATCH_THREADS = 50` threads per writer transaction (`SELECT thread_id, size_bytes FROM trim_items WHERE job_id = ?1 AND state = 'pending' ORDER BY thread_id LIMIT ?2`, lines 1957-1962) to keep each `BEGIN IMMEDIATE` write transaction short. However, inside that same `BEGIN IMMEDIATE` transaction on the single server SQLite writer thread (`src/server/db.rs:1244-1255`, `WriteRequest::TrimStep`), lines 1985-1992 call `load_input(transaction, &job.channel_id, &job.cutoff, ...)` followed by `retention::evaluate(&retention_input)` across the ENTIRE channel. `load_input` (src/server/retention.rs:115-417) queries every `message_published` event up to `high_water_seq`, every `messages` row, every `message_attachments` row, and all exclusion facts in the entire channel into memory, and `evaluate()` re-scores every thread in the channel just to re-verify the 50 threads in `pending`. If any of the 50 threads is no longer eligible, `thread_reason()` (line 1705) additionally clones `input.facts` and re-runs `evaluate()`.",
+   "id": "ARCH3-003",
+   "impact": "Retiring M threads in a channel with N total messages runs O((M / 50) * N) full-channel SQLite scans and in-memory allocations while holding the server's single SQLite writer thread and `BEGIN IMMEDIATE` write lock. In a channel with 10,000 threads (50,000 messages) trimming 5,000 old threads, the server executes 100 full-channel loads and evaluations inside the global writer lock, starving writes (message publishes, logins, uploads, other trims) across ALL organisations and channels on the server and triggering `503 writer_busy` or 10s request timeouts for unrelated tenants.",
+   "location": "src/server/retention.rs:1886-1995 (retire_batch), src/server/retention.rs:115-417 (load_input), src/server/db.rs:1244-1255 (WriteRequest::TrimStep)",
+   "recommendation": "Add a targeted `load_input_for_threads(transaction, channel_id, cutoff, high_water_seq, &thread_ids)` helper used by `retire_batch` that loads only the `messages`, `message_attachments`, `events` (via message_id or `messages` join), and exclusion facts belonging to the <=50 `thread_id`s in `pending`. This preserves the exact same transactional re-check invariant (protecting against concurrent new replies, handovers, or holds added since preview) while making each 50-thread batch O(size of 50 threads) instead of O(entire channel).",
+   "regression_risk": "medium",
+   "reproduction": "1. Create a server channel with 10,000 threads (50,000 messages) and schedule a retention trim retiring 5,000 threads.\n2. Observe `retire_batch` executing 100 `WriteRequest::TrimStep` transactions on the single writer thread.\n3. Each transaction calls `load_input` across all remaining messages/events in the channel while holding `BEGIN IMMEDIATE`, blocking concurrent writes from other channels/organisations for the duration of every full-channel scan and evaluation.",
+   "root_cause": "`retire_batch` reused the full-channel preview/evaluation loader `load_input()` inside the per-batch writer transaction instead of scoping the re-evaluation query to the 50 candidate `thread_id`s in `pending`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Server retention retire_batch() reloads and re-evaluates the entire channel inside the global SQLite writer transaction for every 50-thread batch",
+   "tradeoffs": "Scoping `load_input` to `pending` thread IDs adds a parameterized `thread_id IN (...)` query path that must stay semantically identical to full-channel `load_input` (especially for any channel-level vs thread-level exclusion facts such as `legal_hold`). Any channel-wide exclusion fact is checked once (already passed as `legal_hold: bool` to `retire_batch`), and thread-scoped facts are self-contained per `thread_id`.",
+   "verification": "Add a server retention test in `src/server/retention.rs` that verifies (a) `retire_batch` produces identical eligibility and skip-reason results to full-channel `evaluate` when a concurrent reply, hold, or handover arrives mid-trim, and (b) SQLite VM steps per `retire_batch` transaction are bounded by the 50 pending threads and do not grow with the number of untouched threads in the channel."
+  },
+  {
+   "category": "Resource Lifecycle & Server Scalability",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "Two coupled resource-lifecycle flaws exist in the server's WebSocket and SSE streaming layer:\n1. `StreamHub` (src/server/stream.rs:101-135) enforces `MAX_STREAMS_PER_ACCOUNT = 100` but has NO server-wide total stream limit across accounts. Simultaneously, each open `/v1/events` WebSocket allocates a dedicated `SocketReader` (src/server/stream.rs:410-450) that opens and holds its own persistent SQLite `Connection` for the entire lifetime of the WebSocket instead of borrowing from the bounded `Readers` pool (`src/server/db.rs`, capped at 8 idle connections) that `web/api.rs::live()` already uses. Across just 15 accounts (15 * 100 = 1,500 sockets), clients can pin 1,500+ long-lived SQLite reader connections plus 1,500 TCP sockets (>3,000 FDs, exceeding standard Linux `ulimit -n = 1024`), pinning WAL read marks and memory.\n2. During graceful shutdown (`src/server/mod.rs:791-805`), the server waits at most 500ms for `state.stream().any_open()` before calling `readers.close()` and `writer.shutdown(remaining)` (which runs `PRAGMA wal_checkpoint(TRUNCATE)`). However, `handle_socket` uses `SEND_TIMEOUT = 10s` (src/server/stream.rs:82) when writing `CLOSE_RESTART`, and `web/api.rs::live` (src/server/web/api.rs:1349-1390) runs a detached `tokio::spawn` task (not tracked in `JoinSet`) with `SEND_TIMEOUT = 10s`. A stalled WebSocket peer keeps its `SocketReader` SQLite connection open for up to 10s past the 500ms goodbye window while `writer.shutdown()` runs WAL checkpointing.",
+   "id": "ARCH3-004",
+   "impact": "In multi-account deployments, concurrent WebSocket clients can exhaust server file descriptors and memory via unbounded global stream count and 1:1 pinned SQLite connections per WebSocket. On shutdown with slow/stalled WebSocket clients, pinned `SocketReader` connections remain open past the 500ms goodbye wait, preventing clean `PRAGMA wal_checkpoint(TRUNCATE)` and leaving detached stream tasks accessing SQLite during/after writer shutdown.",
+   "location": "src/server/stream.rs:82, 101-135, 410-450 (StreamHub, MAX_STREAMS_PER_ACCOUNT, SocketReader), src/server/web/api.rs:1349-1390 (live), src/server/mod.rs:791-805 (shutdown)",
+   "recommendation": "1. Replace per-socket `SocketReader` in `src/server/stream.rs` with `state.read(...)` using the existing bounded `Readers` pool (matching `web/api.rs::live`), so WebSockets hold zero idle SQLite connections between hints/30s reauth ticks.\n2. Add a global `MAX_STREAMS_TOTAL` cap in `StreamHub::open()` (alongside `MAX_STREAMS_PER_ACCOUNT`) so total open WebSocket/SSE connections are bounded across all accounts.\n3. On `stopping` notification during shutdown, use a short goodbye write timeout (e.g., <=250ms instead of 10s `SEND_TIMEOUT`) so stalled peers disconnect within the 500ms goodbye window before `readers.close()` and `writer.shutdown()`.",
+   "regression_risk": "low",
+   "reproduction": "1. Open 100 `/v1/events` WebSockets across 12 distinct accounts (1,200 total): every socket passes `MAX_STREAMS_PER_ACCOUNT = 100` and opens a dedicated SQLite `Connection` via `SocketReader::connection()`, exhausting default 1,024 FD limits.\n2. Open a `/v1/events` WebSocket whose peer stops reading TCP (zero window), then trigger server shutdown: `send_close(CLOSE_RESTART)` blocks up to `SEND_TIMEOUT = 10s`, so `state.stream().any_open()` is still true after the 500ms wait in `src/server/mod.rs:794`, and `writer.shutdown()` runs while `SocketReader` still holds a live SQLite connection.",
+   "root_cause": "`SocketReader` was introduced per WebSocket to avoid per-hint `open_reader()` before the shared `Readers` pool was added for HTTP/SSE, leaving WebSockets with 1:1 pinned SQLite handles; `StreamHub` bounded only per-account streams; and shutdown reused the 10s normal `SEND_TIMEOUT` for `CLOSE_RESTART` against a 500ms shutdown wait.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Server WebSockets pin one SQLite connection per socket without a global stream cap and outlive the 500ms shutdown goodbye wait on stalled peers",
+   "tradeoffs": "Using the shared `Readers` pool from `handle_socket` incurs a brief `spawn_blocking` dispatch and pool borrow per hint/reauth check (every 30s or on channel activity), identical to `web/api.rs::live()`. Under high fan-out bursts of hints, bounding concurrent `Readers` borrows prevents FD exhaustion at the cost of queueing rechecks across the pool rather than unboundedly opening connections.",
+   "verification": "Add tests in `src/server/stream.rs` verifying that (a) connections across multiple accounts are rejected with 429/503 once `MAX_STREAMS_TOTAL` is reached, (b) `handle_socket` uses `Readers` and leaves no SQLite connections open when idle, and (c) a stalled WebSocket client closes within <=500ms on `StreamHub::stop()` so `any_open()` reaches false before `writer.shutdown()`."
+  },
+  {
+   "category": "Resource Lifecycle & Backpressure",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/service.rs:1058-1062`, `daemon_loop` sets `sync_runtime.remote_full`, `sync_runtime.downloads_full`, and `sync_runtime.imports_full` BEFORE calling `handle_request()`, so handlers refuse with `service_busy` before submitting background jobs. However, `pending_attachments.len() >= MAX_PENDING_ATTACHMENTS` (src/service.rs:1130) is NOT checked beforehand: `handle_request` calls `start_attachment()` (src/service.rs:20130-20160), which submits up to 16 `files.inspect(&root, path)` jobs into the bounded `FilePool` queue (`FILE_QUEUE = 64`), returns `DispatchResult::DeferredAttach`, and ONLY THEN does `daemon_loop` line 1130 check `pending_attachments.len() >= MAX_PENDING_ATTACHMENTS`, reply `service_busy`, and drop the `PendingAttach` receivers. The already-submitted `FilePool` jobs continue running to completion with nobody reading their results. Similarly, `MAX_PENDING_WAITS` (line 1148) is checked only after `wait` has already authorized the session and queried the journal.",
+   "id": "ARCH3-005",
+   "impact": "When `pending_attachments` is already at capacity (16), every additional rejected attachment command leaks up to 16 wasted `FilePool` inspect/hash jobs into the 64-slot queue. A burst of 4 rejected requests fills the entire `FilePool` queue with orphaned disk I/O, starving legitimate concurrent uploads, hydrations, legacy ingests, and checksum checks with `service_busy` until the orphaned hashes finish.",
+   "location": "src/service.rs:1058-1063, 1130-1155 (daemon_loop), src/service.rs:20130-20160 (start_attachment)",
+   "recommendation": "Add `attachments_full: bool` (and `waits_full: bool`) to `SyncRuntime` alongside `downloads_full` and `imports_full`, set them in `daemon_loop` before `handle_request`, and reject in `start_attachment()` (and `wait` dispatch) with `service_busy` before submitting any jobs to `FilePool` or running journal queries.",
+   "regression_risk": "low",
+   "reproduction": "1. Saturate `pending_attachments` with 16 concurrent attachment sends pointing to large or slow files.\n2. Submit 4 additional attachment sends each referencing 16 large files.\n3. Each of the 4 requests enters `start_attachment()`, pushes 16 jobs into `FilePool` (64 total), then gets rejected as `service_busy` at `src/service.rs:1130` while its 64 orphaned `FilePool` inspect jobs remain queued and block other `FilePool` consumers.",
+   "root_cause": "`daemon_loop` guarded `Deferred` (remote), `DeferredHydration`, and `DeferredImport` via pre-dispatch `SyncRuntime` flags, but omitted the equivalent pre-dispatch `attachments_full` flag for `start_attachment`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "Rejected attachment commands submit orphaned FilePool jobs before MAX_PENDING_ATTACHMENTS is checked",
+   "tradeoffs": "None; adds two boolean flags on `SyncRuntime` and keeps the post-dispatch capacity check as defense in depth.",
+   "verification": "Add a unit test in `src/service.rs` where `sync_runtime.attachments_full = true` and verify `start_attachment` returns `service_busy` without enqueuing any jobs on `FilePool`."
+  }
+ ],
+ "limitations": [
+  "The review sandbox is strictly read-only and has no network access: cargo build/test, cargo clippy, cargo deny, npm test/build, scripts/verify.py, and docs/audit/bench.py could not be executed. Performance and test-oracle conclusions are derived from static inspection of the current source and the benchmark/test evidence recorded in review-context/evidence.md and review-context/baseline.md.",
+  "Directory listing and text-search tools were unavailable in this run, so module discovery relied on read_file of known paths, Cargo.toml, src/main.rs, and review-context/; integration test files in tests/ other than tests/server.rs and tests/release.rs and UI/TUI modules owned by other specialist passes were not audited.",
+  "Windows is explicitly unsupported in this release and was not reviewed.",
+  "Runtime load/soak testing (multi-tenant server concurrency, long-history SQLite WAL checkpoint contention, and live WebSocket stall timing) could not be executed in the sandbox; findings ARCH3-001 through ARCH3-005 are nonetheless proven directly from SQLite query-planner rules and control-flow paths in the code."
+ ],
+ "release_blockers": [],
+ "strengths": [
+  "Clean ownership boundaries between the single-writer local SQLite journal (service thread), dedicated FilePool for hashing/spool I/O, per-profile network worker threads, and independent WakeSupervisor and LegacyRuntime threads \u2014 preventing SQLite lock contention in the local daemon.",
+  "Strong cycle-2/3 remediation discipline across almost all earlier architectural, concurrency, performance, and CI findings: Attendants slow-client isolation (CONC-01), FilePool checksum offloading with deadlines (CONC-02/ARCH2-004), HTTP connection reuse (PERF-02), Readers connection pooling and incremental web SSE follow (PERF-03/ARCH2-006), idle CPU/wakeup reductions (PERF-04/SC2-007), local-channel isolation from remote_full (LC2-09), WebSocket hint interleaving (PQ-017/022/024), and reproducible pinned CI/release workflows with cargo-deny and web dist drift checks (PQ-019/BUILD-01/TEST-01).",
+  "Meaningful regression tests using SQLite progress_handler VM step counters (src/messages.rs), deterministic FakeRemoteApi/FakeClock harnesses (src/workers.rs, src/service.rs), real HTTP/WS server integration tests (tests/server.rs), release artifact/schema tests (tests/release.rs), and jsdom + axe-core web page tests (web/src/pages/pages.test.tsx).",
+  "Server graceful shutdown (src/server/mod.rs) cleanly coordinates JoinSet background workers, shutdown flags, Readers pool teardown, and Writer WAL checkpointing, with blocking disk/DB operations in upload, purge, and retention routes offloaded via spawn_blocking and tokio::fs."
+ ],
+ "summary": "Cycle 3 specialist pass 8 (architecture, performance, concurrency, scalability, testing, and build/ops) verified 36 earlier finding IDs and reviewed the local service, workers, storage/SQLite queries, server architecture, web live-follow/tests, bench.py, and CI/release workflows afresh. Most cycle-1/2 fixes are solid and well-tested (CONC-01/02/04, PERF-02/03/04, PQ-017/019/021/022/023/024/076, LC2-08/09, SC2-007, 3SM2-07/08, CLI2-009, OPS2-09, TEST-01, BUILD-01, ARCH2-001/003/004/005/006/007/008/009), and the deferrals of ARCH-01 and PQ-079 remain justified. Five concrete defects remain (4 P2, 1 P3, no P0/P1 release blockers): (1) ARCH3-001 (incomplete PQ-075/PERF-01 fix): addressed_head() runs COALESCE(MAX(e.sequence), 0) over a 2-table CROSS JOIN (FROM_EVENTS) for agents with >500 addressed messages, defeating SQLite's min/max optimization and causing O(N) full-channel scans masked by an O(HISTORY) test bound; (2) ARCH3-002 (gap in ARCH2-002/CONC-03): queue_reconcile() runs unboundedly on the main profile worker without short-circuiting on Unavailable/ReauthRequired/Locked (stalling the worker for K * 30s), and HistoryRetrieve queues behind 600s CompleteUpload jobs on self.uploads; (3) ARCH3-003: server retention retire_batch() reloads and evaluates the entire channel inside the global BEGIN IMMEDIATE writer transaction for every 50-thread batch, turning large trims into O((M/50)*N) cross-tenant write stalls; (4) ARCH3-004: server /v1/events WebSockets pin one SQLite connection per socket with no global stream cap across accounts and reuse a 10s SEND_TIMEOUT during shutdown against a 500ms goodbye wait; and (5) ARCH3-005: rejected attachment sends submit up to 16 orphaned FilePool jobs before MAX_PENDING_ATTACHMENTS is checked."
+}

@@ -572,6 +572,11 @@ const LATE_RESULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Bound the attachment commands one local user can pin. Each one holds a
 /// connection while its file jobs run on the bounded pool.
 const MAX_PENDING_ATTACHMENTS: usize = 16;
+/// Attempts in a row before an upload is set aside. They take about three
+/// minutes in all, so a server restart costs no message.
+const MAX_UPLOAD_ATTEMPTS: u8 = 12;
+/// How long a queued message waits after that before its upload is tried again.
+const UPLOAD_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Bound the legacy ingest copies one service holds. Each entry owns reserved
 /// spool rows while its file jobs run; the rest wait for a backed-off retry.
@@ -758,7 +763,7 @@ fn daemon_loop(
                     answer(connection, limit_response(outcome));
                 }
                 if let Some(upload) = entry.upload {
-                    pending_uploads.push(*upload);
+                    add_upload(&mut pending_uploads, *upload);
                 }
             } else if !pending_attachments[attach_index].timed_out
                 && Instant::now() >= pending_attachments[attach_index].deadline
@@ -793,6 +798,7 @@ fn daemon_loop(
             );
             if done {
                 let upload = pending_uploads.remove(upload_index);
+                note_upload_end(sync_runtime, &upload);
                 if let Some(status) = upload.sign_in_lost {
                     let _ = apply_worker_status_guarded(
                         journal,
@@ -1048,7 +1054,7 @@ fn daemon_loop(
         // `pending_waits` is left out: a wait keeps its own, slower schedule.
         let working = !(pending.is_empty()
             && pending_attachments.is_empty()
-            && pending_uploads.is_empty()
+            && pending_uploads.iter().all(PendingUpload::resting)
             && pending_hydrations.is_empty()
             && pending_checksums.is_empty()
             && pending_legacy_ingests.is_empty()
@@ -1057,6 +1063,7 @@ fn daemon_loop(
         let wait = if working { WORKER_POLL } else { IDLE_POLL };
         sync_runtime.remote_full = pending.len() >= MAX_PENDING_REMOTE;
         sync_runtime.downloads_full = pending_hydrations.len() >= MAX_PENDING_ATTACHMENTS;
+        sync_runtime.attachments_full = pending_attachments.len() >= MAX_PENDING_ATTACHMENTS;
         sync_runtime.imports_full =
             pending_imports.len().max(pending_cutovers.len()) >= MAX_PENDING_ATTACHMENTS;
         sync_runtime.being_sent = operations_being_sent(pending, &pending_uploads);
@@ -3101,6 +3108,8 @@ enum DeferredKind {
     },
     ChannelList,
     Logout {
+        /// The sign-in this ends, see `SyncRuntime::sign_ins`.
+        sign_in: u64,
         row: ProfileRow,
     },
     WebLink,
@@ -3131,6 +3140,8 @@ enum DeferredKind {
         channel_id: String,
         agent_id: String,
         operation_id: String,
+        /// It answers a repeated send, not a request for the receipt.
+        of_send: bool,
     },
     /// One execution lease grant (F-033).
     Claim {
@@ -3655,7 +3666,8 @@ impl PendingAttach {
                                 spool::release(journal.connection(), files, spool_dir, &ids);
                                 self.spool_ids.clear();
                             }
-                            // A repeated operation that already settled returns
+                            // A repeated operation that already settled, or
+                            // whose receipt decides its outcome, returns
                             // its receipt; it must not report `uploading` or
                             // publish an empty manifest. The fresh copies made by
                             // this replay were never referenced, so release them.
@@ -3673,14 +3685,15 @@ impl PendingAttach {
                                     |row| row.get(0),
                                 )
                                 .ok();
-                            if matches!(settled.as_deref(), Some("accepted") | Some("failed"))
-                                && let Ok(receipt) = messages::receipt_for_owner(
-                                    journal.connection(),
-                                    &self.context.channel_id,
-                                    &self.context.agent_id,
-                                    &staged_remote.operation_id,
-                                )
-                            {
+                            if matches!(
+                                settled.as_deref(),
+                                Some("accepted" | "failed" | "uncertain")
+                            ) && let Ok(receipt) = receipt_of_send(
+                                journal.connection(),
+                                &self.context.channel_id,
+                                &self.context.agent_id,
+                                &staged_remote.operation_id,
+                            ) {
                                 let ids = self.spool_ids.clone();
                                 spool::release(journal.connection(), files, spool_dir, &ids);
                                 self.outcome = Some(Envelope::success(
@@ -4216,9 +4229,28 @@ struct PendingUpload {
     publish_resets: u8,
     /// Set when the server or the key store refused this computer's sign-in.
     sign_in_lost: Option<WorkerStatus>,
+    end: UploadEnd,
+}
+
+/// What the daemon still has to do once an upload has ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UploadEnd {
+    #[default]
+    Settled,
+    /// The message may have arrived. Its receipt decides.
+    Uncertain,
+    /// The server stayed unreachable, and the message waits in the queue.
+    Waiting,
 }
 
 impl PendingUpload {
+    /// Whether this upload only waits for its next attempt.
+    fn resting(&self) -> bool {
+        self.receiver.is_none()
+            && self.chunk_receiver.is_none()
+            && Instant::now() < self.next_attempt
+    }
+
     fn from_operation(
         operation: messages::PendingUploadOperation,
         entries: Vec<messages::UploadProgress>,
@@ -4254,6 +4286,7 @@ impl PendingUpload {
             attempts: 0,
             sign_in_lost: None,
             publish_resets: 0,
+            end: UploadEnd::default(),
         }
     }
 
@@ -4357,7 +4390,13 @@ impl PendingUpload {
             &self.agent_id,
             &self.operation_id,
         ) {
-            Ok(Some(_)) => {}
+            Ok(Some(waiting)) => {
+                // Sent once already: only the receipt may settle it (S4-R1).
+                if waiting.uncertain && self.current >= self.entries.len() {
+                    self.end = UploadEnd::Uncertain;
+                    return true;
+                }
+            }
             Ok(None) => return true,
             Err(_) => return false,
         }
@@ -4687,6 +4726,19 @@ impl PendingUpload {
                     offset,
                     expires_at.as_deref(),
                 )
+                .and_then(|()| {
+                    // The answer to the completion was lost, but it was done.
+                    if state != "complete" {
+                        return Ok(());
+                    }
+                    messages::complete_progress(
+                        journal.connection(),
+                        &self.channel_id,
+                        &self.agent_id,
+                        &self.operation_id,
+                        entry.manifest_index,
+                    )
+                })
                 .is_err()
                 {
                     self.fail(journal, files, spool_dir, "journal_error");
@@ -4852,6 +4904,7 @@ impl PendingUpload {
                     "uncertain",
                     None,
                 );
+                self.end = UploadEnd::Uncertain;
                 self.phase = UploadPhase::Done;
                 true
             }
@@ -4878,7 +4931,7 @@ impl PendingUpload {
         spool_dir: &Spool,
     ) -> bool {
         self.attempts = self.attempts.saturating_add(1);
-        if self.attempts > 12 {
+        if self.attempts > MAX_UPLOAD_ATTEMPTS {
             // A sender who agreed to queueing keeps the message until it expires;
             // `resume_uploads` tries again while the profile can send.
             let _ = messages::expire_queued(journal.connection());
@@ -4888,7 +4941,9 @@ impl PendingUpload {
                 &self.agent_id,
                 &self.operation_id,
             );
-            if !matches!(waiting, Ok(Some(true))) {
+            if waiting.is_ok_and(|waiting| waiting.is_some_and(|waiting| waiting.allow_queue)) {
+                self.end = UploadEnd::Waiting;
+            } else {
                 self.fail(journal, files, spool_dir, "remote_unavailable");
             }
             return true;
@@ -5107,6 +5162,11 @@ fn resume_uploads(
     let Ok(operations) = messages::pending_upload_operations(journal.connection()) else {
         return;
     };
+    sync_runtime.upload_retry_at.retain(|known, _| {
+        operations
+            .iter()
+            .any(|operation| operation.operation_id == *known)
+    });
     for operation in operations {
         if pending_uploads.len() >= limit {
             break;
@@ -5140,7 +5200,44 @@ fn resume_uploads(
         if progress.is_empty() {
             continue;
         }
-        pending_uploads.push(PendingUpload::from_operation(operation, progress));
+        let retry_at = sync_runtime.upload_retry_at.get(&operation.operation_id);
+        if retry_at.is_some_and(|at| Instant::now() < *at) {
+            continue;
+        }
+        let mut upload = PendingUpload::from_operation(operation, progress);
+        if retry_at.is_some() {
+            // One attempt shows whether the outage is over.
+            upload.attempts = MAX_UPLOAD_ATTEMPTS;
+        }
+        pending_uploads.push(upload);
+    }
+}
+
+/// Start an upload, unless a repeated send already has one. When too many run,
+/// `resume_uploads` starts it from its stored progress later.
+fn add_upload(pending_uploads: &mut Vec<PendingUpload>, upload: PendingUpload) {
+    let known = pending_uploads
+        .iter()
+        .any(|existing| existing.operation_id == upload.operation_id);
+    if !known && pending_uploads.len() < MAX_PENDING_ATTACHMENTS {
+        pending_uploads.push(upload);
+    }
+}
+
+fn note_upload_end(sync_runtime: &mut SyncRuntime, upload: &PendingUpload) {
+    match upload.end {
+        UploadEnd::Settled => {
+            sync_runtime.upload_retry_at.remove(&upload.operation_id);
+        }
+        UploadEnd::Uncertain => {
+            sync_runtime.reconcile_due.insert(upload.profile_id.clone());
+        }
+        UploadEnd::Waiting => {
+            sync_runtime.upload_retry_at.insert(
+                upload.operation_id.clone(),
+                Instant::now() + UPLOAD_COOLDOWN,
+            );
+        }
     }
 }
 
@@ -6150,6 +6247,7 @@ fn dispatch_async(
         sessions,
         &session_token,
         coordination,
+        sync_runtime,
     ) {
         return result;
     }
@@ -7566,6 +7664,14 @@ fn dispatch_async(
                 // cleanup can still run after the reply (F-039, S5-R3).
                 let resolved =
                     bindings::resolve_channel(journal.connection(), channel, Some(profile)).ok();
+                if let Some(resolved) = resolved.as_ref()
+                    && (options.keep_held || options.discard_pending)
+                    && messages::channel_queue_entries(journal.connection(), &resolved.channel_id)?
+                        .iter()
+                        .any(|entry| sync_runtime.being_sent.contains(&entry.operation_id))
+                {
+                    return Err(being_sent());
+                }
                 // F-051: cancellation precedes the detach, which cascades the
                 // wake rows with the bindings. An in-flight launcher is stopped
                 // before its binding row disappears (finding 1).
@@ -7923,6 +8029,17 @@ fn dispatch_async(
                         }
                     }
                 };
+                // What was queued before an administrator ended the last sign-in
+                // waits for a person to decide (S4-R3).
+                let previous = profiles::find_by_id(journal.connection(), &profile_id)
+                    .map_err(profile_error_body)?;
+                if previous.is_some_and(|row| profiles::is_revoked(row.last_error.as_deref())) {
+                    messages::hold_profile_drafts(
+                        journal.connection_mut(),
+                        &profile_id,
+                        &sync_runtime.being_sent,
+                    )?;
+                }
                 let reference = credential_ref(&profile_id);
                 // First, so a request still running for the old sign-in cannot
                 // use or replace the new secret.
@@ -7989,6 +8106,11 @@ fn dispatch_async(
                 let _ = messages::expire_queued(journal.connection());
                 mark_purge_checks(journal, sync_runtime);
                 sync_runtime.reconcile_due.insert(row.profile_id.clone());
+                sync_runtime.upload_retry_at.clear();
+                *sync_runtime
+                    .sign_ins
+                    .entry(row.profile_id.clone())
+                    .or_insert(0) += 1;
                 preflight.remove(profile);
                 Ok(json!({
                     "profile": row.name,
@@ -8081,6 +8203,7 @@ fn dispatch_async(
                         paths,
                         names,
                         files,
+                        sync_runtime.attachments_full,
                         profile_id,
                     ));
                     (success(domain::request_id(), Value::Null), false)
@@ -8121,37 +8244,17 @@ fn dispatch_async(
                     } else {
                         match messages::send_remote(journal.connection_mut(), &context, &fields) {
                             Ok(staged) => {
-                                if !sendable {
-                                    // Consent is explicit and the row is
-                                    // queued before any network call.
-                                    pending_result = Some(DispatchResult::Reply(
-                                        queued_envelope(
-                                            request_id, journal, &context, &grant, &staged,
-                                        ),
-                                        false,
-                                    ));
-                                } else {
-                                    match submit_publish(
-                                        journal,
-                                        profiles,
-                                        workers,
-                                        request_id.clone(),
-                                        &profile_id,
-                                        &context,
-                                        &staged,
-                                    ) {
-                                        Ok(deferred) => {
-                                            pending_result =
-                                                Some(DispatchResult::Deferred(Box::new(deferred)));
-                                        }
-                                        Err(error) => {
-                                            pending_result = Some(DispatchResult::Reply(
-                                                failure(request_id, error),
-                                                false,
-                                            ));
-                                        }
-                                    }
-                                }
+                                pending_result = Some(deliver_staged(
+                                    journal,
+                                    profiles,
+                                    workers,
+                                    request_id,
+                                    &profile_id,
+                                    &context,
+                                    &grant,
+                                    &staged,
+                                    sendable,
+                                ));
                             }
                             Err(error) => {
                                 pending_result =
@@ -8224,6 +8327,7 @@ fn dispatch_async(
                         paths,
                         names,
                         files,
+                        sync_runtime.attachments_full,
                         profile_id,
                     ));
                     (success(domain::request_id(), Value::Null), false)
@@ -8264,35 +8368,17 @@ fn dispatch_async(
                     } else {
                         match messages::reply_remote(journal.connection_mut(), &context, &fields) {
                             Ok(staged) => {
-                                if !sendable {
-                                    pending_result = Some(DispatchResult::Reply(
-                                        queued_envelope(
-                                            request_id, journal, &context, &grant, &staged,
-                                        ),
-                                        false,
-                                    ));
-                                } else {
-                                    match submit_publish(
-                                        journal,
-                                        profiles,
-                                        workers,
-                                        request_id.clone(),
-                                        &profile_id,
-                                        &context,
-                                        &staged,
-                                    ) {
-                                        Ok(deferred) => {
-                                            pending_result =
-                                                Some(DispatchResult::Deferred(Box::new(deferred)));
-                                        }
-                                        Err(error) => {
-                                            pending_result = Some(DispatchResult::Reply(
-                                                failure(request_id, error),
-                                                false,
-                                            ));
-                                        }
-                                    }
-                                }
+                                pending_result = Some(deliver_staged(
+                                    journal,
+                                    profiles,
+                                    workers,
+                                    request_id,
+                                    &profile_id,
+                                    &context,
+                                    &grant,
+                                    &staged,
+                                    sendable,
+                                ));
                             }
                             Err(error) => {
                                 pending_result =
@@ -8410,35 +8496,17 @@ fn dispatch_async(
                             &evidence.0,
                         ) {
                             Ok(staged) => {
-                                if !sendable {
-                                    pending_result = Some(DispatchResult::Reply(
-                                        queued_envelope(
-                                            request_id, journal, &context, &grant, &staged,
-                                        ),
-                                        false,
-                                    ));
-                                } else {
-                                    match submit_publish(
-                                        journal,
-                                        profiles,
-                                        workers,
-                                        request_id.clone(),
-                                        &profile_id,
-                                        &context,
-                                        &staged,
-                                    ) {
-                                        Ok(deferred) => {
-                                            pending_result =
-                                                Some(DispatchResult::Deferred(Box::new(deferred)));
-                                        }
-                                        Err(error) => {
-                                            pending_result = Some(DispatchResult::Reply(
-                                                failure(request_id, error),
-                                                false,
-                                            ));
-                                        }
-                                    }
-                                }
+                                pending_result = Some(deliver_staged(
+                                    journal,
+                                    profiles,
+                                    workers,
+                                    request_id,
+                                    &profile_id,
+                                    &context,
+                                    &grant,
+                                    &staged,
+                                    sendable,
+                                ));
                             }
                             Err(error) => {
                                 pending_result =
@@ -8616,6 +8684,7 @@ fn dispatch_async(
                         &profile_id,
                         &context,
                         &operation_id,
+                        false,
                     ) {
                         Ok(deferred) => {
                             pending_result = Some(DispatchResult::Deferred(Box::new(deferred)));
@@ -10313,6 +10382,7 @@ fn remote_command(
     sessions: &mut Sessions,
     session_token: &str,
     coordination: &mut snapshot::CoordinationCache,
+    sync_runtime: &SyncRuntime,
 ) -> Option<DispatchResult> {
     match command {
         "receipt" if session_token.is_empty() => Some(receipt_operator_command(
@@ -10488,7 +10558,13 @@ fn remote_command(
         "channel_list" => Some(channel_list_command(
             value, request_id, journal, profiles, workers,
         )),
-        "profile_logout" => Some(profile_logout_command(value, request_id, journal, workers)),
+        "profile_logout" => Some(profile_logout_command(
+            value,
+            request_id,
+            journal,
+            workers,
+            sync_runtime,
+        )),
         "device_set_label" => Some(device_set_label_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -12351,7 +12427,6 @@ fn resolve_history_channel(
                         name: row.get(1)?,
                         generation: row.get(2)?,
                         desired: row.get(3)?,
-                        observed: row.get(4)?,
                         profile_id: row.get(5)?,
                         profile: row.get(6)?,
                         remote_channel_id: row.get(7)?,
@@ -12913,6 +12988,7 @@ fn profile_logout_command(
     request_id: &str,
     journal: &mut Journal,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
 ) -> DispatchResult {
     let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(value, &["version", "request_id", "command", "profile"])?;
@@ -12947,9 +13023,10 @@ fn profile_logout_command(
             .submit(&row.profile_id, WorkerRequest::Logout)
             .ok_or_else(ErrorBody::profile_offline)?;
         let profile_id = row.profile_id.clone();
+        let sign_in = sync_runtime.sign_in(&profile_id);
         Ok(DispatchResult::Deferred(Box::new(DeferredRemote {
             request_id: request_id.to_owned(),
-            kind: DeferredKind::Logout { row },
+            kind: DeferredKind::Logout { sign_in, row },
             replies: vec![PendingReply {
                 profile_id,
                 receiver,
@@ -15150,7 +15227,15 @@ fn apply_worker_status(
             set_profile_offline(journal, profiles, profile_id, error)
         }
         WorkerStatus::ReauthRequired { error } => {
-            mark_profile_reauth(journal, profiles, profile_id, error, wake)
+            mark_profile_reauth(journal, profiles, profile_id, error, wake)?;
+            if profiles::is_revoked(Some(error)) {
+                messages::hold_profile_drafts(
+                    journal.connection_mut(),
+                    profile_id,
+                    &sync_runtime.being_sent,
+                )?;
+            }
+            Ok(())
         }
         WorkerStatus::Locked => mark_profile_locked(journal, profiles, profile_id),
     }
@@ -15683,8 +15768,20 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::Logout { row } => {
+        DeferredKind::Logout { sign_in, row } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
+            if sign_in != sync_runtime.sign_in(&profile_id) {
+                // Somebody signed in again while this ran. The answer is about
+                // the sign-in before, which is over either way.
+                return success(
+                    request_id,
+                    json!({
+                        "profile": row.name,
+                        "logged_out": true,
+                        "state": profiles::CONNECTED,
+                    }),
+                );
+            }
             // A failed logout never changes the signed-in row here; the
             // observed status still records a pause, authentication or
             // transport failure for this profile only.
@@ -15941,6 +16038,7 @@ fn resolve_deferred(
             channel_id,
             agent_id,
             operation_id,
+            of_send,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
@@ -15979,12 +16077,12 @@ fn resolve_deferred(
                 }
                 _ => return failure(request_id, invalid_remote_response()),
             }
-            match messages::receipt_for_owner(
-                journal.connection(),
-                &channel_id,
-                &agent_id,
-                &operation_id,
-            ) {
+            let read = if of_send {
+                receipt_of_send
+            } else {
+                messages::receipt_for_owner
+            };
+            match read(journal.connection(), &channel_id, &agent_id, &operation_id) {
                 Ok(data) => success(request_id, data),
                 Err(error) => failure(request_id, error),
             }
@@ -17612,7 +17710,9 @@ fn resolve_deferred(
                 Ok(()) => {
                     // A hint that arrived while the fetch was in flight asks for
                     // one more page from the advanced cursor.
-                    if sync_runtime.take_hint(&channel_id).is_some() {
+                    // So does a reconnect, which may have missed hints.
+                    let hinted = sync_runtime.take_hint(&channel_id).is_some();
+                    if sync_runtime.take_ready(&channel_id) || hinted {
                         sync_runtime.continue_with(&channel_id);
                     }
                     // A successful fetch without a socket is the polling
@@ -17734,7 +17834,7 @@ fn mark_profile_reauth(
         now,
     )
     .map_err(profile_error_body)?;
-    if matches!(error, "device_revoked" | "grant_revoked") {
+    if profiles::is_revoked(Some(error)) {
         // F-051: a revoked device grant observed on reconnect cancels pending
         // wakes for that profile's channels and stops their launchers.
         let bindings = crate::wake::pending_bindings_for_profile(journal.connection(), profile_id);
@@ -17833,6 +17933,7 @@ fn set_profile_connected(
         let _ = messages::expire_queued(journal.connection());
         mark_purge_checks(journal, sync_runtime);
         sync_runtime.reconcile_due.insert(profile_id.to_owned());
+        sync_runtime.upload_retry_at.clear();
     }
     Ok(())
 }
@@ -18002,6 +18103,72 @@ fn send_unavailable_without_consent() -> ErrorBody {
 
 /// The receipt-shaped answer for a consented row committed as queued without a
 /// network call.
+/// Send a staged message, or answer for one that was sent before. A repeated
+/// send never goes out again once it is settled, and when its outcome is
+/// unknown the server is asked for the receipt first (S4-R1).
+#[allow(clippy::too_many_arguments)] // The injected daemon state is explicit.
+fn deliver_staged(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    request_id: String,
+    profile_id: &str,
+    context: &bindings::Context,
+    grant: &session::Grant,
+    staged: &messages::RemoteMessage,
+    sendable: bool,
+) -> DispatchResult {
+    let state = messages::outbox_state(journal.connection(), context, &staged.operation_id);
+    let submitted = match state.as_ref().map(Option::as_deref) {
+        Ok(Some("queued")) if sendable => submit_publish(
+            journal,
+            profiles,
+            workers,
+            request_id.clone(),
+            profile_id,
+            context,
+            staged,
+        ),
+        Ok(Some("uncertain")) if sendable => submit_receipt(
+            journal,
+            profiles,
+            workers,
+            request_id.clone(),
+            profile_id,
+            context,
+            &staged.operation_id,
+            true,
+        ),
+        // Offline, the row was queued before any network call, with consent.
+        Ok(_) => {
+            return DispatchResult::Reply(
+                queued_envelope(request_id, journal, context, grant, staged),
+                false,
+            );
+        }
+        Err(error) => Err(error.clone()),
+    };
+    match submitted {
+        Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
+        Err(error) => DispatchResult::Reply(failure(request_id, error), false),
+    }
+}
+
+/// The answer to a send that this computer settles without publishing. An
+/// accepted one was sent before, so it says `replayed` like the server does.
+fn receipt_of_send(
+    connection: &rusqlite::Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+) -> Result<Value, ErrorBody> {
+    let mut data = messages::receipt_for_owner(connection, channel_id, agent_id, operation_id)?;
+    if data["state"] == "accepted" {
+        data["replayed"] = json!(true);
+    }
+    Ok(data)
+}
+
 fn queued_envelope(
     request_id: String,
     journal: &Journal,
@@ -18009,7 +18176,7 @@ fn queued_envelope(
     grant: &session::Grant,
     staged: &messages::RemoteMessage,
 ) -> Envelope {
-    match messages::receipt_for_owner(
+    match receipt_of_send(
         journal.connection(),
         &context.channel_id,
         &context.agent_id,
@@ -18100,6 +18267,7 @@ fn submit_receipt(
     profile_id: &str,
     context: &bindings::Context,
     operation_id: &str,
+    of_send: bool,
 ) -> Result<DeferredRemote, ErrorBody> {
     worker_profile(journal, profiles, workers, profile_id)?;
     let remote_channel_id = context.remote_channel_id.clone().unwrap_or_default();
@@ -18121,6 +18289,7 @@ fn submit_receipt(
             channel_id: context.channel_id.clone(),
             agent_id: context.agent_id.clone(),
             operation_id: operation_id.to_owned(),
+            of_send,
         },
         replies: vec![PendingReply {
             profile_id: profile_id.to_owned(),
@@ -18629,7 +18798,14 @@ fn apply_tombstone(
                 sync_runtime.mark_purge_checked(channel_id);
                 return Ok("present");
             }
+            // The purge deletes the bindings and their wake records, so what
+            // they are starting is stopped first.
+            let waking =
+                crate::wake::pending_bindings_for_channel(journal.connection(), channel_id);
             bindings::apply_purged(journal.connection_mut(), channel_id, generation)?;
+            if let Some(supervisor) = wake {
+                supervisor.cancel(&waking);
+            }
             sync_runtime.clear_purge(channel_id);
             sync_runtime.clear_retirement(channel_id);
             sync_runtime.stop_follow_up(channel_id);
@@ -20140,8 +20316,12 @@ fn start_attachment(
     paths: Vec<String>,
     names: Vec<String>,
     files: &FilePool,
+    full: bool,
     profile_id: Option<String>,
 ) -> DispatchResult {
+    if full {
+        return DispatchResult::Reply(failure(request_id, service_busy()), false);
+    }
     let attribution = message_attribution(&grant);
     let root = PathBuf::from(&grant.root);
     let mut receivers: Vec<Option<Receiver<Result<SourceInfo, FileFailure>>>> =
@@ -21656,6 +21836,205 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_is_not_detached_while_its_message_is_on_its_way() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        for choice in ["discard_pending", "keep_held"] {
+            let mut harness = Harness::new();
+            harness.remote_capability(workspace.path());
+            let (channel_id, agent_id) = harness.remote_agent();
+            let operation_id = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            let mut detach = request("channel_detach");
+            detach["channel"] = json!("remote");
+            detach["profile"] = json!("engineering");
+            detach[choice] = json!(true);
+            harness.sync_runtime.being_sent.insert(operation_id);
+            let refused = harness.dispatch(&detach).error.expect("refused");
+            assert_eq!(refused.code, "being_sent", "{choice}");
+            assert_eq!(harness.count("outbox"), 1, "{choice}");
+            harness.sync_runtime.being_sent.clear();
+            let done = harness.dispatch(&detach);
+            assert!(done.error.is_none(), "{choice}: {done:?}");
+            assert_eq!(harness.count("outbox"), 0, "{choice}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_send_never_goes_out_again_once_it_is_settled() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        let operation_id = Uuid::new_v4().to_string();
+        // The worker finds no stored secret, so whatever it is asked to send
+        // comes back as a failure.
+        let connect = "UPDATE profiles SET observed_state = 'connected', last_error = NULL";
+        assert!(
+            harness
+                .send(&capability, &operation_id, &[])
+                .error
+                .is_some()
+        );
+        for (state, result, seq) in [
+            ("accepted", None, Some(7)),
+            ("failed", Some("queue_expired"), None),
+        ] {
+            let connection = harness.journal.connection();
+            connection.execute(connect, []).unwrap();
+            connection
+                .execute(
+                    "UPDATE outbox SET state = ?1, result = ?2, remote_seq = ?3, payload = NULL",
+                    rusqlite::params![state, result, seq],
+                )
+                .unwrap();
+            let answer = harness.send(&capability, &operation_id, &[]);
+            assert!(answer.error.is_none(), "{state}: {answer:?}");
+            let answer = answer.data.expect("receipt");
+            assert_eq!(answer["state"], state);
+            let replayed = answer["replayed"].as_bool();
+            assert_eq!(replayed, (state == "accepted").then_some(true));
+            let stored: (String, Option<String>, Option<i64>) = harness
+                .journal
+                .connection()
+                .query_row("SELECT state, result, remote_seq FROM outbox", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(stored, (state.to_owned(), result.map(str::to_owned), seq));
+        }
+        // When the outcome is unknown, only the receipt is asked for. That
+        // fails here as well, and leaves the message as it was.
+        let connection = harness.journal.connection();
+        connection.execute(connect, []).unwrap();
+        connection
+            .execute("UPDATE outbox SET state = 'uncertain'", [])
+            .unwrap();
+        assert!(
+            harness
+                .send(&capability, &operation_id, &[])
+                .error
+                .is_some()
+        );
+        let state: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT state FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(state, "uncertain");
+    }
+
+    #[test]
+    fn a_revoked_sign_in_holds_its_queue_and_an_expired_one_does_not() {
+        for (error, held) in [("device_revoked", 2), ("invalid_token", 0)] {
+            let mut harness = Harness::new();
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            harness.journal = journal;
+            queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            queue_row(&harness.journal, &channel_id, &agent_id, true, "uncertain");
+            // Its receipt settles this one.
+            queue_row(&harness.journal, &channel_id, &agent_id, false, "queued");
+            let on_its_way = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            harness.sync_runtime.being_sent.insert(on_its_way);
+            apply_worker_status(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &WorkerStatus::ReauthRequired {
+                    error: error.to_owned(),
+                },
+                None,
+                None,
+            )
+            .expect("status");
+            assert_eq!(harness.count("held_drafts"), held, "{error}");
+            assert_eq!(harness.count("outbox"), 4 - held, "{error}");
+        }
+    }
+
+    #[test]
+    fn signing_in_again_sends_nothing_that_was_queued_before_a_revocation() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        for (error, held) in [("device_revoked", 1), ("invalid_token", 0)] {
+            let mut harness = Harness::new();
+            harness.remote_capability(workspace.path());
+            let (channel_id, agent_id) = harness.remote_agent();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE profiles SET organisation_id = NULL, organisation_name = NULL,
+                         account_id = '00000000-0000-4000-8000-000000000001',
+                         observed_state = 'reauth_required', last_error = ?1",
+                    [error],
+                )
+                .unwrap();
+            // Queued by the sender after the refusal was noticed.
+            queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            let mut value = request("login_preflight");
+            value["profile"] = json!("engineering");
+            value["origin"] = json!("https://comms.example.test");
+            let ready = harness.dispatch(&value);
+            assert!(ready.error.is_none(), "{ready:?}");
+            let mut value = request("login_complete");
+            value["profile"] = json!("engineering");
+            value["origin"] = json!("https://comms.example.test");
+            value["account"] = json!({
+                "account_id": "00000000-0000-4000-8000-000000000001",
+                "username": "synthetic-user",
+                "subject": "subject-synthetic",
+            });
+            value["device"] = json!({
+                "device_id": "00000000-0000-4000-8000-000000000002",
+                "hostname_label": "synthetic-host",
+            });
+            value["refresh_secret"] = json!("pqr_SYNTHETICREFRESH");
+            value["access_token"] = json!("pqa_SYNTHETICACCESS");
+            value["access_expires_at"] = json!("2026-01-01T00:15:00Z");
+            let signed_in = harness.dispatch(&value);
+            assert!(signed_in.error.is_none(), "{signed_in:?}");
+            assert_eq!(harness.count("held_drafts"), held, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_late_sign_out_does_not_end_a_newer_sign_in() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        for (newer, state) in [(true, "signed_in"), (false, "signed_out")] {
+            let mut harness = Harness::new();
+            harness.remote_capability(workspace.path());
+            harness.store.store("synthetic", "pqr_NEWER").unwrap();
+            let row = profiles::find_by_name(harness.journal.connection(), "engineering")
+                .unwrap()
+                .unwrap();
+            let sign_in = harness.sync_runtime.sign_in(&row.profile_id);
+            if newer {
+                harness
+                    .sync_runtime
+                    .sign_ins
+                    .insert(row.profile_id.clone(), sign_in + 1);
+            }
+            let profile_id = row.profile_id.clone();
+            let answer = harness.finish(
+                DeferredKind::Logout { sign_in, row },
+                &profile_id,
+                WorkerReport {
+                    outcome: WorkerOutcome::LoggedOut,
+                    status: WorkerStatus::Offline {
+                        error: "logged_out".into(),
+                    },
+                    last_sync: None,
+                },
+                None,
+            );
+            assert!(answer.error.is_none(), "{answer:?}");
+            let row = profiles::find_by_name(harness.journal.connection(), "engineering")
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.desired_state, state);
+            assert_eq!(harness.store.load("synthetic").is_ok(), newer);
+        }
+    }
+
+    #[test]
     fn a_full_service_refuses_before_it_starts_remote_work() {
         let workspace = tempfile::tempdir().expect("workspace");
         let mut harness = Harness::new();
@@ -21674,6 +22053,11 @@ mod tests {
         }));
         assert!(list.error.is_none(), "{list:?}");
         harness.sync_runtime.remote_full = false;
+        // Nor may it read files for a send that it cannot take.
+        harness.sync_runtime.attachments_full = true;
+        let refused = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert_eq!(refused.error.expect("refused").code, "service_busy");
+        harness.sync_runtime.attachments_full = false;
         let sent = harness.send(&capability, &operation_id, &["Report.txt"]);
         assert!(sent.error.is_none(), "{sent:?}");
     }
@@ -22216,6 +22600,46 @@ mod tests {
                 .create(&context, &identity, 600)
                 .expect("session");
             capability
+        }
+
+        /// Hand the daemon a worker's answer.
+        fn finish(
+            &mut self,
+            kind: DeferredKind,
+            profile_id: &str,
+            report: WorkerReport,
+            wake: Option<&crate::wake::WakeSupervisor>,
+        ) -> Envelope {
+            resolve_deferred(
+                DeferredRemote {
+                    request_id: Uuid::new_v4().to_string(),
+                    kind,
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.to_owned(),
+                        receiver: mpsc::channel().1,
+                        report: Some(report),
+                    }],
+                },
+                &mut self.journal,
+                &mut self.runtime,
+                &mut self.workers,
+                self.store.as_ref(),
+                &mut self.sync_runtime,
+                &mut self.coordination,
+                &self.files,
+                false,
+                wake,
+            )
+        }
+
+        /// The channel and agent that `remote_capability` made.
+        fn remote_agent(&self) -> (String, String) {
+            self.journal
+                .connection()
+                .query_row("SELECT channel_id, agent_id FROM bindings", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .expect("bound agent")
         }
 
         fn send(&mut self, capability: &str, operation_id: &str, attachments: &[&str]) -> Envelope {
@@ -23489,6 +23913,116 @@ mod tests {
                 i64::from(allow_queue)
             );
         }
+    }
+
+    #[test]
+    fn a_waiting_upload_rests_between_attempts_after_a_long_outage() {
+        let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+        let give_up = |fixture: &mut UploadFixture| {
+            for attempt in 1.. {
+                let (sender, receiver) = mpsc::channel::<WorkerReport>();
+                drop(sender);
+                fixture.upload.receiver = Some(receiver);
+                if fixture.poll() {
+                    note_upload_end(&mut fixture.sync_runtime, &fixture.upload);
+                    return attempt;
+                }
+                assert!(fixture.upload.resting(), "nothing to do until then");
+            }
+            unreachable!()
+        };
+        let resume = |fixture: &mut UploadFixture| {
+            let mut pending = Vec::new();
+            resume_uploads(
+                &fixture.journal,
+                &fixture.profiles,
+                &mut fixture.sync_runtime,
+                &mut pending,
+                8,
+            );
+            pending.pop()
+        };
+        assert_eq!(give_up(&mut fixture), 13);
+        assert!(resume(&mut fixture).is_none(), "not again at once");
+        // One more failure is enough to rest again.
+        let past = Instant::now();
+        for at in fixture.sync_runtime.upload_retry_at.values_mut() {
+            *at = past;
+        }
+        fixture.upload = resume(&mut fixture).expect("tried again");
+        assert_eq!(give_up(&mut fixture), 1);
+        assert!(resume(&mut fixture).is_none());
+        // A message that is gone leaves nothing behind.
+        messages::discard(fixture.journal.connection_mut(), &fixture.operation_id).unwrap();
+        assert!(resume(&mut fixture).is_none());
+        assert!(fixture.sync_runtime.upload_retry_at.is_empty());
+    }
+
+    #[test]
+    fn a_repeated_send_does_not_start_a_second_upload() {
+        let fixture = UploadFixture::new(b"evidence", 0, 0);
+        let again = || {
+            let operations =
+                messages::pending_upload_operations(fixture.journal.connection()).unwrap();
+            PendingUpload::from_operation(operations[0].clone(), Vec::new())
+        };
+        let mut pending = Vec::new();
+        add_upload(&mut pending, again());
+        add_upload(&mut pending, again());
+        assert_eq!(pending.len(), 1);
+        for number in 0..MAX_PENDING_ATTACHMENTS {
+            let mut other = again();
+            other.operation_id = number.to_string();
+            add_upload(&mut pending, other);
+        }
+        assert_eq!(pending.len(), MAX_PENDING_ATTACHMENTS);
+    }
+
+    #[test]
+    fn an_uncertain_send_with_files_is_left_to_its_receipt() {
+        let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+        // The file arrived, but the answer to its completion was lost.
+        fixture.remote.complete_timeouts.store(1, Ordering::SeqCst);
+        fixture.upload.phase = UploadPhase::Status;
+        let report = WorkerReport {
+            outcome: WorkerOutcome::UploadStatus {
+                upload_id: "00000000-0000-4000-8000-0000000000e9".into(),
+                offset: 8,
+                state: "complete".into(),
+                size_bytes: 8,
+                sha256: fixture.upload.entries[0].sha256.clone(),
+                expires_at: None,
+            },
+            status: WorkerStatus::Connected,
+            last_sync: None,
+        };
+        assert!(!fixture.upload.handle_report(
+            &mut fixture.journal,
+            &fixture.files,
+            &fixture.spool_dir,
+            report,
+        ));
+        let state: String = fixture
+            .journal
+            .connection()
+            .query_row("SELECT state FROM upload_progress", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(state, "complete");
+        assert!(fixture.fail_with(WorkerFailure::Uncertain));
+        note_upload_end(&mut fixture.sync_runtime, &fixture.upload);
+        let profile_id = &fixture.upload.profile_id;
+        assert!(fixture.sync_runtime.reconcile_due.contains(profile_id));
+        let waiting = messages::pending_upload_operations(fixture.journal.connection()).unwrap();
+        assert!(waiting.is_empty(), "nothing uploads it again");
+
+        // A row that an earlier version left behind is not sent again either.
+        fixture.upload.phase = UploadPhase::Publish;
+        fixture.upload.end = UploadEnd::Settled;
+        fixture.upload.current = fixture.upload.entries.len();
+        assert!(fixture.poll());
+        assert_eq!(fixture.upload.end, UploadEnd::Uncertain);
+        assert!(fixture.upload.receiver.is_none());
+        assert_eq!(fixture.remote.publishes.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -27743,6 +28277,100 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_during_a_fetch_asks_for_another_one_at_once() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        for ready in [true, false] {
+            harness.sync_runtime.begin(&channel_id);
+            if ready {
+                harness.sync_runtime.ready_due.insert(channel_id.clone());
+            }
+            harness.finish(
+                DeferredKind::Sync {
+                    channel_id: channel_id.clone(),
+                    device_id: "00000000-0000-4000-8000-0000000000d1".into(),
+                    epoch: harness.sync_runtime.epoch(&channel_id),
+                },
+                "nobody",
+                WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Unavailable),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            assert_eq!(harness.sync_runtime.take_more(&channel_id), ready);
+            assert!(!harness.sync_runtime.has_ready(&channel_id));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_channel_stops_what_it_was_starting() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        let connection = harness.journal.connection();
+        let binding_id: String = connection
+            .query_row("SELECT binding_id FROM bindings", [], |row| row.get(0))
+            .unwrap();
+        let message_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO wake_records
+                 (channel_id, message_id, agent_id, binding_id, received_at,
+                  wake_requested_at, wake_outcome, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00.000Z',
+                         '2026-01-01T00:00:00.000Z', NULL, '2026-01-01T00:00:00.000Z')",
+                rusqlite::params![&channel_id, &message_id, &agent_id, &binding_id],
+            )
+            .unwrap();
+        let mut supervisor = crate::wake::WakeSupervisor::start();
+        let note = workspace.path().join("started");
+        assert!(supervisor.submit(crate::wake::LaunchRequest {
+            binding_id,
+            channel_id: channel_id.clone(),
+            message_id,
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo $$. > started; sleep 30".into()],
+            cwd: workspace.path().to_path_buf(),
+            max_runtime: Duration::from_secs(30),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let process: libc::pid_t = loop {
+            let text = std::fs::read_to_string(&note).unwrap_or_default();
+            if let Some(number) = text.trim().strip_suffix('.') {
+                break number.parse().expect("process");
+            }
+            assert!(Instant::now() < deadline, "the program did not start");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let removed = crate::workers::RemotePage {
+            status: 200,
+            body: json!({"generation": 2, "outcome": "removed"}).to_string(),
+            retry_after: None,
+        };
+        let outcome = apply_tombstone(
+            &mut harness.journal,
+            &mut harness.sync_runtime,
+            &channel_id,
+            "00000000-0000-4000-8000-0000000000d1",
+            &removed,
+            Some(&supervisor),
+        );
+        assert_eq!(outcome.expect("purged"), "purged");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while unsafe { libc::kill(process, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the program was not stopped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        supervisor.stop();
+    }
+
+    #[test]
     fn a_hint_for_the_servers_channel_id_schedules_the_local_channel() {
         let workspace = tempfile::tempdir().expect("workspace");
         let mut harness = Harness::new();
@@ -28400,6 +29028,39 @@ mod tests {
         let mut sync_runtime = SyncRuntime::default();
         settle_unanswered(&journal, &mut sync_runtime, &entry.deferred.kind, &[]);
         assert_eq!(state(), "accepted", "a known result is never forgotten");
+    }
+
+    /// A program that sends again must learn that nothing new was sent.
+    #[test]
+    fn a_repeated_send_that_its_receipt_settles_says_so() {
+        for of_send in [true, false] {
+            let mut harness = Harness::new();
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            harness.journal = journal;
+            let operation_id =
+                queue_row(&harness.journal, &channel_id, &agent_id, false, "uncertain");
+            let kind = DeferredKind::Receipt {
+                channel_id: channel_id.clone(),
+                agent_id,
+                operation_id,
+                of_send,
+            };
+            let report = WorkerReport {
+                outcome: WorkerOutcome::OperationFound {
+                    channel_id,
+                    message_id: Uuid::new_v4().to_string(),
+                    seq: 7,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            };
+            let answer = harness
+                .finish(kind, &profile_id, report, None)
+                .data
+                .expect("receipt");
+            assert_eq!(answer["state"], "accepted");
+            assert_eq!(answer["replayed"].as_bool(), of_send.then_some(true));
+        }
     }
 
     #[test]
@@ -29434,7 +30095,16 @@ mod tests {
             bindings::resolve_channel(harness.journal.connection(), &old_name, Some("engineering"))
                 .expect("the renamed purged row stays findable by name");
         assert_eq!(resolved_old.channel_id, old_channel_id);
-        assert_eq!(resolved_old.observed, "purged");
+        let observed: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                [&old_channel_id],
+                |row| row.get(0),
+            )
+            .expect("observed state");
+        assert_eq!(observed, "purged");
         let new_messages: i64 = harness
             .journal
             .connection()

@@ -516,7 +516,7 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
         ),
         crate::tui::LiveView::Detach => (
             "  Enter Confirm   Esc Close   Q Detach",
-            "  Local only · no server call and no journal write",
+            "  Local only · no server call · removes the folders set up here",
         ),
         crate::tui::LiveView::Lifecycle => (
             "  A Archive   O Reopen   P Purge   Enter Confirm   R Re-read   Esc Close",
@@ -1102,7 +1102,7 @@ fn view_detach(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 }),
             ]));
             lines.push(Line::from(
-                "Type DETACH in the confirmation · no server call and no journal write.".fg(MUTED),
+                "Type DETACH to remove the folders set up here · no server call.".fg(MUTED),
             ));
         }
         None => lines.push(Line::from("Select a channel first.".fg(MUTED))),

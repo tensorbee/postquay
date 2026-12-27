@@ -1784,6 +1784,27 @@ pub(crate) fn caller_channel_agent(
     })
 }
 
+/// Every active agent an account runs in one channel. A view for the account
+/// covers all of them, never only the oldest.
+pub(crate) fn caller_channel_agents(
+    connection: &Connection,
+    channel_id: &str,
+    account_id: &str,
+) -> Result<Vec<String>, AuthError> {
+    connection
+        .prepare(
+            "SELECT agent_id FROM channel_agents
+             WHERE channel_id = ?1 AND account_id = ?2 AND state = 'active'
+             ORDER BY created_at, agent_id",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![channel_id, account_id], |row| row.get(0))?
+                .collect()
+        })
+        .map_err(|_| AuthError::Internal)
+}
+
 fn membership_agent(
     connection: &Connection,
     channel_id: &str,

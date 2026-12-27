@@ -403,6 +403,20 @@ pub fn apply_rotation(
     Ok(())
 }
 
+/// Apply a rotation that the store does not have yet. The file stays on the
+/// mirror for computers that still need it, so one that was applied before is
+/// passed over: the store already says what it says.
+fn apply_pending_rotation(
+    store: &mut TrustStore,
+    rotation_bytes: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), ErrorBody> {
+    if parse_rotation(rotation_bytes)?.rotation_seq <= store.rotation_seq {
+        return Ok(());
+    }
+    apply_rotation(store, rotation_bytes, signature_bytes)
+}
+
 /// Read and verify one release. Missing input files are `not_found` (3); a bad
 /// signature, size or hash is `release_unverified` (8); expired metadata is
 /// `release_expired` (8); a wrong target, version, schema or protocol is
@@ -429,7 +443,7 @@ pub fn verify_metadata_bytes_with_rotation(
         SshSig::from_pem(signature_bytes).map_err(|_| ErrorBody::release_unverified())?;
     let mut store = parse_trust_store(&read_bytes(trust_store)?)?;
     if let Some((rotation_bytes, rotation_signature)) = rotation {
-        apply_rotation(&mut store, rotation_bytes, rotation_signature)?;
+        apply_pending_rotation(&mut store, rotation_bytes, rotation_signature)?;
     }
     let options = VerifyOptions {
         install_root: install_root.map(Path::to_path_buf),
@@ -490,7 +504,7 @@ fn verify_with_archive(
         (Some(rotation), Some(signature_path)) => {
             let rotation_bytes = read_bytes(rotation)?;
             let rotation_signature = read_bytes(signature_path)?;
-            apply_rotation(&mut store, &rotation_bytes, &rotation_signature)?;
+            apply_pending_rotation(&mut store, &rotation_bytes, &rotation_signature)?;
         }
         (None, None) => {}
         _ => return Err(release_invalid()),

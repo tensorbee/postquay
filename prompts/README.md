@@ -40,7 +40,7 @@ Use with the Postquay skill and a provisioned CLI. For a host without skill supp
 
 ## Membership and handovers
 
-Use [postquay-coordinator](../skills/postquay-coordinator/SKILL.md) for the following prompts. They require a future live client with the handovers capability. Coordinator notices are issued by the service once a transfer commits.
+Use [postquay-coordinator](../skills/postquay-coordinator/SKILL.md) for the following prompts. They need a client and server with the `handovers` capability, which every current version has. Coordinator notices are issued by the service once a transfer commits.
 
 ### Join a channel
 

@@ -38,6 +38,10 @@ use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+/// The active agents account `?2` runs in channel `?1`.
+const OWN_AGENTS: &str = "SELECT agent_id FROM channel_agents
+     WHERE channel_id = ?1 AND account_id = ?2 AND state = 'active'";
+
 /// The role lease lifetime from the session heartbeat (S6-R3).
 pub const ROLE_LEASE_SECONDS: u64 = 300;
 
@@ -619,6 +623,15 @@ fn lease_expiry(last_seen: &str) -> Result<String, AuthError> {
     ))
 }
 
+/// A session that has been silent for longer than a role lease lasts could only
+/// get one that already ran out. Its computer starts a new session first.
+fn require_recent(session: &SessionRow, now_text: &str) -> Result<(), AuthError> {
+    if lease_expiry(&session.last_seen)?.as_str() <= now_text {
+        return Err(AuthError::SessionClosed);
+    }
+    Ok(())
+}
+
 /// The next fencing number for a role lease. It increments the durable counter
 /// on `channel_coordinators` in the caller's transaction, so the number never
 /// depends on how many `coordinator_leases` rows still exist: S08 retention or
@@ -947,6 +960,7 @@ pub fn request(
     if coordinator.revision != input.revision {
         return Err(AuthError::StaleRevision);
     }
+    require_recent(&session, &now_text)?;
 
     end_all_active(&transaction, &channel.channel_id, "superseded")?;
     let new_revision = coordinator.revision + 1;
@@ -1379,6 +1393,7 @@ pub fn lease(
     if coordinator.revision != input.revision {
         return Err(AuthError::StaleRevision);
     }
+    require_recent(&session, &now_text)?;
 
     let existing = load_active_lease(&transaction, &channel.channel_id)?;
     let lease = match existing {
@@ -1682,8 +1697,8 @@ pub fn coordination_view_with(
         return Err(AuthError::NotFound);
     }
     let membership = membership::require_channel_member_read(connection, context, channel_id)?;
-    let (caller_agent, _caller_name) =
-        caller_channel_agent(connection, channel_id, &context.account_id)?;
+    let caller_agents =
+        membership::caller_channel_agents(connection, channel_id, &context.account_id)?;
     let coordinator: CoordinatorRow = connection
         .query_row(
             "SELECT holder_agent_id, revision, self_request
@@ -1714,12 +1729,8 @@ pub fn coordination_view_with(
     let lease = active_lease.filter(|(_, _, expires_at)| expires_at.as_str() > now_text.as_str());
 
     // These lists have limits of their own; the others share what is left.
-    let transitions = crate::server::transitions::read_state(
-        connection,
-        channel_id,
-        caller_agent.as_deref(),
-        now,
-    )?;
+    let transitions =
+        crate::server::transitions::read_state(connection, channel_id, &caller_agents, now)?;
     let mut used = transitions.to_string().len();
     let mut eligible = Vec::new();
     {
@@ -1776,42 +1787,48 @@ pub fn coordination_view_with(
 
     let mut receipts = Vec::new();
     let mut has_unacknowledged = false;
-    if let Some(agent_id) = &caller_agent {
+    if !caller_agents.is_empty() {
         has_unacknowledged = connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM notice_receipts
-                 WHERE channel_id = ?1 AND recipient_agent_id = ?2 AND acknowledged_at IS NULL)",
-                params![channel_id, agent_id],
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM notice_receipts
+                     WHERE channel_id = ?1 AND recipient_agent_id IN ({OWN_AGENTS})
+                       AND acknowledged_at IS NULL)"
+                ),
+                params![channel_id, context.account_id],
                 |row| row.get(0),
             )
             .map_err(|_| AuthError::Internal)?;
         let mut statement = connection
-            .prepare(
-                "SELECT event_id, revision, notice, delivered_at, acknowledged_at
+            .prepare(&format!(
+                "SELECT event_id, revision, notice, delivered_at, acknowledged_at,
+                        recipient_agent_id
                  FROM notice_receipts
-                 WHERE channel_id = ?1 AND recipient_agent_id = ?2
+                 WHERE channel_id = ?1 AND recipient_agent_id IN ({OWN_AGENTS})
                  ORDER BY event_id IS ?3 DESC, acknowledged_at IS NULL DESC,
-                          created_at DESC, event_id",
-            )
+                          created_at DESC, event_id, recipient_agent_id"
+            ))
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id, agent_id, event_id], |row| {
+            .query_map(params![channel_id, context.account_id, event_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             })
             .map_err(|_| AuthError::Internal)?;
         for row in rows {
-            let (event_id, revision, notice, delivered_at, acknowledged_at) =
+            let (event_id, revision, notice, delivered_at, acknowledged_at, recipient) =
                 row.map_err(|_| AuthError::Internal)?;
             if !bounded_push(
                 &mut receipts,
                 json!({
                     "event_id": event_id,
+                    "recipient_agent_id": recipient,
                     "revision": revision,
                     "notice": notice,
                     "delivered_at": delivered_at,
@@ -1861,15 +1878,15 @@ pub fn coordination_view_with(
     let mut assignments = Vec::new();
     {
         let mut statement = connection
-            .prepare(
+            .prepare(&format!(
                 "SELECT work_id, holder_agent_id, revision FROM work_assignments
                  WHERE channel_id = ?1
-                 ORDER BY holder_agent_id IS ?2 DESC, holder_agent_id IS NULL DESC,
-                          updated_at DESC, work_id",
-            )
+                 ORDER BY (holder_agent_id IN ({OWN_AGENTS})) IS TRUE DESC,
+                          holder_agent_id IS NULL DESC, updated_at DESC, work_id"
+            ))
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id, caller_agent], |row| {
+            .query_map(params![channel_id, context.account_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
@@ -1906,7 +1923,7 @@ pub fn coordination_view_with(
                 &format!(
                     "SELECT count(*) FROM {table} WHERE channel_id = ?1 AND (?2 IS ?2) {condition}"
                 ),
-                params![channel_id, caller_agent],
+                params![channel_id, context.account_id],
                 |row| row.get::<_, i64>(0),
             )
             .map(|total| (total - shown as i64).max(0))
@@ -1914,7 +1931,11 @@ pub fn coordination_view_with(
     };
     let omitted = json!({
         "assignments": omitted("work_assignments", "", assignments.len())?,
-        "receipts": omitted("notice_receipts", "AND recipient_agent_id = ?2", receipts.len())?,
+        "receipts": omitted(
+            "notice_receipts",
+            &format!("AND recipient_agent_id IN ({OWN_AGENTS})"),
+            receipts.len(),
+        )?,
         "uncertain_effects": omitted(
             "claim_effects",
             "AND phase = 'uncertain' AND resolution IS NULL",
@@ -1940,10 +1961,13 @@ pub fn coordination_view_with(
 
     let admin = crate::server::membership::is_org_admin(connection, context)?
         || membership.role == ChannelRole::Admin;
-    let can_release =
-        caller_agent.is_some() && coordinator.holder_agent_id == caller_agent && lease.is_some();
+    let can_release = lease.is_some()
+        && coordinator
+            .holder_agent_id
+            .as_ref()
+            .is_some_and(|holder| caller_agents.contains(holder));
     let permissions = json!({
-        "can_request": caller_agent.is_some()
+        "can_request": !caller_agents.is_empty()
             && coordinator.holder_agent_id.is_none()
             && coordinator.self_request == 1,
         "can_release": can_release,
@@ -2157,14 +2181,10 @@ pub(crate) fn move_role(
     }
     end_all_active(transaction, channel_id, "ended")?;
     let lease = match latest_live_session(transaction, channel_id, target_agent_id, now)? {
-        Some((session_id, session)) => Some(insert_lease_for_session(
-            transaction,
-            channel_id,
-            &session_id,
-            &session,
-            now_text,
-        )?),
-        None => None,
+        Some((session_id, session)) if require_recent(&session, now_text).is_ok() => Some(
+            insert_lease_for_session(transaction, channel_id, &session_id, &session, now_text)?,
+        ),
+        _ => None,
     };
     Ok((expected_revision + 1, lease))
 }
@@ -3112,20 +3132,27 @@ mod tests {
             None,
         )
         .expect("request");
-        let later = T0 + ROLE_LEASE_SECONDS + 1;
-        let renewed = lease(
+        let later = FixedClock::at(T0 + ROLE_LEASE_SECONDS + 1).now();
+        // The session went silent as well, and could only get a lease that has
+        // already run out.
+        let silent = &fixture.member_session.session_id;
+        let input = lease_input(&fixture, silent, &fixture.member_agent, 1);
+        let refused = lease(&mut connection, &fixture.member, &input, later, None);
+        assert_eq!(refused.err(), Some(AuthError::SessionClosed));
+        let session = sessions::create_session(
             &mut connection,
             &fixture.member,
-            &lease_input(
-                &fixture,
-                &fixture.member_session.session_id,
-                &fixture.member_agent,
-                1,
-            ),
-            FixedClock::at(later).now(),
-            None,
+            &CreateSessionInput {
+                channel_id: fixture.channel_id.clone(),
+                agent_id: fixture.member_agent.clone(),
+                tool_label: None,
+            },
+            later,
         )
-        .expect("new lease");
+        .expect("a new session");
+        let input = lease_input(&fixture, &session.session_id, &fixture.member_agent, 1);
+        let renewed =
+            lease(&mut connection, &fixture.member, &input, later, None).expect("new lease");
         assert_ne!(renewed.lease_id, granted.lease.lease_id);
         assert_eq!(renewed.fencing, 2);
     }
@@ -3833,5 +3860,88 @@ mod tests {
             let marked = mark_notices_delivered(&mut connection, caller, channel, &page, now);
             assert_eq!(marked, Ok(0));
         }
+    }
+
+    #[test]
+    fn a_silent_session_cannot_take_the_role() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let refused = request(
+            &mut connection,
+            &fixture.member,
+            &request_input(&fixture, &fixture.member_session.session_id, 0),
+            FixedClock::at(T0 + ROLE_LEASE_SECONDS).now(),
+            None,
+        );
+        assert_eq!(refused.err(), Some(AuthError::SessionClosed));
+        let holder: Option<String> = connection
+            .query_row(
+                "SELECT holder_agent_id FROM channel_coordinators WHERE channel_id = ?1",
+                params![fixture.channel_id],
+                |row| row.get(0),
+            )
+            .expect("coordinator");
+        assert_eq!(holder, None);
+    }
+
+    #[test]
+    fn the_view_covers_every_agent_the_account_runs() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let second = add_member_agent(
+            &connection,
+            &fixture.channel_id,
+            &fixture.member_account,
+            &fixture.member.device_id,
+            "sam-two",
+        );
+        // Whichever agent is the older one, the account sees both.
+        for older in [&fixture.member_agent, &second] {
+            connection
+                .execute(
+                    "UPDATE channel_agents SET created_at = CASE agent_id
+                         WHEN ?1 THEN '2024-01-01T00:00:00Z' ELSE '2025-01-01T00:00:00Z' END
+                     WHERE account_id = ?2",
+                    params![older, fixture.member_account],
+                )
+                .expect("ages");
+            let view = coordination_view(
+                &connection,
+                &fixture.member,
+                &fixture.channel_id,
+                FixedClock::at(T0 + 1).now(),
+            )
+            .expect("view");
+            assert_eq!(view["permissions"]["can_release"], false);
+        }
+        request(
+            &mut connection,
+            &fixture.member,
+            &request_input(&fixture, &fixture.member_session.session_id, 0),
+            FixedClock::at(T0 + 1).now(),
+            None,
+        )
+        .expect("request");
+        let view = coordination_view(
+            &connection,
+            &fixture.member,
+            &fixture.channel_id,
+            FixedClock::at(T0 + 2).now(),
+        )
+        .expect("view");
+        // The older agent is the second one, the holder the first.
+        assert_eq!(view["permissions"]["can_release"], true);
+        assert_eq!(view["permissions"]["can_acknowledge"], true);
+        let mut told: Vec<&str> = view["receipts"]
+            .as_array()
+            .expect("receipts")
+            .iter()
+            .map(|receipt| receipt["recipient_agent_id"].as_str().expect("recipient"))
+            .collect();
+        told.sort_unstable();
+        let mut agents = [fixture.member_agent.as_str(), second.as_str()];
+        agents.sort_unstable();
+        assert_eq!(told, agents);
+        assert_eq!(view["omitted"]["receipts"], 0);
     }
 }

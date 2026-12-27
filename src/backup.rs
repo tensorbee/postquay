@@ -1354,6 +1354,25 @@ fn restore_into(
                 params![now_text],
             )
             .map_err(|_| BackupError::restore_failed())?;
+        // What those sessions held ends with them. An action that was under way
+        // is kept as uncertain, as when a session ends on a running server.
+        if table_exists(&transaction, "claim_effects") {
+            crate::server::claims::end_claims_of_closed_sessions(
+                &transaction,
+                "1 = 1",
+                &[],
+                &now_text,
+            )
+            .map_err(|_| BackupError::restore_failed())?;
+        }
+        if table_exists(&transaction, "coordinator_leases") {
+            transaction
+                .execute(
+                    "UPDATE coordinator_leases SET state = 'ended' WHERE state = 'active'",
+                    [],
+                )
+                .map_err(|_| BackupError::restore_failed())?;
+        }
     }
     if table_exists(&transaction, "uploads") {
         transaction
@@ -2675,6 +2694,27 @@ mod tests {
             )
             .unwrap();
         connection
+            .execute_batch(&format!(
+                "INSERT INTO claims
+                 (channel_id, lease_id, message_id, holder_agent_id, session_id, device_id,
+                  fencing, granted_at, expires_at, state)
+                 VALUES ('{channel_id}', '{lease}', '{message_id}', '{agent_id}', '{session_id}',
+                         '{device_id}', 1, '{created}', '2099-01-01T00:00:00Z', 'active');
+                 INSERT INTO claim_effects
+                 (channel_id, effect_id, message_id, lease_id, fencing, holder_agent_id,
+                  effect_ref, phase, created_at, updated_at)
+                 VALUES ('{channel_id}', '{effect}', '{message_id}', '{lease}', 1, '{agent_id}',
+                         'job-7', 'started', '{created}', '{created}');
+                 INSERT INTO coordinator_leases
+                 (channel_id, lease_id, holder_agent_id, session_id, device_id, fencing,
+                  granted_at, expires_at, state)
+                 VALUES ('{channel_id}', '{lease}', '{agent_id}', '{session_id}', '{device_id}',
+                         1, '{created}', '2099-01-01T00:00:00Z', 'active');",
+                lease = uuid::Uuid::new_v4(),
+                effect = uuid::Uuid::new_v4(),
+            ))
+            .unwrap();
+        connection
             .execute(
                 "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -3217,6 +3257,19 @@ mod tests {
                 .unwrap(),
             0,
             "every open session is ended"
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT (SELECT group_concat(state) FROM claims) || ' '
+                         || (SELECT group_concat(phase) FROM claim_effects) || ' '
+                         || (SELECT group_concat(state) FROM coordinator_leases)",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "revoked uncertain ended",
+            "nothing stays held by a session that is gone"
         );
         for open in [
             "SELECT count(*) FROM web_sessions",

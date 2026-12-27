@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from '@/components/link'
 import { Button } from '@/components/ui/button'
+import { Page } from '@/components/layout'
 import { Problem } from '@/components/ui/field'
 import {
   api,
@@ -184,9 +185,9 @@ export function Channels({ channelId }: { channelId?: string }) {
   useTitle(channels?.find((channel) => channel.channel_id === chosen)?.name ?? 'Channels')
   if (list.error && !channels) {
     return (
-      <div className="p-5 md:p-10">
+      <Page title="Channels">
         <Problem>{list.error}</Problem>
-      </div>
+      </Page>
     )
   }
   if (!channels) return null

@@ -921,9 +921,17 @@ fn uninstall_delegates_and_preserves_data() {
     assert!(!directory.join(".postquay/skills.json").exists());
 }
 
-#[test]
-fn fallback_uninstall_removes_only_owned_files_when_binary_is_missing() {
-    let directory = temp_home();
+struct HandMade {
+    root: PathBuf,
+    bin: PathBuf,
+    binary: PathBuf,
+    state: PathBuf,
+    login_unit: PathBuf,
+    profile: PathBuf,
+}
+
+/// An install with everything a removal has to deal with.
+fn hand_made_install(directory: &Path) -> HandMade {
     let root = directory.join("custom-root");
     let bin = directory.join("custom-bin");
     let release = root.join("releases/0.1.0");
@@ -949,7 +957,11 @@ fn fallback_uninstall_removes_only_owned_files_when_binary_is_missing() {
         ),
     )
     .expect("profile");
-    let state = state_dir(&directory);
+    let state = if cfg!(target_os = "macos") {
+        directory.join("Library/Application Support/Postquay")
+    } else {
+        state_dir(directory)
+    };
     fs::create_dir_all(&state).expect("state");
     fs::write(state.join("journal.sqlite"), b"synthetic journal").expect("journal");
     // A login unit owned by this install must be removed by the fallback too.
@@ -984,6 +996,27 @@ fn fallback_uninstall_removes_only_owned_files_when_binary_is_missing() {
         trust_sha
     );
     fs::write(root.join("install.json"), record).expect("install record");
+    HandMade {
+        root,
+        bin,
+        binary,
+        state,
+        login_unit,
+        profile,
+    }
+}
+
+#[test]
+fn fallback_uninstall_removes_only_owned_files_when_binary_is_missing() {
+    let directory = temp_home();
+    let HandMade {
+        root,
+        bin,
+        binary,
+        state,
+        login_unit,
+        profile,
+    } = hand_made_install(&directory);
     // Simulate a missing installed binary so the installer uses its
     // manifest-based fallback instead of delegating.
     fs::remove_file(&binary).expect("remove binary");
@@ -1345,4 +1378,83 @@ fn dry_run_version_unavailable_and_plain_http_write_nothing() {
     let output = run_install(&directory, &["--base-url", "ftp://127.0.0.1:9", "--yes"]);
     assert_error(&output, "invalid_request", 2);
     assert!(!install_root(&directory).exists());
+}
+
+/// Local data is erased only with consent, only when nobody uses it any more,
+/// and a refusal comes before anything is removed.
+#[test]
+fn fallback_uninstall_erases_data_only_when_it_may_and_can() {
+    let directory = temp_home();
+    let made = hand_made_install(&directory);
+    fs::remove_file(&made.binary).expect("remove binary");
+    let lock = fs::File::create(made.state.join("service.lock")).expect("lock file");
+    let root = made.root.to_str().expect("root path");
+    let erase = |more: &[&str]| {
+        let args = [&["--dir", root, "--uninstall", "--purge-data"], more].concat();
+        run_install(&directory, &args)
+    };
+    let untouched = || {
+        assert!(made.root.join("install.json").exists());
+        assert!(made.root.join("trust/keys.json").exists());
+        assert!(made.login_unit.exists());
+        assert!(made.state.join("journal.sqlite").exists());
+    };
+    let output = erase(&[]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    untouched();
+    // A service that nothing can stop any more still writes there.
+    lock.lock().expect("lock");
+    let output = erase(&["--yes"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("service_still_running"));
+    untouched();
+    drop(lock);
+    let output = erase(&["--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!made.root.exists());
+    assert!(!made.state.exists());
+}
+
+/// A service that was told to stop writes until it has ended.
+#[test]
+fn fallback_uninstall_waits_for_the_service_to_end() {
+    let directory = temp_home();
+    let made = hand_made_install(&directory);
+    // `current` is broken, yet a release can still be asked to stop the service.
+    let current = made.root.join("current");
+    fs::remove_file(&current).expect("remove link");
+    std::os::unix::fs::symlink("releases/0.0.9", &current).expect("broken link");
+    let lock = fs::File::create(made.state.join("service.lock")).expect("lock file");
+    lock.lock().expect("lock");
+    let journal = made.state.join("journal.sqlite");
+    let service = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let there = journal.exists();
+        drop(lock);
+        there
+    });
+    let root = made.root.to_str().expect("root path");
+    let args = ["--dir", root, "--uninstall", "--purge-data", "--yes"];
+    let output = run_install(&directory, &args);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        service.join().expect("service"),
+        "erased under a running service"
+    );
+    assert!(!made.state.exists());
+}
+
+#[test]
+fn fallback_uninstall_keeps_the_login_item_of_another_install() {
+    let directory = temp_home();
+    let made = hand_made_install(&directory);
+    fs::remove_file(&made.binary).expect("remove binary");
+    let root = made.root.to_str().expect("root path");
+    let other = fs::read_to_string(&made.login_unit)
+        .expect("login unit")
+        .replace(root, &format!("{root}-staging"));
+    fs::write(&made.login_unit, &other).expect("another login unit");
+    let output = run_install(&directory, &["--dir", root, "--uninstall", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(fs::read_to_string(&made.login_unit).expect("kept"), other);
 }

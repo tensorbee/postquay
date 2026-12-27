@@ -831,7 +831,8 @@ fn signed_rotation_adds_a_key_and_revokes_the_old_one() {
     );
     assert_error(&output, "release_unverified", 8);
 
-    // A rotation whose sequence is not newer is a replay.
+    // A rotation that the store already has changes nothing, so a key that only
+    // an old copy of it names is still not trusted.
     let replay_store = trust_store(&directory, 1, vec![trust_key("old", &old_public)]);
     let (replay_rotation, replay_signature) = rotation(
         &directory,
@@ -855,7 +856,7 @@ fn signed_rotation_adds_a_key_and_revokes_the_old_one() {
             replay_signature.to_str().expect("rotation signature path"),
         ],
     );
-    assert_error(&output, "release_replay", 6);
+    assert_error(&output, "release_unverified", 8);
 }
 
 #[test]

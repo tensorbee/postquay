@@ -303,6 +303,26 @@ fn doctor_treats_a_missing_state_directory_as_a_fresh_install() {
     );
 }
 
+/// An update leaves its notes there before the service ever ran, and the next
+/// update asks the doctor whether the new release works.
+#[test]
+fn doctor_accepts_a_computer_that_was_only_updated() {
+    let home = home();
+    std::fs::create_dir_all(home.join("updates")).expect("updates");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&home, private).expect("private");
+    }
+    std::fs::write(home.join("updates/health.json"), "{}").expect("health");
+    let output = run(&home, &["doctor", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    std::fs::write(home.join("service.lock"), "").expect("lock");
+    let output = run(&home, &["doctor", "--json"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+}
+
 #[test]
 fn doctor_exit_codes_follow_the_documented_contract() {
     let home = home();

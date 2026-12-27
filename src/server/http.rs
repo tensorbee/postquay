@@ -934,23 +934,24 @@ async fn web_link(
     }
 }
 
-/// The refresh secret of a request, if this server gave it out. A flood of
-/// made-up ones must not keep everybody else's changes waiting.
-async fn known_secret(
+/// The refresh secret of a request, and the answer when it changes nothing. A
+/// flood of made-up or long revoked ones must not keep everybody else's changes
+/// waiting.
+async fn checked_secret<T: Send + 'static>(
+    state: &AppState,
     runtime: &crate::server::AuthRuntime,
     value: &Value,
-) -> Result<zeroize::Zeroizing<String>, AuthError> {
+    settled: fn(&rusqlite::Connection, &str, std::time::SystemTime) -> Result<Option<T>, AuthError>,
+) -> Result<(zeroize::Zeroizing<String>, Option<T>), AuthError> {
     let secret = parse_secret(value, "refresh_secret", tokens::REFRESH_TOKEN_PREFIX)
         .ok_or(AuthError::InvalidPayload)?;
     let asked = secret.clone();
-    let known = runtime
-        .read(move |connection| tokens::is_known(connection, &asked))
+    let now = state.clock().now();
+    let answer = runtime
+        .read(move |connection| settled(connection, &asked, now))
         .await;
-    // Without an answer the writer decides, as it does for a real one.
-    if known == Ok(false) {
-        return Err(AuthError::InvalidToken);
-    }
-    Ok(secret)
+    // Without an answer the writer decides.
+    Ok((secret, answer.unwrap_or(None)))
 }
 
 async fn refresh(
@@ -964,9 +965,9 @@ async fn refresh(
         Ok(Json(value)) => value,
         Err(_) => return AuthError::InvalidRequest.into_response(),
     };
-    let secret = match known_secret(&runtime, &value).await {
-        Ok(secret) => secret,
-        Err(error) => return error.into_response(),
+    let secret = match checked_secret(&state, &runtime, &value, tokens::settled_refresh).await {
+        Ok((secret, None)) => secret,
+        Ok((_, Some(error))) | Err(error) => return error.into_response(),
     };
     drop(value);
 
@@ -996,9 +997,10 @@ async fn logout(
         Ok(Json(value)) => value,
         Err(_) => return AuthError::InvalidRequest.into_response(),
     };
-    let secret = match known_secret(&runtime, &value).await {
-        Ok(secret) => secret,
-        Err(error) => return error.into_response(),
+    let secret = match checked_secret(&state, &runtime, &value, tokens::settled_logout).await {
+        Ok((secret, None)) => secret,
+        Ok((_, Some(Ok(())))) => return Json(json!({ "revoked": true })).into_response(),
+        Ok((_, Some(Err(error)))) | Err(error) => return error.into_response(),
     };
     drop(value);
 

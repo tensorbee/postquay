@@ -762,3 +762,49 @@ fn a_made_up_secret_never_reaches_the_writer() {
         assert_eq!(status, 401, "{body}");
     }
 }
+
+/// Neither can somebody with a secret that stopped working long ago: a
+/// signed-out computer, a removed person or a revoked computer.
+#[test]
+fn a_secret_that_is_over_never_reaches_the_writer() {
+    let server = start();
+    let sign_in = |name: &str| -> String {
+        let (status, issued) = post(
+            server.address,
+            "/v1/auth/exchange",
+            &json!({
+                "invite": invite(server.address, name, None),
+                "device": {"hostname_label": "laptop"},
+            }),
+            None,
+        );
+        assert_eq!(status, 200, "{issued}");
+        issued["refresh_secret"]
+            .as_str()
+            .expect("secret")
+            .to_owned()
+    };
+    let call = |path: &str, secret: &str| {
+        post(
+            server.address,
+            &format!("/v1/auth/{path}"),
+            &json!({"refresh_secret": secret}),
+            None,
+        )
+    };
+    let signed_out = sign_in("sam");
+    assert_eq!(call("logout", &signed_out).0, 200);
+    let reused = sign_in("robin");
+    assert_eq!(call("refresh", &reused).0, 200);
+    let (_, first) = call("refresh", &reused);
+    assert_eq!(first["error"]["code"], "refresh_reuse", "{first}");
+    let busy = rusqlite::Connection::open(server.database()).expect("database");
+    busy.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    for secret in [&signed_out, &reused] {
+        let (status, body) = call("logout", secret);
+        assert_eq!((status, &body["revoked"]), (200, &json!(true)), "{body}");
+        let (status, body) = call("refresh", secret);
+        assert_eq!(status, 401, "{body}");
+        assert_eq!(body["error"]["code"], "grant_revoked", "{body}");
+    }
+}

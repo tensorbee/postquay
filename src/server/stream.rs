@@ -23,15 +23,14 @@
 //! token's own expiry closes with 4001 even on a quiet server: that is a quiet
 //! reconnect, and the client refreshes its token before reconnecting.
 
-use crate::server::AppState;
 use crate::server::auth::tokens::{
     ACCESS_TOKEN_PREFIX, hash_secret, is_well_formed, lookup_context,
 };
 use crate::server::context::AuthContext;
-use crate::server::db::open_reader;
 use crate::server::error::AuthError;
 use crate::server::http::error_response;
 use crate::server::sessions::parse_rfc3339_seconds;
+use crate::server::{AppState, AuthRuntime};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseCode, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, State};
@@ -42,7 +41,6 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{broadcast, watch};
@@ -406,48 +404,6 @@ fn bearer_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
     Some(hash_secret(token))
 }
 
-/// One reader connection reused for a socket's whole lifetime. Opening SQLite
-/// per hint was the cost that made every hint pay a file open on every socket.
-struct SocketReader {
-    database: PathBuf,
-    connection: Option<Connection>,
-}
-
-impl SocketReader {
-    fn new(database: PathBuf) -> Self {
-        Self {
-            database,
-            connection: None,
-        }
-    }
-
-    fn connection(&mut self) -> Result<&Connection, AuthError> {
-        if self.connection.is_none() {
-            self.connection = Some(open_reader(&self.database).map_err(|_| AuthError::Internal)?);
-        }
-        Ok(self.connection.as_ref().expect("connection"))
-    }
-
-    fn state(
-        &mut self,
-        token_hash: &[u8; 32],
-        now: SystemTime,
-        context: &AuthContext,
-    ) -> Result<SocketState, AuthError> {
-        socket_state(self.connection()?, token_hash, now, context)
-    }
-
-    fn recheck(
-        &mut self,
-        token_hash: &[u8; 32],
-        now: SystemTime,
-        context: &AuthContext,
-        channel_id: &str,
-    ) -> Result<Recheck, AuthError> {
-        recheck(self.connection()?, token_hash, now, context, channel_id)
-    }
-}
-
 /// `GET /v1/events` upgrade handler. A non-upgrade request is a 400
 /// `invalid_request`; a missing or invalid token is the tenant 401 produced by
 /// the extractor and middleware before this handler runs.
@@ -471,20 +427,19 @@ pub async fn events(
     let Some(token_hash) = bearer_hash(&headers) else {
         return AuthError::InvalidToken.into_response();
     };
-    let database = runtime.database.clone();
     let hub = state.stream();
     let Some(open) = hub.open(&context.account_id) else {
         return AuthError::TooManyAttempts.into_response();
     };
     ws.on_upgrade(async move |socket| {
-        handle_socket(socket, database, hub, context, token_hash).await;
+        handle_socket(socket, runtime, hub, context, token_hash).await;
         drop(open);
     })
 }
 
 async fn handle_socket(
     mut socket: WebSocket,
-    database: PathBuf,
+    runtime: Arc<AuthRuntime>,
     hub: Arc<StreamHub>,
     context: AuthContext,
     token_hash: [u8; 32],
@@ -494,23 +449,9 @@ async fn handle_socket(
     let mut receiver = hub.subscribe();
     let mut stopping = hub.stopping();
 
-    let mut reader = SocketReader::new(database);
-    let prepared = tokio::task::spawn_blocking({
-        let context = context.clone();
-        move || {
-            let result = reader.state(&token_hash, SystemTime::now(), &context);
-            (reader, result)
-        }
-    })
-    .await;
-
-    let (mut reader, prepared) = match prepared {
-        Ok(value) => value,
-        Err(_) => {
-            let _ = close(&mut socket, CLOSE_UNAVAILABLE, "stream_unavailable").await;
-            return;
-        }
-    };
+    // A socket borrows a database reader for each check and keeps none, because
+    // it is idle most of the time and there may be many.
+    let prepared = check(&runtime, token_hash, &context).await;
     let channels = match prepared {
         Ok(SocketState::Active(channels)) => channels,
         state => {
@@ -564,8 +505,8 @@ async fn handle_socket(
                 break;
             }
             _ = reauth.tick() => {
-                match refresh(&mut socket, reader, token_hash, &context).await {
-                    Some(fresh) => (reader, visible) = fresh,
+                match refresh(&mut socket, &runtime, token_hash, &context).await {
+                    Some(fresh) => visible = fresh,
                     None => break,
                 }
             }
@@ -585,8 +526,8 @@ async fn handle_socket(
                 match hint {
                     Ok(hint) => {
                         if hint.members_changed && hint.org_id == context.org.org_id {
-                            match refresh(&mut socket, reader, token_hash, &context).await {
-                                Some(fresh) => (reader, visible) = fresh,
+                            match refresh(&mut socket, &runtime, token_hash, &context).await {
+                                Some(fresh) => visible = fresh,
                                 None => break,
                             }
                         }
@@ -596,43 +537,30 @@ async fn handle_socket(
                         if !admits_hint(&hint, &context.org.org_id, &visible) {
                             continue;
                         }
-                        let context = context.clone();
-                        let channel_id = hint.channel_id.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            let result = reader.recheck(
-                                &token_hash,
-                                SystemTime::now(),
-                                &context,
-                                &channel_id,
-                            );
-                            (reader, result)
-                        })
-                        .await
-                        {
-                            Ok((returned, Ok(Recheck::Allowed))) => {
-                                reader = returned;
+                        let checked = {
+                            let context = context.clone();
+                            let channel_id = hint.channel_id.clone();
+                            runtime
+                                .read(move |connection| {
+                                    let now = SystemTime::now();
+                                    recheck(connection, &token_hash, now, &context, &channel_id)
+                                })
+                                .await
+                        };
+                        let (code, reason) = match checked {
+                            Ok(Recheck::Allowed) => {
                                 if send_json(&mut socket, &hint_frame(&hint)).await.is_err() {
                                     break;
                                 }
+                                continue;
                             }
-                            Ok((returned, Ok(Recheck::Skipped))) => {
-                                reader = returned;
-                            }
-                            Ok((_, Ok(Recheck::Expired))) => {
-                                let _ = close(&mut socket, CLOSE_TOKEN_EXPIRED, "token_expired")
-                                    .await;
-                                break;
-                            }
-                            Ok((_, Ok(Recheck::Lapsed))) => {
-                                let _ = close(&mut socket, CLOSE_POLICY, "membership_lapsed").await;
-                                break;
-                            }
-                            Ok((_, Err(_))) | Err(_) => {
-                                let _ = close(&mut socket, CLOSE_UNAVAILABLE, "stream_unavailable")
-                                    .await;
-                                break;
-                            }
-                        }
+                            Ok(Recheck::Skipped) => continue,
+                            Ok(Recheck::Expired) => (CLOSE_TOKEN_EXPIRED, "token_expired"),
+                            Ok(Recheck::Lapsed) => (CLOSE_POLICY, "membership_lapsed"),
+                            Err(_) => (CLOSE_UNAVAILABLE, "stream_unavailable"),
+                        };
+                        let _ = close(&mut socket, code, reason).await;
+                        break;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // The subscriber fell behind the bounded broadcast. The
@@ -658,28 +586,31 @@ fn close_reason(state: &Result<SocketState, AuthError>) -> (u16, &'static str) {
     }
 }
 
+async fn check(
+    runtime: &AuthRuntime,
+    token_hash: [u8; 32],
+    context: &AuthContext,
+) -> Result<SocketState, AuthError> {
+    let context = context.clone();
+    runtime
+        .read(move |connection| socket_state(connection, &token_hash, SystemTime::now(), &context))
+        .await
+}
+
 /// Check the socket's authorisation again and read which channels it may see
 /// now. `None` means the socket has been closed.
 async fn refresh(
     socket: &mut WebSocket,
-    mut reader: SocketReader,
+    runtime: &AuthRuntime,
     token_hash: [u8; 32],
     context: &AuthContext,
-) -> Option<(SocketReader, HashSet<String>)> {
-    let context = context.clone();
-    let checked = tokio::task::spawn_blocking(move || {
-        let result = reader.state(&token_hash, SystemTime::now(), &context);
-        (reader, result)
-    })
-    .await;
-    let (code, reason) = match checked {
-        Ok((reader, Ok(SocketState::Active(channels)))) => {
-            let visible = channels.into_iter().map(|channel| channel.channel_id);
-            return Some((reader, visible.collect()));
-        }
-        Ok((_, state)) => close_reason(&state),
-        Err(_) => close_reason(&Err(AuthError::Internal)),
-    };
+) -> Option<HashSet<String>> {
+    let state = check(runtime, token_hash, context).await;
+    if let Ok(SocketState::Active(channels)) = state {
+        let visible = channels.into_iter().map(|channel| channel.channel_id);
+        return Some(visible.collect());
+    }
+    let (code, reason) = close_reason(&state);
     let _ = close(socket, code, reason).await;
     None
 }
@@ -697,7 +628,7 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) -> Resul
 }
 
 /// Send one frame, or fail once `SEND_TIMEOUT` has passed. The caller drops the
-/// socket on failure, which also releases its database reader.
+/// socket on failure.
 async fn send<S>(socket: &mut S, message: Message) -> Result<(), ()>
 where
     S: futures_util::Sink<Message> + Unpin,

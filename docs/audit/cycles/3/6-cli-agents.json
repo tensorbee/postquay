@@ -1,0 +1,355 @@
+{
+ "checks_run": [
+  "Static code, test, skill, prompt, and documentation inspection only (sandbox is read-only with no network; did not compile, run cargo test, invoke the postquay binary, exercise interactive PTY/raw-mode prompts or signal forwarding, or launch live coding agents).",
+  "Verified review-context/findings.md, review-context/evidence.md, review-context/baseline.md, review-context/coverage.md, and all CLI/agent-relevant hunks in review-context/changes.diff against the current checkout."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "PQ-003",
+   "note": "Verified fixed: src/skills.rs::LOCK_WAIT raised to 30s with a clear error message, and tests/skills.rs::an_install_waits_for_another_one_to_finish holds .postquay/skills.lock for 3s to confirm the second install waits and succeeds."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-008",
+   "note": "Verified fixed: src/service.rs reply reject_fields accepts lease_id and fencing, src/contract.rs::REPLY_FIELDS documents them, and tests/claims.rs covers replying under an active claim."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-011",
+   "note": "Verified fixed: src/session.rs::Sessions::create evicts the oldest revoked grant before failing with session_limit, verified by unit test ended_sessions_do_not_use_up_the_limit."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-058",
+   "note": "Verified fixed: src/cli.rs implements for_a_person, explain, asked_for_help, command_help, and short_help; src/messages.rs::wrong_field names rejected fields without echoing values; covered by a_refusal_reads_as_a_sentence_for_a_person and every_command_explains_itself."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-059",
+   "note": "Verified fixed: docs/guide/index.html #team now explains choosing a password of at least 12 characters or a passkey."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-001",
+   "note": "Verified fixed: src/cli.rs::route blocks device, agent rename, and agent assign with operator_forbidden when has_session is true, and src/service.rs::dispatch_async rejects any non-agent command carrying a session token; tested by an_agent_session_cannot_change_computers_or_owners."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-002",
+   "note": "Verified fixed (also LC-007): src/bindings.rs::roster unpacks (..., origin, binding_count) matching SQL columns 9 and 10; regression test only_this_computers_agent_stands_for_a_remote_channel checks remote roster resolution."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-003",
+   "note": "Verified fixed: skills/postquay-coordinator/SKILL.md removed join-preview and operation_id drift; tests/guide.rs::skills_name_only_commands_that_exist validates all postquay commands in both bundled skills against help()."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-004",
+   "note": "Verified fixed: src/skills.rs::managed_roots scopes Selection::Default to manifest-recorded roots for update, uninstall, and preflight; tested by tests/skills.rs::update_and_uninstall_leave_another_programs_folder_alone."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-005",
+   "note": "Verified fixed: src/cli.rs::self_update_command returns confirmation_required when json is true without --yes before printing any preview (note: covered by code inspection; no dedicated PTY unit test for self update --json)."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-006",
+   "note": "Verified fixed: both src/cli.rs::service_exit_code and ErrorBody::exit_code delegate to domain::exit_code_for; tested by every_error_exits_the_same_way_wherever_it_was_found."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-007",
+   "note": "Verified fixed: src/cli/onboard.rs::run_agent passes folder.to_str() to session_launch; tests/onboard.rs runs postquay run pwd from inner/ and asserts the working directory ends with /inner."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-008",
+   "note": "Verified fixed: src/cli.rs::route_job and route_history check !json separately from Uuid::parse_str(job_id), returning invalid_payload for non-UUID IDs; tested by job_status_is_an_operator_json_route and routes_history_status_cancel_and_server_apply."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-009",
+   "note": "Verified fixed in core helpers (parse_command_args rejects duplicates and flag-like values; wants_json excludes run and stops at --), with remaining route-specific gaps tracked under CLI2-006 / CLI3-002."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-010",
+   "note": "Verified fixed (and refined in CLI2-002): checked_profiles polls only when web_link returns an auth refusal code, and free_profile keys uniqueness by organisation_id."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-011",
+   "note": "Verified fixed (and refined in CLI2-007): read_masked_line tracks over-length input and maps it to InvalidInput -> input_too_large while enforcing MAX_INVITATION."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-012",
+   "note": "Verified mostly fixed: server approve strips query/fragment and trailing slash, help() lists all agent verbs and fixes platform notes; minor residual schema/feature drift in docs/agents.md, docs/installation.md, and prompts/README.md is reported in CLI3-005."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-001",
+   "note": "Verified fixed: src/skills.rs::run only returns an unlocked preflight conflict when !project_root.join(MANIFEST_DIR).is_dir(); otherwise it acquires .postquay/skills.lock, reloads the manifest, and re-runs preflight; exercised by tests/skills.rs::an_install_waits_for_another_one_to_finish."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-002",
+   "note": "Verified fixed: src/cli/onboard.rs::run_connect defers free_profile and login_preflight until after exchange for --key-stdin without --profile, and skips logout on failure when !by_link; verified by tests/onboard.rs::a_key_connects_to_its_own_organisation."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-003",
+   "note": "Incomplete fix (reported as CLI3-001): self rollback, self update, uninstall, server setup, and connect now refuse prompts in --json mode, but route_channel still discards the --json switch for join, leave, account-leave, detach, reattach, archive, restore, and purge, so they still prompt (or enable raw mode) on a TTY when --json is passed."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-004",
+   "note": "Verified fixed: asked_for_help matches 1..=3 command words and skips run PROGRAM ... --help; wants_json excludes run and stops at --; verified by help_is_found_for_commands_of_three_words and every_command_explains_itself."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-005",
+   "note": "Verified fixed: src/session.rs::signals and run_to_end catch SIGINT/SIGQUIT (no-op) and forward SIGTERM/SIGHUP to the child PID while preserving SIG_IGN; tested by tests/lifecycle.rs::a_launcher_outlives_its_program."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-006",
+   "note": "Incomplete fix (reported as CLI3-002): FLAGS_WITH_VALUE omits --channel-id, route_legacy inventory omits flags_are_clear, route_legacy attach/detach/import/status silently drop --out, route_skills plan silently drops --force, and parse_message_args accepts duplicate --stdin/--json."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-007",
+   "note": "Verified fixed: read_masked_line uses a RawMode Drop guard to always restore terminal state, sets too_long on non-whitespace overflow past MAX_INVITATION, and read_invitation enforces trimmed.len() <= MAX_INVITATION."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-008",
+   "note": "Verified fixed in bundled skills/ and agent contract docs (features.wake, commands list, exit codes); minor residual stale text in docs/agents.md, docs/installation.md, and prompts/README.md reported in CLI3-005."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-009",
+   "note": "Verified fixed: src/service.rs::client_read_timeout now includes legacy_cutover_activate and covers every Deferred* command in dispatch_async and remote_command; unit test in src/service.rs checks all cutover commands and legacy_import against ipc::DEFERRED_READ_TIMEOUT."
+  },
+  {
+   "depth": "full",
+   "module": "src/main.rs",
+   "note": "Read in full (lines 1-54). Verified thin entry point delegating to cli::run."
+  },
+  {
+   "depth": "full",
+   "module": "src/cli.rs",
+   "note": "Read in full (lines 1-7556): routing, flag parsing, operator/agent boundary, interactive prompts, help/short_help/command_help, exit code mapping, and unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/cli/onboard.rs",
+   "note": "Read in full (lines 1-839): here, run, connect, name validation/disambiguation, key/link exchange, and unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/cli/server_admin.rs",
+   "note": "Read in full (lines 1-660): server setup, server approve, key creation/list/revoke, and interactive/JSON confirmation gates."
+  },
+  {
+   "depth": "full",
+   "module": "src/skills.rs",
+   "note": "Read in full (lines 1-1480): host roots, locking, manifest, plan/install/update/uninstall, conflict detection, and path safety."
+  },
+  {
+   "depth": "full",
+   "module": "src/session.rs",
+   "note": "Read in full (lines 1-1104): session tokens, grant store, eviction, subprocess launch, environment inheritance/isolation, and POSIX signal handling."
+  },
+  {
+   "depth": "full",
+   "module": "src/contract.rs",
+   "note": "Read in full (lines 1-471): protocol 1.1 capability block, allowed request fields, and wait bounds."
+  },
+  {
+   "depth": "full",
+   "module": "src/client/mod.rs",
+   "note": "Read in full (lines 1-410): hostname suggestion, profile/channel helpers, and client error mapping."
+  },
+  {
+   "depth": "full",
+   "module": "src/wake.rs",
+   "note": "Read in full (lines 1-2190): opt-in wake configuration, bounds, feature_value, and launcher invocation."
+  },
+  {
+   "depth": "partial",
+   "module": "src/service.rs",
+   "note": "Read CLI/agent dispatch and timeout paths (lines 1-4800, 6001-12400, 13201-14000, 15200-16000, 18201-20120, 28871-30470): client_read_timeout, dispatch_async, authorize_session, context_with_session, wait_command, history_policy_command, session_launch/revoke, and remote_command routing. Did not read internal sync worker/transport loops outside CLI/agent paths."
+  },
+  {
+   "depth": "partial",
+   "module": "src/bindings.rs",
+   "note": "Read lines 1-800 and 1300-2099: binding lookup, roster SQL projection, and remote session targeting."
+  },
+  {
+   "depth": "partial",
+   "module": "src/domain.rs",
+   "note": "Read lines 1-1600 of 1687: exit_code_for, handle validation, error codes, and domain invariants; skipped tail unit tests."
+  },
+  {
+   "depth": "partial",
+   "module": "src/self_update.rs",
+   "note": "Read lines 650-1600 and changes.diff hunks for self update, self rollback, and uninstall paths."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/people.rs",
+   "note": "Read lines 1-800 to cross-check key creation lifetime limits referenced by server_admin.rs."
+  },
+  {
+   "depth": "full",
+   "module": "skills/postquay/SKILL.md & skills/postquay-coordinator/SKILL.md",
+   "note": "Read both SKILL.md files and agents/openai.yaml manifests in full and checked all commands/capabilities against src/cli.rs and src/contract.rs."
+  },
+  {
+   "depth": "full",
+   "module": "prompts/README.md",
+   "note": "Read in full (lines 1-75). Found stale 'future live client with the handovers capability' text (CLI3-005)."
+  },
+  {
+   "depth": "full",
+   "module": "README.md",
+   "note": "Read in full (lines 1-126) and checked commands against src/cli.rs::help()."
+  },
+  {
+   "depth": "full",
+   "module": "docs/agents.md",
+   "note": "Read in full (all 214 lines) and cross-checked against src/cli.rs, src/contract.rs, src/skills.rs, and src/service.rs. Found residual stale schema numbers and 'future skills plan' note (CLI3-005)."
+  },
+  {
+   "depth": "full",
+   "module": "docs/coordination.md & docs/installation.md & docs/hld/17-keys-and-web-app.md",
+   "note": "Read in full to verify documented contracts, deliberate limits, and installation/schema statements."
+  },
+  {
+   "depth": "partial",
+   "module": "docs/guide/index.html & docs/guide/operator-reference.html",
+   "note": "Read operator-reference.html in full (lines 1-934) and all prose sections of index.html (#why through #status); skipped embedded base64 WebP image payloads."
+  },
+  {
+   "depth": "full",
+   "module": "tests/cli.rs, tests/onboard.rs, tests/skills.rs, tests/guide.rs, tests/agent_contract.rs, tests/service.rs",
+   "note": "Read all six integration test suites in full to check assertion strength and regression coverage for CLI and agent contracts."
+  },
+  {
+   "depth": "partial",
+   "module": "tests/lifecycle.rs, tests/claims.rs, tests/wake.rs, tests/exit_s09.rs",
+   "note": "Read targeted regression tests (including a_launcher_outlives_its_program and claim-reply tests) to verify earlier fixes."
+  }
+ ],
+ "findings": [
+  {
+   "category": "CLI and integration contracts",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/cli.rs::route_channel (lines 1574-1718), parse_command_args explicitly accepts the \"json\" switch for join, leave, account-leave, detach, reattach, archive, restore, and purge, but none of the ChannelCommand variants store json: bool and none of the handlers inspect JSON_OUTPUT. On a TTY without --yes/--confirm, channel_join (lines 4464-4527) calls read_invitation(false) (which prints a stderr prompt and enables raw terminal mode via read_masked_line) and then blocks on stdin().read_line() for [y/N]; channel_leave (lines 4606-4621), channel_account_leave (lines 4649-4661), channel_detach (line 4707), channel_reattach (line 4729), and channel_lifecycle_action (lines 4769-4784) likewise block on stdin().read_line(). By contrast, docs/agents.md (line 79) states: \"No prompts or coloured text in JSON mode\", and CLI2-003 fixed self update/rollback, uninstall, server setup, and connect to refuse with confirmation_required (exit 2) when --json is passed on a TTY. (Note also that wake configure requires --json while still prompting on a TTY without --yes, though docs/agents.md line 68 explicitly documents that exception.)",
+   "id": "CLI3-001",
+   "impact": "Incomplete fix of CLI2-003. Automation, scripts, IDE terminals, or operator wrappers running inside a PTY with --json expecting a machine-readable confirmation_required refusal hang indefinitely waiting for interactive terminal input (and for channel join, put the terminal into raw mode and print prose to stderr).",
+   "location": "src/cli.rs:1574-1718 (route_channel), src/cli.rs:4464-4796 (channel_join, channel_leave, channel_account_leave, channel_detach, channel_reattach, channel_lifecycle_action)",
+   "recommendation": "Thread json: bool (or consult a helper checking json || JSON_OUTPUT.load(Ordering::Relaxed)) into read_invitation and all mutating channel handlers so that whenever --json is passed without --stdin/--yes (or without --confirm for archive/restore/purge), the command immediately returns invitation_required / confirmation_required (exit 2) on stdout without prompting, entering raw mode, or printing interactive prose to stderr. For wake configure, either make --json optional for interactive TTY use and suppress prompts when --json is given, or explicitly document it as an exception to the global JSON-mode rule.",
+   "regression_risk": "low",
+   "reproduction": "1. Open an interactive terminal (or PTY test harness).\n2. Run `postquay channel join --profile ops --json` (or `postquay channel detach --profile ops --channel c --json`, `postquay channel leave --profile ops --channel c --json`, `postquay channel archive --profile ops --channel c --ticket T --json`).\n3. Observe that instead of returning a JSON `invitation_required` / `confirmation_required` error with exit code 2, the command writes an interactive prompt to stderr, enables raw mode (for join), and blocks waiting for keyboard input.",
+   "root_cause": "route_channel accepts `--json` solely so wants_json() enables JSON error/result formatting, then drops the switch instead of propagating it to the interactive confirmation gates implemented in the channel_* handlers.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Incomplete CLI2-003 fix: channel mutating commands discard --json and still prompt interactively on a TTY",
+   "tradeoffs": "Operators who previously ran `postquay channel detach ... --json` interactively in a terminal without `--yes` will need to either omit `--json` for interactive prompting or pass `--yes`/`--confirm` for non-interactive JSON automation, matching `connect`, `server setup`, `self update`, `self rollback`, and `uninstall`.",
+   "verification": "Add PTY integration tests (or injectable is_terminal/json unit tests) asserting that `channel join|leave|account-leave|detach|reattach|archive|restore|purge` with `--json` and without `--stdin`/`--yes`/`--confirm` exit 2 with `invitation_required` or `confirmation_required` JSON on stdout and never block on stdin."
+  },
+  {
+   "category": "CLI and integration contracts",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "1) src/cli.rs::FLAGS_WITH_VALUE (lines 1456-1487) does not include \"--channel-id\", and route_legacy \"inventory\" (lines 2728-2777) never calls flags_are_clear(args). Thus `args.get(index + 1)` unconditionally consumes the next flag token as the value of `--share` or `--channel-id`.\n2) src/cli.rs::route_legacy \"attach\" | \"detach\" | \"status\" | \"import\" (lines 2827-2912) parses flags via parse_legacy_flags (which accepts `--out PATH` for cutover rollback-export) and explicitly rejects unused fields (`accept_unresolved`, `dry_run`, `role`, `share`, `map`), but never checks `parsed.out.is_some()`, silently ignoring `--out PATH` on attach, detach, import, and status.\n3) src/cli.rs::route_skills (lines 2706-2716) checks `if action == Action::Uninstall && force` but does not reject `force` for `Action::Plan`, silently discarding `--force` on `postquay skills plan`.\n4) src/cli.rs::parse_message_args (lines 3580-3608) omits `flags_are_clear(args)`, allowing duplicate `--stdin` and `--json` switches on `agent send`, `agent reply`, and `agent resolve` (whereas `agent inbox` and `agent wait` reject duplicate switches).",
+   "id": "CLI3-002",
+   "impact": "Incomplete fix of CLI2-006. A missing value after `--share` in `legacy inventory` treats the next flag (e.g., `--channel-id` or `--json`) as a filesystem path, producing misleading errors (`legacy_share_unavailable` or `json_required` instead of `invalid_request`), and callers passing invalid flags (`--out` on legacy attach/detach/import/status, `--force` on skills plan, duplicate switches on agent send/reply/resolve) get silent acceptance instead of deterministic refusal.",
+   "location": "src/cli.rs:1456-1487 (FLAGS_WITH_VALUE), src/cli.rs:2706-2716 (route_skills), src/cli.rs:2728-2912 (route_legacy), src/cli.rs:3580-3608 (parse_message_args)",
+   "recommendation": "Add `\"--channel-id\"` to `FLAGS_WITH_VALUE`; call `flags_are_clear(&args[1..])` in `route_legacy` `\"inventory\"` (and reject `--`-prefixed flag values consistently); reject `parsed.out.is_some()` in `route_legacy` `\"attach\" | \"detach\" | \"status\" | \"import\"`; reject `force` when `matches!(action, Action::Plan | Action::Uninstall)` in `route_skills`; and call `flags_are_clear(args)` (or track duplicate `--stdin`/`--json`) in `parse_message_args`.",
+   "regression_risk": "low",
+   "reproduction": "1. `postquay legacy inventory --share --channel-id --json` routes to `LegacyCommand::Inventory { share: \"--channel-id\", channel_id: None }` and executes `legacy::inventory(Path::new(\"--channel-id\"), None)` instead of returning `invalid_request`.\n2. `postquay legacy inventory --share --json` consumes `\"--json\"` as `share` and returns `json_required` instead of `invalid_request`.\n3. `postquay legacy status --out /tmp/x --json` (and `attach`, `detach`, `import`) succeeds and silently ignores `--out /tmp/x`.\n4. `postquay skills plan --host codex --force --json` succeeds and silently ignores `--force`.\n5. `postquay agent send --stdin --stdin --json --json` passes argument parsing instead of failing with `invalid_request`.",
+   "root_cause": "CLI2-006 added `flags_are_clear` to most hand-written parsers, but missed `route_legacy` `\"inventory\"` and `parse_message_args`, omitted `--channel-id` from `FLAGS_WITH_VALUE`, and left per-subcommand unused-field checks incomplete for `parsed.out` and `SkillsCommand::Plan`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "Incomplete CLI2-006 fix: legacy inventory skips flag validation and several routes silently drop unsupported or duplicate flags",
+   "tradeoffs": "Scripts relying on accidental acceptance of ignored flags (`--out`, `--force` on `plan`, duplicate `--stdin`/`--json`) will now receive exit 2, which matches the documented strict CLI contract.",
+   "verification": "Add unit tests in `src/cli.rs` covering `legacy inventory --share --channel-id --json`, `legacy inventory --share --json`, `legacy attach|detach|import|status --out /tmp/x --json`, `skills plan --force --json`, and `agent send --stdin --stdin --json`, asserting exit 2 (`invalid_request` / `unsupported_command`)."
+  },
+  {
+   "category": "CLI and integration contracts",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/cli.rs::route_history (lines 2044-2050):\n```rust\n// `--interval off` disables the policy; `--enable` cannot be paired\n// with `off`.\nlet enabled = enable && interval != Some(0);\n```\nLine 2033 already enforces `if enable == disable { return Route::Failure(ErrorBody::invalid_request()); }`, so when an operator runs `postquay history policy --channel c --scope server --profile p --enable --interval off --confirm \"...\" --json`, `enable` is `true` and `interval` is `Some(0)`. Rather than refusing the contradictory flags, `route_history` silently computes `enabled = false` and sends `{ enabled: false, interval_seconds: 0 }` to `src/service.rs::history_policy_command`, which disables the local policy or revokes/disables the server retention policy.",
+   "id": "CLI3-003",
+   "impact": "An operator who mistypes `--interval off` while explicitly requesting `--enable` silently gets the opposite action (disabling or revoking an active retention policy) with a successful exit 0 instead of an explicit `invalid_request` refusal.",
+   "location": "src/cli.rs:2044-2050 (route_history)",
+   "recommendation": "Explicitly refuse the conflicting combination before constructing the route:\n`if enable && interval == Some(0) { return Route::Failure(ErrorBody::invalid_request()); }`\nand then pass `enabled: enable`.",
+   "regression_risk": "low",
+   "reproduction": "Run `postquay history policy --channel pilot --scope local --enable --interval off --json`. `route()` returns `Route::History(HistoryCommand::Policy { enabled: false, interval_seconds: Some(0), .. })` and disables the policy instead of failing with `invalid_request` (exit 2).",
+   "root_cause": "The implementer documented in the comment that `--enable` cannot be paired with `off`, but encoded it as a boolean conjunction (`enable && interval != Some(0)`) rather than an error check.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "history policy --enable --interval off silently disables the policy instead of refusing conflicting flags",
+   "tradeoffs": "None; rejecting mutually exclusive flags prevents unintended state changes and aligns the implementation with its own comment.",
+   "verification": "Add a unit test in `src/cli.rs` asserting `route(&args(&[\"history\", \"policy\", \"--channel\", \"pilot\", \"--scope\", \"local\", \"--enable\", \"--interval\", \"off\", \"--json\"]), false)` returns `Route::Failure` with `code == \"invalid_request\"`."
+  },
+  {
+   "category": "UI, UX, usability and accessibility",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/cli/onboard.rs::run_here (lines 654-671):\n- Non-interactive retry on conflict:\n  ```rust\n  \"agent_name_taken\" | \"agent_name_conflict\" if !tried_with_name => {\n      tried_with_name = true;\n      let host = short_name(&client::suggested_hostname(), \"agent\");\n      agent = short_name(&format!(\"{agent}-{host}\"), \"agent\");\n  }\n  ```\n- `short_name` (lines 579-599) calls `handle_for(text)` which truncates via `.take(32)`. When `agent` is already 32 characters long (the valid maximum), `format!(\"{agent}-{host}\")` truncated to 32 characters produces the exact same `agent` string, so the retry invokes `service::channel_open` with the identical taken name and fails with `agent_name_taken`.\n- Interactively (lines 661 and 670), `ask_name(\"Name this agent\", &format!(\"{agent}-2\"))` and `ask_name(\"Name this channel\", &format!(\"{channel}-2\"))` offer a 34-character default when the base name is 32 characters; if the user presses Enter to accept the default, `ask_name` runs `handle_for` on the 34-character string (which rejects lengths > 32) and prints an error prompt telling the user the suggested default is invalid.",
+   "id": "CLI3-004",
+   "impact": "In directories (or with `--agent`/`--channel` values) whose normalized handle is 32 characters long, `postquay here --yes` fails to auto-disambiguate an agent name collision across machines, and interactive `postquay here` proposes an invalid default name that fails validation when accepted with Enter.",
+   "location": "src/cli/onboard.rs:579-599 (short_name), src/cli/onboard.rs:654-671 (run_here)",
+   "recommendation": "Add a bounded suffix helper (e.g., `with_suffix(base: &str, suffix: &str) -> String`) that truncates `base` (trimming any trailing `-`/`_`) to at most `32 - 1 - suffix.len()` bytes before appending `-{suffix}` (keeping `suffix` bounded so the total is always `<= 32` and strictly different from `base`). Use it both for the `-{host}` auto-disambiguation and for the interactive `-2` defaults.",
+   "regression_risk": "low",
+   "reproduction": "1. Bind a folder whose name is 32 valid handle characters (e.g., `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`) to a shared channel on one machine, or create that agent name on the channel first.\n2. In a second folder with the same 32-char name, run `postquay here --yes --channel shared`.\n3. `channel_open` returns `agent_name_taken`, `short_name(&format!(\"{agent}-{host}\"), \"agent\")` returns the identical 32-char `agent`, and the retry fails with `agent_name_taken` instead of binding `aaaa...-<host>`.\n4. Without `--yes`, `postquay here` prints `Name this agent [aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2]: `; pressing Enter rejects the suggested default as longer than 32 characters.",
+   "root_cause": "`short_name` truncates from the right (`.take(32)`), discarding any suffix appended to a 32-character prefix, and interactive `-2` suggestions do not trim the prefix to stay within the 32-character handle limit.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "postquay here name-conflict disambiguation truncates away the suffix on 32-character names",
+   "tradeoffs": "Long 32-character base names lose a few trailing characters when a suffix is appended on conflict, which is preferable to retrying an identical colliding name or offering an invalid interactive default.",
+   "verification": "Add unit tests in `src/cli/onboard.rs` verifying that `with_suffix(\"a\".repeat(32), \"laptop\")` and `with_suffix(\"a\".repeat(32), \"2\")` return valid handles of length `<= 32` that end with the suffix and differ from the input."
+  },
+  {
+   "category": "CLI and integration contracts",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "1) docs/agents.md (line 55, F-062): states \"so local stays at journal 19 and server at 015 (S11-R2)\", whereas the current codebase is at local journal schema 20 and server migration 18 (already updated in docs/guide/operator-reference.html and docs/guide/index.html).\n2) docs/agents.md (line 49, end of F-048): retains a stale sentence \"A future `skills plan` should show target paths, conflicts and diffs before installing.\" right before F-050 documents the shipped `skills plan` command.\n3) docs/installation.md (lines 65, 76, 78): still states \"server 015 and local 019\" and \"The local journal stays at 19 and the server at 015\", directly contradicting line 40 of the same file (\"schema 20\").\n4) prompts/README.md (line 41): still states \"They require a future live client with the handovers capability\" although handovers and the live client are implemented in protocol 1.1.",
+   "id": "CLI3-005",
+   "impact": "Residual documentation drift from CLI-012 / CLI2-008 / WT2-09. Operators and integrators checking schema expectations in docs/installation.md or docs/agents.md see conflicting schema versions (19 vs 20, 015 vs 018) and stale \"future\" notes for shipped features (`skills plan`, handovers).",
+   "location": "docs/agents.md:49,55; docs/installation.md:65,76,78; prompts/README.md:41",
+   "recommendation": "Update the stale schema version references in docs/agents.md and docs/installation.md to match the current schemas (or clarify that those were historical sprint-specific no-migration notes), remove the stale \"future `skills plan`\" sentence in docs/agents.md, and update prompts/README.md to reflect that the live client with handovers is implemented.",
+   "regression_risk": "low",
+   "reproduction": "Read docs/agents.md lines 49 and 55, docs/installation.md lines 40, 65, 76, and 78, and prompts/README.md line 41 and compare against docs/guide/index.html (`journal: ok schema 20`) and docs/guide/operator-reference.html (server schema 18, local journal 20).",
+   "root_cause": "Incremental feature and schema updates updated the operator guide and test-checked sections, leaving earlier inline notes in docs/agents.md, docs/installation.md, and prompts/README.md unsynchronized.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "Residual schema-version and 'future feature' documentation drift in docs/agents.md, docs/installation.md, and prompts/README.md",
+   "tradeoffs": "None; purely aligns documentation with the shipped binary and schemas.",
+   "verification": "Inspect the four locations and run `cargo test --test guide` to confirm guide/command cross-checks remain green."
+  }
+ ],
+ "limitations": [
+  "Read-only, network-disabled review sandbox prevented compiling the crate, running `cargo test`, executing CLI binaries, testing PTY/raw-mode behavior (`read_masked_line`, interactive prompts, POSIX signal forwarding in `session.rs`), or running live coding agents (`codex`, `claude`, `opencode`, `omp`).",
+  "Did not audit non-CLI domains in depth (web frontend, TUI rendering, remote HTTP server handlers beyond `server/people.rs` key bounds, and sync engine internals beyond CLI/service dispatch and timeout boundaries).",
+  "macOS and Linux platform-specific runtime paths (launchd/systemd supervisor, keychain integration, PTY signal delivery) were inspected statically only."
+ ],
+ "release_blockers": [],
+ "strengths": [
+  "Strong defense-in-depth agent/operator privilege boundary: `src/cli.rs::route` blocks operator commands whenever a session token is present, and `src/service.rs::dispatch_async` independently enforces `!agent_command && value.get(\"session\").is_some() => operator_forbidden` on the daemon side.",
+  "Complete IPC timeout alignment: every deferred local and remote command in `dispatch_async` and `remote_command` (including all six `legacy cutover` subcommands and `legacy import`) is mapped in `src/service.rs::client_read_timeout` with a unit test preventing regressions.",
+  "Well-hardened project-local skill installer (`src/skills.rs`): advisory file locking with a 30s wait (`LOCK_WAIT`), locked manifest re-read and re-preflight to prevent TOCTOU races (`CLI2-001`), strict symlink/escape checks, digest verification before overwrite/removal, and scoping default update/uninstall strictly to manifest-owned roots (`CLI-004`).",
+  "Clean, POSIX-safe agent subprocess launcher (`src/session.rs`): preserves inherited `SIG_IGN`, catches `SIGINT`/`SIGQUIT` so the wrapper outlives interactive Ctrl-C, forwards `SIGTERM`/`SIGHUP` to the child, strips/injects session credentials safely, and evicts oldest revoked sessions before hitting `MAX_SESSIONS`.",
+  "Unified error exit-code mapping (`domain::exit_code_for`) shared across local CLI validation and daemon responses, clear human-readable terminal formatting (`for_a_person` / `explain`), and automated doc/skill verification in `tests/guide.rs` ensuring bundled skills only reference real CLI commands.",
+  "Onboarding key exchange (`src/cli/onboard.rs::run_connect`) cleanly isolates multi-organisation profiles on the same server by resolving the server-returned organisation before profile selection and avoiding destructive logout of existing profiles on failed key exchange (`CLI2-002`)."
+ ],
+ "summary": "Cycle 3 pass 6-cli-agents (CLI and agent integration) verified all 26 earlier findings relevant to this area (PQ-003/008/011/058/059, CLI-001..012, CLI2-001..009) and reviewed the full CLI, onboarding, skills, session launcher, service dispatch/timeout boundaries, bundled skills, prompts, and user/agent docs afresh. Twenty-three earlier fixes are verified complete and sound, with no P0 or P1 release blockers remaining. Two cycle-2 fixes are partially incomplete\u2014channel mutating commands still discard `--json` and prompt interactively on a TTY (CLI3-001, P2, incomplete CLI2-003), and several legacy/skills/agent routes still omit flag validation or silently ignore unused/duplicate flags (CLI3-002, P3, incomplete CLI2-006). Three fresh P3 defects were also confirmed: `history policy --enable --interval off` silently disables the policy instead of refusing the contradictory flags (CLI3-003), `postquay here` name-conflict disambiguation truncates away its suffix on 32-character names (CLI3-004), and minor residual schema-version / \"future feature\" drift remains in `docs/agents.md`, `docs/installation.md`, and `prompts/README.md` (CLI3-005). All checks were static code and documentation inspection only because the sandbox is read-only with no network."
+}

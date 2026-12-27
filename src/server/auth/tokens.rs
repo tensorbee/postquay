@@ -82,34 +82,132 @@ pub fn is_well_formed(secret: &str, prefix: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// Whether this server ever gave out a refresh secret. Anybody can send one, so
-/// this is asked on a reader before the single writer is given the request.
-pub fn is_known(connection: &Connection, refresh_secret: &str) -> Result<bool, AuthError> {
+/// Why a refresh secret gives no new token, and what has to be revoked first.
+struct Refusal {
+    error: AuthError,
+    revokes: bool,
+    revokes_grant: bool,
+}
+
+fn refusal(row: &RefreshRow, now_text: &str) -> Option<Refusal> {
+    let only = |error| {
+        Some(Refusal {
+            error,
+            revokes: false,
+            revokes_grant: false,
+        })
+    };
+    let revoking = |error, revokes_grant| {
+        Some(Refusal {
+            error,
+            revokes: true,
+            revokes_grant,
+        })
+    };
+    // Removal also revokes every grant, so report the account's state first.
+    if row.membership_state.as_deref() != Some("active") {
+        return only(AuthError::AccountDisabled);
+    }
+    // A revoked organisation grant never mints a token. An administrator
+    // revocation is `device_revoked`; a grant revoked by reuse detection keeps
+    // F-019's `grant_revoked` contract.
+    if row.grant_state.as_deref() != Some("active") {
+        return revoking(
+            if row.grant_revoked_by.is_some() {
+                AuthError::DeviceRevoked
+            } else {
+                AuthError::GrantRevoked
+            },
+            false,
+        );
+    }
+    if row.consumed_at.is_some() {
+        return revoking(AuthError::RefreshReuse, true);
+    }
+    if row.revoked_at.is_some() || row.device_revoked_at.is_some() {
+        return revoking(AuthError::GrantRevoked, false);
+    }
+    if row.key_revoked_at.is_some() {
+        return only(AuthError::DeviceRevoked);
+    }
+    let over = |expires_at: &String| expires_at.as_str() <= now_text;
+    if over(&row.expires_at) || row.key_expires_at.as_ref().is_some_and(over) {
+        return only(AuthError::TokenExpired);
+    }
+    None
+}
+
+/// The answer to a refresh that changes nothing, or `None` when the writer is
+/// needed. Anybody can send a secret, made up or long revoked, so this is asked
+/// on a reader before the single writer is given the request.
+pub fn settled_refresh(
+    connection: &Connection,
+    refresh_secret: &str,
+    now: SystemTime,
+) -> Result<Option<AuthError>, AuthError> {
+    let Some(row) = refresh_row(connection, refresh_secret)? else {
+        return Ok(Some(AuthError::InvalidToken));
+    };
+    let Some(refusal) = refusal(&row, &rfc3339_utc(now)) else {
+        return Ok(None);
+    };
+    let writes = refusal.revokes_grant
+        || (refusal.revokes && has_credentials(connection, &row.device_id, &row.org_id)?);
+    Ok((!writes).then_some(refusal.error))
+}
+
+/// The same for a sign-out: one with nothing left to revoke has succeeded.
+pub fn settled_logout(
+    connection: &Connection,
+    refresh_secret: &str,
+    _now: SystemTime,
+) -> Result<Option<Result<(), AuthError>>, AuthError> {
+    let Some((device_id, org_id)) = secret_owner(connection, refresh_secret)? else {
+        return Ok(Some(Err(AuthError::InvalidToken)));
+    };
+    Ok((!has_credentials(connection, &device_id, &org_id)?).then_some(Ok(())))
+}
+
+fn secret_owner(
+    connection: &Connection,
+    refresh_secret: &str,
+) -> Result<Option<(String, String)>, AuthError> {
     connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM refresh_credentials WHERE refresh_hash = ?1)",
+            "SELECT device_id, org_id FROM refresh_credentials WHERE refresh_hash = ?1",
             params![hash_secret(refresh_secret).as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)
+}
+
+/// Whether `revoke_device_credentials` would still change something.
+fn has_credentials(
+    connection: &Connection,
+    device_id: &str,
+    org_id: &str,
+) -> Result<bool, AuthError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM refresh_credentials
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM access_tokens
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM web_sessions
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM web_links WHERE device_id = ?1 AND org_id = ?2)",
+            params![device_id, org_id],
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)
 }
 
-/// Rotate a refresh secret. A consumed or revoked secret revokes every active
-/// credential and access token for the device before returning an error.
-pub fn refresh(
-    connection: &mut Connection,
+fn refresh_row(
+    connection: &Connection,
     refresh_secret: &str,
-    now: SystemTime,
-    access_ttl: Duration,
-    refresh_ttl: Duration,
-) -> Result<IssuedCredentials, AuthError> {
-    let now_text = rfc3339_utc(now);
-    let hash = hash_secret(refresh_secret);
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| AuthError::Internal)?;
-
-    let row = transaction
+) -> Result<Option<RefreshRow>, AuthError> {
+    connection
         .query_row(
             "SELECT r.grant_id, r.device_id, r.account_id, r.org_id, r.consumed_at,
                     r.revoked_at, r.expires_at, r.authenticated_at, a.username, a.issuer, a.subject,
@@ -126,7 +224,7 @@ pub fn refresh(
              LEFT JOIN org_memberships m
                  ON m.org_id = r.org_id AND m.account_id = r.account_id
              WHERE r.refresh_hash = ?1",
-            params![hash.as_slice()],
+            params![hash_secret(refresh_secret).as_slice()],
             |row| {
                 Ok(RefreshRow {
                     grant_id: row.get(0)?,
@@ -155,47 +253,33 @@ pub fn refresh(
             },
         )
         .optional()
-        .map_err(|_| AuthError::Internal)?
-        .ok_or(AuthError::InvalidToken)?;
+        .map_err(|_| AuthError::Internal)
+}
 
-    // Removal also revokes every grant, so report the account's state first.
-    if row.membership_state.as_deref() != Some("active") {
-        return Err(AuthError::AccountDisabled);
-    }
-    // A revoked organisation grant never mints a token. An administrator
-    // revocation is `device_revoked`; a grant revoked by reuse detection keeps
-    // F-019's `grant_revoked` contract.
-    if row.grant_state.as_deref() != Some("active") {
-        revoke_device_credentials(&transaction, &row.device_id, &row.org_id, &now_text)?;
-        transaction.commit().map_err(|_| AuthError::Internal)?;
-        return Err(if row.grant_revoked_by.is_some() {
-            AuthError::DeviceRevoked
-        } else {
-            AuthError::GrantRevoked
-        });
-    }
+/// Rotate a refresh secret. A consumed or revoked secret revokes every active
+/// credential and access token for the device before returning an error.
+pub fn refresh(
+    connection: &mut Connection,
+    refresh_secret: &str,
+    now: SystemTime,
+    access_ttl: Duration,
+    refresh_ttl: Duration,
+) -> Result<IssuedCredentials, AuthError> {
+    let now_text = rfc3339_utc(now);
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| AuthError::Internal)?;
 
-    if row.consumed_at.is_some() {
-        revoke_grant(&transaction, &row.device_id, &row.org_id, &now_text)?;
-        revoke_device_credentials(&transaction, &row.device_id, &row.org_id, &now_text)?;
-        transaction.commit().map_err(|_| AuthError::Internal)?;
-        return Err(AuthError::RefreshReuse);
-    }
-    if row.revoked_at.is_some() || row.device_revoked_at.is_some() {
-        revoke_device_credentials(&transaction, &row.device_id, &row.org_id, &now_text)?;
-        transaction.commit().map_err(|_| AuthError::Internal)?;
-        return Err(AuthError::GrantRevoked);
-    }
-    if row.key_revoked_at.is_some() {
-        return Err(AuthError::DeviceRevoked);
-    }
-    if row.expires_at <= now_text
-        || row
-            .key_expires_at
-            .as_ref()
-            .is_some_and(|expires_at| *expires_at <= now_text)
-    {
-        return Err(AuthError::TokenExpired);
+    let row = refresh_row(&transaction, refresh_secret)?.ok_or(AuthError::InvalidToken)?;
+    if let Some(refusal) = refusal(&row, &now_text) {
+        if refusal.revokes_grant {
+            revoke_grant(&transaction, &row.device_id, &row.org_id, &now_text)?;
+        }
+        if refusal.revokes {
+            revoke_device_credentials(&transaction, &row.device_id, &row.org_id, &now_text)?;
+            transaction.commit().map_err(|_| AuthError::Internal)?;
+        }
+        return Err(refusal.error);
     }
 
     let new_grant_id = Uuid::new_v4().to_string();
@@ -266,20 +350,12 @@ pub fn logout(
     now: SystemTime,
 ) -> Result<(), AuthError> {
     let now_text = rfc3339_utc(now);
-    let hash = hash_secret(refresh_secret);
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
 
-    let row: Option<(String, String)> = transaction
-        .query_row(
-            "SELECT device_id, org_id FROM refresh_credentials WHERE refresh_hash = ?1",
-            params![hash.as_slice()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| AuthError::Internal)?;
-    let (device_id, org_id) = row.ok_or(AuthError::InvalidToken)?;
+    let (device_id, org_id) =
+        secret_owner(&transaction, refresh_secret)?.ok_or(AuthError::InvalidToken)?;
 
     // Logout revokes the device's credentials for the pinned organisation
     // only. The membership and its grant are unaffected, so another

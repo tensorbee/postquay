@@ -106,6 +106,11 @@ pub fn find_by_name(
         .map_err(ProfileError::from)
 }
 
+/// Whether an administrator ended this sign-in, rather than it running out.
+pub fn is_revoked(last_error: Option<&str>) -> bool {
+    matches!(last_error, Some("device_revoked" | "grant_revoked"))
+}
+
 pub fn find_by_id(
     connection: &Connection,
     profile_id: &str,

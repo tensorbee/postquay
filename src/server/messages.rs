@@ -263,17 +263,27 @@ pub fn publish_with_hints(
 
     // The session must belong to this caller's account, device and agent. The
     // agent must still be active in the channel with an active membership.
-    let session: Option<(String, String, String, String)> = transaction
+    // An ended session sends nothing new, yet it still gets the receipt of what
+    // it sent, and hears first that the channel closed or moved on.
+    let session: Option<(String, String, String, String, bool)> = transaction
         .query_row(
-            "SELECT agent_id, account_id, device_id, org_id FROM agent_sessions
-             WHERE session_id = ?1 AND channel_id = ?2
-               AND ended_at IS NULL AND revoked_at IS NULL",
+            "SELECT agent_id, account_id, device_id, org_id, ended_at IS NOT NULL
+             FROM agent_sessions
+             WHERE session_id = ?1 AND channel_id = ?2 AND revoked_at IS NULL",
             params![input.session_id, channel.channel_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    let Some((agent_id, session_account, session_device, session_org)) = session else {
+    let Some((agent_id, session_account, session_device, session_org, ended)) = session else {
         return Err(AuthError::SessionClosed);
     };
     if session_account != context.account_id
@@ -361,6 +371,9 @@ pub fn publish_with_hints(
     }
     if channel.generation != input.generation {
         return Err(AuthError::StaleGeneration);
+    }
+    if ended {
+        return Err(AuthError::SessionClosed);
     }
 
     let (parent_id, thread_id, recipient_id) = if let Some(parent_id) = &input.reply_to {
@@ -1280,6 +1293,13 @@ mod tests {
                 params![fixture.channel_id],
             )
             .expect("generation");
+        // An archive also ends the session that sent it.
+        connection
+            .execute(
+                "UPDATE agent_sessions SET ended_at = '2026-01-01T00:00:00Z' WHERE session_id = ?1",
+                params![fixture.admin_session.session_id],
+            )
+            .expect("end session");
         let replay = publish(
             &mut connection,
             &fixture.admin,

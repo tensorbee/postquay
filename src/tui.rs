@@ -946,6 +946,12 @@ impl CoordinationView {
             .map(|items| {
                 items
                     .iter()
+                    .filter(|item| {
+                        crate::workers::receipt_is_for(
+                            item,
+                            value.get("self_agent_id").and_then(Value::as_str),
+                        )
+                    })
                     .filter_map(|item| {
                         Some(ReceiptView {
                             event_id: item.get("event_id")?.as_str()?.to_owned(),
@@ -2046,7 +2052,11 @@ pub enum CoordFormKind {
     /// Z: edit a local or server retention policy (F-048). `server_channel`
     /// is the server's short name used in the `POLICY` phrase; it is empty for
     /// a local policy.
-    HistoryPolicy { server_channel: String },
+    HistoryPolicy {
+        server_channel: String,
+        /// The channel's ID on the server, not the one this computer uses.
+        server_channel_id: String,
+    },
     /// W: the typed DISABLE confirmation for one binding's host wake (F-051).
     WakeDisableConfirm { binding_id: String },
     /// Settings -> Updates: the typed UPDATE confirmation (F-062).
@@ -2093,7 +2103,11 @@ impl CoordForm {
     /// `None` for a local policy or an incomplete server form. The phrase uses
     /// the server's short channel name and the immutable ID prefix (S8-R3).
     pub fn history_policy_phrase(&self) -> Option<String> {
-        let CoordFormKind::HistoryPolicy { server_channel } = &self.kind else {
+        let CoordFormKind::HistoryPolicy {
+            server_channel,
+            server_channel_id,
+        } = &self.kind
+        else {
             return None;
         };
         let scope = self.fields.first()?.value.trim().to_lowercase();
@@ -2105,7 +2119,7 @@ impl CoordForm {
             "yes" | "true" | "on"
         );
         let interval = self.fields.get(3)?.value.trim().to_lowercase();
-        let id8 = self.channel_id.get(..8)?;
+        let id8 = server_channel_id.get(..8)?;
         if enabled && interval != "off" {
             let seconds = crate::retention::parse_age_seconds(self.fields.get(2)?.value.trim())?;
             if seconds < 86_400 || seconds % 86_400 != 0 {
@@ -3059,10 +3073,17 @@ impl LiveState {
         if self.overflow_reason.is_some() {
             return Some("Snapshot overflow · refresh before changing local state.");
         }
-        if self.too_small {
-            return Some("Resize to 60×16+ before changing local state.");
-        }
-        self.settling_block()
+        self.update_block()
+    }
+
+    fn size_block(&self) -> Option<&'static str> {
+        self.too_small
+            .then_some("Resize to 60×16+ before changing local state.")
+    }
+
+    /// Updating and rolling back work without the local service.
+    fn update_block(&self) -> Option<&'static str> {
+        self.size_block().or_else(|| self.settling_block())
     }
 
     fn settling_block(&self) -> Option<&'static str> {
@@ -3077,10 +3098,10 @@ impl LiveState {
 
     /// Why this action may not start now. Updating and rolling back work without
     /// the local service, and a rollback may be the way to get it running again,
-    /// so they wait only for an action that has not settled.
+    /// so they need only a visible question and no action that has not settled.
     fn block_for(&self, action: &OperatorAction) -> Option<&'static str> {
         match action {
-            OperatorAction::UpdateApply | OperatorAction::RollbackApply => self.settling_block(),
+            OperatorAction::UpdateApply | OperatorAction::RollbackApply => self.update_block(),
             action if action.is_mutation() => self.mutation_block(),
             _ => None,
         }
@@ -3352,7 +3373,53 @@ impl LiveState {
         }
     }
 
+    /// Whether somebody still waits for this preview. One that arrives after its
+    /// view was closed, or was opened for another channel, must not ask for a
+    /// confirmation there, and must not start what was called off.
+    fn awaits(&self, action: &OperatorAction) -> bool {
+        let is_target = |target: &Option<(String, String, String)>, name: &str, owner: &str| {
+            target
+                .as_ref()
+                .is_some_and(|(_, channel, profile)| channel == name && profile == owner)
+        };
+        match action {
+            OperatorAction::JoinPreview {
+                profile,
+                invitation,
+            } => {
+                self.view == LiveView::Join
+                    && self
+                        .pending_join
+                        .as_ref()
+                        .is_some_and(|(owner, secret)| owner == profile && secret == invitation)
+            }
+            OperatorAction::LifecyclePreview {
+                channel, profile, ..
+            } => {
+                self.view == LiveView::Lifecycle
+                    && is_target(&self.lifecycle_target, channel, profile)
+            }
+            OperatorAction::HistoryPreview {
+                channel,
+                profile,
+                scope,
+            } => {
+                self.view == LiveView::History
+                    && self.history_scope == *scope
+                    && is_target(&self.history_target, channel, profile)
+            }
+            OperatorAction::UpdateCheck | OperatorAction::RollbackPreview => {
+                self.view == LiveView::Updates
+            }
+            _ => true,
+        }
+    }
+
     pub fn apply_action(&mut self, action: &OperatorAction, outcome: ActionOutcome) {
+        if !self.awaits(action) {
+            self.action_uncertain = false;
+            return;
+        }
         self.action_error = !outcome.ok;
         self.action_uncertain = outcome.uncertain;
         self.action_notice = Some(outcome.message.clone());
@@ -4290,6 +4357,11 @@ impl LiveState {
                 self.history_policy_error = None;
                 self.history_policy_loading = false;
                 self.history_target = None;
+                self.history_loading = false;
+                self.history_apply_after_preview = false;
+                self.history_trim_after_preview = false;
+                self.lifecycle_loading = false;
+                self.pending_action = None;
                 self.clear_join();
                 self.update_status = None;
                 self.update_check = None;
@@ -4779,8 +4851,18 @@ impl LiveState {
         let server_channel = policy
             .and_then(|policy| policy.channel.clone())
             .unwrap_or_else(|| channel.clone());
+        let server_channel_id = self
+            .snapshot
+            .iter()
+            .flat_map(|snapshot| &snapshot.channels)
+            .find(|known| known.id == channel_id)
+            .and_then(|known| known.remote_channel_id.clone())
+            .unwrap_or_default();
         self.coord_form = Some(CoordForm {
-            kind: CoordFormKind::HistoryPolicy { server_channel },
+            kind: CoordFormKind::HistoryPolicy {
+                server_channel,
+                server_channel_id,
+            },
             fields: vec![
                 CoordField {
                     label: "Scope (local/server)",
@@ -5621,7 +5703,7 @@ impl LiveState {
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
                 }
-                if let Some(reason) = self.settling_block() {
+                if let Some(reason) = self.update_block() {
                     form.error = reason.to_owned();
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
@@ -5646,7 +5728,7 @@ impl LiveState {
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
                 }
-                if let Some(reason) = self.settling_block() {
+                if let Some(reason) = self.update_block() {
                     form.error = reason.to_owned();
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
@@ -7795,17 +7877,66 @@ mod tests {
         );
     }
 
+    /// Esc says that nothing changed, so nothing may change afterwards.
+    #[test]
+    fn a_preview_that_nobody_waits_for_starts_nothing() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(true)]));
+        let KeyAction::Submit(opened) = state.handle_key(KeyCode::Char('z')) else {
+            panic!("expected the history preview");
+        };
+        let outcome = |data: serde_json::Value| ActionOutcome {
+            ok: true,
+            message: "Ready.".into(),
+            channel_id: None,
+            uncertain: false,
+            data: Some(data),
+        };
+        let eligible = serde_json::json!({
+            "scope": "local", "preview_id": "00000000-0000-4000-8000-0000000000a1",
+            "threads": 1, "messages": 1, "attachments": 0, "bytes": 1, "empty": false,
+        });
+        state.apply_action(&opened, outcome(eligible.clone()));
+        state.pending_action = None;
+        let KeyAction::Submit(preview) = state.handle_key(KeyCode::Char('f')) else {
+            panic!("expected a fresh preview");
+        };
+        state.handle_key(KeyCode::Esc);
+        assert_eq!(state.view, LiveView::Channels);
+        state.apply_action(&preview, outcome(eligible));
+        assert_eq!(state.pending_action, None);
+        assert_eq!(state.action_notice.as_deref(), Some("Closed · no changes"));
+        // Nothing asks for a confirmation on another screen either.
+        let version = serde_json::json!({"available_version": "0.2.0", "current": false});
+        state.apply_action(&OperatorAction::UpdateCheck, outcome(version.clone()));
+        assert!(state.coord_form.is_none());
+        state.view = LiveView::Updates;
+        state.apply_action(&OperatorAction::UpdateCheck, outcome(version));
+        assert!(state.coord_form.is_some());
+        // Nobody can read the question in a window that is too small.
+        state.too_small = true;
+        for action in [OperatorAction::UpdateApply, OperatorAction::RollbackApply] {
+            assert!(state.block_for(&action).is_some());
+        }
+        state.coord_form.as_mut().expect("form").fields[0].value = "UPDATE".into();
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        state.too_small = false;
+        state.connected = false;
+        assert!(state.block_for(&OperatorAction::RollbackApply).is_none());
+    }
+
     #[test]
     fn a_server_policy_form_shows_the_exact_phrase_and_updates_an_existing_grant() {
         let mut state = LiveState::default();
         let mut channel = remote_channel(false);
-        channel.id = "00000000-0000-4000-8000-0000000000c1".to_owned();
+        channel.id = "11111111-0000-4000-8000-0000000000c1".to_owned();
+        channel.remote_channel_id = Some("00000000-0000-4000-8000-0000000000c1".to_owned());
         channel.name = "pilot".to_owned();
         state.apply(snapshot(vec![channel]));
         state.view = LiveView::History;
         state.history_scope = "server".to_owned();
         state.history_target = Some((
-            "00000000-0000-4000-8000-0000000000c1".to_owned(),
+            "11111111-0000-4000-8000-0000000000c1".to_owned(),
             "pilot".to_owned(),
             "ops".to_owned(),
         ));

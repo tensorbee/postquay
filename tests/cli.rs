@@ -1788,3 +1788,66 @@ fn self_update_and_rollback_route_spellings_and_fail_closed_without_an_install()
         Some("invalid_request")
     );
 }
+
+/// A program that asked for JSON gets an answer, not a question, even when it
+/// runs in a terminal.
+#[cfg(unix)]
+#[test]
+fn json_output_never_waits_for_somebody_at_a_terminal() {
+    use std::os::fd::FromRawFd;
+    let home = tempfile::tempdir().expect("home");
+    for (line, code) in [
+        ("channel join --profile ops --json", "invitation_required"),
+        (
+            "channel account-leave --profile ops --channel c --json",
+            "confirmation_required",
+        ),
+        (
+            "channel detach --profile ops --channel c --json",
+            "confirmation_required",
+        ),
+        (
+            "channel reattach --profile ops --channel c --json",
+            "confirmation_required",
+        ),
+        (
+            "channel archive --profile ops --channel c --ticket t --json",
+            "confirmation_required",
+        ),
+    ] {
+        let (mut master, mut slave) = (0, 0);
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0, "openpty");
+        let _master = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(line.split(' '))
+            .env("POSTQUAY_HOME", home.path().join("state"))
+            .stdin(slave)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while child.try_wait().expect("wait").is_none() {
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("still waiting for an answer: {line}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().expect("output");
+        assert_eq!(output.status.code(), Some(2), "{line}: {output:?}");
+        let answer: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("one JSON answer");
+        assert_eq!(answer["error"]["code"], code, "{line}");
+    }
+}

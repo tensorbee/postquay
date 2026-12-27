@@ -1459,6 +1459,7 @@ const FLAGS_WITH_VALUE: &[&str] = &[
     "--before",
     "--binding",
     "--channel",
+    "--channel-id",
     "--coalesce",
     "--config",
     "--confirm",
@@ -2033,7 +2034,8 @@ fn route_history(args: &[String]) -> Route {
             if !json {
                 return Route::Failure(ErrorBody::json_required());
             }
-            if enable == disable {
+            // `--interval off` belongs to a policy that is being disabled.
+            if enable == disable || (enable && interval == Some(0)) {
                 return Route::Failure(ErrorBody::invalid_request());
             }
             let (Some(channel), Some(scope)) = (channel, scope) else {
@@ -2045,14 +2047,11 @@ fn route_history(args: &[String]) -> Route {
             if scope == "server" && profile.is_none() {
                 return Route::Failure(ErrorBody::invalid_request());
             }
-            // `--interval off` disables the policy; `--enable` cannot be paired
-            // with `off`.
-            let enabled = enable && interval != Some(0);
             Route::History(HistoryCommand::Policy {
                 profile,
                 channel,
                 scope,
-                enabled,
+                enabled: enable,
                 older_than_seconds: older_than,
                 interval_seconds: interval,
                 max_batch_threads: max_batch,
@@ -2703,7 +2702,12 @@ fn route_skills(args: &[String]) -> Route {
     if !json {
         return Route::Failure(ErrorBody::json_required());
     }
-    if action == crate::skills::Action::Uninstall && force {
+    if force
+        && matches!(
+            action,
+            crate::skills::Action::Plan | crate::skills::Action::Uninstall
+        )
+    {
         return Route::Failure(ErrorBody::unsupported());
     }
     Route::Skills(match action {
@@ -2728,6 +2732,15 @@ fn route_skills(args: &[String]) -> Route {
 /// the daemon. Every subcommand is refused inside an approved agent session
 /// before any parsing or read.
 fn route_legacy(args: &[String]) -> Route {
+    match parse_legacy(args) {
+        // The parsers refuse a repeated flag, not one that takes the next flag
+        // for its value.
+        route if matches!(route, Route::Failure(_)) || flags_are_clear(args) => route,
+        _ => Route::Failure(ErrorBody::invalid_request()),
+    }
+}
+
+fn parse_legacy(args: &[String]) -> Route {
     let Some(command) = args.first() else {
         return Route::Failure(ErrorBody::missing_command());
     };
@@ -2843,7 +2856,7 @@ fn route_legacy(args: &[String]) -> Route {
             if !parsed.json {
                 return Route::Failure(ErrorBody::json_required());
             }
-            if parsed.accept_unresolved.is_some() {
+            if parsed.accept_unresolved.is_some() || parsed.out.is_some() {
                 return Route::Failure(ErrorBody::unsupported());
             }
             match command.as_str() {
@@ -3575,8 +3588,8 @@ fn parse_message_args(args: &[String]) -> Result<Vec<String>, ErrorBody> {
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
-            "--stdin" => stdin = true,
-            "--json" => json = true,
+            "--stdin" if !stdin => stdin = true,
+            "--json" if !json => json = true,
             "--attach" => {
                 let Some(path) = args.get(index + 1) else {
                     return Err(ErrorBody::invalid_attachment_name());
@@ -3822,6 +3835,12 @@ fn for_a_person() -> bool {
     io::stdout().is_terminal()
         && session::read_handle().is_none()
         && !wants_json(&std::env::args().skip(1).collect::<Vec<_>>())
+}
+
+/// Whether somebody can answer a question here. A program that asked for JSON
+/// may have a terminal too, and would wait for ever.
+fn may_ask() -> bool {
+    io::stdin().is_terminal() && !wants_json(&std::env::args().skip(1).collect::<Vec<_>>())
 }
 
 /// What follows `run` belongs to the program it names.
@@ -4393,7 +4412,7 @@ fn read_invitation(from_stdin: bool) -> Result<String, ErrorBody> {
         }
         return Ok(trimmed.to_owned());
     }
-    if !io::stdin().is_terminal() {
+    if !may_ask() {
         return Err(ErrorBody::invitation_required());
     }
     eprint!("Invitation (input is hidden): ");
@@ -4495,7 +4514,7 @@ fn channel_join(profile: &str, from_stdin: bool, yes: bool) -> ExitCode {
             .unwrap_or(1)
     );
     if !yes {
-        if from_stdin || !io::stdin().is_terminal() {
+        if from_stdin || !may_ask() {
             return failure(ClientError::ConfirmationRequired.to_error_body());
         }
         eprint!("Join this channel? [y/N] ");
@@ -4600,7 +4619,7 @@ fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: boo
         }
     }
     if !yes {
-        if !io::stdin().is_terminal() {
+        if !may_ask() {
             return failure(ClientError::ConfirmationRequired.to_error_body());
         }
         eprint!("Type the channel name to confirm leaving {channel}: ");
@@ -4638,7 +4657,7 @@ fn channel_account_leave(
         eprintln!("Transfer the channel admin role to agent {transfer}.");
     }
     if !yes {
-        if !io::stdin().is_terminal() {
+        if !may_ask() {
             return failure(ClientError::ConfirmationRequired.to_error_body());
         }
         eprint!("Type the channel name to confirm leaving {channel}: ");
@@ -4719,7 +4738,7 @@ fn channel_reattach(
 /// Read one typed confirmation from a terminal. A non-terminal run refuses; the
 /// phrase is never supplied automatically.
 fn typed_confirmation(prompt: &str, expected: &str) -> Option<()> {
-    if !io::stdin().is_terminal() {
+    if !may_ask() {
         return None;
     }
     eprint!("{prompt}");
@@ -4749,7 +4768,7 @@ fn channel_lifecycle_action(
     let confirm = match confirm {
         Some(confirm) if !confirm.is_empty() => confirm.to_owned(),
         _ => {
-            if !io::stdin().is_terminal() {
+            if !may_ask() {
                 return failure(ClientError::ConfirmationRequired.to_error_body());
             }
             eprint!("Type the {action} phrase shown by channel preview: ");
@@ -6532,6 +6551,44 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn flags_that_mean_nothing_or_contradict_each_other_are_refused() {
+        for (line, code) in [
+            (
+                "legacy inventory --share --channel-id --json",
+                "invalid_request",
+            ),
+            ("legacy status --out /tmp/x --json", "unsupported_command"),
+            (
+                "legacy detach --channel c --out /tmp/x --json",
+                "unsupported_command",
+            ),
+            (
+                "skills plan --host codex --force --json",
+                "unsupported_command",
+            ),
+            ("agent send --stdin --stdin --json", "unsupported_command"),
+            ("agent send --stdin --json --json", "unsupported_command"),
+            (
+                "history policy --channel c --scope local --enable --interval off --json",
+                "invalid_request",
+            ),
+        ] {
+            match route(&args(&line.split(' ').collect::<Vec<_>>()), false) {
+                Route::Failure(error) => assert_eq!(error.code, code, "{line}"),
+                _ => panic!("accepted: {line}"),
+            }
+        }
+        for line in [
+            "legacy status --json",
+            "skills plan --host codex --json",
+            "history policy --channel c --scope local --disable --interval off --json",
+        ] {
+            let route = route(&args(&line.split(' ').collect::<Vec<_>>()), false);
+            assert!(!matches!(route, Route::Failure(_)), "{line}");
+        }
     }
 
     #[test]
