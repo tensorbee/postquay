@@ -65,6 +65,19 @@ Status is one of: open, in progress, fixed pending review, independently verifie
 | PQ-059 | P3 | The guide still said there are no passwords | walkthrough | fixed pending review | `docs/guide/index.html` |
 | PQ-060 | P3 | The web app titled a note "No subject" although it had one | Chrome check | fixed pending review | `web/src/lib/threads.ts`; `threads.test.ts` |
 | PQ-061 | P3 | On macOS an install could stop at random. A helper process that ended late interrupted a progress line, and the installer stops on any error. Seen once in a full test run; a small script showed one interrupted print in about 30,000 | full test run | fixed pending review | `packaging/install.sh`; `an_install_finishes_when_its_progress_cannot_be_printed` fails before, passes after |
+| PQ-062 | P2 | A remote job was handed to its worker before the capacity check, so a caller could be told `service_busy` for work that still happened | L11 | fixed pending review | refused before anything starts; `a_full_service_refuses_before_it_starts_remote_work` |
+| PQ-063 | P2 | A message discarded while a resubmit asked the server was written back and sent | L12 | fixed pending review | `a_message_discarded_during_a_resubmit_stays_discarded` |
+| PQ-064 | P2 | Discarding a queued message that was already being sent reported success, and the message still arrived | L17 | fixed pending review | refused as `being_sent`; `a_message_on_its_way_cannot_be_discarded` |
+| PQ-065 | P3 | Discarding a queued message with files kept the file copies for good | L13 | fixed pending review | `discarding_a_queued_message_removes_its_attachment_copies` |
+| PQ-066 | P2 | Local history cleanup did not see a waiting reply, so it could remove the thread being answered. The test used the same wrong name | L15 | fixed pending review | `the_local_adapter_selects_a_resolved_thread_and_counts_one_unique_file` now uses the stored name |
+| PQ-067 | P2 | When one channel of a profile was ready before another, the later one kept its queued messages until the next reconnect | L16 | fixed pending review | `a_channel_that_is_ready_later_still_gets_its_queue_sent` |
+| PQ-068 | P3 | The result of a sign-out or queue pass that took too long was thrown away, although it had happened on the server | L17 | fixed pending review | awaited once more; `a_late_queue_result_is_awaited_once_more_but_a_late_read_is_not` |
+| PQ-069 | P2 | The documented backup and restore could not run: `--deletions` was missing and the service account may not write in `/var/lib`. Reproduced on Linux | L18, L19 | fixed pending review | commands corrected and run on Linux; `test_every_documented_restore_can_run` |
+| PQ-070 | P2 | An update that changes the local journal took no copy first, so going back to the old version was impossible | L20 | fixed pending review | copied once the service has stopped; `an_update_that_may_change_the_journal_copies_it_first` |
+| PQ-071 | P2 | `service start` could finish an interrupted update and then keep serving with the old program | L21 | fixed pending review | it continues as the new program; `a_start_that_finishes_an_update_runs_the_new_program` |
+| PQ-072 | P2 | A failed update or rollback left the local service off | own check | fixed pending review | `a_failed_update_starts_the_previous_service_again` (update path) |
+| PQ-073 | P3 | The program was replaced even when the old service had not stopped within ten seconds | own check | fixed pending review | refused after 30 seconds; `a_service_that_holds_its_lock_counts_as_running` |
+| PQ-074 | P4 | One password test depended on how busy the computer was | full test run | fixed pending review | the test now decides when the work ends |
 
 ## Leads from the cut-off reviews
 
@@ -82,3 +95,14 @@ The reviewer wrote these as working notes, before checking them fully. Each need
 | L8 | server security | A device can mark a retention revision complete while the server is still deleting | confirmed, PQ-012 |
 | L9 | server security | A purge removes earlier retirement records before writing the channel tombstone, so a deletion export in between can omit both | confirmed, PQ-013 |
 | L10 | server security | Browser downloads recheck the device and membership but not the browser session | confirmed, PQ-015 |
+| L11 | local core, sync | A remote job is started before the daemon checks its capacity, so the caller can be told `service_busy` for work that happens | confirmed, PQ-062 |
+| L12 | local core | A delayed resubmit can recreate a queued message that was discarded | confirmed, PQ-063 |
+| L13 | local core | Attachment resubmission has a fault (no detail given) | one fault found, PQ-065; the note gave no detail, so the reviewer may mean another |
+| L14 | local core | Attachment cache removal has a fault (no detail given) | open: nothing found in the detach path; the reviewer must say what it saw |
+| L15 | local core | Retention looks for pending replies under `parent_id`, but queued messages store `reply_to`; a test uses the wrong name too | confirmed, PQ-066 |
+| L16 | sync | A profile's replay flag can be cleared while some of its channels still wait for checks | confirmed, PQ-067 |
+| L17 | sync | Queue discard and logout can report failure for a request that succeeded on the server | confirmed, PQ-064 and PQ-068 |
+| L18 | operations | The documented restore commands omit a required deletion-history choice | confirmed, PQ-069 |
+| L19 | operations | A restore needs to create a folder beside the data folder, which the service account may not do | confirmed, PQ-069 |
+| L20 | operations | A real schema upgrade can run without a rollback snapshot; the tests reuse one program under several versions | confirmed, PQ-070 |
+| L21 | operations | Update recovery can switch the `current` link while the old process keeps serving | confirmed, PQ-071 |

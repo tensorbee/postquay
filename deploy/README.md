@@ -150,9 +150,17 @@ Use synthetic data only:
    afterwards, so the plaintext staging never touches the off-host destination.
    A recorded failure removes its own partial set; a directory without
    `manifest.json` is incomplete, restore refuses it, and it may be deleted.
-   Copy the set to the replacement host, then on that host with its own
+   Export the deletion log too, after every purge, and copy it off-host:
+   `runuser -u postquay -- /usr/local/bin/postquay backup deletions --config /etc/postquay/server.toml --out /var/lib/postquay-backups/deletions.jsonl`
+   Copy the set and the log to the replacement host, then on that host with its own
    `/etc/postquay/server.toml` naming an absent or empty `data_dir`:
-   `runuser -u postquay -- /usr/local/bin/postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-...`
+   `postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-... --deletions /var/lib/postquay-backups/deletions.jsonl`
+   `chown -R postquay:postquay /var/lib/postquay`
+   Run the restore as root: it builds the new folder beside the old one, where
+   the service account may not write. `--deletions` names the log you exported
+   with `backup deletions`, so removed channels stay removed. Only if there is
+   no such log, use `--no-independent-deletions` instead; channels purged after
+   the backup then come back.
    The restore verifies every digest and the SQLite integrity, applies the
    exported revocations, ends sessions and expires interrupted uploads before
    it renames the tree into place; it never binds. Start the unit and verify a

@@ -955,6 +955,8 @@ type RotationFiles = Option<(Vec<u8>, Vec<u8>)>;
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Long enough for a transfer or a request in flight to end.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Every phase of the restart journal. Terminal phases are `committed`,
@@ -1962,39 +1964,53 @@ fn run_update(
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
     write_pending(root, pending)?;
 
-    // Snapshot before a release that needs a newer local schema. With the
-    // file-based design no migration runs, but the snapshot is still the
-    // compatible rollback state if a future release migrates.
-    let schema = journal_schema(state_dir)?;
-    if manifest.local_schema_min > schema {
-        let report = snapshot(None)?;
-        pending.snapshot_id = Some(report.snapshot_id.clone());
-        pending.phase = PHASE_SNAPSHOT_TAKEN.to_owned();
-        pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
-        write_pending(root, pending)?;
-    }
-
     // Record the prior daemon and channel state, then stop the daemon so the
     // executable is not in use. A running daemon is paused first so the queue
     // is not released before the health check passes.
-    let prior = service_state();
+    let prior = if resume && pending.prior_service_state != "unknown" {
+        // The interrupted run may have stopped the service already.
+        pending.prior_service_state.clone()
+    } else {
+        service_state()
+    };
     pending.prior_service_state = prior.clone();
     pending.prior_channel_states = channel_switches(state_dir)?;
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
     write_pending(root, pending)?;
 
-    let mut paused_for_health = false;
+    let paused = prior == "paused";
     if prior == "running" {
         let _ = service::pause();
-        paused_for_health = true;
     }
-    if spawn_service && (prior == "running" || prior == "paused") {
-        stop_service_and_wait();
+    if spawn_service
+        && (prior == "running" || paused)
+        && let Err(error) = stop_service_and_wait(state_dir)
+    {
+        // The old program still runs, so nothing may change underneath it.
+        if !paused {
+            let _ = service::resume();
+        }
+        return Err(error);
+    }
+
+    // The new program changes the journal when it knows a newer schema, and the
+    // old one cannot read the result. Copy it now that nothing writes to it.
+    if may_migrate(state_dir, manifest)? {
+        match snapshot(None) {
+            Ok(report) => pending.snapshot_id = Some(report.snapshot_id),
+            Err(error) => {
+                let _ = restart_prior_service(&prior, paused, spawn_service);
+                return Err(error);
+            }
+        }
+        pending.phase = PHASE_SNAPSHOT_TAKEN.to_owned();
+        pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+        write_pending(root, pending)?;
     }
 
     if let Err(error) = activate_release(root, &manifest.version, &binary) {
         let _ = restore_current(root, &pending.from_version);
-        let _ = restart_prior_service(&prior, paused_for_health || prior == "paused", false);
+        let _ = restart_prior_service(&prior, paused, spawn_service);
         return Err(error);
     }
     pending.phase = PHASE_REPLACED.to_owned();
@@ -2011,7 +2027,7 @@ fn run_update(
             // The rotation is independent of the release; report it but keep
             // the previous release active.
             restore_current(root, &pending.from_version)?;
-            let _ = restart_prior_service(&prior, paused_for_health || prior == "paused", false);
+            let _ = restart_prior_service(&prior, paused, spawn_service);
             return Err(error);
         }
     }
@@ -2089,17 +2105,18 @@ fn finish_replacement(
         // In `service start` recovery no daemon is running, and the state lock
         // is already held by this process, so never send a stop request there.
         if spawn_service {
-            stop_service_and_wait();
+            let _ = stop_service_and_wait(state_dir);
         }
         let _ = restore_current(root, &pending.from_version);
+        // The previous program must be able to read the journal it gets back.
         let schema_now = journal_schema(state_dir).unwrap_or(journal::SCHEMA_VERSION);
-        if schema_now > manifest.local_schema_max
+        if schema_now > state.current_schema_max
             && let Some(snapshot_id) = pending.snapshot_id.as_deref()
             && let Err(restore_error) = restore_snapshot(state_dir, snapshot_id)
         {
             return Err(restore_error);
         }
-        let _ = restart_prior_service(&prior, prior == "paused", false);
+        let _ = restart_prior_service(&prior, prior == "paused", spawn_service);
         let mut failed = error.clone();
         failed.description = format!(
             "{} The previous release {} remains active. Recovery steps: run `postquay self update` again after fixing the release, or `postquay self rollback` if the previous release is still active.",
@@ -2318,25 +2335,15 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
             .snapshot_id
             .as_deref()
             .ok_or_else(ErrorBody::rollback_unavailable)?;
-        if prior_state == "running" {
-            let _ = service::pause();
-        }
-        if prior_state == "running" || prior_state == "paused" {
-            stop_service_and_wait();
-        }
+        stop_for_rollback(&state_dir, &prior_state)?;
         restore_snapshot(&state_dir, snapshot_id)?;
         snapshot_restored = true;
     } else {
-        if prior_state == "running" {
-            let _ = service::pause();
-        }
-        if prior_state == "running" || prior_state == "paused" {
-            stop_service_and_wait();
-        }
+        stop_for_rollback(&state_dir, &prior_state)?;
     }
 
     if let Err(error) = activate_release(&root, &previous, &previous_binary) {
-        let _ = restart_prior_service(&prior_state, prior_state == "paused", false);
+        let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
         return Err(ErrorBody::rollback_failed().with_details(json!({
             "reason": error.description,
             "previous_release": previous,
@@ -2363,7 +2370,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
     })();
     if let Err(error) = health {
         // Best effort: keep the current release active again.
-        stop_service_and_wait();
+        let _ = stop_service_and_wait(&state_dir);
         let _ = activate_release(
             &root,
             &state.current_version,
@@ -2372,7 +2379,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
                 .join(&state.current_version)
                 .join(BIN_NAME),
         );
-        let _ = restart_prior_service(&prior_state, prior_state == "paused", false);
+        let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
         return Err(ErrorBody::rollback_failed().with_details(json!({
             "reason": error.description,
             "previous_release": previous,
@@ -2793,20 +2800,75 @@ fn service_state() -> String {
     }
 }
 
-fn stop_service_and_wait() {
+/// Stop the service and wait until its process is gone. Only the lock proves
+/// that: a service that does not answer may still be running.
+fn stop_service_and_wait(state_dir: &Path) -> Result<(), ErrorBody> {
     let _ = service::stop();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_until_stopped(state_dir, STOP_TIMEOUT)
+}
+
+fn wait_until_stopped(state_dir: &Path, limit: Duration) -> Result<(), ErrorBody> {
+    let deadline = Instant::now() + limit;
     loop {
-        match service::status() {
-            Err(_) => return,
-            Ok(value) if value["data"]["state"].as_str() != Some("running") => return,
-            Ok(_) => {}
+        match crate::ipc::acquire_lock(state_dir) {
+            Ok(_) => return Ok(()),
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                return Err(ErrorBody::new(
+                    "service_still_running",
+                    true,
+                    "The local service did not stop in time, so the program was not replaced. Run `postquay service stop`, then try again.",
+                ));
+            }
         }
-        if Instant::now() >= deadline {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn stop_for_rollback(state_dir: &Path, prior: &str) -> Result<(), ErrorBody> {
+    if prior == "running" {
+        let _ = service::pause();
+    }
+    if prior != "running" && prior != "paused" {
+        return Ok(());
+    }
+    let stopped = stop_service_and_wait(state_dir);
+    if stopped.is_err() && prior == "running" {
+        let _ = service::resume();
+    }
+    stopped
+}
+
+/// True when the release knows a newer journal schema than the one in use.
+fn may_migrate(state_dir: &Path, manifest: &release::Manifest) -> Result<bool, ErrorBody> {
+    if !state_dir.join(crate::ipc::JOURNAL_FILE).is_file() {
+        return Ok(false);
+    }
+    Ok(manifest.local_schema_max > journal_schema(state_dir)?)
+}
+
+/// The release `current` names, if this is a managed install.
+pub fn current_release() -> Option<PathBuf> {
+    fs::read_link(managed_install_root()?.join("current")).ok()
+}
+
+/// Continue as the program that recovery has just made current. Without this
+/// the old program would go on serving after the new one was recorded.
+pub fn continue_as_current() -> Result<(), ErrorBody> {
+    let root = managed_install_root().ok_or_else(update_unmanaged)?;
+    let mut command = Command::new(root.join("current").join(BIN_NAME));
+    command.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let _ = command.exec();
+    }
+    Err(ErrorBody::new(
+        "restart_required",
+        true,
+        "An interrupted update was finished. Start the service again to use the new version.",
+    ))
 }
 
 fn restart_prior_service(prior: &str, paused: bool, spawn: bool) -> Result<(), ErrorBody> {
@@ -3462,6 +3524,17 @@ mod update_tests {
             observed, "stopped",
             "recording must not start a stopped channel"
         );
+    }
+
+    #[test]
+    fn a_service_that_holds_its_lock_counts_as_running() {
+        let directory = tempdir().unwrap();
+        let lock = crate::ipc::acquire_lock(directory.path()).unwrap();
+        let limit = Duration::from_millis(60);
+        let refused = wait_until_stopped(directory.path(), limit).unwrap_err();
+        assert_eq!(refused.code, "service_still_running");
+        drop(lock);
+        wait_until_stopped(directory.path(), limit).unwrap();
     }
 
     #[test]

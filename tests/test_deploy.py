@@ -113,6 +113,26 @@ class DeployPackageTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_every_documented_restore_can_run(self):
+        """Restore refuses to start without a choice about deletions, and it
+        writes beside data_dir, where the service account may not."""
+        documents = ["deploy/README.md", "deploy/rollback.md", "docs/digitalocean.md"]
+        documents.append("docs/guide/operator-reference.html")
+        for name in documents:
+            with self.subTest(document=name):
+                text = (ROOT / name).read_text()
+                commands = [
+                    line for line in text.replace("`", "\n").splitlines()
+                    if "backup restore --config" in line
+                ]
+                self.assertTrue(commands)
+                for command in commands:
+                    self.assertRegex(command, "--deletions |--no-independent-deletions")
+                    self.assertNotIn("runuser", command)
+                self.assertIn("chown -R postquay:postquay", text)
+        provision = (ROOT / "deploy/provision.sh").read_text()
+        self.assertIn("-o postquay -g postquay /var/lib/postquay-backups", provision)
+
     def test_caddyfile(self):
         caddyfile = (DEPLOY / "Caddyfile.template").read_text()
         for directive in CADDY_DIRECTIVES:

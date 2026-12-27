@@ -117,6 +117,29 @@ fn build_release_with_key_id(
     key_id: &str,
     expires_at: &str,
 ) {
+    build_release_for_schema(
+        out,
+        version,
+        release_seq,
+        binary,
+        key,
+        key_id,
+        expires_at,
+        "20",
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_release_for_schema(
+    out: &Path,
+    version: &str,
+    release_seq: u64,
+    binary: &Path,
+    key: &Path,
+    key_id: &str,
+    expires_at: &str,
+    schema_max: &str,
+) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release.py");
     let output = Command::new("python3")
         .arg(&script)
@@ -138,7 +161,7 @@ fn build_release_with_key_id(
             "--local-schema-min",
             "1",
             "--local-schema-max",
-            "20",
+            schema_max,
             "--protocol-major",
             "1",
         ])
@@ -668,4 +691,121 @@ fn an_unmanaged_source_build_refuses_update() {
         .output()
         .expect("run source build");
     assert_error(&output, "invalid_request", 2);
+}
+
+/// The old program cannot read a journal that the new one has changed, so the
+/// update keeps a copy even though the new one still accepts the old journal.
+#[test]
+fn an_update_that_may_change_the_journal_copies_it_first() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    ensure_journal(&directory);
+    let expires = "2099-01-01T00:00:00Z";
+    build_release_for_schema(
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "21",
+    );
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let value = envelope(&output);
+    let snapshot = value["data"]["snapshot_id"].as_str().expect("a copy");
+    let index = read_json(&state_dir(&directory).join("snapshots/index.json"));
+    assert!(index.to_string().contains(snapshot), "{index}");
+}
+
+/// `service start` can finish an interrupted update. The program that did so is
+/// the old one, and must hand over to the new one instead of serving.
+#[test]
+fn a_start_that_finishes_an_update_runs_the_new_program() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    ensure_journal(&directory);
+    promote_011(&mirror, &key, &binary);
+    let root = install_root(&directory);
+    let pending = root.join("updates/pending.json");
+    let mut updater = Command::new(root.join("current/postquay"))
+        .args(["self", "update", "--yes", "--json"])
+        .env("POSTQUAY_HOME", state_dir(&directory))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the updater");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let phase = fs::read(&pending)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|value| value["phase"].as_str().map(str::to_owned));
+        if matches!(phase.as_deref(), Some("staged" | "verified")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the update was never staged");
+        sleep(Duration::from_millis(1));
+    }
+    let _ = updater.kill();
+    let _ = updater.wait();
+    let current = || fs::read_link(root.join("current")).expect("current link");
+    assert_eq!(current(), PathBuf::from("releases/0.1.0"));
+
+    let old = root.join("releases/0.1.0/postquay");
+    let child = Command::new(&old)
+        .args(["service", "start"])
+        .env("POSTQUAY_HOME", state_dir(&directory))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the old program");
+    let guard = ServiceGuard { child };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = run_installed(&directory, &["service", "status"]);
+        if envelope(&status)["data"]["state"].as_str() == Some("running") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the service never started");
+        sleep(Duration::from_millis(25));
+    }
+    assert_eq!(current(), PathBuf::from("releases/0.1.1"));
+    assert_eq!(read_json(&pending)["phase"].as_str(), Some("committed"));
+    let running = Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &guard.child.id().to_string()])
+        .output()
+        .expect("run ps");
+    let running = String::from_utf8_lossy(&running.stdout).into_owned();
+    assert!(running.contains("current/postquay"), "{running}");
+    stop_service(&directory, guard);
+}
+
+/// A release that does not work must not leave the computer without a service.
+#[test]
+fn a_failed_update_starts_the_previous_service_again() {
+    let directory = temp_home();
+    let (key, _, mirror, _) = prepare(&directory);
+    let guard = start_service(&directory);
+    let broken = directory.join("broken-postquay");
+    fs::write(&broken, "#!/bin/sh\nexit 1\n").expect("write the broken release");
+    set_executable(&broken);
+    promote_011(&mirror, &key, &broken);
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_error(&output, "update_health_failed", 8);
+    let current = fs::read_link(install_root(&directory).join("current"));
+    assert_eq!(current.expect("link"), PathBuf::from("releases/0.1.0"));
+    let status = || envelope(&run_installed(&directory, &["service", "status"]))["data"].clone();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while status()["state"].as_str() != Some("running") {
+        assert!(Instant::now() < deadline, "the service stayed off");
+        sleep(Duration::from_millis(50));
+    }
+    let paused = || run_installed(&directory, &["service", "state"]);
+    let paused = envelope(&paused())["data"]["paused"].clone();
+    // The guard holds the first process; the one the update started stops here.
+    let _ = run_installed(&directory, &["service", "stop"]);
+    stop_service(&directory, guard);
+    assert_eq!(paused, false, "messages must flow again");
+}
+
+fn set_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make it executable");
 }

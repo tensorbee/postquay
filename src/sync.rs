@@ -306,6 +306,14 @@ pub struct SyncRuntime {
     /// pass. Filled at daemon start, on reconnect, on re-login and after a
     /// resubmit; process-local only.
     pub reconcile_due: std::collections::HashSet<String>,
+    /// Channels whose rows a pass skipped because their checks were not done,
+    /// with their profile. The profile is due again once the checks are.
+    pub reconcile_waiting: HashMap<String, String>,
+    /// Operations a worker may be sending right now. The service loop refills
+    /// it before each command, so nothing has to be cleared.
+    pub being_sent: std::collections::HashSet<String>,
+    /// True while no further remote job may start for a local command.
+    pub remote_full: bool,
     /// Channels that must be probed for a purge tombstone before any queue
     /// replay (F-042, S7-R8). Filled at start, reconnect and re-login.
     pub purge_due: std::collections::HashSet<String>,
@@ -363,6 +371,9 @@ impl Default for SyncRuntime {
             last_activity: HashMap::new(),
             ready_due: std::collections::HashSet::new(),
             reconcile_due: std::collections::HashSet::new(),
+            reconcile_waiting: HashMap::new(),
+            being_sent: std::collections::HashSet::new(),
+            remote_full: false,
             purge_due: std::collections::HashSet::new(),
             purge_checked: std::collections::HashSet::new(),
             purge_held: std::collections::HashSet::new(),

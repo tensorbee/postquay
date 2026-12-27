@@ -133,6 +133,8 @@ if ! id -u postquay >/dev/null 2>&1; then
 	useradd --system --gid postquay --home-dir /var/lib/postquay --no-create-home --shell /usr/sbin/nologin postquay
 fi
 install -d -m 0700 -o postquay -g postquay /var/lib/postquay
+# The service account cannot create folders in /var/lib itself.
+install -d -m 0700 -o postquay -g postquay /var/lib/postquay-backups
 install -d -m 0755 -o root -g root /etc/postquay
 if id -u caddy >/dev/null 2>&1; then
 	install -d -m 0750 -o caddy -g caddy /var/log/caddy

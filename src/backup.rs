@@ -1072,7 +1072,11 @@ pub fn restore(
         .and_then(|name| name.to_str())
         .ok_or_else(BackupError::target_not_empty)?;
     let temporary = parent.join(format!(".{name}.restore-{}", uuid::Uuid::new_v4()));
-    server_fs::prepare_state_dir(&temporary).map_err(|_| BackupError::restore_failed())?;
+    server_fs::prepare_state_dir(&temporary).map_err(|_| {
+        BackupError::failed(
+            "The restore needs to create a folder beside data_dir and may not. Run it as root, then give data_dir to the service account with chown -R.",
+        )
+    })?;
 
     let outcome = restore_into(
         &temporary,

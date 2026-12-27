@@ -156,13 +156,21 @@ impl Gate {
 
     /// Make the hash to save for a new password.
     pub async fn hash(&self, password: Zeroizing<String>) -> Result<String, AuthError> {
+        self.in_turn(move || hash_now(&password)).await?
+    }
+
+    /// Do slow work off the request threads, no more than `AT_ONCE` at a time.
+    async fn in_turn<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, AuthError> {
         let permit = self.permit().await?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            hash_now(&password)
+            work()
         })
         .await
-        .map_err(|_| AuthError::Internal)?
+        .map_err(|_| AuthError::Internal)
     }
 
     /// A turn to do slow work. The work itself holds it: when a client hangs up
@@ -523,10 +531,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn hanging_up_does_not_start_more_slow_work_than_allowed() {
         let gate = Arc::new(Gate::default());
+        // The work ends when the test says so, however busy the computer is.
+        let (finish, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(wait));
         let requests: Vec<_> = (0..AT_ONCE)
             .map(|_| {
-                let gate = Arc::clone(&gate);
-                tokio::spawn(async move { gate.hash(typed("correct horse battery")).await })
+                let (gate, wait) = (Arc::clone(&gate), Arc::clone(&wait));
+                let work = move || wait.lock().unwrap().recv().is_ok();
+                tokio::spawn(async move { gate.in_turn(work).await })
             })
             .collect();
         while gate.permits.available_permits() > 0 {
@@ -541,6 +553,7 @@ mod tests {
             0,
             "both are still working"
         );
+        drop(finish);
         for _ in 0..600 {
             if gate.permits.available_permits() == AT_ONCE {
                 return;

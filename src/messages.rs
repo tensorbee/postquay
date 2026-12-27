@@ -2270,6 +2270,13 @@ pub fn discard(connection: &mut Connection, operation_id: &str) -> Result<Value,
                     params![operation_id],
                 )
                 .map_err(|_| journal_error())?;
+            // Leftover upload progress would keep the file copies for good.
+            transaction
+                .execute(
+                    "DELETE FROM upload_progress WHERE operation_id = ?1",
+                    params![operation_id],
+                )
+                .map_err(|_| journal_error())?;
             transaction.commit().map_err(|_| journal_error())?;
             Ok(json!({
                 "operation_id": operation_id,
@@ -2531,30 +2538,32 @@ pub fn resubmit_commit(
     } else {
         new_operation_id.to_owned()
     };
-    if source.held {
-        transaction
-            .execute(
-                "DELETE FROM held_drafts
-                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
-                params![
-                    &source.channel_id,
-                    &source.sender_agent_id,
-                    &source.operation_id
-                ],
-            )
-            .map_err(|_| journal_error())?;
+    // The server was asked in between. If the row was discarded or settled
+    // meanwhile, writing it again would send a message nobody wants sent.
+    let taken = if source.held {
+        "DELETE FROM held_drafts
+         WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3"
     } else {
-        transaction
-            .execute(
-                "DELETE FROM outbox
-                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
-                params![
-                    &source.channel_id,
-                    &source.sender_agent_id,
-                    &source.operation_id
-                ],
-            )
-            .map_err(|_| journal_error())?;
+        "DELETE FROM outbox
+         WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+           AND state = 'queued'"
+    };
+    let taken = transaction
+        .execute(
+            taken,
+            params![
+                &source.channel_id,
+                &source.sender_agent_id,
+                &source.operation_id
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    if taken != 1 {
+        return Err(ErrorBody::new(
+            "not_resubmittable",
+            false,
+            "This message was discarded or settled while the server was asked. Nothing was queued.",
+        ));
     }
     transaction
         .execute(
@@ -5670,6 +5679,50 @@ mod tests {
                 .code,
             "invalid_payload"
         );
+    }
+
+    #[test]
+    fn a_message_discarded_during_a_resubmit_stays_discarded() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let new_id = || Uuid::new_v4().to_string();
+        let rows = |journal: &crate::journal::Journal| -> i64 {
+            journal
+                .connection()
+                .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+                .unwrap()
+        };
+        for held in [false, true] {
+            let operation_id = new_id();
+            let fields = send_fields(&operation_id, true, "changed my mind");
+            send_remote(journal.connection_mut(), &context, &fields).unwrap();
+            if held {
+                let entry = queue_entry(journal.connection(), &operation_id);
+                let entry = entry.unwrap().unwrap();
+                hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+            }
+            let source = resubmit_source(journal.connection(), &operation_id).unwrap();
+            assert_eq!(source.held, held);
+            discard(journal.connection_mut(), &operation_id).unwrap();
+            let refused = resubmit_commit(journal.connection_mut(), &source, &new_id());
+            assert_eq!(refused.unwrap_err().code, "not_resubmittable");
+            assert_eq!(rows(&journal), 0);
+        }
+        // A row that was accepted in between is not queued a second time.
+        let operation_id = new_id();
+        let fields = send_fields(&operation_id, true, "already there");
+        send_remote(journal.connection_mut(), &context, &fields).unwrap();
+        let source = resubmit_source(journal.connection(), &operation_id).unwrap();
+        mark_accepted(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &operation_id,
+            3,
+        )
+        .unwrap();
+        assert!(resubmit_commit(journal.connection_mut(), &source, &new_id()).is_err());
+        assert_eq!(rows(&journal), 1);
     }
 
     #[test]

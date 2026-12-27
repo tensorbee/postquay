@@ -692,8 +692,8 @@ fn local_preview_inner(
         &mut facts.effects_uncertain,
     )?;
     // A queued, uncertain or held reply protects the parent's whole thread even
-    // though its own message is not committed locally; read the replay payload's
-    // parent ID rather than the new message ID.
+    // though its own message is not committed locally; read the message it
+    // answers from the replay payload rather than the new message ID.
     let collect_parent = |sql: &str, target: &mut BTreeSet<String>| -> Result<(), ErrorBody> {
         let mut statement = transaction.prepare(sql).map_err(|_| journal_error())?;
         let rows = statement
@@ -707,7 +707,7 @@ fn local_preview_inner(
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
                 continue;
             };
-            let Some(parent_id) = value.get("parent_id").and_then(|value| value.as_str()) else {
+            let Some(parent_id) = value.get("reply_to").and_then(|value| value.as_str()) else {
                 continue;
             };
             if let Some(thread_id) = thread_of_message.get(parent_id) {
@@ -2347,7 +2347,7 @@ mod tests {
                     uuid::Uuid::new_v4().to_string(),
                     uuid::Uuid::new_v4().to_string(),
                     "d".repeat(64),
-                    serde_json::json!({"parent_id": question}).to_string(),
+                    serde_json::json!({"reply_to": question}).to_string(),
                     now
                 ],
             )

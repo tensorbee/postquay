@@ -1275,7 +1275,10 @@ impl ErrorBody {
             | "backup_in_progress"
             | "backup_source_unavailable"
             | "encryptor_unavailable"
-            | "legacy_share_unavailable" => 4,
+            | "legacy_share_unavailable"
+            | "being_sent"
+            | "service_still_running"
+            | "restart_required" => 4,
             "missing_context"
             | "ambiguous_binding"
             | "unknown_binding"

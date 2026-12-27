@@ -243,12 +243,19 @@ postquay server key revoke KEY_ID</pre>
 
 <p><code>backup create</code> runs as a separate process while the server keeps running. It holds an expiring maintenance lease, takes a consistent SQLite online backup through a read-only connection, copies every referenced blob with its size and SHA-256, exports the revocation, audit and deletion records, and writes the manifest last. A second backup refuses <code>backup_in_progress</code> while an unexpired lease exists.</p>
 
-<pre class="cmd">postquay backup create --config /etc/postquay/server.toml --output /var/lib/postquay-backups
+<p>Make the folder once, as root. Then open a shell as the service user and run the backups there.</p>
+
+<pre class="cmd">install -d -m 0700 -o postquay -g postquay /var/lib/postquay-backups
+runuser -u postquay -- sh
+postquay backup create --config /etc/postquay/server.toml --output /var/lib/postquay-backups
 postquay backup deletions --config /etc/postquay/server.toml --out /var/lib/postquay-backups/deletions.jsonl</pre>
 
 <p>Copy the completed set and the separately exported deletion log to an off-host destination with an agreed retention period. A set's own deletion log is complete only up to the moment of the backup, so every restore requires the independently replicated log:</p>
 
-<pre class="cmd">postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-20261226T120000Z-00000000-0000-4000-8000-000000000000 --deletions /var/lib/postquay-backups/deletions.jsonl</pre>
+<pre class="cmd">postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-20261226T120000Z-00000000-0000-4000-8000-000000000000 --deletions /var/lib/postquay-backups/deletions.jsonl
+chown -R postquay:postquay /var/lib/postquay</pre>
+
+<p>Run these two commands as root, not in the service user's shell. The restore builds the new folder beside the old one, where the service account may not write.</p>
 
 <p>A restore signs every browser out and cancels unused links and approvals. People, computers, keys, passwords and passkeys return as they were when the backup was made. If you removed any since then, remove them again before you start the server for everyone.</p>
 
@@ -267,6 +274,8 @@ runuser -u postquay -- postquay serve --config /etc/postquay/server.toml --check
 systemctl start postquay.service
 curl --fail --silent http://127.0.0.1:8787/livez
 curl --fail --silent http://127.0.0.1:8787/readyz</pre>
+
+<p>The backup and the configuration check run as the service user; the <code>systemctl</code> commands need root.</p>
 
 <p>Before an upgrade, record the binary version, the server <code>user_version</code> and the last successful backup timestamp, and keep the previous binary and configuration outside the Droplet or in a versioned directory on it. To roll back, stop the unit, keep <code>/var/lib/postquay</code> untouched, restore the previous binary and configuration, and restore the pre-migration backup set if the schema changed. Never delete <code>server.lock</code>, the database, <code>files/</code>, <code>stage/</code> or <code>maintenance/</code>. A client update never upgrades a remote server.</p>
 </section>
