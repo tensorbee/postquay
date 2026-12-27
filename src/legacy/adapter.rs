@@ -1295,6 +1295,27 @@ pub fn is_attached(connection: &Connection, channel_id: &str) -> Result<bool, Er
         .map_err(|_| crate::bindings::journal_error())
 }
 
+/// The messages the share holds too: read from it, imported from it or already
+/// published to it. Any other message exists only on this device.
+pub fn messages_on_share(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<HashSet<String>, ErrorBody> {
+    connection
+        .prepare(
+            "SELECT message_id FROM legacy_ingest WHERE channel_id = ?1
+             UNION SELECT message_id FROM legacy_import_messages WHERE channel_id = ?1
+             UNION SELECT message_id FROM legacy_publish
+                   WHERE channel_id = ?1 AND state = 'published'",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![channel_id], |row| row.get(0))?
+                .collect()
+        })
+        .map_err(|_| crate::bindings::journal_error())
+}
+
 /// True when any channel on this device has a legacy attachment row.
 pub fn any_attachment(connection: &Connection) -> Result<bool, ErrorBody> {
     connection

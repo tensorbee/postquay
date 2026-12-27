@@ -314,6 +314,14 @@ pub fn reserve(
             // `reserved` or `uploading` row whose sliding expiry has elapsed is
             // treated exactly like `expired`, because no sweep marks it and the
             // chunk and completion routes would refuse it with 410 forever.
+            // It takes up room again, so it has to fit again.
+            check_quota(
+                &transaction,
+                &channel.channel_id,
+                &agent_id,
+                input,
+                Some(&existing.upload_id),
+            )?;
             transaction
                 .execute(
                     "UPDATE uploads
@@ -338,41 +346,7 @@ pub fn reserve(
         return Ok(result);
     }
 
-    // Per-message bound across one operation: at most 16 entries and 512 MiB.
-    let (operation_files, operation_bytes): (i64, i64) = transaction
-        .query_row(
-            "SELECT count(*), COALESCE(SUM(size_bytes), 0) FROM uploads
-             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
-               AND state IN ('reserved','uploading','complete')",
-            params![channel.channel_id, agent_id, input.operation_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|_| AuthError::Internal)?;
-    if operation_files as usize >= MAX_MESSAGE_FILES
-        || (operation_bytes.max(0) as u64).saturating_add(input.size_bytes) > MAX_MESSAGE_BYTES
-    {
-        return Err(AuthError::AttachmentQuotaExceeded);
-    }
-    // Channel in-flight bound over reserved and uploading bytes, plus a
-    // completed upload whose blob is not yet published. Without the second
-    // term a member could reserve, upload and complete 1 GiB repeatedly with
-    // fresh operation IDs and leave unreferenced blobs until F-030's sweep.
-    let in_flight: i64 = transaction
-        .query_row(
-            "SELECT COALESCE(SUM(u.size_bytes), 0) FROM uploads u
-             WHERE u.channel_id = ?1
-               AND (u.state IN ('reserved','uploading')
-                    OR (u.state = 'complete' AND NOT EXISTS (
-                        SELECT 1 FROM message_attachments ma
-                        WHERE ma.channel_id = u.channel_id
-                          AND ma.blob_id = u.blob_id)))",
-            params![channel.channel_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| AuthError::Internal)?;
-    if (in_flight.max(0) as u64).saturating_add(input.size_bytes) > MAX_CHANNEL_IN_FLIGHT {
-        return Err(AuthError::AttachmentQuotaExceeded);
-    }
+    check_quota(&transaction, &channel.channel_id, &agent_id, input, None)?;
 
     let upload_id = Uuid::new_v4().to_string();
     transaction
@@ -410,6 +384,55 @@ pub fn reserve(
         blob_id: None,
         reset_stage: false,
     })
+}
+
+/// The per-message and per-channel limits for one more file. `restarting` is the
+/// upload the file replaces, which must not count against itself.
+fn check_quota(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    agent_id: &str,
+    input: &ReservationInput,
+    restarting: Option<&str>,
+) -> Result<(), AuthError> {
+    // Per-message bound across one operation: at most 16 entries and 512 MiB.
+    let (operation_files, operation_bytes): (i64, i64) = transaction
+        .query_row(
+            "SELECT count(*), COALESCE(SUM(size_bytes), 0) FROM uploads
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+               AND state IN ('reserved','uploading','complete')
+               AND upload_id IS NOT ?4",
+            params![channel_id, agent_id, input.operation_id, restarting],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if operation_files as usize >= MAX_MESSAGE_FILES
+        || (operation_bytes.max(0) as u64).saturating_add(input.size_bytes) > MAX_MESSAGE_BYTES
+    {
+        return Err(AuthError::AttachmentQuotaExceeded);
+    }
+    // Channel in-flight bound over reserved and uploading bytes, plus a
+    // completed upload whose blob is not yet published. Without the second
+    // term a member could reserve, upload and complete 1 GiB repeatedly with
+    // fresh operation IDs and leave unreferenced blobs until F-030's sweep.
+    let in_flight: i64 = transaction
+        .query_row(
+            "SELECT COALESCE(SUM(u.size_bytes), 0) FROM uploads u
+             WHERE u.channel_id = ?1
+               AND u.upload_id IS NOT ?2
+               AND (u.state IN ('reserved','uploading')
+                    OR (u.state = 'complete' AND NOT EXISTS (
+                        SELECT 1 FROM message_attachments ma
+                        WHERE ma.channel_id = u.channel_id
+                          AND ma.blob_id = u.blob_id)))",
+            params![channel_id, restarting],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if (in_flight.max(0) as u64).saturating_add(input.size_bytes) > MAX_CHANNEL_IN_FLIGHT {
+        return Err(AuthError::AttachmentQuotaExceeded);
+    }
+    Ok(())
 }
 
 /// The agent the caller's open session binds for this channel. The session
@@ -607,12 +630,21 @@ pub fn commit_chunk(
     Ok(end)
 }
 
-/// Mark one upload `failed` after a size or digest mismatch. The caller removes
-/// the stage file.
-pub fn mark_failed(
+/// Why an unfinished upload cannot be completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Discard {
+    /// The size or digest is wrong; sending the same bytes again cannot help.
+    Failed,
+    /// The server lost the bytes; the client starts the file again.
+    Expired,
+}
+
+/// End one unfinished upload. The caller removes the stage file.
+pub fn discard(
     connection: &mut Connection,
     context: &AuthContext,
     upload_id: &str,
+    reason: Discard,
 ) -> Result<(), AuthError> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -623,8 +655,14 @@ pub fn mark_failed(
     }
     transaction
         .execute(
-            "UPDATE uploads SET state = 'failed', blob_id = NULL WHERE upload_id = ?1",
-            params![upload_id],
+            "UPDATE uploads SET state = ?2, blob_id = NULL WHERE upload_id = ?1",
+            params![
+                upload_id,
+                match reason {
+                    Discard::Failed => "failed",
+                    Discard::Expired => "expired",
+                }
+            ],
         )
         .map_err(|_| AuthError::Internal)?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
@@ -952,6 +990,7 @@ pub fn download_record(
 pub fn recheck_stream(
     connection: &Connection,
     context: &AuthContext,
+    web_session: Option<&[u8; 32]>,
     channel_id: &str,
     agent_id: &str,
     now: SystemTime,
@@ -959,6 +998,10 @@ pub fn recheck_stream(
     let now_text = rfc3339_utc(now);
     if context.expires_at <= now_text {
         return Err(AuthError::TokenExpired);
+    }
+    // A browser has a session instead of a token; signing out ends it.
+    if let Some(session_hash) = web_session {
+        crate::server::web::sessions::lookup_hash(connection, session_hash, now)?;
     }
     // The bearer token's own row is rechecked, not just its expiry: a token
     // revoked while the stream is open ends it at the next cadence (S5-R8).
@@ -1845,6 +1888,48 @@ mod tests {
         );
     }
 
+    /// Cancelled uploads take no room. Starting them again must not be a way
+    /// around the limits.
+    #[test]
+    fn restarting_a_cancelled_upload_is_held_to_the_limits() {
+        let mut fixture = fixture();
+        let now = FixedClock::at(0).now();
+        let count = (MAX_CHANNEL_IN_FLIGHT / MAX_FILE_BYTES) as i64;
+        let fill = |fixture: &mut Fixture| -> Vec<(ReservationInput, String)> {
+            (0..count)
+                .map(|_| {
+                    let mut input = reservation(1, "large.bin", MAX_FILE_BYTES);
+                    let reserved = reserve_for(fixture, &mut input);
+                    (input, reserved.upload_id)
+                })
+                .collect()
+        };
+        let first = fill(&mut fixture);
+        for (_, upload_id) in &first {
+            cancel(&mut fixture.connection, &fixture.context, upload_id, now).unwrap();
+        }
+        let second = fill(&mut fixture);
+        let again = |fixture: &mut Fixture| {
+            reserve(
+                &mut fixture.connection,
+                &fixture.context,
+                &fixture.channel_id,
+                &first[0].0,
+                now,
+                None,
+            )
+        };
+        assert_eq!(
+            again(&mut fixture).unwrap_err(),
+            AuthError::AttachmentQuotaExceeded
+        );
+        // With room again, the same upload restarts.
+        cancel(&mut fixture.connection, &fixture.context, &second[0].1, now).unwrap();
+        let restarted = again(&mut fixture).unwrap();
+        assert_eq!(restarted.upload_id, first[0].1);
+        assert!(restarted.reset_stage);
+    }
+
     #[test]
     fn generation_session_membership_and_state_are_checked() {
         let mut fixture = fixture();
@@ -2602,6 +2687,7 @@ mod tests {
         recheck_stream(
             &fixture.connection,
             &context,
+            None,
             &fixture.channel_id,
             &fixture.agent_id,
             FixedClock::at(0).now(),
@@ -2618,6 +2704,7 @@ mod tests {
             recheck_stream(
                 &fixture.connection,
                 &context,
+                None,
                 &fixture.channel_id,
                 &fixture.agent_id,
                 FixedClock::at(0).now()
@@ -2628,11 +2715,50 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_recheck_fails_after_the_browser_signs_out() {
+        let fixture = fixture();
+        let session = [7u8; 32];
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO web_sessions
+                 (session_hash, csrf_hash, org_id, account_id, device_id, strong,
+                  created_at, last_seen_at, expires_at)
+                 VALUES (?1, ?1, ?2, ?3, ?4, 0, ?5, ?5, '2999-01-01T00:00:00Z')",
+                params![
+                    session.as_slice(),
+                    fixture.context.org.org_id,
+                    fixture.context.account_id,
+                    fixture.context.device_id,
+                    TIMESTAMP
+                ],
+            )
+            .unwrap();
+        let recheck = || {
+            recheck_stream(
+                &fixture.connection,
+                &fixture.context,
+                Some(&session),
+                &fixture.channel_id,
+                &fixture.agent_id,
+                FixedClock::at(0).now(),
+            )
+        };
+        recheck().expect("a signed-in browser continues");
+        fixture
+            .connection
+            .execute("UPDATE web_sessions SET revoked_at = ?1", [TIMESTAMP])
+            .unwrap();
+        assert_eq!(recheck().unwrap_err(), AuthError::SignInRequired);
+    }
+
+    #[test]
     fn a_stream_recheck_fails_after_a_device_or_membership_revocation() {
         let fixture = fixture();
         recheck_stream(
             &fixture.connection,
             &fixture.context,
+            None,
             &fixture.channel_id,
             &fixture.agent_id,
             FixedClock::at(0).now(),
@@ -2649,6 +2775,7 @@ mod tests {
             recheck_stream(
                 &fixture.connection,
                 &fixture.context,
+                None,
                 &fixture.channel_id,
                 &fixture.agent_id,
                 FixedClock::at(0).now()
@@ -2669,6 +2796,7 @@ mod tests {
             recheck_stream(
                 &second.connection,
                 &second.context,
+                None,
                 &second.channel_id,
                 &second.agent_id,
                 FixedClock::at(0).now()
@@ -2683,6 +2811,7 @@ mod tests {
             recheck_stream(
                 &third.connection,
                 &third.context,
+                None,
                 &third.channel_id,
                 &third.agent_id,
                 FixedClock::at(0).now()

@@ -1376,3 +1376,74 @@ fn evidence_resolution_accepts_only_committed_same_thread_attachments() {
         .expect("resolution count");
     assert_eq!(resolutions, 1, "only the valid resolution committed");
 }
+
+/// An upload whose last step fails can still be finished: the bytes go back to
+/// the stage, or the client is told to start the file again.
+#[test]
+fn an_upload_survives_a_failure_while_it_is_being_completed() {
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
+    let token = access(&admin);
+    let channel = create_channel(&server, &token);
+    let channel_id = channel["channel_id"].as_str().expect("channel").to_owned();
+    let agent_id = channel["agent_id"].as_str().expect("agent").to_owned();
+    let session = create_session(&server, &token, &channel_id, &agent_id);
+    let size = 4096u64;
+    let body = reservation_body(
+        &uuid::Uuid::new_v4().to_string(),
+        &uuid::Uuid::new_v4().to_string(),
+        session["session_id"].as_str().expect("session"),
+        1,
+        "notes.bin",
+        size,
+        &stream_digest(size),
+    );
+    let (status, reserved) = reserve(&server, &token, &channel_id, &body);
+    assert_eq!(status, 201, "{reserved}");
+    let upload_id = reserved["upload_id"].as_str().expect("upload").to_owned();
+    upload_bytes(server.address, &token, &upload_id, 0, size);
+    let stage = server
+        .directory
+        .as_ref()
+        .expect("directory")
+        .path()
+        .join("stage")
+        .join(&channel_id)
+        .join(&upload_id);
+    let complete = || {
+        post(
+            server.address,
+            &format!("/v1/uploads/{upload_id}/complete"),
+            &json!({}),
+            Some(&token),
+        )
+    };
+
+    // The database cannot record the finished upload.
+    let blocker = rusqlite::Connection::open(server.database()).expect("database");
+    blocker
+        .execute_batch(
+            "CREATE TRIGGER synthetic_failure BEFORE INSERT ON blobs
+             BEGIN SELECT RAISE(ABORT, 'synthetic'); END",
+        )
+        .expect("fail the commit");
+    let (status, refused) = complete();
+    assert_eq!(status, 500, "{refused}");
+    assert!(stage.exists(), "the bytes are kept for the retry");
+    blocker
+        .execute_batch("DROP TRIGGER synthetic_failure")
+        .expect("repair");
+
+    // A crash in the same place leaves a full row and no stage.
+    let moved = stage.with_extension("moved");
+    std::fs::rename(&stage, &moved).expect("lose the stage");
+    let (status, refused) = complete();
+    assert_eq!(status, 410, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("upload_expired"));
+    let (status, restarted) = reserve(&server, &token, &channel_id, &body);
+    assert!(matches!(status, 200 | 201), "{restarted}");
+    assert_eq!(restarted["offset"].as_u64(), Some(0));
+    upload_bytes(server.address, &token, &upload_id, 0, size);
+    let (status, completed) = complete();
+    assert_eq!(status, 200, "{completed}");
+}

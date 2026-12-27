@@ -57,6 +57,20 @@ pub struct RemoteMessage {
     /// True when the server retired this message (F-046). The record is a
     /// content-free marker: IDs, kind, timestamps and attribution only.
     pub retired: bool,
+    /// The files published with the message. Every path that stores a message
+    /// stores these with it, in the same transaction.
+    pub attachments: Vec<RemoteAttachment>,
+}
+
+/// One published file as the server lists it. The bytes stay on the server
+/// until an agent asks for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAttachment {
+    pub index: i64,
+    pub blob_id: String,
+    pub name: String,
+    pub size_bytes: i64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1091,7 +1105,34 @@ fn parse_message(value: &Value) -> Result<RemoteMessage, ErrorBody> {
             .get("retired")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        attachments: parse_attachments(value)?,
     })
+}
+
+fn parse_attachments(message: &Value) -> Result<Vec<RemoteAttachment>, ErrorBody> {
+    let mut parsed = Vec::new();
+    for value in message
+        .get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let index = integer(value, "file_id")?;
+        let Some(blob_id) = optional_string(value, "blob_id") else {
+            continue;
+        };
+        if Uuid::parse_str(&blob_id).is_err() || !(1..=16).contains(&index) {
+            continue;
+        }
+        parsed.push(RemoteAttachment {
+            index,
+            blob_id,
+            name: string(value, "name")?,
+            size_bytes: integer(value, "size_bytes")?,
+            sha256: string(value, "sha256")?,
+        });
+    }
+    Ok(parsed)
 }
 
 /// Insert the cursor row when the channel is first adopted. The cursor starts
@@ -1846,6 +1887,19 @@ fn insert_message(
             )
             .map_err(|_| journal_error())?;
     }
+    // A live message always carries its files, including one stored earlier
+    // without them. A placeholder stays cleared until it is retrieved.
+    let live: bool = connection
+        .query_row(
+            "SELECT evicted_at IS NULL FROM messages
+             WHERE channel_id = ?1 AND message_id = ?2",
+            params![channel_id, message.message_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if live {
+        insert_attachments(connection, channel_id, message)?;
+    }
     Ok(inserted)
 }
 
@@ -1985,8 +2039,7 @@ pub fn rehydrate_thread(
                         params![channel_id, parsed.message_id],
                     )
                     .map_err(|_| journal_error())?;
-                result.attachments +=
-                    insert_retrieved_attachments(&transaction, channel_id, message)?;
+                result.attachments += insert_attachments(&transaction, channel_id, &parsed)?;
                 result.updated += 1;
                 result.already_present = false;
             }
@@ -2011,8 +2064,7 @@ pub fn rehydrate_thread(
                     seq,
                     generation,
                 )?;
-                result.attachments +=
-                    insert_retrieved_attachments(&transaction, channel_id, message)?;
+                result.attachments += parsed.attachments.len() as i64;
                 result.inserted += 1;
                 result.already_present = false;
             }
@@ -2022,49 +2074,36 @@ pub fn rehydrate_thread(
     Ok(result)
 }
 
-/// Insert the server's attachment metadata as `remote` rows after a rehydrate.
-/// The blob ID is required for a later explicit hydration.
-fn insert_retrieved_attachments(
+/// Store the server's file list as `remote` rows. The blob ID is required for a
+/// later explicit download. A row that is already there keeps its download
+/// state.
+fn insert_attachments(
     connection: &Connection,
     channel_id: &str,
-    message: &Value,
+    message: &RemoteMessage,
 ) -> Result<i64, ErrorBody> {
-    let message_id = string(message, "message_id")?;
     let mut inserted = 0;
-    if let Some(attachments) = message.get("attachments").and_then(Value::as_array) {
-        for attachment in attachments {
-            let file_id = integer(attachment, "file_id")?;
-            let Some(blob_id) = optional_string(attachment, "blob_id") else {
-                continue;
-            };
-            let name = string(attachment, "name")?;
-            let size_bytes = integer(attachment, "size_bytes")?;
-            let sha256 = string(attachment, "sha256")?;
-            if Uuid::parse_str(&blob_id).is_err() || !(1..=16).contains(&file_id) {
-                continue;
-            }
-            connection
-                .execute(
-                    "INSERT OR IGNORE INTO message_attachments
-                     (channel_id, message_id, attachment_index, origin, name, size_bytes,
-                      sha256, blob_id, cache_path, verification_state, error,
-                      verified_at, created_at)
-                     VALUES (?1, ?2, ?3, 'remote', ?4, ?5, ?6, ?7, NULL, 'remote',
-                             NULL, NULL, ?8)",
-                    params![
-                        channel_id,
-                        message_id,
-                        file_id,
-                        name,
-                        size_bytes,
-                        sha256,
-                        blob_id,
-                        now_text()
-                    ],
-                )
-                .map_err(|_| journal_error())?;
-            inserted += 1;
-        }
+    for attachment in &message.attachments {
+        inserted += connection
+            .execute(
+                "INSERT OR IGNORE INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, blob_id, cache_path, verification_state, error,
+                  verified_at, created_at)
+                 VALUES (?1, ?2, ?3, 'remote', ?4, ?5, ?6, ?7, NULL, 'remote',
+                         NULL, NULL, ?8)",
+                params![
+                    channel_id,
+                    message.message_id,
+                    attachment.index,
+                    attachment.name,
+                    attachment.size_bytes,
+                    attachment.sha256,
+                    attachment.blob_id,
+                    now_text()
+                ],
+            )
+            .map_err(|_| journal_error())? as i64;
     }
     Ok(inserted)
 }
@@ -2796,6 +2835,7 @@ mod tests {
                     session_id: "peer-session".to_owned(),
                 }),
                 retired: false,
+                attachments: Vec::new(),
             }],
             next_after_seq: 2,
             has_more: false,
@@ -2962,6 +3002,7 @@ mod tests {
                 created_at: "2026-01-01T00:00:00Z".to_owned(),
                 attribution: None,
                 retired: false,
+                attachments: Vec::new(),
             }],
             next_after_seq: 4,
             has_more: false,
@@ -3083,6 +3124,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             attribution: None,
             retired: false,
+            attachments: Vec::new(),
         });
         ingest_events(
             journal.connection_mut(),
@@ -3141,6 +3183,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             attribution: None,
             retired: false,
+            attachments: Vec::new(),
         };
         let snapshot = SnapshotPage {
             channel_id: channel_id.clone(),
@@ -3855,6 +3898,7 @@ mod tests {
                 session_id: "session".to_owned(),
             }),
             retired: false,
+            attachments: Vec::new(),
         }
     }
 
@@ -3918,6 +3962,119 @@ mod tests {
             )
             .unwrap();
         assert_eq!(events, 1, "the event is not duplicated");
+    }
+
+    /// A message as the server sends it, with one published file.
+    fn served_message(message_id: &str) -> Value {
+        json!({
+            "seq": 1,
+            "message_id": message_id,
+            "thread_id": message_id,
+            "parent_id": null,
+            "sender_agent_id": "00000000-0000-4000-8000-0000000000a1",
+            "recipient_agent_id": null,
+            "sender": "infra",
+            "recipient": null,
+            "kind": "status",
+            "requires_response": false,
+            "subject": "synthetic",
+            "body": "synthetic",
+            "created_at": "2026-01-01T00:00:00Z",
+            "attribution": {
+                "account_id": "account",
+                "device_id": "device",
+                "agent_id": "00000000-0000-4000-8000-0000000000a1",
+                "session_id": "session",
+                "username": "user",
+                "hostname": "host",
+                "agent": "infra",
+            },
+            "attachments": [{
+                "file_id": 1,
+                "blob_id": "00000000-0000-4000-8000-0000000000b1",
+                "name": "notes.txt",
+                "size_bytes": 3,
+                "sha256": "0".repeat(64),
+                "verified": true,
+            }],
+        })
+    }
+
+    fn files(connection: &Connection) -> Vec<(String, String)> {
+        connection
+            .prepare("SELECT name, verification_state FROM message_attachments")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    const LISTED: (&str, &str) = ("notes.txt", "remote");
+
+    #[test]
+    fn an_events_page_stores_the_files_of_a_message() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection_mut();
+        let channel_id = remote_channel(connection, 1);
+        let message_id = "00000000-0000-4000-8000-0000000000e4";
+        let message = served_message(message_id);
+        let served = json!({
+            "events": [{
+                "seq": 1,
+                "event_id": Uuid::new_v4().to_string(),
+                "kind": "message_published",
+                "payload": json!({"message_id": message_id}).to_string(),
+                "created_at": "2026-01-01T00:00:00Z",
+                "attribution": message["attribution"],
+                "message": message,
+            }],
+            "next_after_seq": 1,
+            "head_seq": 1,
+            "generation": 1,
+            "visible_from_seq": 1,
+            "has_more": false,
+        });
+        let page = parse_events_page(&served).unwrap();
+        ingest_events(connection, &channel_id, DEVICE, &page).unwrap();
+        let expected = vec![(LISTED.0.to_owned(), LISTED.1.to_owned())];
+        assert_eq!(files(connection), expected);
+
+        // A download that has finished is not undone by the same page.
+        connection
+            .execute(
+                "UPDATE message_attachments SET verification_state = 'verified'",
+                [],
+            )
+            .unwrap();
+        ingest_events(connection, &channel_id, DEVICE, &page).unwrap();
+        assert_eq!(files(connection)[0].1, "verified");
+    }
+
+    #[test]
+    fn a_snapshot_stores_files_and_adds_ones_an_earlier_version_missed() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection_mut();
+        let channel_id = remote_channel(connection, 1);
+        let served = json!({
+            "channel_id": channel_id,
+            "phase": "open",
+            "generation": 1,
+            "snapshot_head": 1,
+            "visible_from_seq": 1,
+            "messages": [served_message("00000000-0000-4000-8000-0000000000e4")],
+            "next_after_seq": 1,
+            "has_more": false,
+        });
+        let page = parse_snapshot_page(&served).unwrap();
+        let expected = vec![(LISTED.0.to_owned(), LISTED.1.to_owned())];
+        ingest_snapshot(connection, &channel_id, DEVICE, &page).unwrap();
+        assert_eq!(files(connection), expected);
+        connection
+            .execute("DELETE FROM message_attachments", [])
+            .unwrap();
+        ingest_snapshot(connection, &channel_id, DEVICE, &page).unwrap();
+        assert_eq!(files(connection), expected);
     }
 
     #[test]

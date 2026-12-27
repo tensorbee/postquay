@@ -2989,8 +2989,11 @@ pub fn retirements_feed(
                 (true, None, last_revision)
             }
         }
-        None => (false, None, retention_revision.max(last_revision)),
+        None => (false, None, last_revision.max(retention_revision)),
     };
+    // A running trim files its records under the revision it will publish when
+    // it ends. Until then more can follow, so that revision is not complete.
+    let complete_through_revision = complete_through_revision.min(retention_revision);
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(json!({
         "channel_id": channel_id,
@@ -4680,10 +4683,11 @@ mod tests {
         retirement(&connection, &channel_id, &org_id, 1, &first);
         retirement(&connection, &channel_id, &org_id, 2, &second);
         retirement(&connection, &channel_id, &org_id, 2, &third);
+        publish_revision(&connection, &channel_id, 2);
 
         let page = retirements_feed(&connection, &context, &channel_id, 0, None).expect("feed");
         assert_eq!(page["channel_id"].as_str(), Some(channel_id.as_str()));
-        assert_eq!(page["retention_revision"].as_i64(), Some(0));
+        assert_eq!(page["retention_revision"].as_i64(), Some(2));
         assert_eq!(page["next_after_revision"].as_i64(), Some(2));
         assert_eq!(page["next_after_message_id"], Value::Null);
         assert_eq!(page["complete_through_revision"].as_i64(), Some(2));
@@ -4773,6 +4777,37 @@ mod tests {
         ids
     }
 
+    /// A device that reads the feed while a trim runs must ask again after it,
+    /// or it keeps the messages retired in between.
+    #[test]
+    fn a_running_trim_is_never_reported_complete() {
+        let (mut connection, channel_id, org_id, context, _now) = fixture();
+        let feed = |connection: &Connection| {
+            retirements_feed(connection, &context, &channel_id, 0, None).expect("feed")
+        };
+        bulk_retirements(&mut connection, &channel_id, &org_id, 1, 2);
+        let running = feed(&connection);
+        assert_eq!(running["records"].as_array().unwrap().len(), 2);
+        assert_eq!(running["retention_revision"].as_i64(), Some(0));
+        assert_eq!(running["complete_through_revision"].as_i64(), Some(0));
+        bulk_retirements(&mut connection, &channel_id, &org_id, 1, 1);
+        publish_revision(&connection, &channel_id, 1);
+        let finished = feed(&connection);
+        assert_eq!(finished["records"].as_array().unwrap().len(), 3);
+        assert_eq!(finished["complete_through_revision"].as_i64(), Some(1));
+    }
+
+    fn publish_revision(connection: &Connection, channel_id: &str, revision: i64) {
+        connection
+            .execute(
+                "INSERT INTO channel_retention (channel_id, revision, updated_at)
+                 VALUES (?1, ?2, '2026-01-01T00:00:00Z')
+                 ON CONFLICT(channel_id) DO UPDATE SET revision = excluded.revision",
+                params![channel_id, revision],
+            )
+            .expect("publish the revision");
+    }
+
     /// Finding 1: a revision group larger than one page must be deliverable.
     /// Pages are bounded, contiguous, skip and duplicate nothing, and report
     /// `complete_through_revision` correctly.
@@ -4786,6 +4821,7 @@ mod tests {
             1,
             MAX_RETIREMENT_RECORDS + 25,
         );
+        publish_revision(&connection, &channel_id, 1);
         let mut seen: Vec<String> = Vec::new();
         let mut cursor_revision = 0i64;
         let mut cursor_message: Option<String> = None;
@@ -4851,6 +4887,7 @@ mod tests {
         let (mut connection, channel_id, org_id, context, _now) = fixture();
         // Ten thousand records serialise to roughly 1.3 MiB.
         let expected = bulk_retirements(&mut connection, &channel_id, &org_id, 1, 10_000);
+        publish_revision(&connection, &channel_id, 1);
         let mut seen: Vec<String> = Vec::new();
         let mut total = 0usize;
         let mut cursor_revision = 0i64;

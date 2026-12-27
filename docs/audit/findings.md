@@ -7,6 +7,19 @@ Status is one of: open, in progress, fixed pending review, independently verifie
 | PQ-001 | P2 | A stop signal just after `server ready` killed the server without its ordered shutdown, because it began listening for signals only after saying it was ready | baseline: `serve_sigterm_exits_cleanly` failed once in 77 programs | fixed pending review | `src/server/shutdown.rs`, `src/server/mod.rs`; `tests/server.rs::a_signal_right_after_the_ready_line_still_exits_cleanly` fails before, passes after |
 | PQ-002 | P3 | Test helpers failed at random when a command exited before reading its input | baseline: CI on pull request 4 | fixed pending review | 21 test files; commit `Let test commands exit before reading their input` |
 | PQ-003 | P2 | Two skills installs at once: the second gave up after 2 seconds and reported that a file could not be written | baseline: CI on `main`, Intel Mac | fixed pending review | `src/skills.rs` waits 30 s and says another command is running; `tests/skills.rs::an_install_waits_for_another_one_to_finish` |
+| PQ-004 | P1 | Files sent to another person never appeared for them. Normal sync ignored the server's file list, so neither side saw the files or could open them | lead L7 | fixed pending review | `src/sync.rs`; `tests/onboard.rs::files_sent_to_another_computer_arrive` and two `sync::tests` |
+| PQ-005 | P1 | When one file of a message finished uploading, all were marked finished. A restart then sent the message without the others, or left it retrying for ever | lead L3 | fixed pending review | `src/messages.rs::complete_progress`; `finishing_one_file_leaves_the_others_to_upload` fails before, passes after |
+| PQ-006 | P1 | A message with files was held as `profile_logged_out` when the command that sent it ended before the upload did. `docs/agents.md` promises the opposite | writing the test for PQ-004 | fixed pending review | `src/service.rs`; covered by the PQ-004 test, which failed on it |
+| PQ-007 | P2 | Repeating a finished resolve, or a reply to a thread since resolved, was refused instead of returning its receipt | lead L2 | fixed pending review | `src/messages.rs`; `repeating_a_reply_or_resolution_returns_the_first_receipt` fails before, passes after |
+| PQ-008 | P2 | An agent could not reply under its claim: the service refused the `lease_id` and `fencing` fields the command documents | lead L1 | fixed pending review | `src/service.rs`; `tests/claims.rs` replies under a claim |
+| PQ-009 | P2 | Restarting cancelled uploads skipped the message and channel limits | lead L5 | fixed pending review | `src/server/uploads.rs`; `restarting_a_cancelled_upload_is_held_to_the_limits` |
+| PQ-010 | P2 | If the server failed while finishing an upload, the upload could never be finished or restarted | lead L6 | fixed pending review | `src/server/routes/uploads.rs`; `an_upload_survives_a_failure_while_it_is_being_completed` |
+| PQ-011 | P3 | Ended sessions counted towards the limit of 256 for a minute, so many short commands locked the agent out | baseline benchmark | fixed pending review | `src/session.rs`; `ended_sessions_do_not_use_up_the_limit` |
+| PQ-012 | P1 | A computer that synced while the server was trimming history marked that trim finished, and kept the messages deleted after that point | lead L8 | fixed pending review | `src/server/retention.rs`; `a_running_trim_is_never_reported_complete`. An older test had the wrong value written in and was corrected |
+| PQ-013 | P2 | During a purge there was a time with no record of messages trimmed earlier. Restoring an old backup with a deletion export from that time brought them back | lead L9 | fixed pending review | `src/server/purge.rs`, `src/backup.rs`; `a_purge_always_leaves_proof_of_what_was_deleted` |
+| PQ-014 | P2 | Cleaning up local history on a channel attached to an old share could erase the only copy of messages the share never had | lead L4 | fixed pending review | `src/retention.rs`; `an_attached_share_only_frees_messages_it_holds` |
+| PQ-015 | P3 | A download open in a browser continued after signing out | lead L10 | fixed pending review | `src/server/uploads.rs`; `a_stream_recheck_fails_after_the_browser_signs_out` |
+| PQ-016 | P2 | On macOS, about 1 local request in 10,000 froze the service for 2 seconds and was then refused, although it had arrived in full. macOS sometimes does not wake a reader when the sender finishes | full test run; reproduced with plain sockets (38 of 300,000, and trying again worked every time) | fixed pending review | `src/ipc/unix.rs`; `a_missed_wake_up_does_not_lose_a_complete_message` |
 
 ## Leads from the cut-off reviews
 
@@ -14,13 +27,13 @@ The reviewer wrote these as working notes, before checking them fully. Each need
 
 | Lead | Pass | Note | Result |
 |---|---|---|---|
-| L1 | local core | The local service rejects lease fields that the command line accepts | open |
-| L2 | local core | Repeating a local resolve reaches the closed-thread check before the receipt lookup | open |
-| L3 | local core | An upload restarted after a crash can publish only the first attachment | open |
-| L4 | local core | Local history cleanup can erase messages written before a legacy share was attached | open |
-| L5 | server messaging | An upload retry can reactivate a reservation without checking the quota again | open |
-| L6 | server messaging | A failed completion can leave the database reporting a full upload whose file is gone | open |
-| L7 | server messaging | Ordinary sync drops the attachment list before advancing the cursor | open |
-| L8 | server security | A device can mark a retention revision complete while the server is still deleting | open |
-| L9 | server security | A purge removes earlier retirement records before writing the channel tombstone, so a deletion export in between can omit both | open |
-| L10 | server security | Browser downloads recheck the device and membership but not the browser session | open |
+| L1 | local core | The local service rejects lease fields that the command line accepts | confirmed, PQ-008 |
+| L2 | local core | Repeating a local resolve reaches the closed-thread check before the receipt lookup | confirmed, PQ-007 |
+| L3 | local core | An upload restarted after a crash can publish only the first attachment | confirmed, PQ-005 |
+| L4 | local core | Local history cleanup can erase messages written before a legacy share was attached | confirmed, PQ-014 |
+| L5 | server messaging | An upload retry can reactivate a reservation without checking the quota again | confirmed, PQ-009 |
+| L6 | server messaging | A failed completion can leave the database reporting a full upload whose file is gone | confirmed, PQ-010 |
+| L7 | server messaging | Ordinary sync drops the attachment list before advancing the cursor | confirmed, PQ-004 |
+| L8 | server security | A device can mark a retention revision complete while the server is still deleting | confirmed, PQ-012 |
+| L9 | server security | A purge removes earlier retirement records before writing the channel tombstone, so a deletion export in between can omit both | confirmed, PQ-013 |
+| L10 | server security | Browser downloads recheck the device and membership but not the browser session | confirmed, PQ-015 |

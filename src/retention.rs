@@ -26,7 +26,7 @@ use crate::domain::ErrorBody;
 use crate::threads::{self, QUESTION, ThreadMessage, ThreadState};
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The largest relative age a preview accepts (100 years). It bounds a caller
@@ -645,13 +645,25 @@ fn local_preview_inner(
         })
         .collect();
     let mut facts = RetentionFacts::default();
-    // A purely local channel has no other copy, so a local trim would destroy
-    // the only history (F-045's conservative barrier). An attached legacy
-    // channel is different: the source share keeps the original bytes, so a
-    // local trim evicts only this device's cache and stays available (F-054).
-    let attached = crate::legacy::adapter::is_attached(&transaction, channel_id)?;
-    if local_channel != 0 && !attached {
-        facts.local_only_history = threads.iter().map(|t| t.thread_id.clone()).collect();
+    // A local message has no other copy, so a local trim would destroy the only
+    // history (F-045's conservative barrier). An attached legacy share keeps the
+    // original of what came from it or went to it, and of nothing else (F-054).
+    if local_channel != 0 {
+        let elsewhere = if crate::legacy::adapter::is_attached(&transaction, channel_id)? {
+            crate::legacy::adapter::messages_on_share(&transaction, channel_id)?
+        } else {
+            HashSet::new()
+        };
+        facts.local_only_history = threads
+            .iter()
+            .filter(|thread| {
+                thread
+                    .messages
+                    .iter()
+                    .any(|message| !elsewhere.contains(&message.message_id))
+            })
+            .map(|thread| thread.thread_id.clone())
+            .collect();
     }
     let collect = |sql: &str, target: &mut BTreeSet<String>| -> Result<(), ErrorBody> {
         let mut statement = transaction.prepare(sql).map_err(|_| journal_error())?;
@@ -2410,6 +2422,72 @@ mod tests {
             local_preview(connection, &channel_id, "2031-01-01T00:00:00Z", false).expect("preview");
         assert!(result.empty);
         assert_eq!(reason(&result, "recent_activity"), 1);
+    }
+
+    /// Attaching an old share does not copy what was already here to it.
+    #[test]
+    fn an_attached_share_only_frees_messages_it_holds() {
+        let (journal, channel_id, agent_id) = remote_journal();
+        let connection = journal.connection();
+        let now = "2025-01-01T00:00:00Z";
+        connection
+            .execute(
+                "UPDATE channels SET profile_id = NULL, remote_channel_id = NULL",
+                [],
+            )
+            .expect("a local channel");
+        connection
+            .execute(
+                "INSERT INTO legacy_attachments
+                 (channel_id, share_root, role, role_map_json, legacy_channel_id,
+                  protocol_version, state, attached_at, updated_at)
+                 VALUES (?1, '/synthetic/share', 'OWNER', '{}', ?2, 1, 'idle', ?3, ?3)",
+                params![channel_id, uuid::Uuid::new_v4().to_string(), now],
+            )
+            .expect("attach");
+        let threads: Vec<String> = (0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        for (index, thread) in threads.iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, sender_agent_id, kind,
+                      requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, ?3, 'status', 0, '', 'synthetic', ?4)",
+                    params![channel_id, thread, agent_id, now],
+                )
+                .expect("message");
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, 1, ?5, ?6)",
+                    params![
+                        channel_id,
+                        index as i64 + 1,
+                        uuid::Uuid::new_v4().to_string(),
+                        agent_id,
+                        now,
+                        serde_json::json!({"message_id": thread}).to_string()
+                    ],
+                )
+                .expect("event");
+        }
+        // The first was here before; the second waits to be copied; the third
+        // is on the share.
+        for (thread, state) in [(&threads[1], "pending"), (&threads[2], "published")] {
+            connection
+                .execute(
+                    "INSERT INTO legacy_publish
+                     (channel_id, message_id, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?4)",
+                    params![channel_id, thread, state, now],
+                )
+                .expect("publish row");
+        }
+        let preview =
+            local_preview(connection, &channel_id, "2030-01-01T00:00:00Z", false).expect("preview");
+        assert_eq!(reason(&preview, "local_only_history"), 2);
     }
 
     #[test]

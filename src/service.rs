@@ -3443,7 +3443,6 @@ impl PendingAttach {
                                     profile_id,
                                     remote_channel_id: staged_remote.remote_channel_id.clone(),
                                 },
-                                self.grant.session_id.clone(),
                                 progress,
                             )));
                             self.phase = AttachPhase::Done;
@@ -3849,12 +3848,14 @@ struct UploadEntry {
 }
 
 impl UploadEntry {
+    /// The server holds the whole file. A row marked complete without an upload
+    /// was never sent, so it still has to be.
     fn complete(&self) -> bool {
-        self.state == "complete"
+        self.state == "complete" && self.upload_id.is_some()
     }
 
     fn finished(&self) -> bool {
-        self.state == "complete" || self.offset >= self.size_bytes
+        self.complete() || self.offset >= self.size_bytes
     }
 }
 
@@ -3878,7 +3879,6 @@ struct PendingUpload {
     operation_id: String,
     message_id: String,
     generation: i64,
-    session_id: String,
     entries: Vec<UploadEntry>,
     current: usize,
     phase: UploadPhase,
@@ -3894,7 +3894,6 @@ struct PendingUpload {
 impl PendingUpload {
     fn from_operation(
         operation: messages::PendingUploadOperation,
-        session_id: String,
         entries: Vec<messages::UploadProgress>,
     ) -> Self {
         Self {
@@ -3905,7 +3904,6 @@ impl PendingUpload {
             operation_id: operation.operation_id,
             message_id: operation.message_id,
             generation: operation.generation,
-            session_id,
             entries: entries
                 .into_iter()
                 .map(|progress| UploadEntry {
@@ -4046,10 +4044,9 @@ impl PendingUpload {
             // resumes from the server's offset (F-029/F-059).
             return true;
         }
-        if !self.session_id.is_empty() && sessions.check(&self.session_id).is_err() {
-            self.hold(journal, "profile_logged_out", false);
-            return true;
-        }
+        // The session that sent the message may be over: attaching files is
+        // consent for the transfer to outlive the command. Sign-out, removal
+        // and a stopped channel are checked above.
         if self.current >= self.entries.len() {
             self.phase = UploadPhase::Publish;
         }
@@ -4367,13 +4364,19 @@ impl PendingUpload {
                 entry.upload_id = Some(upload_id);
                 entry.offset = size_bytes;
                 entry.state = "complete".to_owned();
-                let _ = messages::settle_progress(
+                let index = entry.manifest_index;
+                if messages::complete_progress(
                     journal.connection(),
                     &self.channel_id,
                     &self.agent_id,
                     &self.operation_id,
-                    "complete",
-                );
+                    index,
+                )
+                .is_err()
+                {
+                    self.fail(journal, files, spool_dir, "journal_error");
+                    return true;
+                }
                 self.advance_entry();
                 false
             }
@@ -4765,11 +4768,7 @@ fn resume_uploads(
         if progress.is_empty() {
             continue;
         }
-        pending_uploads.push(PendingUpload::from_operation(
-            operation,
-            String::new(),
-            progress,
-        ));
+        pending_uploads.push(PendingUpload::from_operation(operation, progress));
     }
 }
 
@@ -7533,6 +7532,8 @@ fn dispatch_async(
                         "body",
                         "requires_response",
                         "allow_queue",
+                        "lease_id",
+                        "fencing",
                         "attachments",
                     ],
                 )?;
@@ -18632,7 +18633,10 @@ fn prepare_queue_entries(
             &entry.operation_id,
         )
         .unwrap_or_default();
-        if progress.iter().any(|item| item.state != "complete") {
+        if progress
+            .iter()
+            .any(|item| item.state != "complete" || item.upload_id.is_none())
+        {
             continue;
         }
         match messages::barrier_for(
@@ -22020,7 +22024,6 @@ mod tests {
                 profile_id: profile_id.clone(),
                 remote_channel_id: Uuid::new_v4().to_string(),
             },
-            String::new(),
             progress,
         );
         let queued = messages::queue_entry(journal.connection(), &operation_id)
@@ -22273,7 +22276,6 @@ mod tests {
                     profile_id,
                     remote_channel_id: Uuid::new_v4().to_string(),
                 },
-                String::new(),
                 progress,
             );
             Self {
@@ -22779,7 +22781,7 @@ mod tests {
             &operation.operation_id,
         )
         .expect("progress");
-        let mut upload = PendingUpload::from_operation(operation, String::new(), progress);
+        let mut upload = PendingUpload::from_operation(operation, progress);
         upload.fail(
             &mut harness.journal,
             &harness.files,
@@ -22821,9 +22823,9 @@ mod tests {
             .journal
             .connection()
             .execute(
-                "UPDATE upload_progress SET state = 'complete', offset = size_bytes
-                 WHERE operation_id = ?1",
-                rusqlite::params![&operation_id],
+                "UPDATE upload_progress SET state = 'complete', offset = size_bytes,
+                 upload_id = ?2 WHERE operation_id = ?1",
+                rusqlite::params![&operation_id, Uuid::new_v4().to_string()],
             )
             .expect("completed progress");
         let mut pending = Vec::new();
@@ -22878,7 +22880,7 @@ mod tests {
             &operation.operation_id,
         )
         .expect("progress");
-        let mut upload = PendingUpload::from_operation(operation, String::new(), progress);
+        let mut upload = PendingUpload::from_operation(operation, progress);
         assert!(upload.poll(
             &mut harness.journal,
             &harness.runtime,

@@ -10,15 +10,44 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener as StdListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 const MAX_SOCKET_PATH: usize = 103;
 #[cfg(not(target_os = "macos"))]
 const MAX_SOCKET_PATH: usize = 107;
 
+/// The longest single wait inside one read. macOS now and then does not wake a
+/// reader when its peer closes, so one long wait would run to its timeout with
+/// the whole message already received. Looking again always finds it.
+const READ_SLICE: Duration = Duration::from_millis(100);
+
 pub struct Connection {
     stream: UnixStream,
+    read_timeout: Duration,
+}
+
+/// Read to the end of the stream. The timeout covers each wait for more data,
+/// however often the reader itself gives up waiting.
+fn read_message(reader: &mut impl Read, limit: usize, timeout: Duration) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut waiting_since = Instant::now();
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(buffer),
+            Ok(count) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                if buffer.len() > limit {
+                    return Err(Error::InvalidState("message exceeds size limit".into()));
+                }
+                waiting_since = Instant::now();
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if super::is_timeout(&error) && waiting_since.elapsed() < timeout => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 impl Connection {
@@ -28,21 +57,16 @@ impl Connection {
     }
 
     pub fn recv(&mut self, limit: usize) -> Result<Vec<u8>> {
-        let mut buffer = Vec::new();
-        Read::by_ref(&mut self.stream)
-            .take(limit as u64 + 1)
-            .read_to_end(&mut buffer)?;
-        if buffer.len() > limit {
-            return Err(Error::InvalidState("message exceeds size limit".into()));
-        }
-        Ok(buffer)
+        read_message(&mut self.stream, limit, self.read_timeout)
     }
 
     /// Set this connection's read budget. A client raises it only for a
     /// command the daemon answers after a profile worker finishes; local
     /// commands keep `ANSWER_TIMEOUT`.
     pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<()> {
-        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream
+            .set_read_timeout(Some(timeout.min(READ_SLICE)))?;
+        self.read_timeout = timeout;
         Ok(())
     }
 
@@ -73,9 +97,12 @@ impl Listener {
     pub fn accept(&mut self) -> Result<Connection> {
         let (stream, _) = self.listener.accept()?;
         verify_peer(&stream, self.owner)?;
-        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_read_timeout(Some(READ_SLICE))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
-        Ok(Connection { stream })
+        Ok(Connection {
+            stream,
+            read_timeout: IO_TIMEOUT,
+        })
     }
 
     pub fn close(self) {
@@ -115,9 +142,12 @@ pub fn connect(state: &Path) -> Result<Connection> {
         Err(error) => return Err(error.into()),
     };
     verify_peer(&stream, process_owner())?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(READ_SLICE))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    Ok(Connection { stream })
+    Ok(Connection {
+        stream,
+        read_timeout: IO_TIMEOUT,
+    })
 }
 
 pub fn ensure_state_dir(path: &Path, create: bool) -> Result<Option<PathBuf>> {
@@ -414,6 +444,39 @@ mod tests {
         assert_eq!(handle.join().unwrap(), b"request");
     }
 
+    /// A reader that gives up waiting before each scripted step.
+    struct GivesUpWaiting(Vec<Vec<u8>>, bool);
+
+    impl Read for GivesUpWaiting {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let Some(part) = (!self.0.is_empty()).then(|| self.0.remove(0)) else {
+                return Ok(0);
+            };
+            buffer[..part.len()].copy_from_slice(&part);
+            Ok(part.len())
+        }
+    }
+
+    #[test]
+    fn a_missed_wake_up_does_not_lose_a_complete_message() {
+        let parts = || GivesUpWaiting(vec![b"one ".to_vec(), b"two".to_vec()], false);
+        let message = read_message(&mut parts(), 7, Duration::from_secs(5)).unwrap();
+        assert_eq!(message, b"one two");
+        assert!(matches!(
+            read_message(&mut parts(), 6, Duration::from_secs(5)),
+            Err(Error::InvalidState(_))
+        ));
+        // Once the time is up, it is still reported as a timeout.
+        assert!(matches!(
+            read_message(&mut parts(), 7, Duration::ZERO),
+            Err(Error::Io(error)) if super::super::is_timeout(&error)
+        ));
+    }
+
     #[test]
     fn applies_a_per_connection_read_timeout() {
         let dir = PrivateDir::new("timeout");
@@ -421,7 +484,10 @@ mod tests {
         let listener = StdListener::bind(&endpoint).unwrap();
         let peer = UnixStream::connect(&endpoint).unwrap();
         let (server, _) = listener.accept().unwrap();
-        let mut connection = Connection { stream: server };
+        let mut connection = Connection {
+            stream: server,
+            read_timeout: IO_TIMEOUT,
+        };
         connection
             .set_read_timeout(std::time::Duration::from_millis(50))
             .unwrap();

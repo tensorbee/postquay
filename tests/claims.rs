@@ -723,6 +723,24 @@ mod acceptance {
             "renew echoes the supplied operation_id"
         );
 
+        // The holder can reply under its claim.
+        let under_claim = json!({
+            "operation_id": Uuid::new_v4().to_string(),
+            "parent_id": message_id,
+            "kind": "status",
+            "body": "synthetic progress",
+            "lease_id": lease_id,
+            "fencing": granted["data"]["fencing"],
+        });
+        let replied = envelope(&session_run_stdin(
+            state.path(),
+            workspace.path(),
+            &binding,
+            &["agent", "reply", "--stdin", "--json"],
+            under_claim.to_string().as_bytes(),
+        ));
+        assert_eq!(replied["ok"].as_bool(), Some(true), "{replied}");
+
         let release_operation = Uuid::new_v4().to_string();
         let released = envelope(&session_run_stdin(
             state.path(),

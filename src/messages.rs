@@ -252,8 +252,15 @@ fn prepare_reply(
     if optional_bool(fields, "requires_response")?.unwrap_or(false) {
         return Err(invalid_payload());
     }
-    let (thread_id, recipient_id) =
-        validate_local_reply(connection, context, attribution, &parent_id, kind, subject)?;
+    let (thread_id, recipient_id) = validate_local_reply(
+        connection,
+        context,
+        attribution,
+        &operation_id,
+        &parent_id,
+        kind,
+        subject,
+    )?;
     // Keep the F-012 reply digest for the original kinds so a committed retry
     // still replays; a status marker is part of its own digest.
     let digest = if kind == threads::STATUS {
@@ -318,6 +325,7 @@ pub fn resolve(
         connection,
         context,
         attribution,
+        &operation_id,
         &parent_id,
         threads::RESOLUTION,
         "",
@@ -841,7 +849,8 @@ pub fn pending_upload_operations(
                         WHERE up.channel_id = o.channel_id
                           AND up.sender_agent_id = o.sender_agent_id
                           AND up.operation_id = o.operation_id
-                          AND up.state IN ('reserved','uploading'))))
+                          AND (up.state IN ('reserved','uploading')
+                               OR up.upload_id IS NULL))))
                AND EXISTS (
                    SELECT 1 FROM upload_progress up
                    WHERE up.channel_id = o.channel_id
@@ -1024,20 +1033,23 @@ pub fn queue_expired(connection: &Connection, operation_id: &str) -> Result<bool
     Ok(expired != Some(0))
 }
 
-/// Record the settled state of every entry of one operation.
-pub fn settle_progress(
+/// Record that the server holds one whole file. The other files of the message
+/// keep their own state: a message is published only when all of them are here.
+pub fn complete_progress(
     connection: &Connection,
     channel_id: &str,
     agent_id: &str,
     operation_id: &str,
-    state: &str,
+    manifest_index: i64,
 ) -> Result<(), ErrorBody> {
     connection
         .execute(
             "UPDATE upload_progress
-             SET state = ?4, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
-            params![channel_id, agent_id, operation_id, state],
+             SET state = 'complete', offset = size_bytes,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+               AND manifest_index = ?4",
+            params![channel_id, agent_id, operation_id, manifest_index],
         )
         .map_err(|_| journal_error())?;
     Ok(())
@@ -3378,10 +3390,26 @@ fn validate_local_reply(
     connection: &Connection,
     context: &Context,
     attribution: &MessageAttribution,
+    operation_id: &str,
     parent_id: &str,
     kind: &str,
     status_marker: &str,
 ) -> Result<(String, Option<String>), ErrorBody> {
+    // `publish` answers a repeat with its receipt, or refuses changed content.
+    // The rules below judge the thread as it is now, which that same operation
+    // may have closed.
+    let repeated: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox
+                           WHERE channel_id = ?1 AND sender_agent_id = ?2
+                             AND operation_id = ?3)",
+            params![&context.channel_id, &context.agent_id, operation_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if repeated {
+        return Ok((String::new(), None));
+    }
     let thread_id: Option<String> = connection
         .query_row(
             "SELECT thread_id FROM messages WHERE channel_id = ?1 AND message_id = ?2",
@@ -4285,6 +4313,72 @@ mod tests {
         );
     }
 
+    /// A repeat of a finished operation returns its receipt, even though the
+    /// first attempt closed the thread it would now be refused by.
+    #[test]
+    fn repeating_a_reply_or_resolution_returns_the_first_receipt() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (_, infra, owner, infra_attribution, owner_attribution) = local_pair(&mut journal);
+        let root = send(
+            journal.connection_mut(),
+            &infra,
+            &infra_attribution,
+            &send_fields(&Uuid::new_v4().to_string(), false, "deploy?"),
+        )
+        .unwrap();
+        let answer_fields = fields(json!({
+            "operation_id": Uuid::new_v4().to_string(),
+            "parent_id": root["message_id"],
+            "kind": "answer",
+            "body": "deployed",
+        }));
+        let answer = reply(
+            journal.connection_mut(),
+            &owner,
+            &owner_attribution,
+            &answer_fields,
+        )
+        .unwrap();
+        let resolve_fields = fields(json!({
+            "operation_id": Uuid::new_v4().to_string(),
+            "parent_id": answer["message_id"],
+            "body": "done",
+        }));
+        let mut resolve_again = |fields: &Map<String, Value>| {
+            resolve(
+                journal.connection_mut(),
+                &infra,
+                &infra_attribution,
+                fields,
+                &[],
+                None,
+            )
+        };
+        let first = resolve_again(&resolve_fields).unwrap();
+        let second = resolve_again(&resolve_fields).unwrap();
+        assert_eq!(second["message_id"], first["message_id"]);
+        // The same operation with other content is still refused.
+        let mut changed = resolve_fields.clone();
+        changed.insert("body".to_owned(), json!("something else"));
+        assert_eq!(
+            resolve_again(&changed).unwrap_err().code,
+            "operation_conflict"
+        );
+        let repeated = reply(
+            journal.connection_mut(),
+            &owner,
+            &owner_attribution,
+            &answer_fields,
+        )
+        .unwrap();
+        assert_eq!(repeated["message_id"], answer["message_id"]);
+        let messages: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(messages, 3);
+    }
+
     #[test]
     fn local_resolution_requires_an_answer_and_status_stays_bounded() {
         let mut journal = crate::journal::Journal::open_in_memory().unwrap();
@@ -4817,6 +4911,71 @@ mod tests {
         assert!(!text.contains("secret synthetic body"), "{text}");
         assert!(!text.contains("synthetic subject"), "{text}");
         assert!(!text.contains("payload"), "{text}");
+    }
+
+    /// Finishing one file says nothing about the others. Were they marked too, a
+    /// restart here would publish the message without them.
+    #[test]
+    fn finishing_one_file_leaves_the_others_to_upload() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        let manifest: Vec<_> = (1..=3)
+            .map(|index| {
+                let spool_id = Uuid::new_v4().to_string();
+                let name = format!("file-{index}.txt");
+                let sha = "a".repeat(64);
+                journal
+                    .connection()
+                    .execute(
+                        "INSERT INTO spool_files
+                         (spool_id, channel_id, profile_id, name, size_bytes, sha256,
+                          state, created_at, staged_at)
+                         VALUES (?1, ?2, ?3, ?4, 4, ?5, 'pending',
+                                 strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), NULL)",
+                        params![
+                            &spool_id,
+                            &context.channel_id,
+                            context.profile_id.as_deref(),
+                            &name,
+                            &sha
+                        ],
+                    )
+                    .unwrap();
+                ManifestEntry::new(spool_id, index, name, 4, sha)
+            })
+            .collect();
+        send_remote_with_attachments(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&operation_id, true, "three files"),
+            &manifest,
+        )
+        .unwrap();
+        let connection = journal.connection();
+        complete_progress(
+            connection,
+            &context.channel_id,
+            &context.agent_id,
+            &operation_id,
+            1,
+        )
+        .unwrap();
+        let states: Vec<_> = upload_progress_rows(
+            connection,
+            &context.channel_id,
+            &context.agent_id,
+            &operation_id,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.state, row.offset))
+        .collect();
+        let row = |state: &str, offset| (state.to_owned(), offset);
+        assert_eq!(
+            states,
+            [row("complete", 4), row("reserved", 0), row("reserved", 0)]
+        );
     }
 
     #[test]

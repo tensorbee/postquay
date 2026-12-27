@@ -18,12 +18,11 @@ use support::server::{
     wait_until_ready,
 };
 
-const TEST_NAME: &str = "a_new_person_needs_one_link_and_two_commands";
 const MARKER: &str = "POSTQUAY_ONBOARD_INNER";
 const ORG: &str = "00000000-0000-4000-8000-0000000000a1";
 
-/// Run this test again inside a private keyring. True means we are inside.
-fn inside_disposable_keyring() -> bool {
+/// Run the named test again inside a private keyring. True means we are inside.
+fn inside_disposable_keyring(test: &str) -> bool {
     if std::env::var_os(MARKER).is_some() {
         return true;
     }
@@ -47,7 +46,7 @@ fn inside_disposable_keyring() -> bool {
     let status = Command::new("dbus-run-session")
         .arg("--")
         .arg(std::env::current_exe().expect("test binary"))
-        .args([TEST_NAME, "--exact", "--nocapture"])
+        .args([test, "--exact", "--nocapture"])
         .env(MARKER, "1")
         .env("HOME", temp.path())
         .env("XDG_RUNTIME_DIR", folder("run"))
@@ -77,6 +76,25 @@ fn unlock_keyring() {
         .expect("unlock");
     assert!(keyring.wait().expect("keyring").success());
     std::thread::sleep(std::time::Duration::from_millis(500));
+}
+
+fn start_server() -> (TestServer, String) {
+    let directory = private_tempdir();
+    let config = directory.path().join("server.toml");
+    let seeds = [OrganisationSeed {
+        id: ORG,
+        name: "Acme Tools",
+        admin: "sam",
+    }];
+    fs::write(
+        &config,
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
+    )
+    .expect("config");
+    let server = TestServer::start(&config, directory);
+    wait_until_ready(server.address);
+    let origin = format!("http://{}", server.address);
+    (server, origin)
 }
 
 struct Computer {
@@ -121,6 +139,17 @@ impl Computer {
     }
 }
 
+impl Computer {
+    /// Run one agent command as the agent set up in this folder.
+    fn agent(&self, args: &[&str], input: &str) -> Value {
+        let mut full = vec!["run", env!("CARGO_BIN_EXE_postquay"), "agent"];
+        full.extend(args);
+        full.push("--json");
+        let output = text(&self.run_in(self.folder.path(), &full, input));
+        serde_json::from_str::<Value>(&output).expect("an envelope")["data"].clone()
+    }
+}
+
 impl Drop for Computer {
     fn drop(&mut self) {
         let _ = Command::new(env!("CARGO_BIN_EXE_postquay"))
@@ -147,25 +176,11 @@ fn error_code(output: &Output) -> String {
 
 #[test]
 fn a_new_person_needs_one_link_and_two_commands() {
-    if !inside_disposable_keyring() {
+    if !inside_disposable_keyring("a_new_person_needs_one_link_and_two_commands") {
         return;
     }
     unlock_keyring();
-    let directory = private_tempdir();
-    let config = directory.path().join("server.toml");
-    let seeds = [OrganisationSeed {
-        id: ORG,
-        name: "Acme Tools",
-        admin: "sam",
-    }];
-    fs::write(
-        &config,
-        config_text(directory.path(), "127.0.0.1:0", &seeds),
-    )
-    .expect("config");
-    let server = TestServer::start(&config, directory);
-    wait_until_ready(server.address);
-    let origin = format!("http://{}", server.address);
+    let (server, origin) = start_server();
 
     // One link connects the computer, with no service or profile set up first.
     let sam = Computer::new();
@@ -318,4 +333,100 @@ fn a_new_person_needs_one_link_and_two_commands() {
     let shown = String::from_utf8_lossy(&refused.stdout).into_owned()
         + &String::from_utf8_lossy(&refused.stderr);
     assert!(shown.contains("postquay here"), "{shown}");
+}
+
+/// Files travel with a message to another person's computer: both people see
+/// the list, and the bytes arrive when the agent asks for them.
+#[test]
+fn files_sent_to_another_computer_arrive() {
+    if !inside_disposable_keyring("files_sent_to_another_computer_arrive") {
+        return;
+    }
+    unlock_keyring();
+    let (_server, origin) = start_server();
+    let sam = Computer::new();
+    let maya = Computer::new();
+    for (computer, person, agent) in [(&sam, "sam", "web"), (&maya, "maya", "api")] {
+        text(&computer.run(&["connect", &invite_link(&origin, person), "--yes"]));
+        text(&computer.run(&["here", "--channel", "checkout", "--agent", agent, "--yes"]));
+    }
+
+    let files = [
+        ("notes.txt", "synthetic notes"),
+        ("table.csv", "a,b\n1,2\n"),
+    ];
+    for (name, content) in files {
+        fs::write(sam.folder.path().join(name), content).expect("file");
+    }
+    let question = serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "to": "api",
+        "kind": "question",
+        "subject": "synthetic",
+        "body": "synthetic question",
+    });
+    let sent = sam.agent(
+        &[
+            "send",
+            "--stdin",
+            "--attach",
+            "notes.txt",
+            "--attach",
+            "table.csv",
+        ],
+        &question.to_string(),
+    );
+    let id = sent["message_id"].as_str().expect("message id");
+    let operation = question["operation_id"].as_str().expect("operation");
+    // The send returns while the files are still uploading.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let receipt = sam.agent(&["receipt", operation], "");
+        if receipt["state"] == "accepted" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{receipt}");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+
+    for computer in [&sam, &maya] {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let listed = loop {
+            let output = computer.run(&[
+                "run",
+                env!("CARGO_BIN_EXE_postquay"),
+                "agent",
+                "thread",
+                id,
+                "--json",
+            ]);
+            let thread: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+            if let Some(message) = thread["data"]["messages"].get(0) {
+                break message["attachments"].clone();
+            }
+            assert!(std::time::Instant::now() < deadline, "{thread}");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        let names: Vec<_> = listed
+            .as_array()
+            .expect("a file list")
+            .iter()
+            .map(|file| file["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, ["notes.txt", "table.csv"], "{listed}");
+    }
+
+    for (index, (_, content)) in files.iter().enumerate() {
+        let file = (index + 1).to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let path = loop {
+            let file = maya.agent(&["attachment", id, &file], "");
+            if file["state"] == "verified" {
+                break file["path"].as_str().expect("path").to_owned();
+            }
+            assert!(std::time::Instant::now() < deadline, "{file}");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        assert_eq!(&fs::read_to_string(path).expect("the file"), content);
+    }
 }

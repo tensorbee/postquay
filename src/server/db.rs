@@ -188,9 +188,10 @@ pub enum WriteRequest {
         upload_id: String,
         reply: oneshot::Sender<Result<Cancelled, AuthError>>,
     },
-    FailUpload {
+    DiscardUpload {
         context: AuthContext,
         upload_id: String,
+        reason: uploads::Discard,
         reply: oneshot::Sender<Result<(), AuthError>>,
     },
     /// One maintenance sweep: expire due reservations, remove unreferenced
@@ -850,13 +851,14 @@ impl Writer {
                                 uploads::cancel(&mut connection, &context, &upload_id, clock.now());
                             let _ = reply.send(result);
                         }
-                        WriteRequest::FailUpload {
+                        WriteRequest::DiscardUpload {
                             context,
                             upload_id,
+                            reason,
                             reply,
                         } => {
                             let result =
-                                uploads::mark_failed(&mut connection, &context, &upload_id);
+                                uploads::discard(&mut connection, &context, &upload_id, reason);
                             let _ = reply.send(result);
                         }
                         WriteRequest::SweepUploads {
@@ -1959,10 +1961,11 @@ impl WriterClient {
         Ok(receiver)
     }
 
-    pub fn try_fail_upload(
+    pub fn try_discard_upload(
         &self,
         context: AuthContext,
         upload_id: String,
+        reason: uploads::Discard,
     ) -> Result<oneshot::Receiver<Result<(), AuthError>>, WriterError> {
         if !self.is_up() {
             return Err(WriterError::WriterDown);
@@ -1970,9 +1973,10 @@ impl WriterClient {
         let (reply, receiver) = oneshot::channel();
         send_request(
             &self.sender,
-            WriteRequest::FailUpload {
+            WriteRequest::DiscardUpload {
                 context,
                 upload_id,
+                reason,
                 reply,
             },
         )?;

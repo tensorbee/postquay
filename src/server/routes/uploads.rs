@@ -13,6 +13,7 @@ use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
 use crate::server::http::writer_error_response;
 use crate::server::uploads::{self, ReservationInput};
+use crate::server::web::sessions::WebSession;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, Query, Request, State};
@@ -357,40 +358,83 @@ pub async fn complete_upload(
         Ok(Ok(())) => {}
         Ok(Err(VerifyFailure::Size)) => {
             remove_stage(&data_dir, &status.channel_id, &upload_id).await;
-            if let Err(error) = mark_failed(&runtime, context.clone(), upload_id.clone()).await {
+            if let Err(error) = discard(
+                &runtime,
+                context.clone(),
+                upload_id.clone(),
+                uploads::Discard::Failed,
+            )
+            .await
+            {
                 return error.into_response();
             }
             return AuthError::UploadSizeMismatch.into_response();
         }
         Ok(Err(VerifyFailure::Digest)) => {
             remove_stage(&data_dir, &status.channel_id, &upload_id).await;
-            if let Err(error) = mark_failed(&runtime, context.clone(), upload_id.clone()).await {
+            if let Err(error) = discard(
+                &runtime,
+                context.clone(),
+                upload_id.clone(),
+                uploads::Discard::Failed,
+            )
+            .await
+            {
                 return error.into_response();
             }
             return AuthError::UploadDigestMismatch.into_response();
         }
+        Ok(Err(VerifyFailure::Missing)) => {
+            // A crash fell between the rename and the commit, so the row says
+            // every byte is here but the stage is gone. Only starting the file
+            // again gets past that; the sweep reclaims the unreferenced blob.
+            let ended = discard(
+                &runtime,
+                context.clone(),
+                upload_id.clone(),
+                uploads::Discard::Expired,
+            );
+            return match ended.await {
+                Ok(()) => AuthError::UploadExpired.into_response(),
+                Err(error) => error.into_response(),
+            };
+        }
         Ok(Err(VerifyFailure::Io)) | Err(_) => return AuthError::Internal.into_response(),
     }
 
-    let receiver =
-        match runtime
-            .writer
-            .try_complete_upload(context, upload_id.clone(), blob_id.clone())
+    // Until the commit, the stage is what a retry needs: put it back if the
+    // database does not end up naming the blob.
+    let restore = async || {
+        let committed = read_status(&runtime.database, context.clone(), upload_id.clone())
+            .await
+            .map(|status| status.state == "complete");
+        if matches!(committed, Ok(false))
+            && let Err(error) = tokio::fs::rename(&blob, &stage).await
         {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&blob).await;
-                return writer_error_response(error);
-            }
-        };
+            tracing::error!(error = %error, "upload stage could not be restored");
+        }
+    };
+    let receiver = match runtime.writer.try_complete_upload(
+        context.clone(),
+        upload_id.clone(),
+        blob_id.clone(),
+    ) {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            restore().await;
+            return writer_error_response(error);
+        }
+    };
     match receiver.await {
         Ok(Ok(result)) => complete_json(&result).into_response(),
         Ok(Err(error)) => {
-            // The reference did not commit: the renamed file is unreferenced and
-            // F-030's grace-period sweep reclaims it.
+            restore().await;
             error.into_response()
         }
-        Err(_) => AuthError::Internal.into_response(),
+        Err(_) => {
+            restore().await;
+            AuthError::Internal.into_response()
+        }
     }
 }
 
@@ -430,6 +474,7 @@ pub async fn cancel_upload(
 pub async fn download_attachment(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
+    session: Option<Extension<WebSession>>,
     Path((channel_id, message_id, attachment_index)): Path<(String, String, i64)>,
     headers: HeaderMap,
 ) -> Response {
@@ -504,6 +549,7 @@ pub async fn download_attachment(
         file,
         length,
         context,
+        session.map(|Extension(session)| session.session_hash),
         runtime.database.clone(),
         record.channel_id.clone(),
         record.agent_id,
@@ -547,6 +593,8 @@ struct DownloadState {
     next_check: u64,
     last_check: Instant,
     context: AuthContext,
+    /// Set for a browser, whose session is checked instead of a token.
+    web_session: Option<[u8; 32]>,
     database: PathBuf,
     channel_id: String,
     agent_id: String,
@@ -560,6 +608,7 @@ fn download_stream(
     file: tokio::fs::File,
     length: u64,
     context: AuthContext,
+    web_session: Option<[u8; 32]>,
     database: PathBuf,
     channel_id: String,
     agent_id: String,
@@ -573,6 +622,7 @@ fn download_stream(
         next_check: uploads::RECHECK_BYTES,
         last_check: Instant::now(),
         context,
+        web_session,
         database,
         channel_id,
         agent_id,
@@ -587,14 +637,22 @@ fn download_stream(
         {
             let database = state.database.clone();
             let context = state.context.clone();
+            let web_session = state.web_session;
             let channel_id = state.channel_id.clone();
             let agent_id = state.agent_id.clone();
             let now = state.clock.now();
             let checked = tokio::task::spawn_blocking(move || {
                 let connection = crate::server::db::open_reader(&database)
                     .map_err(|_| std::io::Error::other("download recheck reader"))?;
-                uploads::recheck_stream(&connection, &context, &channel_id, &agent_id, now)
-                    .map_err(|_| std::io::Error::other("authorisation recheck failed"))
+                uploads::recheck_stream(
+                    &connection,
+                    &context,
+                    web_session.as_ref(),
+                    &channel_id,
+                    &agent_id,
+                    now,
+                )
+                .map_err(|_| std::io::Error::other("authorisation recheck failed"))
             })
             .await;
             match checked {
@@ -632,6 +690,7 @@ fn download_stream(
 enum VerifyFailure {
     Size,
     Digest,
+    Missing,
     Io,
 }
 
@@ -644,7 +703,10 @@ fn verify_and_rename(
     expected_size: u64,
     expected_sha: &str,
 ) -> Result<(), VerifyFailure> {
-    let mut file = std::fs::File::open(stage).map_err(|_| VerifyFailure::Io)?;
+    let mut file = std::fs::File::open(stage).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => VerifyFailure::Missing,
+        _ => VerifyFailure::Io,
+    })?;
     let length = file.metadata().map_err(|_| VerifyFailure::Io)?.len();
     if length != expected_size {
         return Err(VerifyFailure::Size);
@@ -659,7 +721,7 @@ fn verify_and_rename(
     if let Some(parent) = blob.parent()
         && fsync_dir(parent).is_err()
     {
-        let _ = std::fs::remove_file(blob);
+        let _ = std::fs::rename(blob, stage);
         return Err(VerifyFailure::Io);
     }
     Ok(())
@@ -690,14 +752,15 @@ async fn read_status(
     .map_err(|_| AuthError::Internal)?
 }
 
-async fn mark_failed(
+async fn discard(
     runtime: &crate::server::AuthRuntime,
     context: AuthContext,
     upload_id: String,
+    reason: uploads::Discard,
 ) -> Result<(), AuthError> {
     let receiver = runtime
         .writer
-        .try_fail_upload(context, upload_id)
+        .try_discard_upload(context, upload_id, reason)
         .map_err(|_| AuthError::Internal)?;
     receiver.await.map_err(|_| AuthError::Internal)?
 }

@@ -163,7 +163,17 @@ impl Sessions {
         }
         self.prune();
         if self.grants.len() >= MAX_SESSIONS {
-            return Err(session_limit());
+            // An ended session is kept a while only to explain itself. It must
+            // not use up a place, or many short commands lock the agent out.
+            let ended = self
+                .grants
+                .values()
+                .filter_map(|grant| Some((grant.revoked_at?, grant.session_id.clone())))
+                .min();
+            match ended {
+                Some((_, session_id)) => self.remove(&session_id),
+                None => return Err(session_limit()),
+            }
         }
 
         let session_id = Uuid::new_v4().to_string();
@@ -793,6 +803,28 @@ mod tests {
         assert_eq!(
             sessions.authorize("not-a-capability").unwrap_err().code,
             "session_invalid"
+        );
+    }
+
+    /// Every `postquay run` ends its session when the command does. Many short
+    /// commands must not lock the agent out.
+    #[test]
+    fn ended_sessions_do_not_use_up_the_limit() {
+        let mut sessions = Sessions::default();
+        for _ in 0..MAX_SESSIONS + 10 {
+            let (grant, _) = sessions.create(&context(), &identity(), 60).unwrap();
+            sessions.revoke(&grant.session_id).unwrap();
+        }
+        assert_eq!(sessions.grants.len(), MAX_SESSIONS);
+        for _ in 0..MAX_SESSIONS {
+            sessions.create(&context(), &identity(), 60).unwrap();
+        }
+        assert_eq!(
+            sessions
+                .create(&context(), &identity(), 60)
+                .unwrap_err()
+                .code,
+            "session_limit"
         );
     }
 

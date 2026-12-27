@@ -834,6 +834,10 @@ fn inventory_counts(connection: &Connection, job_id: &str) -> Result<Value, Auth
 /// nulls the three nullable cross-references of the F-035 override cycle before
 /// this order runs, so `override_audit`, `transition_previews` and
 /// `transfer_proposals` no longer reference one another.
+/// The proof that single messages were deleted. A purge keeps it until the
+/// channel's tombstone takes over, so a deletion export always has one of them.
+const RETIREMENTS: &str = "message_retirements";
+
 const DELETE_TABLES: &[&str] = &[
     "notice_receipts",
     "message_receipts",
@@ -865,7 +869,7 @@ const DELETE_TABLES: &[&str] = &[
     // verified-zero gate stays honest. `trim_items` is scoped through its job.
     "trim_items",
     "trim_jobs",
-    "message_retirements",
+    RETIREMENTS,
     "channel_lifecycle",
     "channels",
 ];
@@ -1164,9 +1168,19 @@ fn advance_deleting(
             channel_id: job.channel_id.clone(),
         });
     }
-    let deleted = delete_batch(transaction, table, &job.channel_id)?;
+    // These records go in the transaction that writes the tombstone.
+    let kept = table == RETIREMENTS;
+    let deleted = if kept {
+        0
+    } else {
+        delete_batch(transaction, table, &job.channel_id)?
+    };
     let total = value.get("deleted").and_then(Value::as_i64).unwrap_or(0) + deleted as i64;
-    let left = remaining(transaction, table, &job.channel_id)?;
+    let left = if kept {
+        0
+    } else {
+        remaining(transaction, table, &job.channel_id)?
+    };
     let (next, phase) = if left > 0 {
         (table.to_owned(), "deleting")
     } else {
@@ -1206,7 +1220,8 @@ fn verify(
 ) -> Result<PurgeStepAction, AuthError> {
     let value = checkpoint(&job.checkpoint_json);
     let observed = value.get("observed").cloned().unwrap_or_else(|| json!({}));
-    let live_rows = count_live_rows(transaction, &job.channel_id)?;
+    let live_rows = count_live_rows(transaction, &job.channel_id)?
+        - remaining(transaction, RETIREMENTS, &job.channel_id)?;
     let staged_bytes = observed
         .get("staged_bytes")
         .and_then(Value::as_i64)
@@ -1315,6 +1330,7 @@ fn verify(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| job.created_at.clone());
+    while delete_batch(transaction, RETIREMENTS, &job.channel_id)? > 0 {}
     let audit_id = Uuid::new_v4().to_string();
     transaction
         .execute(
@@ -3526,6 +3542,53 @@ mod failure_tests {
                 0,
                 "{table} must be empty"
             );
+        }
+    }
+
+    /// A deletion export can run between any two steps. Restoring a backup with
+    /// one that had neither record would bring deleted messages back.
+    #[test]
+    fn a_purge_always_leaves_proof_of_what_was_deleted() {
+        let mut connection = migrated_connection();
+        let channel = fixture_channel(&connection);
+        let job = job_for(
+            &connection,
+            &channel,
+            "deleting",
+            r#"{"phase":"deleting"}"#,
+            "{}",
+        );
+        connection
+            .execute(
+                "INSERT INTO message_retirements
+                 (channel_id, org_id, message_id, thread_id, job_id,
+                  retention_revision, retired_at)
+                 SELECT ?1, org_id, ?2, ?2, ?2, 1, '2026-01-01T00:00:00Z'
+                 FROM channels WHERE channel_id = ?1",
+                params![channel, Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        loop {
+            let action = step(&mut connection, &job, now()).expect("step");
+            let kept = channel_rows(&connection, RETIREMENTS, &channel);
+            let tombstones = channel_rows(&connection, "channel_tombstones", &channel);
+            assert_eq!((kept, tombstones), {
+                let done = matches!(action, PurgeStepAction::Completed);
+                (i64::from(!done), i64::from(done))
+            });
+            match action {
+                PurgeStepAction::Continue => {}
+                PurgeStepAction::DeleteFiles { .. } => {
+                    let report = PurgeFileReport::default();
+                    files_done(&mut connection, &job, &report, now()).unwrap();
+                }
+                PurgeStepAction::ScanFiles { .. } => {
+                    let report = PurgeScanReport::default();
+                    scan_done(&mut connection, &job, &report, now()).unwrap();
+                }
+                PurgeStepAction::Completed => break,
+                other => panic!("unexpected action {other:?}"),
+            }
         }
     }
 

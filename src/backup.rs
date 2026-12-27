@@ -1885,7 +1885,13 @@ pub fn run_deletions(config_path: &Path, out: &Path) -> Result<DeletionsReport, 
     if !table_exists(&connection, "channel_tombstones") {
         return Err(BackupError::deletions_unavailable());
     }
-    let deletions = read_tombstones(&connection)?;
+    // One snapshot for both kinds of record: a purge finishing between two
+    // reads would otherwise leave the channel out of both.
+    let snapshot = connection
+        .unchecked_transaction()
+        .map_err(|_| BackupError::source_unavailable())?;
+    let deletions = read_tombstones(&snapshot)?;
+    drop(snapshot);
     let text = versioned_log(&deletions)?;
     if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
