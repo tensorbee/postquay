@@ -719,14 +719,13 @@ fn latest_attribution(
 ) -> Result<(String, String, String, String, Value), ErrorBody> {
     let row: Option<AttributionRow> = connection
         .query_row(
-            "SELECT m.actor_account_id, m.actor_username, m.actor_hostname,
-                        m.actor_device_id, m.actor_session_id
-                 FROM messages m
-                 JOIN events e ON e.channel_id = m.channel_id
-                             AND e.kind = 'message_published'
-                             AND json_extract(e.payload, '$.message_id') = +m.message_id
+            &format!(
+                "SELECT m.actor_account_id, m.actor_username, m.actor_hostname,
+                        m.actor_device_id, m.actor_session_id {from}
                  WHERE m.channel_id = ?1 AND m.sender_agent_id = ?2
                  ORDER BY e.sequence DESC LIMIT 1",
+                from = messages::FROM_EVENTS
+            ),
             params![channel_id, agent_id],
             |row| {
                 Ok((
@@ -839,16 +838,12 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
         .map_err(|_| journal_error())?;
 
     let mut statement = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT m.message_id, m.thread_id, m.parent_id,
                     s.display_name, r.display_name, m.kind, m.subject, m.created_at,
                     m.requires_response, length(CAST(m.body AS BLOB)),
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
-                    m.actor_device_id, m.actor_hostname, m.actor_session_id
-             FROM messages m
-             JOIN events e ON e.channel_id = m.channel_id
-                         AND e.kind = 'message_published'
-                         AND json_extract(e.payload, '$.message_id') = +m.message_id
+                    m.actor_device_id, m.actor_hostname, m.actor_session_id {from}
              JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              LEFT JOIN memberships r ON r.channel_id = m.channel_id
@@ -856,7 +851,8 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
              WHERE m.channel_id = ?1
              ORDER BY e.sequence DESC
              LIMIT ?2",
-        )
+            from = messages::FROM_EVENTS
+        ))
         .map_err(|_| journal_error())?;
     let rows = statement
         .query_map(

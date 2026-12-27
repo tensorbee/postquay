@@ -45,6 +45,7 @@ keyring = { version = "3", features = [
 ] }
 
 [dev-dependencies]
+rusqlite = { version = "0.44", features = ["hooks"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
