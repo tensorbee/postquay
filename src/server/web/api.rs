@@ -481,7 +481,7 @@ async fn join_password(
     .await?;
     if reply.status().is_success() {
         // Guesses at the old password no longer keep its owner out.
-        state.passwords().forget(&invite.account_id);
+        state.passwords().forget(&invite.org_id, &invite.account_id);
     }
     Ok(reply)
 }

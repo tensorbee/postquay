@@ -133,10 +133,15 @@ fn nobody() -> &'static str {
     HASH.get_or_init(|| hash_now("nobody has this password").unwrap_or_default())
 }
 
+/// One person in one organisation, as the guess limit counts them.
+fn key(org_id: &str, account_id: &str) -> String {
+    format!("{org_id}:{account_id}")
+}
+
 impl Gate {
     /// The person has a new password, so guesses at the old one do not count.
-    pub fn forget(&self, account_id: &str) {
-        self.people.forget(&account_id.to_owned());
+    pub fn forget(&self, org_id: &str, account_id: &str) {
+        self.people.forget(&key(org_id, account_id));
     }
 
     /// Make the hash to save for a new password.
@@ -157,20 +162,26 @@ impl Gate {
         password: Zeroizing<String>,
         blocked: impl Fn() -> bool,
     ) -> Result<Vec<Saved>, AuthError> {
-        let person = saved.first().map_or_else(
-            || {
-                let name: String = typed.trim().chars().take(64).collect();
-                format!("name:{}", name.to_lowercase())
-            },
-            |entry| entry.account_id.clone(),
-        );
+        // Counted for everyone the name could mean, so knowing one of their
+        // passwords does not help to guess another.
+        let people: Vec<String> = if saved.is_empty() {
+            let name: String = typed.trim().chars().take(64).collect();
+            vec![format!("name:{}", name.to_lowercase())]
+        } else {
+            saved
+                .iter()
+                .map(|entry| key(&entry.org_id, &entry.account_id))
+                .collect()
+        };
         let _permit = self.permits.acquire().await;
-        if blocked() || self.people.is_blocked(&person) {
+        if blocked() || people.iter().any(|person| self.people.is_blocked(person)) {
             return Err(AuthError::TooManyAttempts);
         }
         // Counted first: a client that hangs up cannot take its guess back.
-        self.people.failed(person.clone());
-        let found = tokio::task::spawn_blocking(move || {
+        for person in people {
+            self.people.failed(person);
+        }
+        let found: Vec<Saved> = tokio::task::spawn_blocking(move || {
             if password.len() > MAX_BYTES {
                 return Vec::new();
             }
@@ -187,7 +198,9 @@ impl Gate {
         if found.is_empty() {
             return Err(AuthError::WrongPassword);
         }
-        self.people.forget(&person);
+        for entry in &found {
+            self.forget(&entry.org_id, &entry.account_id);
+        }
         Ok(found)
     }
 }
@@ -347,6 +360,34 @@ mod tests {
             attempt("correct horse battery").await.err(),
             Some(AuthError::TooManyAttempts)
         );
+    }
+
+    /// Two people can share a display name, and one account can be in two
+    /// organisations. Knowing one password must not help to guess the other.
+    #[tokio::test]
+    async fn one_known_password_does_not_clear_guesses_at_another() {
+        let mine = Saved {
+            org_id: "other".to_owned(),
+            ..saved("a password I know")
+        };
+        let theirs = saved("correct horse battery");
+        for both in [
+            vec![mine.clone(), theirs.clone()],
+            vec![theirs.clone(), mine.clone()],
+        ] {
+            let gate = Gate::default();
+            for _ in 0..9 {
+                let guess = gate.check("Sam", both.clone(), typed("wrong"), || false);
+                assert_eq!(guess.await.err(), Some(AuthError::WrongPassword));
+            }
+            let known = gate.check("Sam", both.clone(), typed("a password I know"), || false);
+            assert_eq!(known.await.unwrap().len(), 1);
+            let next = gate.check("Sam", both, typed("wrong"), || false);
+            assert_eq!(next.await.err(), Some(AuthError::TooManyAttempts));
+            // The owner of the known password is not held up.
+            let own = gate.check("", vec![mine.clone()], typed("a password I know"), || false);
+            assert!(own.await.is_ok());
+        }
     }
 
     #[tokio::test]
