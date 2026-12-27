@@ -80,3 +80,32 @@ Measured on `5f0e889`, twice for each version, taking turns, with 2,600 messages
 | Server memory | 18 MB | 18 to 19 MB |
 
 Some things cost a little more than before the audit: about 0.2 to 0.3 ms for a single local send, about 0.7 ms to start a program, about 0.15 KB of disk for each message and 1 MB of program size.
+
+## After review cycle 3
+
+Measured on `0202282` in the same way: twice for each version, taking turns, with 2,600 messages in the channel. The computer was a little busier than before (load 4 to 5), which both versions felt.
+
+| What | Before (`6cfe5ac`) | After (`0202282`) |
+|---|---|---|
+| List an inbox, median | 244 to 245 ms | 5.6 to 5.7 ms |
+| Message reaches the other computer after sending, median | 225 ms | 90 to 92 ms |
+| Send on this computer, median | 1.3 to 1.4 ms | 1.5 to 1.7 ms |
+| Send on this computer with a full history, median | 1.3 to 1.4 ms | 1.5 to 1.7 ms |
+| Start a program with `postquay run`, median | 2.3 to 3.1 ms | 3.0 ms |
+| Eight senders at once | 1,394 to 1,610 a second | 1,840 to 1,877 a second |
+| Send to a server, median | 12.5 to 12.7 ms | 13.0 to 13.1 ms |
+| Send to a server, slowest 5% | 15.2 to 16.5 ms | 16.8 ms |
+| Idle service, processor | 1.4 to 5.05% | 0.05 to 0.1% |
+| Idle service, wake-ups a second | 112 to 116 | 9.8 to 9.9 |
+| Idle service connected to a server, processor | 1.55 to 1.75% | 0.1% |
+| Idle service connected to a server, wake-ups a second | 125 to 126 | 29 |
+| Idle server with two computers, processor | 2.05 to 2.25% | 0 to 0.05% |
+| Idle server with two computers, wake-ups a second | 63 to 102 | 1.5 to 1.6 |
+| Restart after being killed | 16 to 25 ms | 19 ms |
+| Messages kept after being killed, of 2,800 | 2,800 | 2,800 |
+| Disk for each 1,000-byte message | 3.7 KB | 3.9 to 4.0 KB |
+| Program size | 27.35 MB | 28.29 MB |
+| Service memory, idle | 12 to 16 MB | 12 to 17 MB |
+| Server memory | 19 MB | 19 MB |
+
+Not in these runs: removing old messages. One batch in a channel of 2,100 messages took about 1,287,000 database steps before the fix of ARCH3-003 and takes about 23,900 now (the unit test counts them). The small costs named after cycle 2 are still there, and a send to a server takes about 0.4 ms longer.
