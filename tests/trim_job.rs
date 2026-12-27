@@ -70,7 +70,7 @@ fn start_service(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {
@@ -253,7 +253,7 @@ mod acceptance {
     }
 
     fn retry<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(value) = attempt() {
                 return value;

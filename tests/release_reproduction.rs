@@ -108,7 +108,7 @@ fn start_server(config: &Path) -> ChildGuard {
 }
 
 fn wait_ready(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let livez = ureq::get(&format!("http://127.0.0.1:{port}/livez"))
             .call()

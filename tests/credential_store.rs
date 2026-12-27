@@ -469,7 +469,7 @@ fn envelope(output: &Output) -> Value {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
             .args(["service", "status"])

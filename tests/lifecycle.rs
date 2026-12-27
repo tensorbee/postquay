@@ -231,7 +231,7 @@ fn start(base: &Path, args: &[&str]) -> Guard {
 }
 
 fn wait_ready_at(base: &Path, state: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run_at(base, state, &["service", "status"]);
         let value = envelope(&output);

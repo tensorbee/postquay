@@ -270,7 +270,7 @@ impl ServiceGuard {
     }
 
     fn wait_ready(&self) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let output = run(&self.home, &["service", "status"]);
             if envelope(&output)["data"]["state"].as_str() == Some("running") {

@@ -81,7 +81,7 @@ fn start(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {

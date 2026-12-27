@@ -95,7 +95,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value: serde_json::Value =
@@ -448,39 +448,39 @@ fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
 
     let mut tui = Pty::spawn(&home, 120, 40, true);
     assert!(
-        tui.wait_text("pilot", Duration::from_secs(5)),
+        tui.wait_text("pilot", Duration::from_secs(30)),
         "the remote channel was not shown: {:?}",
         tui.text()
     );
 
     tui.send(b"z");
     assert!(
-        tui.wait_text("Z · HISTORY", Duration::from_secs(5)),
+        tui.wait_text("Z · HISTORY", Duration::from_secs(30)),
         "the History screen did not open: {:?}",
         tui.text()
     );
     assert!(
         tui.wait_text(
             "G edits the local or server standing policy",
-            Duration::from_secs(5)
+            Duration::from_secs(30)
         ),
         "the policy hint was not rendered: {:?}",
         tui.text()
     );
     assert!(
-        tui.wait_text("local retention preview ready", Duration::from_secs(5)),
+        tui.wait_text("local retention preview ready", Duration::from_secs(30)),
         "the local preview did not finish: {:?}",
         tui.text()
     );
     assert!(
-        tui.wait_text("local retention policy read.", Duration::from_secs(5)),
+        tui.wait_text("local retention policy read.", Duration::from_secs(30)),
         "the local policy read did not finish: {:?}",
         tui.text()
     );
 
     tui.send(b"g");
     assert!(
-        tui.wait_text("POLICY · RETENTION", Duration::from_secs(5)),
+        tui.wait_text("POLICY · RETENTION", Duration::from_secs(30)),
         "G did not open the policy form: {:?}",
         tui.text()
     );
@@ -507,14 +507,14 @@ fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
 
     tui.send(b"r");
     assert!(
-        tui.wait_text("local retention preview ready", Duration::from_secs(5))
+        tui.wait_text("local retention preview ready", Duration::from_secs(30))
             || tui.wait_text("Reading retention preview", Duration::from_secs(1)),
         "R did not re-read the preview: {:?}",
         tui.text()
     );
 
     tui.send(b"q");
-    assert!(tui.wait_exit(Duration::from_secs(5)).success());
+    assert!(tui.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);

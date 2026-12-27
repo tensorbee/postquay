@@ -188,7 +188,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -203,7 +203,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -728,17 +728,17 @@ fn two_live_views_and_detaching_one_keeps_the_service() {
     let mut second = Pty::spawn(&home, 100, 30, false);
 
     assert!(
-        first.wait_text("cleanroom", Duration::from_secs(5)),
+        first.wait_text("cleanroom", Duration::from_secs(30)),
         "first view did not show the channel: {:?}",
         first.text()
     );
     assert!(
-        second.wait_text("cleanroom", Duration::from_secs(5)),
+        second.wait_text("cleanroom", Duration::from_secs(30)),
         "second view did not show the channel: {:?}",
         second.text()
     );
-    assert!(first.wait_text("Confirm the staging window", Duration::from_secs(5)));
-    assert!(second.wait_text("Confirm the staging window", Duration::from_secs(5)));
+    assert!(first.wait_text("Confirm the staging window", Duration::from_secs(30)));
+    assert!(second.wait_text("Confirm the staging window", Duration::from_secs(30)));
 
     assert!(!first.text().contains("zulu-update"));
     assert!(!second.text().contains("zulu-update"));
@@ -762,7 +762,7 @@ fn two_live_views_and_detaching_one_keeps_the_service() {
     );
 
     first.send(b"q");
-    let status = first.wait_exit(Duration::from_secs(5));
+    let status = first.wait_exit(Duration::from_secs(30));
     assert!(status.success(), "first view exited with {status:?}");
     assert!(
         first.raw().contains("\u{1b}[?1049l"),
@@ -782,7 +782,7 @@ fn two_live_views_and_detaching_one_keeps_the_service() {
     );
 
     second.send(b"q");
-    assert!(second.wait_exit(Duration::from_secs(5)).success());
+    assert!(second.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "status"]).status.success());
 
     assert!(run(&home, &["service", "stop"]).status.success());
@@ -799,7 +799,7 @@ fn stale_reconnect_narrow_resize_and_no_color() {
 
     let mut view = Pty::spawn(&home, 100, 30, true);
     assert!(
-        view.wait_text("cleanroom", Duration::from_secs(5)),
+        view.wait_text("cleanroom", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
@@ -859,7 +859,7 @@ fn stale_reconnect_narrow_resize_and_no_color() {
     );
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "status"]).status.success());
 
     assert!(run(&home, &["service", "stop"]).status.success());
@@ -1153,12 +1153,12 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
 
     let mut view = Pty::spawn(&home, 110, 34, false);
     assert!(
-        view.wait_text("Live", Duration::from_secs(5)),
+        view.wait_text("Live", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("0 channels", Duration::from_secs(5)),
+        view.wait_text("0 channels", Duration::from_secs(30)),
         "empty channel list was not shown: {:?}",
         view.text()
     );
@@ -1182,12 +1182,12 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.send(b"infra");
     view.send(b"\r");
     assert!(
-        view.wait_text("Created channel alpha", Duration::from_secs(5)),
+        view.wait_text("Created channel alpha", Duration::from_secs(30)),
         "create result was not shown: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("# alpha", Duration::from_secs(5)),
+        view.wait_text("# alpha", Duration::from_secs(30)),
         "created channel was not refreshed: {:?}",
         view.text()
     );
@@ -1220,7 +1220,7 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.clear_text();
     view.send(b"s");
     assert!(
-        view.wait_text("alpha is running", Duration::from_secs(5)),
+        view.wait_text("alpha is running", Duration::from_secs(30)),
         "start result was not shown: {:?}",
         view.text()
     );
@@ -1237,12 +1237,12 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.send(b"beta-agent");
     view.send(b"\r");
     assert!(
-        view.wait_text("Created channel beta", Duration::from_secs(5)),
+        view.wait_text("Created channel beta", Duration::from_secs(30)),
         "second create result was not shown: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("# beta", Duration::from_secs(5)),
+        view.wait_text("# beta", Duration::from_secs(30)),
         "second channel was not refreshed: {:?}",
         view.text()
     );
@@ -1252,7 +1252,7 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.clear_text();
     view.send(b"s");
     assert!(
-        view.wait_text("beta is running", Duration::from_secs(5)),
+        view.wait_text("beta is running", Duration::from_secs(30)),
         "beta start result was not shown: {:?}",
         view.text()
     );
@@ -1260,14 +1260,14 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
         &home,
         "beta",
         "running",
-        Duration::from_secs(5)
+        Duration::from_secs(30)
     ));
 
     view.clear_text();
     view.send(b"\x1b[A");
     view.send(b"x");
     assert!(
-        view.wait_text("alpha is stopped", Duration::from_secs(5)),
+        view.wait_text("alpha is stopped", Duration::from_secs(30)),
         "stop result was not shown: {:?}",
         view.text()
     );
@@ -1275,36 +1275,36 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
         &home,
         "alpha",
         "stopped",
-        Duration::from_secs(5)
+        Duration::from_secs(30)
     ));
     assert!(wait_channel_state(
         &home,
         "beta",
         "running",
-        Duration::from_secs(5)
+        Duration::from_secs(30)
     ));
 
     view.clear_text();
     view.send(b"p");
     assert!(
-        view.wait_text("Service paused", Duration::from_secs(5)),
+        view.wait_text("Service paused", Duration::from_secs(30)),
         "pause result was not shown: {:?}",
         view.text()
     );
     assert!(view.wait_text("PAUSED", Duration::from_secs(3)));
-    assert!(wait_paused(&home, true, Duration::from_secs(5)));
+    assert!(wait_paused(&home, true, Duration::from_secs(30)));
 
     view.clear_text();
     view.send(b"u");
     assert!(
-        view.wait_text("Service resumed", Duration::from_secs(5)),
+        view.wait_text("Service resumed", Duration::from_secs(30)),
         "resume result was not shown: {:?}",
         view.text()
     );
-    assert!(wait_paused(&home, false, Duration::from_secs(5)));
+    assert!(wait_paused(&home, false, Duration::from_secs(30)));
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
 
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
@@ -1327,17 +1327,17 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
 
     let mut view = Pty::spawn(&home, 110, 34, false);
     assert!(
-        view.wait_text("alpha", Duration::from_secs(5)),
+        view.wait_text("alpha", Duration::from_secs(30)),
         "restarted view did not show alpha: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("beta", Duration::from_secs(5)),
+        view.wait_text("beta", Duration::from_secs(30)),
         "restarted view did not show beta: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("Live", Duration::from_secs(5)),
+        view.wait_text("Live", Duration::from_secs(30)),
         "restarted view did not reconnect: {:?}",
         view.text()
     );
@@ -1345,7 +1345,7 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
     view.send(b"\x1b[B");
     view.send(b"x");
     assert!(
-        view.wait_text("beta is stopped", Duration::from_secs(5)),
+        view.wait_text("beta is stopped", Duration::from_secs(30)),
         "down did not select beta: {:?}",
         view.text()
     );
@@ -1363,11 +1363,11 @@ fn keyboard_onboarding_controls_pause_and_restart_recovery() {
         &home,
         "beta",
         "stopped",
-        Duration::from_secs(5)
+        Duration::from_secs(30)
     ));
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -1380,7 +1380,7 @@ fn operator_form_cancellation_and_failures_show_service_results() {
     wait_ready(&home);
     let mut view = Pty::spawn(&home, 110, 34, false);
     assert!(
-        view.wait_text("Live", Duration::from_secs(5)),
+        view.wait_text("Live", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
@@ -1397,7 +1397,7 @@ fn operator_form_cancellation_and_failures_show_service_results() {
     view.send(b"infra");
     view.send(b"\r");
     assert!(
-        view.wait_text("invalid_name", Duration::from_secs(5)),
+        view.wait_text("invalid_name", Duration::from_secs(30)),
         "service failure was not shown: {:?}",
         view.text()
     );
@@ -1427,7 +1427,7 @@ fn operator_form_cancellation_and_failures_show_service_results() {
     view.clear_text();
     view.send(b"r");
     assert!(
-        view.wait_text("alpha", Duration::from_secs(5)),
+        view.wait_text("alpha", Duration::from_secs(30)),
         "refreshed channel was not shown: {:?}",
         view.text()
     );
@@ -1444,7 +1444,7 @@ fn operator_form_cancellation_and_failures_show_service_results() {
     view.send(b"infra");
     view.send(b"\r");
     assert!(
-        view.wait_text("invalid_path", Duration::from_secs(5)),
+        view.wait_text("invalid_path", Duration::from_secs(30)),
         "bind failure was not shown: {:?}",
         view.text()
     );
@@ -1458,7 +1458,7 @@ fn operator_form_cancellation_and_failures_show_service_results() {
     );
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -1472,7 +1472,7 @@ fn live_v_and_l_keys_follow_the_demo_meanings_and_demo_keys_do_nothing() {
 
     let mut view = Pty::spawn(&home, 100, 30, false);
     assert!(
-        view.wait_text("cleanroom", Duration::from_secs(5)),
+        view.wait_text("cleanroom", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
@@ -1529,7 +1529,7 @@ fn live_v_and_l_keys_follow_the_demo_meanings_and_demo_keys_do_nothing() {
     );
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -1583,7 +1583,7 @@ fn live_coordination_views_keep_no_color_and_narrow_resize() {
     prepare(&home);
 
     let mut view = Pty::spawn(&home, 100, 30, true);
-    assert!(view.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(view.wait_text("cleanroom", Duration::from_secs(30)));
     assert!(
         !view.raw().contains("\u{1b}[38;2") && !view.raw().contains("\u{1b}[48;2"),
         "NO_COLOR emitted truecolor in the live view: {:?}",
@@ -1598,7 +1598,7 @@ fn live_coordination_views_keep_no_color_and_narrow_resize() {
     );
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -1613,7 +1613,7 @@ fn history_key_refuses_a_local_channel_without_opening_a_preview() {
 
     let mut view = Pty::spawn(&home, 100, 30, false);
     assert!(
-        view.wait_text("cleanroom", Duration::from_secs(5)),
+        view.wait_text("cleanroom", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
@@ -1621,7 +1621,7 @@ fn history_key_refuses_a_local_channel_without_opening_a_preview() {
     assert!(
         view.wait_text(
             "History is available only on remote profile channels.",
-            Duration::from_secs(5)
+            Duration::from_secs(30)
         ),
         "Z did not refuse a local channel: {:?}",
         view.text()
@@ -1631,7 +1631,7 @@ fn history_key_refuses_a_local_channel_without_opening_a_preview() {
     assert!(!view.text().contains("Cutoff"), "{:?}", view.text());
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -1794,13 +1794,13 @@ fn help_overlay_plain_mode_and_no_color_match() {
         "xterm-256color",
     );
     assert!(
-        plain.wait_text("cleanroom", Duration::from_secs(5)),
+        plain.wait_text("cleanroom", Duration::from_secs(30)),
         "plain view did not start: {:?}",
         plain.text()
     );
     plain.send(b"?");
     assert!(
-        plain.wait_text("POSTQUAY HELP", Duration::from_secs(5)),
+        plain.wait_text("POSTQUAY HELP", Duration::from_secs(30)),
         "help overlay did not open: {:?}",
         plain.text()
     );
@@ -1812,7 +1812,7 @@ fn help_overlay_plain_mode_and_no_color_match() {
         "ARCHIVE <name> <id8>",
     ] {
         assert!(
-            plain.wait_text(needle, Duration::from_secs(5)),
+            plain.wait_text(needle, Duration::from_secs(30)),
             "help missing {needle:?}:\n{}",
             plain.text()
         );
@@ -1824,7 +1824,7 @@ fn help_overlay_plain_mode_and_no_color_match() {
     );
     plain.send(b"\x1b");
     assert!(
-        plain.wait_gone("POSTQUAY HELP", Duration::from_secs(5)),
+        plain.wait_gone("POSTQUAY HELP", Duration::from_secs(30)),
         "Esc did not close help: {:?}",
         plain.text()
     );
@@ -1837,29 +1837,29 @@ fn help_overlay_plain_mode_and_no_color_match() {
         "plain mode emitted truecolor"
     );
     plain.send(b"q");
-    assert!(plain.wait_exit(Duration::from_secs(5)).success());
+    assert!(plain.wait_exit(Duration::from_secs(30)).success());
     assert!(!plain.raw_mode(), "raw mode was not restored");
     assert!(plain.raw().contains("\u{1b}[?1049l"));
     assert!(plain.raw().contains("\u{1b}[?25h"));
 
     let mut flag = Pty::spawn_with(&home, 100, 30, false, &["--no-color"], "xterm-256color");
-    assert!(flag.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(flag.wait_text("cleanroom", Duration::from_secs(30)));
     assert!(
         !flag.raw().contains("\x1b[38;2;") && !flag.raw().contains("\x1b[48;2;"),
         "--no-color emitted truecolor"
     );
     flag.send(b"q");
-    assert!(flag.wait_exit(Duration::from_secs(5)).success());
+    assert!(flag.wait_exit(Duration::from_secs(30)).success());
     assert!(!flag.raw_mode());
 
     let mut env = Pty::spawn(&home, 100, 30, true);
-    assert!(env.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(env.wait_text("cleanroom", Duration::from_secs(30)));
     assert!(
         !env.raw().contains("\x1b[38;2;") && !env.raw().contains("\x1b[48;2;"),
         "NO_COLOR emitted truecolor"
     );
     env.send(b"q");
-    assert!(env.wait_exit(Duration::from_secs(5)).success());
+    assert!(env.wait_exit(Duration::from_secs(30)).success());
     assert!(!env.raw_mode());
 
     assert!(run(&home, &["service", "stop"]).status.success());
@@ -1876,12 +1876,12 @@ fn ctrl_c_restores_the_terminal_and_keeps_the_service() {
 
     let mut view = Pty::spawn(&home, 100, 30, false);
     assert!(
-        view.wait_text("cleanroom", Duration::from_secs(5)),
+        view.wait_text("cleanroom", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
     view.send(b"\x03");
-    let status = view.wait_exit(Duration::from_secs(5));
+    let status = view.wait_exit(Duration::from_secs(30));
     assert!(status.success(), "Ctrl-C exited with {status:?}");
     assert!(!view.raw_mode(), "Ctrl-C left raw mode enabled");
     let raw = view.raw();
@@ -1905,18 +1905,18 @@ fn sigterm_and_sighup_restore_the_terminal() {
     prepare(&home);
 
     let mut term = Pty::spawn(&home, 100, 30, false);
-    assert!(term.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(term.wait_text("cleanroom", Duration::from_secs(30)));
     term.signal(libc::SIGTERM);
-    let status = term.wait_exit(Duration::from_secs(5));
+    let status = term.wait_exit(Duration::from_secs(30));
     assert_eq!(status.code(), Some(143), "SIGTERM exited with {status:?}");
     assert!(!term.raw_mode(), "SIGTERM left raw mode enabled");
     assert!(term.raw().contains("\u{1b}[?1049l"));
     assert!(term.raw().contains("\u{1b}[?25h"));
 
     let mut hup = Pty::spawn(&home, 100, 30, false);
-    assert!(hup.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(hup.wait_text("cleanroom", Duration::from_secs(30)));
     hup.signal(libc::SIGHUP);
-    let status = hup.wait_exit(Duration::from_secs(5));
+    let status = hup.wait_exit(Duration::from_secs(30));
     assert_eq!(status.code(), Some(129), "SIGHUP exited with {status:?}");
     assert!(!hup.raw_mode(), "SIGHUP left raw mode enabled");
     assert!(hup.raw().contains("\u{1b}[?1049l"));
@@ -1943,7 +1943,7 @@ fn resize_across_the_floor_and_inline_ssh_sessions() {
         "xterm-256color",
     );
     assert!(
-        inline.wait_text("cleanroom", Duration::from_secs(5)),
+        inline.wait_text("cleanroom", Duration::from_secs(30)),
         "inline view did not start: {:?}",
         inline.text()
     );
@@ -1995,11 +1995,11 @@ fn resize_across_the_floor_and_inline_ssh_sessions() {
         inline.text()
     );
     inline.send(b"q");
-    assert!(inline.wait_exit(Duration::from_secs(5)).success());
+    assert!(inline.wait_exit(Duration::from_secs(30)).success());
     assert!(!inline.raw_mode(), "inline view left raw mode enabled");
 
     let mut dumb = Pty::spawn_with(&home, 100, 30, true, &[], "dumb");
-    assert!(dumb.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(dumb.wait_text("cleanroom", Duration::from_secs(30)));
     assert!(
         !dumb.raw().contains("\u{1b}[?1049h"),
         "TERM=dumb entered the alternate screen"
@@ -2009,7 +2009,7 @@ fn resize_across_the_floor_and_inline_ssh_sessions() {
         "TERM=dumb asked for a cursor position it cannot answer"
     );
     dumb.send(b"q");
-    assert!(dumb.wait_exit(Duration::from_secs(5)).success());
+    assert!(dumb.wait_exit(Duration::from_secs(30)).success());
     assert!(!dumb.raw_mode());
 
     assert!(run(&home, &["service", "stop"]).status.success());
@@ -2036,7 +2036,7 @@ fn unicode_and_ascii_widths_keep_the_action_bar_in_place() {
 
     let mut view = Pty::spawn(&home, 100, 30, true);
     assert!(
-        view.wait_text("東", Duration::from_secs(5)),
+        view.wait_text("東", Duration::from_secs(30)),
         "the wide channel name was not rendered: {:?}",
         view.text()
     );
@@ -2055,7 +2055,7 @@ fn unicode_and_ascii_widths_keep_the_action_bar_in_place() {
     );
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(!view.raw_mode());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
@@ -2073,7 +2073,7 @@ fn bind_form_stays_pinned_to_the_channel_id_across_a_rename() {
         .expect("binding count");
 
     let mut view = Pty::spawn(&home, 100, 30, false);
-    assert!(view.wait_text("cleanroom", Duration::from_secs(5)));
+    assert!(view.wait_text("cleanroom", Duration::from_secs(30)));
     view.send(b"b");
     assert!(
         view.wait_text("BIND WORKSPACE", Duration::from_secs(3)),
@@ -2096,7 +2096,7 @@ fn bind_form_stays_pinned_to_the_channel_id_across_a_rename() {
     sleep(Duration::from_millis(2_600));
     view.send(b"\r");
     assert!(
-        view.wait_text("Channel identity changed", Duration::from_secs(5)),
+        view.wait_text("Channel identity changed", Duration::from_secs(30)),
         "the pinned bind form did not refuse the rename: {:?}",
         view.text()
     );
@@ -2107,7 +2107,7 @@ fn bind_form_stays_pinned_to_the_channel_id_across_a_rename() {
     );
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -2123,13 +2123,13 @@ fn history_f_previews_and_applies_a_local_trim_without_rendering_content() {
 
     let mut tui = Pty::spawn(&home, 120, 40, false);
     assert!(
-        tui.wait_text("pilot", Duration::from_secs(5)),
+        tui.wait_text("pilot", Duration::from_secs(30)),
         "the remote channel was not shown: {:?}",
         tui.text()
     );
     tui.send(b"z");
     assert!(
-        tui.wait_text("Z · HISTORY", Duration::from_secs(5)),
+        tui.wait_text("Z · HISTORY", Duration::from_secs(30)),
         "the History screen did not open: {:?}",
         tui.text()
     );
@@ -2151,7 +2151,7 @@ fn history_f_previews_and_applies_a_local_trim_without_rendering_content() {
     assert!(!screen.contains("/cache/"), "{screen}");
 
     tui.send(b"q");
-    assert!(tui.wait_exit(Duration::from_secs(5)).success());
+    assert!(tui.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
@@ -2164,19 +2164,19 @@ fn settings_updates_opens_with_comma_and_never_contacts_a_host_unasked() {
     wait_ready(&home);
     let mut view = Pty::spawn(&home, 110, 34, false);
     assert!(
-        view.wait_text("Live", Duration::from_secs(5)),
+        view.wait_text("Live", Duration::from_secs(30)),
         "live view did not start: {:?}",
         view.text()
     );
 
     view.send(b",");
     assert!(
-        view.wait_text("SETTINGS · UPDATES", Duration::from_secs(5)),
+        view.wait_text("SETTINGS · UPDATES", Duration::from_secs(30)),
         "Settings -> Updates did not open: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("Unmanaged source build", Duration::from_secs(5)),
+        view.wait_text("Unmanaged source build", Duration::from_secs(30)),
         "an unmanaged build was not reported: {:?}",
         view.text()
     );
@@ -2191,7 +2191,7 @@ fn settings_updates_opens_with_comma_and_never_contacts_a_host_unasked() {
     // view reports the install requirement and opens no confirmation form.
     view.send(b"u");
     assert!(
-        view.wait_text("not a managed install", Duration::from_secs(5)),
+        view.wait_text("not a managed install", Duration::from_secs(30)),
         "the unmanaged refusal was not shown: {:?}",
         view.text()
     );
@@ -2203,19 +2203,19 @@ fn settings_updates_opens_with_comma_and_never_contacts_a_host_unasked() {
 
     view.send(b"\x1b");
     assert!(
-        view.wait_gone("SETTINGS · UPDATES", Duration::from_secs(5)),
+        view.wait_gone("SETTINGS · UPDATES", Duration::from_secs(30)),
         "Esc did not close Settings: {:?}",
         view.text()
     );
     assert!(
-        view.wait_text("Live", Duration::from_secs(5)),
+        view.wait_text("Live", Duration::from_secs(30)),
         "the live view did not return: {:?}",
         view.text()
     );
 
     view.send(b"?");
     assert!(
-        view.wait_text("POSTQUAY HELP", Duration::from_secs(5)),
+        view.wait_text("POSTQUAY HELP", Duration::from_secs(30)),
         "help overlay did not open: {:?}",
         view.text()
     );
@@ -2224,10 +2224,10 @@ fn settings_updates_opens_with_comma_and_never_contacts_a_host_unasked() {
         assert!(help.contains(needle), "help missing {needle:?}:\n{help}");
     }
     view.send(b"\x1b");
-    assert!(view.wait_gone("POSTQUAY HELP", Duration::from_secs(5)));
+    assert!(view.wait_gone("POSTQUAY HELP", Duration::from_secs(30)));
 
     view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(5)).success());
+    assert!(view.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);

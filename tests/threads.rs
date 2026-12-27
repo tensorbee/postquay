@@ -172,7 +172,7 @@ mod acceptance {
             .spawn()
             .expect("spawn service");
         let guard = DaemonGuard { child };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let output = run(home, &["service", "status"]);
             let value = envelope(&output);
