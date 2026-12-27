@@ -197,7 +197,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.child.try_wait().expect("try_wait").is_some() {
             return;

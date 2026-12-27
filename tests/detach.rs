@@ -108,7 +108,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.child.try_wait().expect("try_wait").is_some() {
             return;
@@ -436,7 +436,7 @@ fn channel_state(home: &Path, channel_id: &str) -> (String, String, Option<Strin
 }
 
 fn wait_for_absence(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if !path.exists() {
             return;

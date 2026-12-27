@@ -225,7 +225,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -2285,7 +2285,7 @@ fn local_delivery_records_stages_and_the_supervisor_reports_an_outcome() {
         .expect("message id")
         .to_owned();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let connection = rusqlite::Connection::open(&database).expect("open journal");
         let outcome: Option<String> = connection

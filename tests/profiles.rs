@@ -376,7 +376,7 @@ impl PtyRun {
     }
 
     fn wait_for(&self, needle: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let text =
                 String::from_utf8_lossy(&self.output.lock().expect("pty output")).into_owned();

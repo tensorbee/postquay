@@ -1423,7 +1423,7 @@ pub fn history_preview(
     }
     let path = state_dir()?;
     let timeout = if scope == "local" {
-        ipc::IO_TIMEOUT
+        ipc::ANSWER_TIMEOUT
     } else {
         ipc::DEFERRED_READ_TIMEOUT
     };
@@ -1544,7 +1544,7 @@ pub fn history_policy(
     }
     let path = state_dir()?;
     let timeout = if scope == "local" {
-        ipc::IO_TIMEOUT
+        ipc::ANSWER_TIMEOUT
     } else {
         ipc::DEFERRED_READ_TIMEOUT
     };
@@ -1569,7 +1569,7 @@ pub fn history_policy_status(profile: Option<&str>, channel: &str) -> Result<Val
     let timeout = if profile.is_some() {
         ipc::DEFERRED_READ_TIMEOUT
     } else {
-        ipc::IO_TIMEOUT
+        ipc::ANSWER_TIMEOUT
     };
     request_at_with(
         &path,
@@ -2542,7 +2542,7 @@ fn print_skipped(state: &Path, preferences: Preferences) -> Result<(), ServiceEr
 }
 
 /// Commands the daemon answers only after a profile worker finishes. They get
-/// the longer client budget; every other command keeps `ipc::IO_TIMEOUT` so a
+/// the longer client budget; every other command keeps `ipc::ANSWER_TIMEOUT` so a
 /// stuck local service still fails fast.
 fn client_read_timeout(command: &str) -> Duration {
     match command {
@@ -2606,7 +2606,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "legacy_cutover_import_delta"
         | "legacy_cutover_parity"
         | "legacy_cutover_rollback_export" => ipc::DEFERRED_READ_TIMEOUT,
-        _ => ipc::IO_TIMEOUT,
+        _ => ipc::ANSWER_TIMEOUT,
     }
 }
 
@@ -25241,12 +25241,12 @@ mod tests {
 
         #[test]
         fn only_worker_answered_commands_use_the_longer_client_budget() {
-            assert_eq!(client_read_timeout("status"), ipc::IO_TIMEOUT);
-            assert_eq!(client_read_timeout("channel_create"), ipc::IO_TIMEOUT);
-            assert_eq!(client_read_timeout("profile_list"), ipc::IO_TIMEOUT);
-            assert_eq!(client_read_timeout("queue_list"), ipc::IO_TIMEOUT);
-            assert_eq!(client_read_timeout("queue_discard"), ipc::IO_TIMEOUT);
-            assert_eq!(client_read_timeout("history_apply"), ipc::IO_TIMEOUT);
+            assert_eq!(client_read_timeout("status"), ipc::ANSWER_TIMEOUT);
+            assert_eq!(client_read_timeout("channel_create"), ipc::ANSWER_TIMEOUT);
+            assert_eq!(client_read_timeout("profile_list"), ipc::ANSWER_TIMEOUT);
+            assert_eq!(client_read_timeout("queue_list"), ipc::ANSWER_TIMEOUT);
+            assert_eq!(client_read_timeout("queue_discard"), ipc::ANSWER_TIMEOUT);
+            assert_eq!(client_read_timeout("history_apply"), ipc::ANSWER_TIMEOUT);
             for command in [
                 "history_preview",
                 "history_retrieve",

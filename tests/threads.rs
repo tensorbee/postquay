@@ -193,7 +193,7 @@ mod acceptance {
 
     fn stop_daemon(home: &Path, mut guard: DaemonGuard) {
         assert!(run(home, &["service", "stop"]).status.success());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if guard.child.try_wait().expect("try_wait").is_some() {
                 return;

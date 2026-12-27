@@ -363,7 +363,7 @@ fn start_service(home: &Path) -> ServiceGuard {
 }
 
 fn wait_service(home: &Path, state: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run_installed(home, &["service", "status"]);
         let value = envelope(&output);

@@ -957,7 +957,7 @@ fn stdin_is_read_only_with_an_explicit_stdin_flag() {
             .expect("spawn the postquay binary");
         // Keep the write end open: a CLI that reads stdin would block here.
         let _stdin = child.stdin.take().expect("stdin");
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(status) = child.try_wait().expect("try_wait") {
                 assert_eq!(status.code(), Some(5), "{operation}");

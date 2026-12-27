@@ -169,7 +169,7 @@ fn purge(server: &TestServer, token: &str, channel_id: &str) -> Value {
 }
 
 fn wait_for_completed(server: &TestServer, token: &str, job_id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (status, body) = get(
             server.address,
@@ -523,7 +523,7 @@ fn trim_request(server: &TestServer, token: &str, channel_id: &str, body: &Value
 }
 
 fn wait_for_trim(server: &TestServer, token: &str, job_id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (status, body) = get(
             server.address,

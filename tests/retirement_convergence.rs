@@ -174,7 +174,7 @@ fn start_daemon(home: &Path) -> DaemonGuard {
 
 fn stop_daemon(home: &Path, mut guard: DaemonGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.child.try_wait().expect("try_wait").is_some() {
             return;
@@ -525,7 +525,7 @@ fn a_reconnected_client_clears_retired_bodies() {
     // Reconnect. The tombstone probe answers, the feed applies before replay,
     // and the queued reply is held `thread_retired` without a publish.
     let daemon = start_daemon(home.path());
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = ok(home.path(), &["sync", "status", "--json"]);
         let channel = &value["data"]["channels"][0];

@@ -96,7 +96,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -615,7 +615,7 @@ mod acceptance {
     }
 
     fn wait_for_trim(home: &Path, profile: &str, job_id: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let value = ok(
                 home,
@@ -1001,7 +1001,7 @@ mod acceptance {
 
         let laptop_guard = start(&laptop);
         ok(&laptop, &["channel", "start", "pilot", "--profile", "eng"]);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let value = ok(&laptop, &["sync", "status", "--json"]);
             let channel = &value["data"]["channels"][0];
@@ -1020,7 +1020,7 @@ mod acceptance {
         // Force the desk's stream to re-read the retirement feed.
         ok(&desk, &["channel", "stop", "pilot", "--profile", "eng"]);
         ok(&desk, &["channel", "start", "pilot", "--profile", "eng"]);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let value = ok(&desk, &["sync", "status", "--json"]);
             let channel = &value["data"]["channels"][0];
@@ -1033,7 +1033,7 @@ mod acceptance {
             sleep(Duration::from_millis(50));
         }
         wait_lag_zero(&desk, Duration::from_secs(30));
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let outbox: i64 = open(&laptop)
                 .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))

@@ -28,7 +28,7 @@ const ACK_LIMIT: usize = 8;
 pub struct Connection {
     handle: HANDLE,
     server: bool,
-    /// Read budget for one response. Local commands keep `IO_TIMEOUT`; a
+    /// Read budget for one response. Local commands keep `ANSWER_TIMEOUT`; a
     /// client raises it for a command answered by a profile worker.
     read_timeout: Duration,
 }
@@ -77,7 +77,7 @@ impl Connection {
 
     /// Set this connection's read budget. A client raises it only for a
     /// command the daemon answers after a profile worker finishes; local
-    /// commands keep `IO_TIMEOUT`.
+    /// commands keep `ANSWER_TIMEOUT`.
     pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<()> {
         self.read_timeout = timeout;
         Ok(())

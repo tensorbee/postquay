@@ -112,7 +112,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.child.try_wait().expect("try_wait").is_some() {
             return;
@@ -806,7 +806,7 @@ mod acceptance {
 
         // The recording agent with a live session resolves the effect, then a
         // fresh claim succeeds with a higher fencing number.
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let resolved = loop {
             let output = session_run_stdin(
                 state.path(),

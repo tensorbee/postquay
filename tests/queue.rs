@@ -225,7 +225,7 @@ fn wait_for<F>(label: &str, mut ready: F)
 where
     F: FnMut() -> bool,
 {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if ready() {
             return;

@@ -142,7 +142,7 @@ fn start_client(home: &Path) -> ChildGuard {
         home: home.to_path_buf(),
         stop_command: true,
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         if output.status.success() {

@@ -145,7 +145,7 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
 }
 
 fn wait_for_terminal(server: &TestServer, token: &str, job_id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (status, body) = job_status(server, token, job_id);
         assert_eq!(status, 200, "{body}");

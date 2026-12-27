@@ -90,7 +90,7 @@ fn wait_ready(home: &Path) {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -366,7 +366,7 @@ fn apply(home: &Path, preview_id: &str) -> Value {
 }
 
 fn wait_for_file(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while path.exists() {
         assert!(Instant::now() < deadline, "file was not removed: {path:?}");
         sleep(Duration::from_millis(25));

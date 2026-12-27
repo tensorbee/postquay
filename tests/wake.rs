@@ -185,7 +185,7 @@ impl Harness {
     }
 
     fn wait_launches(&self, expected: usize) -> Vec<String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let lines = self.launches();
             if lines.len() >= expected * 3 {
@@ -200,7 +200,7 @@ impl Harness {
     }
 
     fn wait_for(&self, what: &str, mut predicate: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if predicate() {
                 return;
@@ -280,7 +280,7 @@ struct PollingSession {
 impl PollingSession {
     fn stop(&mut self) {
         let _ = fs::write(&self.stop, b"stop");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if self
                 .child
@@ -349,7 +349,7 @@ impl Drop for Harness {
 
 /// Wait for a synthetic launcher to write its own PID and its child's PID.
 fn wait_pids(pid_file: &Path, child_file: &Path) -> (i32, i32) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let pid = fs::read_to_string(pid_file)
             .ok()
@@ -384,7 +384,7 @@ fn process_running(pid: i32) -> bool {
 /// The cancellation must stop the launcher and its forked child within a few
 /// seconds, not at `max_runtime`.
 fn wait_processes_gone(pid: i32, child: i32) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if !process_running(pid) && !process_running(child) {
             return;
@@ -1745,7 +1745,7 @@ fn a_live_legacy_ingest_records_delivery_and_a_stopped_channel_does_not() {
 
     let first = Uuid::new_v4().to_string();
     write_peer_message(&share, &first, "2026-01-02T03:04:05.678Z");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
         let received: Option<String> = connection

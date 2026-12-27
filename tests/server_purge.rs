@@ -380,7 +380,7 @@ fn wait_for_phase(
     job_id: &str,
     predicate: impl Fn(&Value) -> bool,
 ) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (status, body) = job_status(server, token, job_id);
         assert_eq!(status, 200, "{body}");

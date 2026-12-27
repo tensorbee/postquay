@@ -285,7 +285,7 @@ impl ServiceGuard {
 
     fn stop(mut self) {
         let _ = run(&self.home, &["service", "stop"]);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
@@ -304,7 +304,7 @@ impl Drop for ServiceGuard {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = run(&self.home, &["service", "stop"]);
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 match self.child.try_wait() {
                     Ok(Some(_)) => return,

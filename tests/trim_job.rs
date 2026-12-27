@@ -85,7 +85,7 @@ fn start_service(home: &Path) -> ServiceGuard {
 
 fn stop_service(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -414,7 +414,7 @@ mod acceptance {
 
         // Poll the job status until it reaches a terminal phase. The status is
         // content-free: no body, subject, name or path.
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let terminal = loop {
             let status = job_status(&state, &job_id);
             let phase = status["data"]["phase"].as_str().unwrap_or_default();

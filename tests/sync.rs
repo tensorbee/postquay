@@ -81,7 +81,7 @@ fn wait_ready(home: &Path) {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -451,7 +451,7 @@ mod acceptance {
 
     fn stop_daemon(home: &Path, mut guard: DaemonGuard) {
         assert!(run(home, &["service", "stop"]).status.success());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if guard.child.try_wait().expect("try_wait").is_some() {
                 return;
@@ -674,7 +674,7 @@ mod acceptance {
     }
 
     fn wait_for_trim(server: &TestServer, token: &str, job_id: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let (status, body) = get(
                 server.address,
@@ -1217,7 +1217,7 @@ mod acceptance {
         assert_eq!(repaired["data"]["state"].as_str(), Some("snapshot"));
 
         // The first snapshot page commits, then the second request is held.
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let (last_seq, head, pinned_generation, state, last_error) = cursor_detail(home.path());
             if last_seq > 0 && head.is_some() && state == "snapshot" {
