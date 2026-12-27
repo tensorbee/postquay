@@ -217,11 +217,9 @@ synthetic bodies, subjects, launcher path and tokens it created, and asserts no
   `tests/exit_s09.rs`.
 - Every live run is operator-owned and recorded as an external gap; no
   automated test invokes a real host (S9-O1).
-- The synthetic server's admin device revocation surfaces on the client as
-  `invalid_token` (a reauthentication pause), not `grant_revoked`. The exit test
-  therefore cancels the pending wake through the documented channel-stop path
-  and records `channel_stopped`; the F-051 `grant_revoked` class remains covered
-  by its unit path.
+- A device revoked by an administrator is reported to its client as revoked. The
+  exit test checks that the pending wake is cancelled as `grant_revoked`
+  (F-051).
 - macOS host acceptance runs in the `macos-native` CI job (`macos-15-intel` and
   `macos-15`) and `tests/native_macos.rs`, with the desktop-only checks in
   [the macOS runbook](native-macos.md); the CI result is `pending` until the

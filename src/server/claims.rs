@@ -654,6 +654,45 @@ pub fn revoke_claims_for_agent(
     Ok(leases)
 }
 
+/// End every active claim whose session was closed, and hold its unfinished
+/// effects. A claim belongs to one session, so nobody could renew or release it
+/// any more. `whose` picks the sessions, as a condition on `s`.
+pub fn end_claims_of_closed_sessions(
+    connection: &Connection,
+    whose: &str,
+    values: &[&str],
+    now_text: &str,
+) -> Result<(), AuthError> {
+    let leases: Vec<(String, String)> = connection
+        .prepare(&format!(
+            "SELECT c.channel_id, c.lease_id FROM claims c
+             JOIN agent_sessions s ON s.session_id = c.session_id
+             WHERE c.state = 'active' AND {whose}
+               AND (s.ended_at IS NOT NULL OR s.revoked_at IS NOT NULL)"
+        ))
+        .and_then(|mut statement| {
+            statement
+                .query_map(rusqlite::params_from_iter(values), |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect()
+        })
+        .map_err(|_| AuthError::Internal)?;
+    for (channel_id, lease_id) in &leases {
+        connection
+            .execute(
+                "UPDATE claims
+                 SET state = CASE WHEN expires_at <= ?1 THEN 'expired' ELSE 'revoked' END,
+                     released_at = ?1
+                 WHERE channel_id = ?2 AND lease_id = ?3",
+                params![now_text, channel_id, lease_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        promote_effects_on_lease_end(connection, channel_id, lease_id, now_text)?;
+    }
+    Ok(())
+}
+
 /// The first effect on one work item that must hold a transfer commit: an
 /// unresolved `uncertain` effect, or an `intent`/`started` effect that may still
 /// be running. It covers the work message itself and every reply in its thread.
@@ -1448,6 +1487,7 @@ pub fn mutation_receipt(
     connection: &Connection,
     context: &AuthContext,
     operation_id: &str,
+    channel_id: Option<&str>,
 ) -> Result<MutationReceipt, AuthError> {
     if !is_uuid(operation_id) {
         return Err(AuthError::NotFound);
@@ -1458,8 +1498,14 @@ pub fn mutation_receipt(
              FROM mutation_receipts r
              JOIN channels c ON c.channel_id = r.channel_id
              WHERE r.operation_id = ?1 AND r.actor_account_id = ?2 AND c.org_id = ?3
+               AND (?4 IS NULL OR r.channel_id = ?4)
              ORDER BY r.created_at, r.channel_id LIMIT 1",
-            params![operation_id, context.account_id, context.org.org_id],
+            params![
+                operation_id,
+                context.account_id,
+                context.org.org_id,
+                channel_id
+            ],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -1475,7 +1521,7 @@ pub fn mutation_receipt(
     let Some((operation_id, channel_id, kind, result_json, created_at)) = row else {
         return Err(AuthError::NotFound);
     };
-    let result: Value = serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
+    let result = crate::server::transitions::whole_result(connection, &channel_id, &result_json)?;
     Ok(MutationReceipt {
         operation_id,
         channel_id,
@@ -2150,6 +2196,85 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_session_ends_its_claims_and_holds_its_effects() {
+        type Close = fn(&mut Connection, &Fixture, SystemTime);
+        let ways: [Close; 4] = [
+            |connection, fixture, now| {
+                let session = &fixture.member_session.session_id;
+                sessions::end_session(connection, &fixture.member, session, now).expect("end");
+            },
+            |connection, fixture, now| {
+                let input = crate::server::agents::AssignAgentInput {
+                    account_id: fixture.admin_account.clone(),
+                    operation_id: Uuid::new_v4().to_string(),
+                };
+                let (channel, agent) = (&fixture.channel_id, &fixture.member_agent);
+                crate::server::agents::assign(
+                    connection,
+                    &fixture.admin,
+                    channel,
+                    agent,
+                    &input,
+                    now,
+                )
+                .expect("assign");
+            },
+            |connection, fixture, now| {
+                let device = &fixture.member.device_id;
+                crate::server::tenancy::revoke_device(connection, &fixture.admin, device, now)
+                    .expect("revoke");
+            },
+            |connection, fixture, now| {
+                crate::server::tenancy::patch_member(
+                    connection,
+                    &fixture.admin,
+                    &fixture.member_account,
+                    None,
+                    Some(crate::server::context::MembershipState::Disabled),
+                    now,
+                )
+                .expect("disable");
+            },
+        ];
+        for (way, close) in ways.iter().enumerate() {
+            let mut connection = migrated_connection();
+            let fixture = fixture(&mut connection);
+            let message_id = question(&mut connection, &fixture, Some("sam"));
+            let mine = claim_input(&fixture, &message_id, &fixture.member_session.session_id);
+            let now = FixedClock::at(T0).now();
+            let granted = claim(&mut connection, &fixture.member, &mine, now).expect("claim");
+            let effect_id = Uuid::new_v4().to_string();
+            record_phases(
+                &mut connection,
+                &fixture,
+                &granted,
+                &effect_id,
+                &[PHASE_INTENT, PHASE_STARTED],
+                T0 + 10,
+            );
+            let state = |connection: &Connection| -> String {
+                connection
+                    .query_row("SELECT state FROM claims", [], |row| row.get(0))
+                    .expect("claim state")
+            };
+            // Another computer's session changes nothing.
+            let other = &fixture.member_session_b.session_id;
+            let now = FixedClock::at(T0 + 20).now();
+            sessions::end_session(&mut connection, &second_device(&fixture), other, now)
+                .expect("end the other session");
+            assert_eq!(state(&connection), "active", "way {way}");
+
+            close(&mut connection, &fixture, now);
+            assert_eq!(state(&connection), "revoked", "way {way}");
+            assert_eq!(
+                effect_state(&connection, &fixture.channel_id, &effect_id),
+                (PHASE_UNCERTAIN.to_owned(), true),
+                "way {way}"
+            );
+        }
+    }
+
+    #[test]
     fn a_started_effect_on_a_released_lease_holds_the_work() {
         let mut connection = migrated_connection();
         let fixture = fixture(&mut connection);
@@ -2736,8 +2861,8 @@ mod tests {
             FixedClock::at(T0 + 20).now(),
         )
         .expect("claim");
-        let receipt =
-            mutation_receipt(&connection, &fixture.member, &input.operation_id).expect("receipt");
+        let receipt = mutation_receipt(&connection, &fixture.member, &input.operation_id, None)
+            .expect("receipt");
         assert_eq!(receipt.kind, KIND_CLAIM);
         assert_eq!(receipt.channel_id, fixture.channel_id);
         assert_eq!(
@@ -2745,7 +2870,7 @@ mod tests {
             Some(granted.lease_id.as_str())
         );
         assert_eq!(
-            mutation_receipt(&connection, &fixture.admin, &input.operation_id)
+            mutation_receipt(&connection, &fixture.admin, &input.operation_id, None)
                 .expect_err("other account"),
             AuthError::NotFound
         );
@@ -2768,10 +2893,10 @@ mod tests {
             )
             .expect("operator receipt");
         let operator =
-            mutation_receipt(&connection, &fixture.admin, &operator_operation).expect("read");
+            mutation_receipt(&connection, &fixture.admin, &operator_operation, None).expect("read");
         assert_eq!(operator.kind, "policy");
         assert_eq!(
-            mutation_receipt(&connection, &fixture.member, &operator_operation)
+            mutation_receipt(&connection, &fixture.member, &operator_operation, None)
                 .expect_err("other account"),
             AuthError::NotFound
         );

@@ -82,6 +82,18 @@ pub fn is_well_formed(secret: &str, prefix: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
+/// Whether this server ever gave out a refresh secret. Anybody can send one, so
+/// this is asked on a reader before the single writer is given the request.
+pub fn is_known(connection: &Connection, refresh_secret: &str) -> Result<bool, AuthError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM refresh_credentials WHERE refresh_hash = ?1)",
+            params![hash_secret(refresh_secret).as_slice()],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)
+}
+
 /// Rotate a refresh secret. A consumed or revoked secret revokes every active
 /// credential and access token for the device before returning an error.
 pub fn refresh(

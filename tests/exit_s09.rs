@@ -1723,11 +1723,9 @@ mod acceptance {
 
         // The requester's device grant is revoked through the synthetic
         // server's admin route while the injection wake is still launched and
-        // unanswered. An operator start triggers a catch-up; the revoked access
-        // token pauses the profile. The documented F-051 channel-stop path then
-        // cancels the pending wake and nothing launches. The client reports
-        // `invalid_token` for the revoked token rather than `grant_revoked`, so
-        // the F-051 grant-revoked class stays covered by its unit path.
+        // unanswered. An operator start triggers a catch-up, which learns of
+        // the revocation, pauses the profile and cancels the pending wake for
+        // that reason (F-051). Nothing launches.
         let device = requester_device_id(&requester_home);
         let (revoked, body) = post(
             server.address,
@@ -1756,7 +1754,7 @@ mod acceptance {
         );
         let cancelled = wake_row(&requester_home, &binding, &injection_message);
         assert_eq!(cancelled.outcome.as_deref(), Some("cancelled"));
-        assert_eq!(cancelled.failure.as_deref(), Some("channel_stopped"));
+        assert_eq!(cancelled.failure.as_deref(), Some("grant_revoked"));
         assert!(
             cancelled.started.is_none(),
             "cancellation never invents a session stage"

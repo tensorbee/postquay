@@ -893,10 +893,42 @@ struct TokenCache {
     shared: SharedToken,
 }
 
-/// The newest access token of one profile, for all its threads. A renewal holds
-/// the lock from reading the stored secret to storing its successor: each
-/// secret works once, and using one twice signs the computer out.
-type SharedToken = Arc<Mutex<Option<Zeroizing<String>>>>;
+/// The sign-in shared by the threads of one worker.
+#[derive(Default)]
+struct SignIn {
+    /// The newest access token. A renewal holds this lock from reading the
+    /// stored secret to storing its successor: each secret works once, and
+    /// using one twice signs the computer out.
+    token: Mutex<Option<Zeroizing<String>>>,
+    /// The worker was stopped. The stored secret may belong to a newer sign-in
+    /// by now, so its threads must neither use nor replace it. Held only around
+    /// one access to the credential store, never during a request.
+    ended: Mutex<bool>,
+}
+
+type SharedToken = Arc<SignIn>;
+
+impl SignIn {
+    fn new(token: Option<Zeroizing<String>>) -> SharedToken {
+        Arc::new(Self {
+            token: Mutex::new(token),
+            ended: Mutex::new(false),
+        })
+    }
+
+    fn end(&self) {
+        *self.ended.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+
+    /// Use the credential store, unless the worker was stopped.
+    fn while_current<T>(&self, access: impl FnOnce() -> T) -> Result<T, WorkerFailure> {
+        let ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        if *ended {
+            return Err(WorkerFailure::Unavailable);
+        }
+        Ok(access())
+    }
+}
 
 impl TokenCache {
     fn new(access_token: Option<Zeroizing<String>>, shared: SharedToken) -> Self {
@@ -942,6 +974,14 @@ struct WorkerHandle {
     /// Downloads have a thread of their own. One may take minutes, and new
     /// messages and other commands must not wait for it.
     downloads: Sender<WorkerJob>,
+    sign_in: SharedToken,
+}
+
+impl Drop for WorkerHandle {
+    /// The threads may still be busy with a request, and finish on their own.
+    fn drop(&mut self) {
+        self.sign_in.end();
+    }
 }
 
 impl WorkerHandle {
@@ -1009,7 +1049,8 @@ impl WorkerRegistry {
         let worker_identity = identity.clone();
         let name = identity.name.clone();
         let initial_token = initial_token.map(Zeroizing::new);
-        let shared: SharedToken = Arc::new(Mutex::new(initial_token.clone()));
+        let shared = SignIn::new(initial_token.clone());
+        let sign_in = Arc::clone(&shared);
         let Some(downloads) = self.start_downloads(&identity, &shared) else {
             return false;
         };
@@ -1038,6 +1079,7 @@ impl WorkerRegistry {
                 identity,
                 sender,
                 downloads,
+                sign_in,
             },
         );
         true
@@ -1128,7 +1170,9 @@ impl WorkerRegistry {
     }
 
     /// Stop one profile's worker. The current network call, if any, finishes
-    /// before the thread exits; the caller never blocks on it.
+    /// before the thread exits; the caller never blocks on it. Afterwards the
+    /// old threads leave the stored secret alone, so stop the worker before
+    /// storing or deleting one.
     pub fn stop(&mut self, profile_id: &str) {
         self.workers.remove(profile_id);
     }
@@ -2749,8 +2793,8 @@ fn refresh(
     remote: &dyn RemoteApi,
 ) -> Result<String, WorkerFailure> {
     let shared = Arc::clone(&cache.shared);
-    let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(token) = shared.as_ref()
+    let mut newest = shared.token.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(token) = newest.as_ref()
         && cache.refused.as_ref() != Some(token)
     {
         // Another thread of this profile renewed it already.
@@ -2760,7 +2804,7 @@ fn refresh(
     let Some(reference) = identity.credential_ref.as_deref() else {
         return Err(WorkerFailure::MissingSecret);
     };
-    let secret = match store.load(reference) {
+    let secret = match shared.while_current(|| store.load(reference))? {
         Ok(secret) => secret,
         Err(CredentialError::NotFound) => return Err(WorkerFailure::MissingSecret),
         Err(_) => return Err(WorkerFailure::Locked),
@@ -2773,8 +2817,8 @@ fn refresh(
         200 => {
             let credentials = client::http::parse_credentials(&response.body)
                 .map_err(|_| WorkerFailure::InvalidResponse)?;
-            if store
-                .store(reference, credentials.refresh_secret.as_str())
+            if shared
+                .while_current(|| store.store(reference, credentials.refresh_secret.as_str()))?
                 .is_err()
             {
                 // The server already rotated the secret; never fall back to a
@@ -2783,10 +2827,21 @@ fn refresh(
             }
             let token = credentials.access_token.to_string();
             cache.access_token = Some(Zeroizing::new(token.clone()));
-            *shared = Some(Zeroizing::new(token.clone()));
+            *newest = Some(Zeroizing::new(token.clone()));
             Ok(token)
         }
-        401 | 403 => Err(WorkerFailure::ReauthRequired),
+        // An administrator's decision holds what is waiting to be sent, while a
+        // sign-in that only ran out lets it go after the next one (S4-R3).
+        // A stopped worker has nothing to say about the newer sign-in.
+        401 | 403 => match shared
+            .while_current(|| ())
+            .map_or_else(|stopped| stopped, |()| remote_failure(&response))
+        {
+            WorkerFailure::Unavailable => Err(WorkerFailure::Unavailable),
+            WorkerFailure::GrantRevoked => Err(WorkerFailure::GrantRevoked),
+            _ if remote_code(&response) == "account_disabled" => Err(WorkerFailure::GrantRevoked),
+            _ => Err(WorkerFailure::ReauthRequired),
+        },
         _ => Err(remote_failure(&response)),
     }
 }
@@ -4311,6 +4366,7 @@ fn claim_lease(
 pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool)> {
     match failure {
         WorkerFailure::GrantRevoked => Some(("grant_revoked", true)),
+        WorkerFailure::Remote(code) if code == "account_disabled" => Some(("grant_revoked", true)),
         WorkerFailure::Remote(code)
             if matches!(
                 code.as_str(),
@@ -5262,7 +5318,7 @@ mod tests {
             .expect("store");
         let remote = RefreshOnce::default();
         let old = Some(Zeroizing::new("pqa_OLD".to_owned()));
-        let shared: SharedToken = Arc::new(Mutex::new(old.clone()));
+        let shared: SharedToken = SignIn::new(old.clone());
         let mut worker = TokenCache::new(old, Arc::clone(&shared));
         let mut downloads = TokenCache::new(None, shared);
         let identity = identity();
@@ -5281,6 +5337,112 @@ mod tests {
         assert_eq!(remote.refreshes(), 1, "each stored secret works once");
     }
 
+    /// Answers a renewal, and may see its worker stopped in the meantime.
+    struct RenewalAnswer {
+        response: HttpResponse,
+        stops: Option<SharedToken>,
+    }
+
+    impl RemoteApi for RenewalAnswer {
+        fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            if let Some(sign_in) = &self.stops {
+                sign_in.end();
+            }
+            Ok(HttpResponse {
+                retry_after: None,
+                status: self.response.status,
+                body: self.response.body.clone(),
+            })
+        }
+        fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn join_preview(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+        fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+            panic!("unused")
+        }
+    }
+
+    fn refusal(status: u16, code: &str) -> HttpResponse {
+        HttpResponse {
+            retry_after: None,
+            status,
+            body: serde_json::json!({"error": {"code": code}}),
+        }
+    }
+
+    #[test]
+    fn a_stopped_worker_leaves_the_stored_secret_of_a_newer_sign_in_alone() {
+        let store = crate::client::credential::MemoryStore::new();
+        store.store("postquay/profile", "pqr_NEWER").expect("store");
+        for response in [refresh_response(), refusal(401, "refresh_reuse")] {
+            let shared = SignIn::new(None);
+            let remote = RenewalAnswer {
+                response,
+                stops: Some(Arc::clone(&shared)),
+            };
+            let mut cache = TokenCache::new(None, Arc::clone(&shared));
+            // Stopped during the renewal, and then before the next one.
+            for _ in 0..2 {
+                assert_eq!(
+                    refresh(&mut cache, &identity(), &store, &remote),
+                    Err(WorkerFailure::Unavailable)
+                );
+            }
+            let kept = store.load("postquay/profile").expect("secret");
+            assert_eq!(kept.as_str(), "pqr_NEWER");
+        }
+        // Dropping the handle is what stops a worker.
+        let sign_in = SignIn::new(None);
+        drop(WorkerHandle {
+            identity: identity(),
+            sender: mpsc::channel().0,
+            downloads: mpsc::channel().0,
+            sign_in: Arc::clone(&sign_in),
+        });
+        assert!(sign_in.while_current(|| ()).is_err());
+    }
+
+    #[test]
+    fn a_renewal_refused_by_an_administrator_is_not_an_expired_sign_in() {
+        let store = crate::client::credential::MemoryStore::new();
+        store.store("postquay/profile", "pqr_OLD").expect("store");
+        for (status, code, expected) in [
+            (401, "device_revoked", WorkerFailure::GrantRevoked),
+            (401, "grant_revoked", WorkerFailure::GrantRevoked),
+            (401, "refresh_reuse", WorkerFailure::GrantRevoked),
+            (403, "account_disabled", WorkerFailure::GrantRevoked),
+            (401, "token_expired", WorkerFailure::ReauthRequired),
+            (401, "invalid_token", WorkerFailure::ReauthRequired),
+            (403, "", WorkerFailure::ReauthRequired),
+        ] {
+            let remote = RenewalAnswer {
+                response: refusal(status, code),
+                stops: None,
+            };
+            let mut cache = TokenCache::new(None, SignIn::new(None));
+            assert_eq!(
+                refresh(&mut cache, &identity(), &store, &remote),
+                Err(expected),
+                "{code}"
+            );
+        }
+    }
+
     #[test]
     fn downloads_do_not_queue_with_the_other_work_of_a_profile() {
         let (sender, work) = mpsc::channel();
@@ -5289,6 +5451,7 @@ mod tests {
             identity: identity(),
             sender,
             downloads,
+            sign_in: SharedToken::default(),
         };
         for request in [
             WorkerRequest::Logout,

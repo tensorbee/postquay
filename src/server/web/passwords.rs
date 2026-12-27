@@ -264,9 +264,10 @@ impl Gate {
     }
 }
 
-/// Every saved password the typed name could mean: the short name first, or a
-/// display name when no short name fits. Someone who is no longer an active
-/// member is not found.
+/// Every saved password the typed name could mean, the owner of the short name
+/// first. Names repeat, across organisations and within one: the second “Sam”
+/// has the short name `sam-2` and still types “Sam”. Someone who is no longer an
+/// active member is not found.
 /// `org_id` limits the search to one organisation.
 pub fn find(
     connection: &Connection,
@@ -275,18 +276,13 @@ pub fn find(
 ) -> Result<Vec<Saved>, AuthError> {
     let typed = typed.trim();
     let handle = people::handle_for(typed);
-    for (condition, name) in [
-        ("a.subject = ?1", typed),
-        ("a.subject = ?1", handle.as_str()),
-        ("a.username = ?1 COLLATE NOCASE", typed),
-    ] {
-        let condition = format!("{condition} AND (?2 IS NULL OR p.org_id = ?2)");
-        let found = select(connection, &condition, &[&name, &org_id])?;
-        if !found.is_empty() {
-            return Ok(found);
-        }
-    }
-    Ok(Vec::new())
+    select(
+        connection,
+        "(a.subject IN (?1, ?2) OR a.username = ?1 COLLATE NOCASE)
+         AND (?3 IS NULL OR p.org_id = ?3)",
+        &[&typed, &handle, &org_id],
+        "a.subject = ?1 DESC, a.subject = ?2 DESC",
+    )
 }
 
 /// The password of somebody who is already signed in.
@@ -299,6 +295,7 @@ pub fn of(
         connection,
         "p.org_id = ?1 AND p.account_id = ?2",
         &[&org_id, &account_id],
+        "a.subject",
     )?
     .pop())
 }
@@ -307,6 +304,7 @@ fn select(
     connection: &Connection,
     condition: &str,
     values: &[&dyn rusqlite::ToSql],
+    first: &str,
 ) -> Result<Vec<Saved>, AuthError> {
     let read = || -> rusqlite::Result<Vec<Saved>> {
         connection
@@ -317,7 +315,8 @@ fn select(
                  JOIN organisations o ON o.org_id = p.org_id
                  JOIN org_memberships m ON m.org_id = p.org_id AND m.account_id = p.account_id
                       AND m.state = 'active'
-                 WHERE {condition} ORDER BY o.name, p.org_id LIMIT {MAX_CANDIDATES}"
+                 WHERE {condition}
+                 ORDER BY {first}, o.name, p.org_id, a.subject LIMIT {MAX_CANDIDATES}"
             ))?
             .query_map(values, |row| {
                 Ok(Saved {

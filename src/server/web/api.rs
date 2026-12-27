@@ -21,7 +21,7 @@ use axum::{Json, Router};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -515,6 +515,10 @@ async fn sign_in_password(
         .read(move |connection| passwords::find(connection, &name, wanted.as_deref()))
         .await?;
     let mut opened = check_password(&state, &guard, &body.name, saved, body.password).await?;
+    // Two people of one organisation with the same name and the same password:
+    // the one whose short name was typed comes first.
+    let mut seen = HashSet::new();
+    opened.retain(|entry| seen.insert(entry.org_id.clone()));
     if opened.len() > 1 {
         return Ok(json_reply(json!({
             "organisations": opened.iter()
@@ -1349,6 +1353,8 @@ struct Live {
     session: WebSession,
     receiver: tokio::sync::broadcast::Receiver<stream::Hint>,
     checked: Instant,
+    /// Channels this person could not see when last asked.
+    hidden: HashSet<String>,
 }
 
 /// Tell the page which channel changed. It carries no message text; the page
@@ -1360,49 +1366,83 @@ async fn live(
     let Some(open) = state.stream().open(&session.context.account_id) else {
         return AuthError::TooManyAttempts.into_response();
     };
-    let live = Live {
+    let mut live = Live {
         _open: open,
         receiver: state.stream().subscribe(),
         state,
         session,
         checked: Instant::now(),
+        hidden: HashSet::new(),
     };
-    let events = futures_util::stream::unfold(live, |mut live| async move {
+    // The response is only read while the browser takes data. A task of its own
+    // notices one that stopped, and gives its place back.
+    let (sender, events) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
         loop {
-            // Waking each second lets a server shutdown finish promptly.
-            let hint = tokio::time::timeout(Duration::from_secs(1), live.receiver.recv()).await;
-            if live.state.readiness() != Readiness::Ready {
-                return None;
-            }
-            let channel = match hint {
-                Ok(Ok(hint)) if hint.org_id == live.session.context.org.org_id => {
-                    Some(hint.channel_id)
-                }
-                Ok(Ok(_)) => continue,
-                // Falling behind loses nothing: the page reloads what it shows.
-                Ok(Err(RecvError::Lagged(_))) => {
-                    return Some((
-                        Ok::<_, Infallible>(Event::default().event("reload").data("{}")),
-                        live,
-                    ));
-                }
-                Ok(Err(RecvError::Closed)) => return None,
-                Err(_) if live.checked.elapsed() < stream::REAUTH_INTERVAL => continue,
-                Err(_) => None,
+            let event = tokio::select! {
+                () = sender.closed() => break,
+                event = next_event(&mut live) => event,
             };
-            live.checked = Instant::now();
-            if !still_visible(&live, channel.clone()).await? {
-                continue;
-            }
-            if let Some(channel_id) = channel {
-                let data = json!({ "channel_id": channel_id }).to_string();
-                return Some((Ok(Event::default().event("channel").data(data)), live));
+            let Some(event) = event else { break };
+            let sent = sender.send(Ok::<_, Infallible>(event));
+            if !matches!(
+                tokio::time::timeout(stream::SEND_TIMEOUT, sent).await,
+                Ok(Ok(()))
+            ) {
+                break;
             }
         }
+    });
+    let events = futures_util::stream::unfold(events, |mut events| async move {
+        Some((events.recv().await?, events))
     });
     Sse::new(events)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// The next thing to tell the page, or `None` when the connection must end.
+async fn next_event(live: &mut Live) -> Option<Event> {
+    loop {
+        // Waking each second lets a server shutdown finish promptly.
+        let hint = tokio::time::timeout(Duration::from_secs(1), live.receiver.recv()).await;
+        if live.state.readiness() != Readiness::Ready {
+            return None;
+        }
+        let mut channel = match hint {
+            Ok(Ok(hint)) if hint.org_id == live.session.context.org.org_id => {
+                if hint.members_changed {
+                    live.hidden.clear();
+                }
+                Some(hint.channel_id)
+            }
+            Ok(Ok(_)) | Err(_) => None,
+            // Falling behind loses nothing: the page reloads what it shows.
+            Ok(Err(RecvError::Lagged(_))) => {
+                return Some(Event::default().event("reload").data("{}"));
+            }
+            Ok(Err(RecvError::Closed)) => return None,
+        };
+        if live.checked.elapsed() >= stream::REAUTH_INTERVAL {
+            live.hidden.clear();
+        } else {
+            // Most hints of a busy organisation are about channels this person
+            // is not in; asking the database once about each is enough.
+            channel = channel.filter(|channel| !live.hidden.contains(channel));
+            if channel.is_none() {
+                continue;
+            }
+        }
+        live.checked = Instant::now();
+        let visible = still_visible(live, channel.clone()).await?;
+        if let Some(channel_id) = channel {
+            if visible {
+                let data = json!({ "channel_id": channel_id }).to_string();
+                return Some(Event::default().event("channel").data(data));
+            }
+            live.hidden.insert(channel_id);
+        }
+    }
 }
 
 /// `None` ends the feed because the session ended; `Some(false)` means this

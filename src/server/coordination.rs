@@ -59,7 +59,7 @@ pub const KIND_ACKNOWLEDGE: &str = "coordinator_acknowledge";
 
 /// The shared serialized budget for the bounded read route. The client caps a
 /// JSON response at 64 KiB; the view stays well inside that with its envelope.
-pub const MAX_VIEW_BYTES: usize = 48 * 1024;
+pub const MAX_VIEW_BYTES: usize = 60 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestInput {
@@ -1713,7 +1713,14 @@ pub fn coordination_view_with(
         .map_err(|_| AuthError::Internal)?;
     let lease = active_lease.filter(|(_, _, expires_at)| expires_at.as_str() > now_text.as_str());
 
-    let mut used = 0usize;
+    // These lists have limits of their own; the others share what is left.
+    let transitions = crate::server::transitions::read_state(
+        connection,
+        channel_id,
+        caller_agent.as_deref(),
+        now,
+    )?;
+    let mut used = transitions.to_string().len();
     let mut eligible = Vec::new();
     {
         let mut statement = connection
@@ -1767,16 +1774,17 @@ pub fn coordination_view_with(
         }
     }
 
-    let transitions = crate::server::transitions::read_state(
-        connection,
-        channel_id,
-        caller_agent.as_deref(),
-        now,
-    )?;
-
     let mut receipts = Vec::new();
     let mut has_unacknowledged = false;
     if let Some(agent_id) = &caller_agent {
+        has_unacknowledged = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM notice_receipts
+                 WHERE channel_id = ?1 AND recipient_agent_id = ?2 AND acknowledged_at IS NULL)",
+                params![channel_id, agent_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| AuthError::Internal)?;
         let mut statement = connection
             .prepare(
                 "SELECT event_id, revision, notice, delivered_at, acknowledged_at
@@ -1800,9 +1808,6 @@ pub fn coordination_view_with(
         for row in rows {
             let (event_id, revision, notice, delivered_at, acknowledged_at) =
                 row.map_err(|_| AuthError::Internal)?;
-            if acknowledged_at.is_none() {
-                has_unacknowledged = true;
-            }
             if !bounded_push(
                 &mut receipts,
                 json!({
@@ -1914,6 +1919,22 @@ pub fn coordination_view_with(
             "claim_effects",
             "AND phase = 'uncertain' AND resolution IS NULL",
             uncertain_effects.len(),
+        )?,
+        "eligible_members": omitted(
+            "channel_memberships",
+            "AND state = 'active' AND agent_id IN
+                 (SELECT agent_id FROM channel_agents WHERE state = 'active')",
+            eligible.len(),
+        )?,
+        "duties": omitted(
+            "named_duties",
+            "AND state = 'active'",
+            transitions["duties"].as_array().map_or(0, Vec::len),
+        )?,
+        "pending_proposals": omitted(
+            "transfer_proposals",
+            "AND state IN ('pending', 'approved', 'expired')",
+            transitions["pending_proposals"].as_array().map_or(0, Vec::len),
         )?,
     });
 
@@ -3477,6 +3498,60 @@ mod tests {
     }
 
     #[test]
+    fn a_crowded_view_still_fits_what_a_client_reads() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        // The receipts below stand for events that this test has no use for.
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .expect("pragma");
+        let fill = |sql: &str| {
+            connection
+                .execute(
+                    &format!(
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+                         {sql}"
+                    ),
+                    params![fixture.channel_id, fixture.member_agent],
+                )
+                .expect(sql);
+        };
+        let id = "printf('00000000-0000-4000-8000-%012d', i)";
+        fill(&format!(
+            "INSERT INTO named_duties
+             (channel_id, duty_id, name, name_key, holder_agent_id, revision, state,
+              created_at, updated_at)
+             SELECT ?1, {id}, printf('%03d', i) || replace(printf('%60s', ''), ' ', '😀'),
+                    printf('%03d', i), ?2, 1, 'active', '2026-01-01T00:00:00Z',
+                    '2026-01-01T00:00:00Z' FROM n"
+        ));
+        fill(&format!(
+            "INSERT INTO notice_receipts
+             (channel_id, event_id, recipient_agent_id, revision, notice, acknowledged_at,
+              created_at)
+             SELECT ?1, {id}, ?2, 0, 'change',
+                    CASE WHEN i > 1 THEN '2026-01-01T00:00:00Z' END, '2026-01-01T00:00:00Z'
+             FROM n"
+        ));
+        // The one being looked at comes first, whether or not it was read.
+        let view = coordination_view_with(
+            &connection,
+            &fixture.member,
+            &fixture.channel_id,
+            Some("00000000-0000-4000-8000-000000000007"),
+            FixedClock::at(T0 + 11).now(),
+        )
+        .expect("view");
+        assert!(view.to_string().len() < 63 * 1024);
+        assert_eq!(view["permissions"]["can_acknowledge"].as_bool(), Some(true));
+        assert_eq!(view["omitted"]["duties"].as_i64(), Some(350));
+        assert_eq!(view["omitted"]["eligible_members"].as_i64(), Some(0));
+        let shown = view["receipts"].as_array().map_or(0, Vec::len) as i64;
+        assert!(shown > 0 && shown < 400, "{shown}");
+        assert_eq!(view["omitted"]["receipts"].as_i64(), Some(400 - shown));
+    }
+
+    #[test]
     fn delivery_marks_only_the_callers_receipts_at_or_below_the_page() {
         let mut connection = migrated_connection();
         let fixture = fixture(&mut connection);
@@ -3660,8 +3735,8 @@ mod tests {
             None,
         )
         .expect("policy");
-        let receipt =
-            mutation_receipt(&connection, &fixture.admin, &input.operation_id).expect("receipt");
+        let receipt = mutation_receipt(&connection, &fixture.admin, &input.operation_id, None)
+            .expect("receipt");
         assert_eq!(receipt.kind, KIND_POLICY);
         assert_eq!(receipt.result["self_request"].as_i64(), Some(0));
         assert_eq!(
@@ -3669,7 +3744,7 @@ mod tests {
             (None, 0, 0)
         );
         assert_eq!(
-            mutation_receipt(&connection, &fixture.member, &input.operation_id)
+            mutation_receipt(&connection, &fixture.member, &input.operation_id, None)
                 .expect_err("other account"),
             AuthError::NotFound
         );

@@ -90,6 +90,13 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .merge(limits(origin(session(api::session_routes()))))
         // The live feed stays open, so it has no timeout.
         .merge(session(api::live_routes()))
+        // Answers belong to one signed-in person: no cache may keep them.
+        .layer(middleware::map_response(async |mut response: Response| {
+            let headers = response.headers_mut();
+            common_headers(headers);
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }))
         .route("/", get(page))
         .route("/{page}", get(page_or_not_found))
         .route("/channels/{channel}", get(page))

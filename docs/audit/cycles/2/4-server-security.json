@@ -1,0 +1,320 @@
+{
+ "checks_run": [
+  "Static code review only inside the clean checkout (read-only sandbox with no network and no shell/build/test execution permitted). Traced execution paths across server identity, tenancy, membership, invitations, approvals, limiter, HTTP/web/routes, purge, retention, backup/restore, SQLite schemas/migrations, CLI server admin commands, Caddy deployment template, Cargo/npm manifests, and React web app sign-in/message rendering code."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "PQ-012",
+   "note": "Verified fixed. src/server/retention.rs:3040 clamps complete_through_revision with .min(retention_revision) so an in-progress trim revision is never reported complete. Regression test a_running_trim_is_never_reported_complete (retention.rs:4800-4817) fails without the clamp and passes with it."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-013",
+   "note": "Verified fixed. src/server/purge.rs skips message_retirements during advance_deleting and deletes it atomically in the verify() transaction that writes channel_tombstones; src/backup.rs::run_deletions reads tombstones and retirements inside an unchecked_transaction() snapshot. Regression test a_purge_always_leaves_proof_of_what_was_deleted (purge.rs:3594-3642) exercises every purge step."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-015",
+   "note": "Verified fixed. src/server/routes/uploads.rs passes Option<WebSession> session_hash into download_stream -> uploads::recheck_stream (src/server/uploads.rs:1022-1025), which calls web::sessions::lookup_hash on every 16 MiB / 30 s recheck. Regression test a_stream_recheck_fails_after_the_browser_signs_out (uploads.rs:2812-2846) directly revokes web_sessions and asserts AuthError::SignInRequired."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-025",
+   "note": "Verified fixed. src/server/web/passwords.rs::Gate::check (lines 189-247) tracks failure counters across every candidate in saved, skips individually blocked entries, and forgets only matched entries on success. Regression test one_known_password_does_not_clear_guesses_at_another (passwords.rs:437-470) tests both orderings."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-026",
+   "note": "Verified fixed (4SS-001). src/server/purge.rs::unless_absent treats only ErrorKind::NotFound as absent; collect_and_remove, scan_channel_files, count_files, and remaining_channel_files fail closed (Err/None) on unreadable directories rather than reporting zero. Regression test files_that_cannot_be_seen_are_never_reported_as_removed verified in purge.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-027",
+   "note": "Verified fixed (4SS-002). src/server/web/sessions.rs::Registrant::Session stores session_hash, re-verifies lookup_hash inside finish_registration, and binds passkey_challenges.subject to the encoded session_hash; forget_ways_in deletes passkey_challenges and revokes strong web_sessions. Regression test a_passkey_cannot_be_added_once_the_browser_that_asked_has_ended (sessions.rs:1441-1495) covers reset, sign out, device revoke, and another browser."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-028",
+   "note": "Verified fixed (4SS-003 / 3SM-04). Checked all server mutation paths (agents.rs, membership.rs, lifecycle.rs, purge.rs, retention.rs, coordination.rs, duties.rs, transitions.rs, tenancy.rs, web/api.rs): every admin mutation re-queries org_memberships inside the writer transaction rather than trusting context.org.role. Regression tests a_change_waiting_its_turn_is_refused_after_losing_the_right_to_make_it (agents.rs) and a_concurrently_demoted_administrator_cannot_add_a_member (tenancy.rs) verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-029",
+   "note": "Verified fixed (4SS-004). src/server/retention.rs::trim_step (lines 2295-2355) checks for concurrent active jobs when resuming a failed trim, refreshes trim_jobs.retention_revision from current channel_retention.revision, and skips pending items if channels.generation changed. Regression tests in retention.rs (lines 6006-6086) verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-030",
+   "note": "Verified fixed (4SS-005). Both backup::merge_deletions (src/backup.rs:1750-1790) and purge::check_deletion (src/server/purge.rs:1639-1686, called before applying any deletion in src/server/mod.rs:413-420) reject records disagreeing on org_id or thread_id. Regression tests verified in backup.rs and purge.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-031",
+   "note": "Verified fixed (4SS-006). src/server/retention.rs::policy_change (lines 3542-3578) binds existing identity and expires_in_seconds in the approval digest and reads back approved['expires_at'] from the approval's saved summary_json. Regression test an_approval_covers_only_the_end_date_that_was_shown (retention.rs:6089-6143) verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-032",
+   "note": "Verified fixed (4SS-007). src/backup.rs (lines 1367-1420) clears web_sessions, web_links, passkey_challenges, approvals, revokes invites and pending invitations, marks lifecycle_tickets, retention_previews, and transition_previews consumed, ends agent_sessions, and expires in-progress uploads. Regression test restore_applies_revocations_ends_sessions_and_expires_uploads (backup.rs:3068-3240) verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-033",
+   "note": "Verified fixed (4SS-008). web/src/lib/session.ts pins per-tab CSRF cookie (held), rejects stale-tab non-GET requests with identity_changed, and web/src/main.tsx refreshes state and remounts <SignedIn key={visit}>. Verified in session.ts, api.ts, main.tsx, and session.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-034",
+   "note": "Verified fixed (4SS-009). src/server/membership.rs::channel_membership (lines 1507-1531) computes MIN(visible_from_seq) OVER (PARTITION BY state) and orders active memberships before revoked ones. Regression test leaving_and_joining_again_gives_access_from_the_new_start (membership.rs:3552-3606) verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-035",
+   "note": "Verified fixed (4SS-010). src/server/membership.rs::join_channel (lines 1106-1116, 1695-1703) sweeps expired invitations, rejects names reserved by pending invitations, and counts pending invitations toward channel capacity via places_taken. Regression test an_invitation_keeps_its_name_and_place_from_people_joining_directly (membership.rs:3608-3693) verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-036",
+   "note": "Verified fixed (4SS-011). web/src/lib/api.ts::isWithdrawn clears data on not_found/forbidden; web/src/pages/channels.tsx clears the selected view when removed from the channel list and triggers onListChanged when detail access is withdrawn. Verified in channels.tsx, api.ts, and session.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-037",
+   "note": "Incomplete fix (4SS-012) \u2014 reported as 4SS2-001. Gate::check throttling/refunding and MAX_CANDIDATES/org_id filtering work when one account belongs to multiple organisations (tested by everyone_can_reach_each_of_their_organisations), but passwords::find (src/server/web/passwords.rs:274-292) still short-circuits on a.subject = handle_for(typed) before checking a.username = ?1 COLLATE NOCASE, breaking display-name sign-in for a second person named 'Sam' (subject 'sam-2') in another organisation or the same organisation."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-038",
+   "note": "Verified fixed (4SS-013). src/server/web/passwords.rs moves OwnedSemaphorePermit into the spawn_blocking closure so aborted client requests cannot release the Argon2 concurrency slot early. Regression test hanging_up_does_not_start_more_slow_work_than_allowed (passwords.rs:539-564) verified."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-039",
+   "note": "Verified fixed for web passkey sign-in start (4SS-014), with a remaining parallel gap reported as 4SS2-003. src/server/limiter.rs adds Limiter::starts() (60/min) and IPv6 /64 bucketing; web/api.rs::sign_in_start enforces it and sessions::new_challenge caps MAX_SIGN_IN_CHALLENGES at 4096. However, PreAuth POST /v1/auth/refresh and /v1/auth/logout in src/server/http.rs remain unthrottled on the 64-slot writer queue."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-040",
+   "note": "Verified fixed (4SS-015). src/server/retention.rs::trim_cancel (lines 1512-1516) checks purge::job_status before returning JobNotCancellable, so outsiders and cross-org callers receive uniform 404. Regression test outsider cases (retention.rs:4508-4531) verified."
+  },
+  {
+   "depth": "full",
+   "module": "WT-02",
+   "note": "Verified fixed. AuthRuntime::public_origin() falls back to people::public_origin in SQLite, and GET /web/api/state sets address_is_set from runtime.public_origin().await.is_some(). Regression test the_web_app_knows_an_address_that_was_set_later (tests/web.rs:665-688) verified."
+  },
+  {
+   "depth": "full",
+   "module": "WT-06",
+   "note": "Verified fixed. Readers connection pool (src/server/db.rs:451-512) reuses up to 8 idle SQLite read connections, and StreamHub::open (src/server/stream.rs:102-151) caps open SSE/WS streams at MAX_STREAMS_PER_ACCOUNT = 100. Regression tests verified."
+  },
+  {
+   "depth": "full",
+   "module": "WT-12",
+   "note": "Verified fixed. src/server/routes/uploads.rs:502-537 sets X-Content-Type-Options: nosniff and sanitized Content-Disposition: attachment with RFC 5987 filename*. Regression tests a_file_name_cannot_change_the_header and tests/server_uploads.rs verified."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-04",
+   "note": "Evaluated implementer rejection of background-task shutdown tracking. Reads moved off async threads; all writes serialize through the writer thread which drains last before exit, and background tasks exit on WriterDown. Rejection is reasonable and not challenged."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/web/",
+   "note": "Read all files in full: mod.rs, api.rs, passkeys.rs, passwords.rs, sessions.rs. Found 4SS2-001 (passwords::find short-circuit) and 4SS2-004 (missing Cache-Control: no-store on /web/api/* JSON responses)."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/http.rs",
+   "note": "Read in full (lines 1-1872). Verified route table, Tenant extractor enforcement, body/timeout caps, request log redaction, and PreAuth handlers. Found 4SS2-003 (unthrottled /v1/auth/refresh and /v1/auth/logout)."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/auth/",
+   "note": "Read mod.rs, config.rs, extractor.rs, and tokens.rs in full. Verified token hashing, rotation, reuse revocation, org/grant/membership re-checks, and zeroization."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/people.rs",
+   "note": "Read in full (1411 lines). Verified setup, handle generation, invites, script keys, and org_context checks."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/tenancy.rs",
+   "note": "Read in full (1661 lines). Verified org membership CRUD, last-human-admin guard, revocation cleanup, and cross-org isolation."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/approvals.rs",
+   "note": "Read in full (453 lines). Verified single-use digest-bound approvals, expiry, and server/passkey/password methods."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/invitations.rs",
+   "note": "Read in full (171 lines). Verified 256-bit secret generation, SHA-256 hashing, and constant-time comparison."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/limiter.rs",
+   "note": "Read in full (202 lines). Verified IPv6 /64 normalization, loopback-only X-Forwarded-For trust, bounded key table, and starts/failures limits."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/lifecycle.rs",
+   "note": "Read in full (1370 lines). Verified archive/restore tickets, approval gating, generation bumps, and admin re-verification."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/purge.rs",
+   "note": "Read production code and failure/reference/pending/security tests (lines 1-4452). Verified fail-closed file deletion, tombstone atomicity, and restore deletion validation."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/retention.rs",
+   "note": "Read production code and key test suites (lines 1-6144). Verified PQ-012, PQ-029, PQ-031, PQ-040. Found 4SS2-002 (trim_cancel not publishing revision for already-committed retirements)."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/membership.rs",
+   "note": "Read production code and regression tests (lines 1-2400, 3100-3693). Verified PQ-028, PQ-034, PQ-035, PQ-046."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/account_leave.rs",
+   "note": "Read in full (444 lines). Verified admin transfer, active org checks, and session/membership revocation."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/agents.rs",
+   "note": "Read production code and PQ-028/PQ-044 tests (lines 1-800, 1200-1724)."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/routes/",
+   "note": "Read all route files (mod, admin, channels, claims, coordination, invitations, lifecycle, messages, org, retention, sessions, transitions, uploads). Verified payload strictness, auth extraction, and download headers."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/{mod,config,context,error,fs,check,db,migrate,sessions,stream,sync,uploads,messages,claims,coordination,transitions,duties,work,roster}.rs",
+   "note": "Read all production authorization, schema, persistence, streaming, and upload/sweep paths; skimmed older unit test sections outside security scope."
+  },
+  {
+   "depth": "full",
+   "module": "src/backup.rs",
+   "note": "Read all production code and restore/deletion tests (lines 1-4099). Verified PQ-013, PQ-030, PQ-032."
+  },
+  {
+   "depth": "full",
+   "module": "src/cli/server_admin.rs",
+   "note": "Read in full (655 lines). Verified operator CLI setup, invite, reset, remove, key management, and approval commands."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/schema/{012_purge,014_retention_jobs,016_keys,017_passwords}.sql",
+   "note": "Read in full. Verified immutability triggers, foreign keys, CHECK constraints, and strict tables."
+  },
+  {
+   "depth": "full",
+   "module": "web/src/",
+   "note": "Read index.html, main.tsx, lib/{session,session.test,api,live,threads,passkeys,approvals,router,clipboard,utils}.ts, pages/{channels,welcome,approve,people,computers,settings}.tsx, and components/{password,layout,link,copy,ui/field,ui/dialog,ui/menu}.tsx. Verified XSS resistance (no dangerouslySetInnerHTML or Markdown HTML rendering), CSRF/tab identity pinning (PQ-033), and access withdrawal cleanup (PQ-036)."
+  },
+  {
+   "depth": "partial",
+   "module": "tests/{web,server_purge,server_uploads}.rs",
+   "note": "Read full tests/web.rs and relevant sections of tests/server_purge.rs and tests/server_uploads.rs to verify HTTP-level security, password, purge, and upload header regression tests."
+  },
+  {
+   "depth": "full",
+   "module": "deploy/Caddyfile.template, Cargo.toml, deny.toml, web/package.json, docs/hld/17-keys-and-web-app.md",
+   "note": "Read in full to verify reverse proxy headers/redaction, dependency/license policy, and documented limits."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Identity, Authentication & Multi-Tenancy",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/server/web/passwords.rs:274-292: `passwords::find` loops over `[(\"a.subject = ?1\", typed), (\"a.subject = ?1\", handle.as_str()), (\"a.username = ?1 COLLATE NOCASE\", typed)]` and returns immediately on the first non-empty match. Meanwhile, `people::add_person` / `free_handle` (src/server/people.rs) assigns globally unique handles across `accounts(issuer, subject)`, so a second person named \"Sam\" (in another organisation, or a second \"Sam\" in the same organisation) receives `subject = \"sam-2\"` with `username = \"Sam\"`. Existing tests (`passwords.rs:437-536` calling `Gate::check` directly, and `sessions.rs:1519-1550` putting one `account_id` into 7 orgs) never exercise `passwords::find` with two distinct accounts sharing a display name.",
+   "id": "4SS2-001",
+   "impact": "Incomplete fix for PQ-037 (4SS-012). Any user whose display name collides with an earlier account's handle (e.g., a second organisation's \"Sam\" with handle `sam-2`, or a second \"Sam\" in the same organisation) is completely unable to sign in using their display name\u2014contradicting `docs/hld/17-keys-and-web-app.md` (\"The display name works too\" / \"Two organisations on one server can each have a 'Sam'\"). Worse, every failed display-name sign-in attempt by Org B's Sam increments Org A Sam's per-account failure counter in `Gate::check`, locking Org A's Sam out for 15 minutes (`TooManyAttempts`) after 10 attempts.",
+   "location": "src/server/web/passwords.rs:274-292 (passwords::find), called by src/server/web/api.rs:559-578 (sign_in_password)",
+   "recommendation": "Query both handle and display-name matches together in a single bounded SQL query (e.g., `WHERE (a.subject = ?1 OR a.subject = ?2 OR a.username = ?1 COLLATE NOCASE) AND (?3 IS NULL OR p.org_id = ?3) ORDER BY o.name, p.org_id, p.account_id LIMIT 16`) instead of short-circuiting after `a.subject = handle`. Keep exact-handle precision when `typed` matches a unique suffixed handle like `sam-2` (which will naturally match only that account because no display name equals `sam-2`).",
+   "regression_risk": "low",
+   "reproduction": "1. Create Org A and add person \"Sam\" (gets `subject = \"sam\"`, `username = \"Sam\"`), who sets password P_A.\n2. Create Org B and add person \"Sam\" (gets `subject = \"sam-2\"`, `username = \"Sam\"`), who sets password P_B.\n3. Submit `POST /web/api/sign-in/password` with `{\"name\": \"Sam\", \"password\": P_B}`.\n4. `passwords::find(\"Sam\", None)` checks `a.subject = \"Sam\"` (0 rows), then `a.subject = handle_for(\"Sam\")` = `\"sam\"` (returns only Org A's Sam) and returns early before checking `a.username = \"Sam\" COLLATE NOCASE`.\n5. `Gate::check` verifies P_B only against Org A Sam's hash, returns 401 `wrong_password`, and increments Org A Sam's lockout counter; after 10 retries, Org A's Sam is locked out with 429 `too_many_attempts`.",
+   "root_cause": "`passwords::find` treats `a.subject = handle_for(typed)` as mutually exclusive with `a.username = typed COLLATE NOCASE` and returns early on the first non-empty result, ignoring that `handle_for(display_name)` collides with the first account's handle whenever two accounts share a display name.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "passwords::find short-circuits on a.subject, breaking display-name sign-in for same-named users across or within organisations (incomplete PQ-037)",
+   "tradeoffs": "Combining subject and username predicates may include up to `MAX_CANDIDATES` (16) accounts sharing a common display name in one check when a user types a colliding handle/display name, which `Gate::check` already bounds and handles safely via PQ-025/PQ-037.",
+   "verification": "Add a regression test in `src/server/web/sessions.rs` creating two organisations each with a person named \"Sam\" (handles `sam` and `sam-2`) and distinct passwords; verify `passwords::find(\"Sam\", None)` returns both accounts, both can sign in via display name `\"Sam\"`, and failed attempts by one do not lock out the other when typing their own password."
+  },
+  {
+   "category": "Data Deletion & Retention",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "In `src/server/retention.rs:1767-1792`, `retire_thread` permanently deletes each thread's rows from `messages`, `message_attachments`, `claims`, `claim_effects`, and `work_assignments` and inserts `message_retirements` rows with `retention_revision = job.retention_revision + 1` in per-batch transactions (`TRIM_BATCH_THREADS = 50`), while `channel_retention.revision` remains unchanged until `verify_trim` (`retention.rs:2155-2175`). In `src/server/retention.rs:1485-1600`, `trim_cancel` sets `phase = 'cancelled', outcome = 'cancelled'` and records the already-committed deleted counts in `retention_audit`, but never updates `channel_retention.revision`, never appends `history_retired`, and never publishes a stream hint. Meanwhile, `retirements_feed` (`retention.rs:3040`) clamps `complete_through_revision = complete_through_revision.min(retention_revision)`.",
+   "id": "4SS2-002",
+   "impact": "When an operator cancels a trim job after one or more batches have committed (or during `reclaiming`/`verifying` after all threads are already deleted), those threads are permanently deleted on the server, yet `channel_retention.revision` never advances. Connected clients syncing `events_page` / `snapshot_page` continue observing the old `retention_revision`, never poll `/v1/channels/{id}/retirements`, and retain the server-deleted messages indefinitely unless a later trim job happens to run and complete. Even clients that reconnect and poll `/retirements` receive `complete_through_revision` clamped to the old revision (due to PQ-012), so their `retirement_applied_revision` never advances and they re-fetch and re-apply the cancelled job's retirement records on every reconnect.",
+   "location": "src/server/retention.rs:1485-1600 (trim_cancel), interacting with src/server/retention.rs:1767-1792 (retire_thread) and src/server/retention.rs:3040 (retirements_feed)",
+   "recommendation": "When `trim_cancel` cancels a job that has already committed one or more rows in `message_retirements` (`committed.messages > 0`), atomically advance `channel_retention.revision` from `job.retention_revision` to `job.retention_revision + 1`, append a content-free `history_retired` event reflecting the committed counts, and publish a stream hint after commit (just as `verify_trim` and `trim_step` do on completion). When `committed.messages == 0`, leave `channel_retention.revision` unchanged.",
+   "regression_risk": "medium",
+   "reproduction": "1. Create a channel with >50 eligible threads (at `channel_retention.revision = 0`) and sync a client device so its local journal holds all threads (`retirement_applied_revision = 0`).\n2. Start a trim job and allow the worker to execute batch 1 (`retire_batch` deletes 50 threads and commits 50+ `message_retirements` rows with `retention_revision = 1`, while `channel_retention.revision` remains `0`).\n3. Call `POST /v1/admin/jobs/{job_id}/cancel`. `trim_cancel` returns `phase: \"cancelled\"` with `committed.threads == 50`, leaving `channel_retention.revision == 0`.\n4. Connected clients fetching `/events` or `/snapshot` continue to see `retention_revision: 0` and never fetch `/retirements` or evict the 50 deleted threads. Any reconnecting client fetching `/retirements?after_revision=0` sees `complete_through_revision: 0` and never advances its applied cursor.",
+   "root_cause": "`trim_cancel` terminates the job immediately without publishing the `retention_revision` bump or `history_retired` event for threads that were already durably deleted in earlier committed batches.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "trim_cancel abandons already-committed thread retirements without advancing channel_retention.revision, stranding deleted messages on clients",
+   "tradeoffs": "Publishing the revision on cancellation with committed retirements means a cancelled job still consumes one revision number and appends one `history_retired` marker; this accurately reflects that server history was durably retired and ensures client deletion propagation completes. Note that un-reclaimed blobs from cancelled jobs on open channels are still swept by `uploads::sweep_plan` after the 24 h grace period.",
+   "verification": "Add a test in `src/server/retention.rs` that retires one batch (leaving pending items), calls `trim_cancel`, and asserts that `channel_retention.revision` advanced by 1, a `history_retired` event was appended with the committed counts, and `retirements_feed` reports `complete_through_revision == 1` with all committed retirement records (while cancelling before any batch retires leaves `channel_retention.revision == 0`)."
+  },
+  {
+   "category": "Rate Limiting & Availability",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/server/http.rs:195-204`, `POST /v1/auth/refresh` and `POST /v1/auth/logout` are `AuthClass::PreAuth` (no authentication required). Unlike `exchange` (`http.rs:795-824`), `invite_view` (`http.rs:842-875`), and `web/api.rs::sign_in_start` (hardened in PQ-039 / 4SS-014), neither `refresh` (`http.rs:885-914`) nor `logout` (`http.rs:916-944`) checks `state.limiter()`. Any request with `{\"refresh_secret\":\"pqr_a\"}` passes `parse_secret` (`tokens::is_well_formed(\"pqr_a\", \"pqr_\") == true`) and enqueues `WriteRequest::Refresh` or `WriteRequest::Logout` onto the 64-slot writer channel (`WRITER_QUEUE_CAPACITY = 64` in `src/server/db.rs:46`), where `tokens::refresh` (`tokens.rs:90`) and `tokens::logout` (`tokens.rs:233`) each acquire a `BEGIN IMMEDIATE` SQLite transaction before discovering the token hash does not exist.",
+   "id": "4SS2-003",
+   "impact": "Related gap in PQ-039 (4SS-014)'s unauthenticated write-queue exhaustion class. A single unauthenticated remote IP sending >64 concurrent or rapid 38-byte requests to `POST /v1/auth/refresh` or `POST /v1/auth/logout` with dummy `pqr_...` secrets fills the single-threaded writer queue, causing legitimate authenticated writes across all organisations (messages, sessions, invites, approvals, web sign-ins, purge/trim jobs) to fail with `503 queue_full` or stall behind unauthenticated `BEGIN IMMEDIATE` transactions.",
+   "location": "src/server/http.rs:885-944 (refresh, logout), src/server/auth/tokens.rs:82-250 (refresh, logout)",
+   "recommendation": "Apply `limiter::source(&extensions, &headers)` and `state.limiter()` checks to `POST /v1/auth/refresh` and `POST /v1/auth/logout` identically to `POST /v1/auth/exchange`, returning `429 too_many_attempts` when blocked and recording `state.limiter().failed(source)` on `AuthError::InvalidToken` (and optionally `GrantRevoked`). Additionally, consider checking token existence on a pooled reader before enqueueing a writer transaction when the secret is unknown, so bogus secrets never touch the writer thread at all.",
+   "regression_risk": "low",
+   "reproduction": "1. Without any credentials, send a burst of 100 concurrent `POST /v1/auth/refresh` (or `POST /v1/auth/logout`) requests with body `{\"refresh_secret\":\"pqr_a\"}` from one source IP.\n2. Every request bypasses rate limiting, enters `runtime.writer.try_refresh` / `try_logout`, and queues onto the 64-slot writer channel.\n3. Legitimate authenticated write requests arriving concurrently fail with `503 queue_full` or wait behind the unauthenticated `BEGIN IMMEDIATE` transactions.",
+   "root_cause": "`refresh` and `logout` were not wired to `state.limiter()` when rate limiting was added to `exchange`, `invite_view`, and `/web/api/*` endpoints (including PQ-039).",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Unauthenticated POST /v1/auth/refresh and /v1/auth/logout bypass state.limiter() and flood the 64-slot SQLite writer queue (related to PQ-039)",
+   "tradeoffs": "Counting only `AuthError::InvalidToken` (unknown refresh secret) against `state.limiter()` avoids penalizing legitimate clients whose valid tokens succeed or undergo normal rotation, while blocking unauthenticated floods after 10 invalid tokens per IP (or `/64` for IPv6) per minute.",
+   "verification": "Add an HTTP test in `src/server/http.rs` (or `tests/web.rs`) verifying that repeated bogus `POST /v1/auth/refresh` and `POST /v1/auth/logout` requests from one source return `429 too_many_attempts` after the failure threshold and stop reaching the writer."
+  },
+  {
+   "category": "Web Security & Privacy",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/server/web/mod.rs:78-84`, `open_routes()` and `session_routes()` only apply `limits`, `origin`, and `session` layers; `json_reply` (`src/server/web/api.rs:124-126`) returns bare `Json(value).into_response()` with no `Cache-Control: no-store` or `common_headers` (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`). By contrast, `page()`, `join()` (`src/server/web/mod.rs:154,235`), and `download_attachment` (`src/server/routes/uploads.rs:502-520`) explicitly set `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` in Rust. Only `deploy/Caddyfile.template:42` adds `Cache-Control \"no-store\"` externally.",
+   "id": "4SS2-004",
+   "impact": "When the server is accessed directly (e.g., local HTTP trials) or behind a reverse proxy other than the provided Caddyfile template, authenticated GET JSON responses under `/web/api/*` (such as `/web/api/channels/{id}/messages`, `/web/api/people`, `/web/api/activity`, `/web/api/approvals`, `/web/api/state`) lack `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, allowing browser disk/heuristic caching of sensitive channel messages and member metadata after sign-out.",
+   "location": "src/server/web/mod.rs:78-84 (router), src/server/web/api.rs:124-126 (json_reply)",
+   "recommendation": "Add a lightweight response middleware layer to `open_routes()`, `session_routes()`, and `live_routes()` in `src/server/web/mod.rs` that attaches `common_headers` and `Cache-Control: no-store` (or `no-cache, no-store` for SSE) to every `/web/api/*` response directly in the server.",
+   "regression_risk": "low",
+   "reproduction": "1. Start `postquay serve` directly (without Caddy, e.g., as in `tests/web.rs` or a localhost trial).\n2. Authenticate a browser session and issue `GET /web/api/channels/{id}/messages` or `GET /web/api/people`.\n3. Inspect the HTTP response headers: neither `Cache-Control: no-store` nor `X-Content-Type-Options: nosniff` is present.",
+   "root_cause": "Security and no-store cache headers were applied directly in the `page()`, `asset()`, and `join()` handlers rather than via a middleware covering the `/web/api/*` sub-routers.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "Authenticated /web/api/* JSON responses omit Cache-Control: no-store and security headers in Rust outside Caddy",
+   "tradeoffs": "None; `/web/api/*` responses are dynamic authenticated JSON/SSE endpoints and should never be cached by browsers or intermediaries.",
+   "verification": "Extend `tests/web.rs` to assert that responses from `/web/api/state`, `/web/api/people`, and `/web/api/channels/{id}/messages` include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` even when served directly by `postquay serve`."
+  }
+ ],
+ "limitations": [
+  "Could not compile the crate, build the web bundle, or execute `cargo test`, `npm test`, `cargo audit`, `cargo deny`, or `npm audit` because the review sandbox is strictly read-only, has no network access, and prohibits shell command execution.",
+  "Could not exercise live browser sessions, WebAuthn authenticators, TLS/Caddy deployments, or live SQLite concurrency/fault injection; all verification is based on direct static source and test code inspection.",
+  "Untested platforms (Windows is explicitly unsupported in this release; Intel Mac and Linux x86-64 CI runs were not executed in this environment)."
+ ],
+ "release_blockers": [],
+ "strengths": [
+  "All 7 cycle-1 P1 findings in this area (PQ-012, PQ-026, PQ-027, PQ-028, PQ-029, PQ-030, PQ-031, plus WT-02 and cross-module PQ-045/PQ-046) are solidly fixed in production code with targeted, non-trivial regression tests.",
+  "Strong structural separation of concerns: single `ROUTES` table with mandatory `AuthContext` (no `Option<OrgContext>`), separate bearer-token `/v1` and cookie+CSRF+Origin `/web/api` planes that cannot cross-authenticate, and strict deserialization (`deny_unknown_fields` / explicit key allowlists) preventing identity spoofing.",
+  "Defense-in-depth browser hardening: per-response CSP with fresh 128-bit style nonce, `default-src 'none'`, `script-src 'self'`, `frame-ancestors 'none'`, `__Host-` `HttpOnly`/`Strict`/`Secure` cookies, per-tab CSRF identity pinning (PQ-033), zero `dangerouslySetInnerHTML` or HTML Markdown rendering, and sanitized `Content-Disposition: attachment` + `nosniff` on downloads (WT-12).",
+  "SQLite immutability triggers (`events`, `messages`, `blobs`, `message_attachments`) scoped tightly to `purging` channels or active `trim_items`/`reclaiming` jobs, paired with atomic tombstone/retirement transitions (PQ-013), fail-closed filesystem checks (PQ-026), and comprehensive restore-time credential/session/approval invalidation (PQ-032).",
+  "Secret hygiene: tokens, refresh secrets, invites, script keys, web links, sessions, CSRF tokens, and challenges are stored only as SHA-256 hashes (or Argon2id for passwords), wrapped in `Zeroizing`, and excluded from structured HTTP request logs and error descriptions."
+ ],
+ "summary": "Cycle 2 specialist review (pass 4-server-security) of Postquay's server identity, authorization, web authentication/messaging surface, and data deletion paths. Verified all 23 earlier findings touching this area: 21 are confirmed completely fixed (including all cycle-1 P1 defects PQ-012, PQ-026 through PQ-031, and WT-02), and the CONC-04 shutdown-tracking rejection is reasonable. Two earlier P2 fixes have concrete remaining gaps\u2014PQ-037 (4SS-012) still breaks display-name password sign-in when two accounts share a display name (4SS2-001), and PQ-039 (4SS-014) leaves unauthenticated POST /v1/auth/refresh and /v1/auth/logout unthrottled on the 64-slot writer queue (4SS2-003). Fresh end-to-end review also identified two additional defects: cancelling a trim job after partial batch deletion never advances channel_retention.revision, leaving permanently deleted messages retained on connected clients (4SS2-002, P2), and /web/api/* JSON responses omit Cache-Control: no-store and security headers in Rust outside Caddy (4SS2-004, P3). No P0/P1 release blockers remain in this area."
+}

@@ -101,17 +101,21 @@ pub async fn receipt(
             Err(AuthError::NotFound) if scope.agent_id.is_none() => {
                 // F-033/S6-R2: the operation lookup tries the message receipts
                 // first, then the caller's account-keyed mutation receipts.
-                crate::server::claims::mutation_receipt(&connection, &context, &operation_id).map(
-                    |receipt| {
-                        Some(Json(json!({
-                            "operation_id": receipt.operation_id,
-                            "channel_id": receipt.channel_id,
-                            "kind": receipt.kind,
-                            "result": receipt.result,
-                            "created_at": receipt.created_at,
-                        })))
-                    },
+                crate::server::claims::mutation_receipt(
+                    &connection,
+                    &context,
+                    &operation_id,
+                    scope.channel_id.as_deref(),
                 )
+                .map(|receipt| {
+                    Some(Json(json!({
+                        "operation_id": receipt.operation_id,
+                        "channel_id": receipt.channel_id,
+                        "kind": receipt.kind,
+                        "result": receipt.result,
+                        "created_at": receipt.created_at,
+                    })))
+                })
             }
             Err(error) => Err(error),
         }

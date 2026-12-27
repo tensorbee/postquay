@@ -1405,15 +1405,6 @@ fn an_upload_survives_a_failure_while_it_is_being_completed() {
     let (status, reserved) = reserve(&server, &token, &channel_id, &body);
     assert_eq!(status, 201, "{reserved}");
     let upload_id = reserved["upload_id"].as_str().expect("upload").to_owned();
-    upload_bytes(server.address, &token, &upload_id, 0, size);
-    let stage = server
-        .directory
-        .as_ref()
-        .expect("directory")
-        .path()
-        .join("stage")
-        .join(&channel_id)
-        .join(&upload_id);
     let complete = || {
         post(
             server.address,
@@ -1422,6 +1413,25 @@ fn an_upload_survives_a_failure_while_it_is_being_completed() {
             Some(&token),
         )
     };
+    // Asking too early costs none of the bytes sent so far.
+    for sent in [0, 1024] {
+        upload_bytes(server.address, &token, &upload_id, 0, sent);
+        let (status, early) = complete();
+        assert_eq!(status, 400, "{early}");
+        assert_eq!(
+            early["error"]["code"].as_str(),
+            Some("upload_size_mismatch")
+        );
+    }
+    upload_bytes(server.address, &token, &upload_id, 1024, size);
+    let stage = server
+        .directory
+        .as_ref()
+        .expect("directory")
+        .path()
+        .join("stage")
+        .join(&channel_id)
+        .join(&upload_id);
 
     // The database cannot record the finished upload.
     let blocker = rusqlite::Connection::open(server.database()).expect("database");

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -917,7 +917,10 @@ impl WakeSupervisor {
         };
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
         match sender.try_send((sequence, request)) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.wake_thread();
+                true
+            }
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
         }
     }
@@ -934,6 +937,13 @@ impl WakeSupervisor {
         };
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
         let _ = sender.send((sequence, binding_ids.to_vec()));
+        self.wake_thread();
+    }
+
+    fn wake_thread(&self) {
+        if let Some(handle) = self.handle.as_ref() {
+            handle.thread().unpark();
+        }
     }
 
     pub fn try_report(&self) -> Option<WakeReport> {
@@ -946,6 +956,7 @@ impl WakeSupervisor {
         self.shutdown.store(true, Ordering::SeqCst);
         self.requests = None;
         self.cancellations = None;
+        self.wake_thread();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -1079,10 +1090,13 @@ fn supervise(
                 }
             }
         }
-        match incoming.recv_timeout(SUPERVISOR_POLL) {
-            Ok(request) => pending.push(request),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        // Children can only be polled. Without any, sleep until the next launch,
+        // cancellation or stop: each of them unparks this thread, and one that
+        // came after the queues were read makes `park` return at once.
+        if running.is_empty() {
+            thread::park();
+        } else {
+            thread::park_timeout(SUPERVISOR_POLL);
         }
     }
     for mut entry in running {

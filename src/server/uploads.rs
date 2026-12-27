@@ -559,6 +559,33 @@ pub fn status(
     })
 }
 
+/// The channel must still be open, and in the generation the upload began in.
+fn require_open_channel(
+    connection: &Connection,
+    context: &AuthContext,
+    row: &UploadRow,
+) -> Result<(), AuthError> {
+    let channel: Option<(String, i64)> = connection
+        .query_row(
+            "SELECT state, generation FROM channels
+             WHERE channel_id = ?1 AND org_id = ?2",
+            params![row.channel_id, context.org.org_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let Some((state, generation)) = channel else {
+        return Err(AuthError::NotFound);
+    };
+    if state != ChannelState::Open.as_str() {
+        return Err(AuthError::ChannelNotOpen);
+    }
+    if generation != row.generation {
+        return Err(AuthError::StaleGeneration);
+    }
+    Ok(())
+}
+
 /// Commit one appended chunk. The stage bytes are already written and fsynced
 /// by the caller; this transaction rechecks authorisation, the offset and the
 /// bound, then records the durable offset and slides the expiry.
@@ -579,6 +606,7 @@ pub fn commit_chunk(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     let row = load_owned(&transaction, context, upload_id)?;
+    require_active_member(&transaction, context)?;
     if row.state == "complete" {
         return Err(AuthError::UploadNotComplete);
     }
@@ -596,24 +624,7 @@ pub fn commit_chunk(
     // S5-R8: recheck the channel state and generation on every chunk, not only
     // at reservation time. A stale generation or a closed channel refuses the
     // chunk before the durable offset moves.
-    let channel: Option<(String, i64)> = transaction
-        .query_row(
-            "SELECT state, generation FROM channels
-             WHERE channel_id = ?1 AND org_id = ?2",
-            params![row.channel_id, context.org.org_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| AuthError::Internal)?;
-    let Some((state, generation)) = channel else {
-        return Err(AuthError::NotFound);
-    };
-    if state != ChannelState::Open.as_str() {
-        return Err(AuthError::ChannelNotOpen);
-    }
-    if generation != row.generation {
-        return Err(AuthError::StaleGeneration);
-    }
+    require_open_channel(&transaction, context, &row)?;
     let end = offset.saturating_add(length);
     if end > row.size_bytes {
         return Err(AuthError::UploadSizeMismatch);
@@ -650,6 +661,7 @@ pub fn discard(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     let row = load_owned(&transaction, context, upload_id)?;
+    require_active_member(&transaction, context)?;
     if row.state == "complete" {
         return Err(AuthError::UploadNotComplete);
     }
@@ -687,6 +699,7 @@ pub fn complete(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     let row = load_owned(&transaction, context, upload_id)?;
+    require_active_member(&transaction, context)?;
     if row.state == "complete" {
         let Some(existing) = row.blob_id else {
             return Err(AuthError::Internal);
@@ -708,6 +721,7 @@ pub fn complete(
     if row.durable_offset != row.size_bytes {
         return Err(AuthError::UploadSizeMismatch);
     }
+    require_open_channel(&transaction, context, &row)?;
     transaction
         .execute(
             "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
@@ -758,6 +772,7 @@ pub fn cancel(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     let row = load_owned(&transaction, context, upload_id)?;
+    require_active_member(&transaction, context)?;
     match row.state.as_str() {
         "complete" => return Err(AuthError::UploadNotCancellable),
         "cancelled" => {
@@ -2080,6 +2095,48 @@ mod tests {
             .unwrap_err(),
             AuthError::NotFound
         );
+    }
+
+    #[test]
+    fn a_finished_file_is_only_accepted_while_the_channel_and_the_person_are_active() {
+        for (change, refusal) in [
+            (
+                "UPDATE channels SET generation = 2",
+                AuthError::StaleGeneration,
+            ),
+            (
+                "UPDATE channels SET state = 'archived'",
+                AuthError::ChannelNotOpen,
+            ),
+            (
+                "UPDATE org_memberships SET state = 'disabled'",
+                AuthError::AccountDisabled,
+            ),
+        ] {
+            let mut fixture = fixture();
+            let mut input = reservation(1, "notes.txt", 4);
+            let first = reserve_for(&mut fixture, &mut input);
+            commit(&mut fixture, &first.upload_id, 0, 4);
+            fixture.connection.execute(change, []).expect(change);
+            let (connection, context, now) = (
+                &mut fixture.connection,
+                &fixture.context,
+                FixedClock::at(0).now(),
+            );
+            let blob = Uuid::new_v4().to_string();
+            let refused = complete(connection, context, &first.upload_id, &blob, now);
+            assert_eq!(refused.unwrap_err(), refusal);
+            if refusal != AuthError::AccountDisabled {
+                continue;
+            }
+            for refused in [
+                commit_chunk(connection, context, &first.upload_id, 4, 1, now).map(|_| ()),
+                discard(connection, context, &first.upload_id, Discard::Failed),
+                cancel(connection, context, &first.upload_id, now).map(|_| ()),
+            ] {
+                assert_eq!(refused.unwrap_err(), refusal);
+            }
+        }
     }
 
     #[test]

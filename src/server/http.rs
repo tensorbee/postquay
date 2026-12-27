@@ -934,6 +934,25 @@ async fn web_link(
     }
 }
 
+/// The refresh secret of a request, if this server gave it out. A flood of
+/// made-up ones must not keep everybody else's changes waiting.
+async fn known_secret(
+    runtime: &crate::server::AuthRuntime,
+    value: &Value,
+) -> Result<zeroize::Zeroizing<String>, AuthError> {
+    let secret = parse_secret(value, "refresh_secret", tokens::REFRESH_TOKEN_PREFIX)
+        .ok_or(AuthError::InvalidPayload)?;
+    let asked = secret.clone();
+    let known = runtime
+        .read(move |connection| tokens::is_known(connection, &asked))
+        .await;
+    // Without an answer the writer decides, as it does for a real one.
+    if known == Ok(false) {
+        return Err(AuthError::InvalidToken);
+    }
+    Ok(secret)
+}
+
 async fn refresh(
     State(state): State<AppState>,
     payload: Result<Json<Value>, JsonRejection>,
@@ -945,8 +964,9 @@ async fn refresh(
         Ok(Json(value)) => value,
         Err(_) => return AuthError::InvalidRequest.into_response(),
     };
-    let Some(secret) = parse_secret(&value, "refresh_secret", tokens::REFRESH_TOKEN_PREFIX) else {
-        return AuthError::InvalidPayload.into_response();
+    let secret = match known_secret(&runtime, &value).await {
+        Ok(secret) => secret,
+        Err(error) => return error.into_response(),
     };
     drop(value);
 
@@ -976,8 +996,9 @@ async fn logout(
         Ok(Json(value)) => value,
         Err(_) => return AuthError::InvalidRequest.into_response(),
     };
-    let Some(secret) = parse_secret(&value, "refresh_secret", tokens::REFRESH_TOKEN_PREFIX) else {
-        return AuthError::InvalidPayload.into_response();
+    let secret = match known_secret(&runtime, &value).await {
+        Ok(secret) => secret,
+        Err(error) => return error.into_response(),
     };
     drop(value);
 

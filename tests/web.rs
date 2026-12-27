@@ -686,3 +686,74 @@ fn the_web_app_knows_an_address_that_was_set_later() {
     assert_eq!(set["address_is_set"], true, "{set}");
     assert_eq!(set["address"], "https://chat.example.test");
 }
+
+/// An open page hears about the channels its person can see, and no others.
+#[test]
+fn an_open_page_only_hears_about_visible_channels() {
+    use std::io::BufRead;
+    let server = start();
+    let (sam, kim) = (token(&server, "sam"), token(&server, "kim"));
+    let page = Browser::open(&server, &link_code(&server, &kim)).unwrap_or_else(|reply| {
+        panic!("{}: {}", reply.status, reply.body);
+    });
+    let events = agent()
+        .get(&format!("{}/web/api/live", page.origin))
+        .set("cookie", &page.cookies())
+        .call()
+        .expect("live updates");
+    let mut lines = std::io::BufReader::new(events.into_reader()).lines();
+    let create = |name: &str, token: &str| {
+        let body = json!({
+            "name": name, "agent": "builder",
+        });
+        let (status, channel) = post(server.address, "/v1/channels", &body, Some(token));
+        assert_eq!(status, 201, "{channel}");
+        channel["channel_id"].as_str().expect("channel").to_owned()
+    };
+    let secret = create("secret", &sam);
+    let mine = create("mine", &kim);
+    let heard = lines
+        .find_map(|line| {
+            line.expect("event")
+                .strip_prefix("data: ")
+                .map(str::to_owned)
+        })
+        .expect("data");
+    assert!(heard.contains(&mine) && !heard.contains(&secret), "{heard}");
+}
+
+/// Answers for one person are not kept by a browser or a proxy, whatever stands
+/// in front of the server.
+#[test]
+fn no_cache_keeps_what_the_web_app_was_told() {
+    let server = start();
+    let page = Browser::open(&server, &link_code(&server, &token(&server, "sam")))
+        .unwrap_or_else(|reply| panic!("{}: {}", reply.status, reply.body));
+    for path in ["state", "people", "live"] {
+        let answer = agent()
+            .get(&format!("{}/web/api/{path}", page.origin))
+            .set("cookie", &page.cookies())
+            .call()
+            .expect(path);
+        assert_eq!(answer.header("cache-control"), Some("no-store"), "{path}");
+        assert_eq!(answer.header("x-content-type-options"), Some("nosniff"));
+    }
+}
+
+/// Anybody can send a made-up secret. It is refused without the one thread that
+/// changes the database, so it cannot keep others waiting.
+#[test]
+fn a_made_up_secret_never_reaches_the_writer() {
+    let server = start();
+    let busy = rusqlite::Connection::open(server.database()).expect("database");
+    busy.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    for path in ["refresh", "logout"] {
+        let (status, body) = post(
+            server.address,
+            &format!("/v1/auth/{path}"),
+            &json!({"refresh_secret": "pqr_made-up"}),
+            None,
+        );
+        assert_eq!(status, 401, "{body}");
+    }
+}

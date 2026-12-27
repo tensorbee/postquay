@@ -26,6 +26,8 @@ use std::time::SystemTime;
 use uuid::Uuid;
 
 pub const KIND_ACCOUNT_LEAVE: &str = "account_leave";
+/// How many agent IDs fit in a receipt of 4 KiB with room to spare.
+const MAX_RECEIPT_AGENTS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountLeaveInput {
@@ -102,8 +104,13 @@ pub fn account_leave(
         &input.operation_id,
         &expected_digest,
     )? {
+        let result = crate::server::transitions::whole_result(
+            &transaction,
+            &input.channel_id,
+            &result_json,
+        )?;
         let mut outcome: AccountLeaveOutcome =
-            serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
+            serde_json::from_value(result).map_err(|_| AuthError::Internal)?;
         outcome.replayed = true;
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Ok(outcome);
@@ -411,7 +418,7 @@ pub fn account_leave(
         event_id: event.event_id.clone(),
         replayed: false,
     };
-    let result = json!({
+    let mut result = json!({
         "state": outcome.state,
         "account_id": outcome.account_id,
         "revoked_agents": outcome.revoked_agents,
@@ -420,6 +427,11 @@ pub fn account_leave(
         "event_id": outcome.event_id,
         "replayed": false,
     });
+    if outcome.revoked_agents.len() > MAX_RECEIPT_AGENTS {
+        // The event of this departure lists them all, so the receipt names it.
+        result["revoked_agents"] = json!([]);
+        result["agents_event"] = json!(event.seq);
+    }
     write_receipt(
         &transaction,
         &channel.channel_id,

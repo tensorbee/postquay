@@ -617,6 +617,40 @@ fn account_leave_revokes_membership_sessions_agents_work_and_role() {
 }
 
 #[test]
+fn a_person_with_many_agents_can_leave() {
+    let world = world();
+    let agents = 99;
+    rusqlite::Connection::open(world.server.database())
+        .expect("database")
+        .execute_batch(&format!(
+            "CREATE TEMP TABLE n AS WITH RECURSIVE n(i) AS
+                 (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {agents})
+             SELECT printf('00000000-0000-4000-8000-%012d', i) AS id FROM n;
+             INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+             SELECT n.id, a.channel_id, a.account_id, 'active', a.created_at
+             FROM n, channel_agents a WHERE a.agent_id = '{agent}';
+             INSERT INTO channel_memberships
+                 (channel_id, agent_id, account_id, device_id, role, state, visible_from_seq,
+                  joined_at)
+             SELECT m.channel_id, n.id, m.account_id, m.device_id, m.role, m.state,
+                    m.visible_from_seq, m.joined_at
+             FROM n, channel_memberships m WHERE m.agent_id = '{agent}';",
+            agent = world.member_agent
+        ))
+        .expect("agents");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let body = leave_body(&operation, None);
+    let leave = || account_leave(&world.server, &world.member_token, &world.channel_id, &body);
+    let (status, left) = leave();
+    assert_eq!(status, 200, "{left}");
+    let names = left["revoked_agents"].as_array().expect("agents").len();
+    assert_eq!(names, agents + 1);
+    let (status, again) = leave();
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(left["revoked_agents"], again["revoked_agents"]);
+}
+
+#[test]
 fn the_last_channel_admin_needs_a_transfer_and_promotes_it() {
     let world = world();
     let server = &world.server;

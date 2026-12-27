@@ -1518,6 +1518,34 @@ mod tests {
         .expect("the newest still works");
     }
 
+    /// The second “Sam” of a server has the short name `sam-2` and still knows
+    /// themselves as Sam.
+    #[test]
+    fn people_with_the_same_name_can_each_sign_in_with_it() {
+        let (mut connection, outcome) = set_up();
+        joined(&mut connection, &outcome);
+        let second = Uuid::new_v4().to_string();
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                     SELECT '{second}', issuer, 'sam-2', username, created_at, updated_at
+                     FROM accounts;
+                 INSERT INTO org_memberships
+                     (org_id, account_id, role, kind, state, created_at, updated_at)
+                     SELECT org_id, '{second}', 'member', 'human', 'active', created_at, updated_at
+                     FROM org_memberships;
+                 INSERT INTO passwords (org_id, account_id, hash, changed_at)
+                     SELECT org_id, '{second}', 'hash', changed_at FROM passwords;"
+            ))
+            .expect("another Sam");
+        let find = |typed: &str| -> Vec<String> {
+            let found = passwords::find(&connection, typed, None).expect("find");
+            found.into_iter().map(|entry| entry.account_id).collect()
+        };
+        assert_eq!(find("Sam"), [outcome.account_id.clone(), second.clone()]);
+        assert_eq!(find("sam-2"), [second]);
+    }
+
     #[test]
     fn everyone_can_reach_each_of_their_organisations() {
         let (mut connection, outcome) = set_up();

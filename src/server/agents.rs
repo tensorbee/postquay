@@ -51,6 +51,17 @@ pub struct AssignResult {
     pub replayed: bool,
 }
 
+/// The key of a receipt in the shared table, which only holds UUIDs. These two
+/// requests have always accepted other operation IDs as well.
+fn receipt_id(operation_id: &str) -> String {
+    if operation_id.len() == 36 {
+        return operation_id.to_owned();
+    }
+    let digest = Sha256::digest(operation_id.as_bytes());
+    let bytes = <[u8; 16]>::try_from(&digest[..16]).expect("a digest has 32 bytes");
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
 /// Rename an agent in place. A retired name stays reserved; an active name is
 /// `agent_name_conflict`. The database primary key makes concurrent renames to
 /// the same name have exactly one winner.
@@ -105,7 +116,7 @@ pub fn rename(
         &transaction,
         &channel.channel_id,
         &context.account_id,
-        &input.operation_id,
+        &receipt_id(&input.operation_id),
         &digest,
     )? {
         let stored: serde_json::Value =
@@ -144,7 +155,7 @@ pub fn rename(
             &channel.channel_id,
             &context.account_id,
             None,
-            &input.operation_id,
+            &receipt_id(&input.operation_id),
             &digest,
             AGENT_RENAMED,
             &serde_json::json!({ "agent": current }),
@@ -294,7 +305,7 @@ pub fn assign(
         &transaction,
         &channel.channel_id,
         &context.account_id,
-        &input.operation_id,
+        &receipt_id(&input.operation_id),
         &digest,
     )? {
         let stored: serde_json::Value =
@@ -368,7 +379,7 @@ pub fn assign(
             &channel.channel_id,
             &context.account_id,
             None,
-            &input.operation_id,
+            &receipt_id(&input.operation_id),
             &digest,
             AGENT_ASSIGNED,
             &serde_json::json!({ "account_id": input.account_id }),
@@ -444,6 +455,12 @@ pub fn assign(
         )
         .map_err(|_| AuthError::Internal)?;
     coordination::end_leases_for_agent(&transaction, &channel.channel_id, agent_id)?;
+    crate::server::claims::end_claims_of_closed_sessions(
+        &transaction,
+        "s.channel_id = ?1 AND s.agent_id = ?2",
+        &[&channel.channel_id, agent_id],
+        &now_text,
+    )?;
 
     let attribution = sessions::attribution_for(&transaction, context, &channel.channel_id)?;
     let payload = serde_json::json!({
@@ -1684,7 +1701,10 @@ mod tests {
             account_id: account.to_owned(),
             operation_id: Uuid::new_v4().to_string(),
         };
-        let keep = to(&fixture.member_account);
+        let keep = AssignAgentInput {
+            operation_id: "op-keep".to_owned(),
+            ..to(&fixture.member_account)
+        };
         let give = to(&fixture.second_account);
         for input in [&keep, &give, &keep] {
             assign(&mut connection, &fixture.admin, channel, agent, input, now).expect("assign");
@@ -1713,7 +1733,7 @@ mod tests {
         );
         assert_eq!(conflict.err(), Some(AuthError::OperationConflict));
 
-        let same = rename_input("sam", &Uuid::new_v4().to_string());
+        let same = rename_input("sam", "op-same");
         let other = rename_input("sam-two", &Uuid::new_v4().to_string());
         for input in [&same, &other, &same] {
             rename(&mut connection, &fixture.admin, channel, agent, input, now).expect("rename");

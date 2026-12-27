@@ -567,13 +567,16 @@ async fn serve_async(
         public_origin: config.public_origin.clone(),
         lifecycle: config.lifecycle.clone(),
     });
+    // Work that goes on without a request. Each step can be repeated after an
+    // interruption, so a stop does not wait for it.
+    let mut background = tokio::task::JoinSet::new();
     // Resume every non-completed purge job before readiness. The worker lists
     // jobs on a read connection and never blocks startup on a draining wait.
     {
         let worker_state = state.clone();
         let worker_database = database.clone();
         let worker_data = config.data_dir.clone();
-        tokio::spawn(async move {
+        background.spawn(async move {
             purge::worker(worker_state, worker_database, worker_data).await;
         });
         state.purge_notify().notify_one();
@@ -584,7 +587,7 @@ async fn serve_async(
         let worker_state = state.clone();
         let worker_database = database.clone();
         let worker_data = config.data_dir.clone();
-        tokio::spawn(async move {
+        background.spawn(async move {
             retention::worker(worker_state, worker_database, worker_data).await;
         });
         state.trim_notify().notify_one();
@@ -594,7 +597,7 @@ async fn serve_async(
     {
         let policy_state = state.clone();
         let policy_database = database.clone();
-        tokio::spawn(async move {
+        background.spawn(async move {
             retention::policy_scheduler(policy_state, policy_database).await;
         });
     }
@@ -649,7 +652,7 @@ async fn serve_async(
         let sweep_dir = config.data_dir.clone();
         let sweep_clock = state.clock();
         let sweep_locks = state.upload_locks();
-        tokio::spawn(async move {
+        background.spawn(async move {
             loop {
                 let now = sweep_clock.now();
                 let lease_seconds = crate::server::sessions::epoch_seconds(now);
@@ -747,6 +750,7 @@ async fn serve_async(
             shutdown_started = Some(started);
             tracing::info!(signal = signal.as_str(), "shutdown requested");
             state.set_shutting_down();
+            state.stream().stop();
             notify.notify_one();
             match tokio::time::timeout(config.shutdown_timeout, &mut server_task).await {
                 Ok(Ok(Ok(()))) => None,
@@ -783,6 +787,13 @@ async fn serve_async(
         Some(started) => config.shutdown_timeout.saturating_sub(started.elapsed()),
         None => config.shutdown_timeout,
     };
+    background.shutdown().await;
+    // The sockets only have to send their goodbye. One that cannot take it must
+    // not hold up the stop.
+    let goodbye = std::time::Instant::now();
+    while state.stream().any_open() && goodbye.elapsed() < std::time::Duration::from_millis(500) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     readers.close();
     let writer_result = tokio::task::spawn_blocking(move || writer.shutdown(remaining)).await;
     let writer_error = match writer_result {

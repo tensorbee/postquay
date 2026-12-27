@@ -480,6 +480,25 @@ impl SyncRuntime {
         self.purge_checked.contains(channel_id)
     }
 
+    /// Whether this computer knows enough about the channel to send queued work:
+    /// it was not deleted, and removed threads are known (F-042, F-047).
+    pub fn may_replay(&self, channel_id: &str) -> bool {
+        self.purge_checked(channel_id) && self.retirement_applied(channel_id)
+    }
+
+    /// Ask for the checks `may_replay` needs, unless they are already under way.
+    pub fn want_replay(&mut self, channel_id: &str) {
+        if self.purge_held(channel_id) {
+            return;
+        }
+        if !self.purge_checked(channel_id) && !self.purge_inflight(channel_id) {
+            self.purge_due.insert(channel_id.to_owned());
+        }
+        if !self.retirement_applied(channel_id) && !self.retirement_inflight(channel_id) {
+            self.retirement_due.insert(channel_id.to_owned());
+        }
+    }
+
     pub fn purge_held(&self, channel_id: &str) -> bool {
         self.purge_held.contains(channel_id)
     }

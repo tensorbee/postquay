@@ -380,3 +380,18 @@ fn a_channel_joined_while_connected_gets_hints_at_once() {
     };
     assert_eq!(hint["channel_id"].as_str(), Some(channel_id));
 }
+
+/// A stopping server says so, so that a client connects again instead of
+/// waiting for a connection that is gone.
+#[cfg(unix)]
+#[test]
+fn a_stopping_server_says_goodbye_to_open_sockets() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-1", ORG_A));
+    let mut socket = connect(&server, Some(&token)).expect("connect");
+    read_json(&mut socket);
+    let (status, stderr) = server.stop_gracefully();
+    assert!(status.is_some_and(|status| status.success()), "{stderr}");
+    set_read_timeout(&mut socket, Duration::from_secs(5));
+    assert_eq!(close_code(&mut socket), Some(1012));
+}

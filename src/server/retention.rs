@@ -1475,6 +1475,91 @@ fn cancel_digest(input: &TrimCancelInput) -> String {
     coordination_digest(&[&input.job_id, &input.operation_id])
 }
 
+/// Make the deletions of a job that is over known: clients read them once the
+/// channel's revision covers them. Returns the new revision.
+fn announce_retirements(
+    transaction: &Transaction<'_>,
+    job: &TrimJobRow,
+    retired: &TrimCommitted,
+    now_text: &str,
+) -> Result<i64, AuthError> {
+    let revision = job.retention_revision + 1;
+    let published = transaction
+        .execute(
+            "UPDATE channel_retention
+             SET revision = ?2, last_job_id = ?3, last_trim_at = ?4, updated_at = ?4
+             WHERE channel_id = ?1 AND revision = ?5",
+            params![
+                &job.channel_id,
+                revision,
+                &job.job_id,
+                now_text,
+                job.retention_revision
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if published != 1 {
+        // Never reuse or go back to a revision that was already announced.
+        return Err(AuthError::Internal);
+    }
+    let payload = json!({
+        "job_id": job.job_id,
+        "retention_revision": revision,
+        "cutoff": job.cutoff,
+        "high_water_seq": job.high_water_seq,
+        "threads": retired.threads,
+        "messages": retired.messages,
+        "bytes": retired.bytes,
+    })
+    .to_string();
+    crate::server::events::append_in_transaction(
+        transaction,
+        &job.channel_id,
+        crate::server::events::HISTORY_RETIRED,
+        &payload,
+        None,
+        now_text,
+    )
+    .map_err(|_| AuthError::Internal)?;
+    Ok(revision)
+}
+
+/// The same for a job that ends early, by failing or by being cancelled: what it
+/// deleted stays deleted. A job that resumes later continues under a new revision.
+/// Returns whether there was anything to tell.
+fn announce_early_end(
+    transaction: &Transaction<'_>,
+    job: &TrimJobRow,
+    now_text: &str,
+) -> Result<bool, AuthError> {
+    let unannounced: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_retirements r
+             JOIN channel_retention c ON c.channel_id = r.channel_id AND c.revision = ?2
+             WHERE r.channel_id = ?3 AND r.retention_revision = ?2 + 1 AND r.job_id = ?1)",
+            params![&job.job_id, job.retention_revision, &job.channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if unannounced {
+        let committed = trim_committed(transaction, &job.job_id)?;
+        announce_retirements(transaction, job, &committed, now_text)?;
+    }
+    Ok(unannounced)
+}
+
+/// Wake every client of a channel once, so that it fetches what is new.
+fn wake_channel(connection: &Connection, hints: Option<&StreamHub>, channel_id: &str) {
+    let Some(hints) = hints else { return };
+    if let Ok((org_id, head_seq, generation)) = connection.query_row(
+        "SELECT org_id, head_seq, generation FROM channels WHERE channel_id = ?1",
+        params![channel_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
+    ) {
+        hints.publish_hint(&org_id, channel_id, head_seq, generation);
+    }
+}
+
 /// Cancel one trim job. Purge jobs are never cancellable (S8-R10); the purge
 /// path is unchanged.
 pub fn trim_cancel(
@@ -1482,6 +1567,7 @@ pub fn trim_cancel(
     context: &AuthContext,
     input: &TrimCancelInput,
     now: SystemTime,
+    hints: Option<&StreamHub>,
 ) -> Result<TrimCancelOutcome, AuthError> {
     if Uuid::parse_str(&input.job_id).is_err() || Uuid::parse_str(&input.operation_id).is_err() {
         return Err(AuthError::InvalidPayload);
@@ -1541,8 +1627,10 @@ pub fn trim_cancel(
         return Err(AuthError::JobNotCancellable);
     }
     let committed = trim_committed(&transaction, &input.job_id)?;
+    let job_row = load_trim_job(&transaction, &input.job_id)?;
+    // What is deleted stays deleted, so the clients have to hear about it.
+    let retired = announce_early_end(&transaction, &job_row, &now_text)?;
     if source == "policy" {
-        let job_row = load_trim_job(&transaction, &input.job_id)?;
         let live_rows = trim_live_rows(&transaction, &job_row)?;
         let report = json!({
             "committed": {
@@ -1605,6 +1693,9 @@ pub fn trim_cancel(
         &now_text,
     )?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
+    if retired {
+        wake_channel(connection, hints, &channel_id);
+    }
     Ok(outcome)
 }
 
@@ -1671,6 +1762,7 @@ fn fail_trim_job(
             params![&job.job_id, error_class, report_text, now_text],
         )
         .map_err(|_| AuthError::Internal)?;
+    announce_early_end(transaction, job, now_text)?;
     if job.source == "policy" {
         let pause_reason = if error_class == "operator_revoked" {
             "operator_revoked"
@@ -2150,44 +2242,16 @@ fn verify_trim(
         return Ok(TrimStepAction::Failed);
     }
     // Completion: one revision bump, one content-free event, one audit row.
-    let revision = job.retention_revision + 1;
-    let published = transaction
-        .execute(
-            "UPDATE channel_retention
-             SET revision = ?2, last_job_id = ?3, last_trim_at = ?4, updated_at = ?4
-             WHERE channel_id = ?1 AND revision = ?5",
-            params![
-                &job.channel_id,
-                revision,
-                &job.job_id,
-                now_text,
-                job.retention_revision
-            ],
-        )
-        .map_err(|_| AuthError::Internal)?;
-    if published != 1 {
-        // Never reuse or go back to a revision that was already announced.
-        return Err(AuthError::Internal);
-    }
-    let payload = json!({
-        "job_id": job.job_id,
-        "retention_revision": revision,
-        "cutoff": job.cutoff,
-        "high_water_seq": job.high_water_seq,
-        "threads": retired_threads,
-        "messages": retired_messages,
-        "bytes": bytes_reclaimed,
-    })
-    .to_string();
-    crate::server::events::append_in_transaction(
+    let revision = announce_retirements(
         transaction,
-        &job.channel_id,
-        crate::server::events::HISTORY_RETIRED,
-        &payload,
-        None,
+        job,
+        &TrimCommitted {
+            threads: retired_threads,
+            messages: retired_messages,
+            bytes: bytes_reclaimed,
+        },
         now_text,
-    )
-    .map_err(|_| AuthError::Internal)?;
+    )?;
     write_retention_audit(
         transaction,
         &job.channel_id,
@@ -2313,25 +2377,10 @@ pub fn trim_step(
         _ => return Err(AuthError::Internal),
     };
     transaction.commit().map_err(|_| AuthError::Internal)?;
-    // A completed trim appended one `history_retired` event; wake every client
+    // A trim that ended appended one `history_retired` event; wake every client
     // once so it fetches the content-free marker (F-046).
-    if matches!(action, TrimStepAction::Completed)
-        && let Some(hints) = hints
-        && let Ok(Some((org_id, head_seq, generation))) = connection
-            .query_row(
-                "SELECT org_id, head_seq, generation FROM channels WHERE channel_id = ?1",
-                params![&channel_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .optional()
-    {
-        hints.publish_hint(&org_id, &channel_id, head_seq, generation);
+    if matches!(action, TrimStepAction::Completed | TrimStepAction::Failed) {
+        wake_channel(connection, hints, &channel_id);
     }
     Ok(action)
 }
@@ -2455,6 +2504,7 @@ pub fn trim_fail(
     error_class: &str,
     report: &Value,
     now: SystemTime,
+    hints: Option<&StreamHub>,
 ) -> Result<(), AuthError> {
     let now_text = rfc3339_utc(now);
     let transaction = connection
@@ -2477,6 +2527,7 @@ pub fn trim_fail(
         &now_text,
     )?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
+    wake_channel(connection, hints, &job.channel_id);
     Ok(())
 }
 
@@ -4445,6 +4496,7 @@ mod tests {
                 operation_id: Uuid::new_v4().to_string(),
             },
             now,
+            None,
         )
         .expect("cancel");
         assert_eq!(outcome.phase, "cancelled");
@@ -4480,6 +4532,7 @@ mod tests {
                 operation_id: Uuid::new_v4().to_string(),
             },
             now,
+            None,
         )
         .expect_err("terminal");
         assert_eq!(error.code(), "job_not_cancellable");
@@ -4503,6 +4556,7 @@ mod tests {
                 operation_id: Uuid::new_v4().to_string(),
             },
             now,
+            None,
         )
         .expect_err("purge");
         assert_eq!(error.code(), "job_not_cancellable");
@@ -4524,7 +4578,7 @@ mod tests {
                     job_id,
                     operation_id: Uuid::new_v4().to_string(),
                 };
-                let error = trim_cancel(&mut connection, &outsider, &input, now);
+                let error = trim_cancel(&mut connection, &outsider, &input, now, None);
                 assert_eq!(error.expect_err("hidden"), AuthError::NotFound);
             }
         }
@@ -5636,6 +5690,7 @@ mod tests {
                 operation_id: Uuid::new_v4().to_string(),
             },
             now,
+            None,
         )
         .expect("cancel");
         assert_eq!(outcome.phase, "cancelled");
@@ -5951,6 +6006,7 @@ mod tests {
                 operation_id: Uuid::new_v4().to_string(),
             },
             now,
+            None,
         )
         .expect("cancel");
         assert_eq!(outcome.phase, "cancelled");
@@ -6066,6 +6122,75 @@ mod tests {
             later["records"].as_array().map(Vec::len),
             Some(2),
             "the computer learns about both threads: {later}"
+        );
+        // One that is cancelled halfway tells about what it already deleted.
+        let head: i64 = connection
+            .query_row("SELECT head_seq FROM channels", [], |row| row.get(0))
+            .unwrap();
+        insert_old_status(&connection, &channel_id, head + 1);
+        let thread: String = connection
+            .query_row("SELECT thread_id FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let halfway = start(&connection, &[thread], "requested");
+        for _ in 0..2 {
+            let step = trim_step(&mut connection, &halfway, now, false, None);
+            assert_eq!(step, Ok(TrimStepAction::Continue));
+        }
+        let hub = StreamHub::new();
+        let mut hints = hub.subscribe();
+        let cancel = TrimCancelInput {
+            job_id: halfway,
+            operation_id: Uuid::new_v4().to_string(),
+        };
+        let cancelled = trim_cancel(&mut connection, &context, &cancel, now, Some(&hub));
+        assert_eq!(cancelled.expect("cancel").committed.messages, 1);
+        assert_eq!(
+            hints.try_recv().map(|hint| hint.channel_id),
+            Ok(channel_id.clone())
+        );
+        let last = feed(&connection, applied + 1);
+        assert_eq!(last["retention_revision"].as_i64(), Some(applied + 2));
+        assert_eq!(
+            last["complete_through_revision"].as_i64(),
+            Some(applied + 2)
+        );
+        assert_eq!(last["records"].as_array().map(Vec::len), Some(1));
+        // So does one that fails halfway, once, and it can still finish later.
+        let head: i64 = connection
+            .query_row("SELECT head_seq FROM channels", [], |row| row.get(0))
+            .unwrap();
+        insert_old_status(&connection, &channel_id, head + 1);
+        let thread: String = connection
+            .query_row("SELECT thread_id FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let broken = start(&connection, &[thread], "requested");
+        for _ in 0..2 {
+            let step = trim_step(&mut connection, &broken, now, false, None);
+            assert_eq!(step, Ok(TrimStepAction::Continue));
+        }
+        for _ in 0..2 {
+            let report = json!({"live_rows": null});
+            trim_fail(
+                &mut connection,
+                &broken,
+                "step_failed",
+                &report,
+                now,
+                Some(&hub),
+            )
+            .expect("fail");
+        }
+        assert!(hints.try_recv().is_ok());
+        assert!(hints.try_recv().is_err(), "it is told once");
+        let last = feed(&connection, applied + 2);
+        assert_eq!(
+            last["complete_through_revision"].as_i64(),
+            Some(applied + 3)
+        );
+        assert_eq!(last["records"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            step_to_end(&mut connection, &broken, now),
+            TrimStepAction::Completed
         );
         // One approved before the channel was archived and restored removes nothing more.
         let head: i64 = connection

@@ -1377,6 +1377,7 @@ impl Writer {
                                 &context,
                                 &input,
                                 clock.now(),
+                                hints.as_deref(),
                             );
                             let _ = reply.send(result);
                         }
@@ -1428,6 +1429,7 @@ impl Writer {
                                 &error_class,
                                 &report,
                                 clock.now(),
+                                hints.as_deref(),
                             );
                             let _ = reply.send(result);
                         }

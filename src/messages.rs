@@ -1141,6 +1141,47 @@ pub fn mark_state(
     Ok(())
 }
 
+/// Record that a send got no answer in time, unless it was settled meanwhile.
+pub fn mark_unanswered(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE outbox
+             SET state = 'uncertain', result = 'uncertain_outcome',
+                 uncertain_since = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+               AND state = 'queued'",
+            params![channel_id, agent_id, operation_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// Whether a send still waits for its files, and whether its sender agreed to
+/// have it queued. `None` means it was discarded, held or settled.
+pub fn waiting_upload(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+) -> Result<Option<bool>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT allow_queue FROM outbox
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+               AND state IN ('queued', 'uncertain')",
+            params![channel_id, agent_id, operation_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
 /// The current outbox state for one operation, or `None` when unknown.
 pub fn outbox_state(
     connection: &Connection,
@@ -1489,22 +1530,21 @@ pub fn expire_queued(connection: &Connection) -> Result<usize, ErrorBody> {
         .map_err(|_| journal_error())
 }
 
-/// Expired queued operations that still hold upload progress. The service
-/// releases their spool copies and progress after `expire_queued` (S5-R4).
-pub fn expired_upload_operations(
+/// Finished operations that still hold upload progress. However the send ended
+/// (expiry, a receipt, a queue pass or a resubmit), the service releases the
+/// spool copies and the progress afterwards (S5-R4).
+pub fn settled_upload_operations(
     connection: &Connection,
 ) -> Result<Vec<(String, String, String)>, ErrorBody> {
     let mut statement = connection
         .prepare_cached(
-            "SELECT o.channel_id, o.sender_agent_id, o.operation_id
-             FROM outbox o
-             WHERE o.state = 'failed' AND o.result = 'queue_expired'
-               AND EXISTS (
-                   SELECT 1 FROM upload_progress up
-                   WHERE up.channel_id = o.channel_id
-                     AND up.sender_agent_id = o.sender_agent_id
-                     AND up.operation_id = o.operation_id)
-             ORDER BY o.channel_id, o.sender_agent_id, o.operation_id",
+            "SELECT DISTINCT up.channel_id, up.sender_agent_id, up.operation_id
+             FROM upload_progress up
+             CROSS JOIN outbox o ON o.channel_id = up.channel_id
+                                AND o.sender_agent_id = up.sender_agent_id
+                                AND o.operation_id = up.operation_id
+             WHERE o.state IN ('failed', 'accepted')
+             ORDER BY up.channel_id, up.sender_agent_id, up.operation_id",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
@@ -2309,6 +2349,8 @@ pub struct ResubmitSource {
     pub generation: i64,
     pub digest: String,
     pub payload: String,
+    /// The files that travel with the message. The digest covers them.
+    pub staged_files: String,
     pub allow_queue: bool,
     pub state: String,
     pub expires_at: Option<String>,
@@ -2345,6 +2387,7 @@ pub fn resubmit_source(
                     message_id: row.get(5)?,
                     generation: row.get(6)?,
                     digest: row.get(7)?,
+                    staged_files: spool::manifest_from_payload(&row.get::<_, String>(8)?),
                     payload: row.get(8)?,
                     allow_queue: true,
                     state: "held".to_owned(),
@@ -2380,11 +2423,13 @@ pub fn resubmit_source(
         String,
         Option<String>,
         Option<String>,
+        String,
     )> = connection
         .query_row(
             "SELECT o.channel_id, c.remote_channel_id, c.profile_id,
                     o.sender_agent_id, o.operation_id, o.message_id, o.generation,
-                    o.digest, o.payload, o.allow_queue, o.state, o.expires_at, o.result
+                    o.digest, o.payload, o.allow_queue, o.state, o.expires_at, o.result,
+                    o.staged_files
              FROM outbox o
              JOIN channels c ON c.channel_id = o.channel_id
              WHERE o.operation_id = ?1",
@@ -2404,6 +2449,7 @@ pub fn resubmit_source(
                     row.get(10)?,
                     row.get(11)?,
                     row.get(12)?,
+                    row.get(13)?,
                 ))
             },
         )
@@ -2423,6 +2469,7 @@ pub fn resubmit_source(
         state,
         expires_at,
         result,
+        staged_files,
     )) = row
     else {
         // A quarantined row can never be replayed automatically. Its
@@ -2471,6 +2518,7 @@ pub fn resubmit_source(
         generation,
         digest,
         payload,
+        staged_files,
         allow_queue: allow_queue != 0,
         state,
         expires_at,
@@ -2582,7 +2630,7 @@ pub fn resubmit_commit(
                 &source.message_id,
                 source.generation,
                 &source.digest,
-                spool::manifest_from_payload(&source.payload),
+                &source.staged_files,
                 format!("+{QUEUE_EXPIRY_HOURS} hours"),
                 &source.payload,
             ],
@@ -2591,7 +2639,7 @@ pub fn resubmit_commit(
     if !has_progress {
         // A row staged before F-029 may have a manifest but no progress rows.
         // Recreate them at offset zero so the daemon schedules the upload.
-        for entry in manifest_from_json(&spool::manifest_from_payload(&source.payload)) {
+        for entry in manifest_from_json(&source.staged_files) {
             transaction
                 .execute(
                     "INSERT INTO upload_progress

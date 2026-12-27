@@ -223,13 +223,19 @@ pub fn set_resolved_state(
         // never be restarted or reattached (S7-R7).
         return Err(ErrorBody::channel_purged());
     }
+    // What the server said about the channel stays visible. A start is still
+    // allowed on an archived channel, because a stopped one does not sync: it is
+    // how this computer learns that somebody restored it.
     connection
         .execute(
             "UPDATE channels
              SET desired_state = ?1,
                  observed_state = CASE
-                     WHEN detached_at IS NOT NULL AND ?1 = 'stopped'
-                     THEN 'detached' ELSE ?1 END,
+                     WHEN detached_at IS NOT NULL AND ?1 = 'stopped' THEN 'detached'
+                     WHEN observed_state IN ('archived', 'provisioning') THEN observed_state
+                     WHEN observed_state IN ('purged', 'membership_revoked')
+                          AND ?1 = 'stopped' THEN observed_state
+                     ELSE ?1 END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE channel_id = ?2",
             params![desired, &resolved.channel_id],
@@ -2061,6 +2067,38 @@ mod tests {
             )
             .unwrap();
         peer.to_owned()
+    }
+
+    #[test]
+    fn stopping_and_starting_keeps_what_the_server_said_about_a_channel() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        create_channel(journal.connection_mut(), "cleanroom", "infra").unwrap();
+        let connection = journal.connection();
+        for (observed, after_stop, after_start) in [
+            ("archived", "archived", "archived"),
+            ("provisioning", "provisioning", "provisioning"),
+            ("membership_revoked", "membership_revoked", "running"),
+            ("running", "stopped", "running"),
+        ] {
+            for (desired, expected) in [("stopped", after_stop), ("running", after_start)] {
+                connection
+                    .execute("UPDATE channels SET observed_state = ?1", [observed])
+                    .unwrap();
+                set_channel_state(connection, "cleanroom", None, desired).unwrap();
+                let states: (String, String) = connection
+                    .query_row(
+                        "SELECT desired_state, observed_state FROM channels",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    states,
+                    (desired.to_owned(), expected.to_owned()),
+                    "{observed}"
+                );
+            }
+        }
     }
 
     #[test]

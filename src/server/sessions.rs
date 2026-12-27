@@ -475,6 +475,12 @@ pub fn end_session(
         .map_err(|_| AuthError::Internal)?;
     // A role lease is session-bound; ending the session ends the lease.
     coordination::end_lease_for_session(&transaction, &record.session_id)?;
+    crate::server::claims::end_claims_of_closed_sessions(
+        &transaction,
+        "s.session_id = ?1",
+        &[&record.session_id],
+        &now_text,
+    )?;
     let agent_name = current_agent_name(&transaction, &record.channel_id, &record.agent_id)?;
     let attribution = AttributionSnapshot {
         account_id: record.account_id.clone(),

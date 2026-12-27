@@ -2084,22 +2084,16 @@ fn leave_binding_digest(
     digest(&refs)
 }
 
-/// Read a departure's item list back from its events when the receipt only
-/// names them. An event that retention has since removed leaves its items out.
-fn restore_revisions(
+/// A receipt's result with the lists that were too long to store in it. Such a
+/// receipt names the events that hold them. An event that retention has since
+/// removed leaves its items out.
+pub(crate) fn whole_result(
     connection: &Connection,
     channel_id: &str,
     result_json: &str,
-    outcome: &mut ApplyOutcome,
-) -> Result<(), AuthError> {
-    let result: Value = serde_json::from_str(result_json).map_err(|_| AuthError::Internal)?;
-    let (Some(seqs), Some(revisions)) = (
-        result["revision_events"].as_array(),
-        outcome.revisions.as_mut(),
-    ) else {
-        return Ok(());
-    };
-    for seq in seqs.iter().filter_map(Value::as_i64) {
+) -> Result<Value, AuthError> {
+    let mut result: Value = serde_json::from_str(result_json).map_err(|_| AuthError::Internal)?;
+    let event = |seq: i64| -> Result<Value, AuthError> {
         let payload: Option<String> = connection
             .query_row(
                 "SELECT payload FROM events WHERE channel_id = ?1 AND seq = ?2",
@@ -2108,31 +2102,36 @@ fn restore_revisions(
             )
             .optional()
             .map_err(|_| AuthError::Internal)?;
-        let payload: Value = payload
+        Ok(payload
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        for item in payload["items"].as_array().into_iter().flatten() {
-            let (Some(kind), Some(id), Some(revision)) = (
-                item["kind"].as_str(),
-                item["id"].as_str(),
-                item["revision"].as_i64(),
-            ) else {
-                continue;
-            };
-            if kind == ITEM_WORK {
-                revisions.work.push(WorkRevisionView {
-                    work_id: id.to_owned(),
-                    revision,
-                });
-            } else {
-                revisions.duties.push(DutyRevisionView {
-                    duty_id: id.to_owned(),
-                    revision,
-                });
+            .unwrap_or_default())
+    };
+    let Some(fields) = result.as_object_mut() else {
+        return Ok(result);
+    };
+    if let Some(seq) = fields.remove("agents_event").and_then(|seq| seq.as_i64()) {
+        let agents = event(seq)?["agent_ids"].take();
+        if agents.is_array() {
+            result["revoked_agents"] = agents;
+        }
+        return Ok(result);
+    }
+    if let Some(Value::Array(seqs)) = fields.remove("revision_events") {
+        let (mut work, mut duties) = (Vec::new(), Vec::new());
+        for seq in seqs.iter().filter_map(Value::as_i64) {
+            for item in event(seq)?["items"].as_array().into_iter().flatten() {
+                let (id, revision) = (&item["id"], &item["revision"]);
+                if item["kind"] == ITEM_WORK {
+                    work.push(json!({ "work_id": id, "revision": revision }));
+                } else {
+                    duties.push(json!({ "duty_id": id, "revision": revision }));
+                }
             }
         }
+        result["revisions"]["work"] = work.into();
+        result["revisions"]["duties"] = duties.into();
     }
-    Ok(())
+    Ok(result)
 }
 
 fn leave_preview(
@@ -3230,9 +3229,9 @@ pub fn apply(
             &input.operation_id,
             &expected_digest,
         )? {
+            let result = whole_result(&transaction, &input.channel_id, &result_json)?;
             let mut outcome: ApplyOutcome =
-                serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
-            restore_revisions(&transaction, &input.channel_id, &result_json, &mut outcome)?;
+                serde_json::from_value(result).map_err(|_| AuthError::Internal)?;
             outcome.replayed = true;
             transaction.commit().map_err(|_| AuthError::Internal)?;
             return Ok(outcome);
@@ -6499,6 +6498,19 @@ mod tests {
             assert!(again.replayed);
             assert_eq!(items(&left).len(), held);
             assert_eq!(items(&left), items(&again));
+            // Looking the operation up gives the same answer as repeating it.
+            let looked_up = |channel: Option<&str>| {
+                let operation = &input.operation_id;
+                claims::mutation_receipt(&connection, &fixture.member, operation, channel)
+            };
+            let found = looked_up(Some(&fixture.channel_id))
+                .expect("receipt")
+                .result;
+            assert!(found.get("revision_events").is_none());
+            let found: ApplyOutcome = serde_json::from_value(found).expect("outcome");
+            assert_eq!(items(&left), items(&found));
+            let elsewhere = looked_up(Some(&Uuid::new_v4().to_string()));
+            assert_eq!(elsewhere.err(), Some(AuthError::NotFound));
             let kept: i64 = connection
                 .query_row(
                     "SELECT count(*) FROM work_assignments WHERE holder_agent_id IS NOT NULL",

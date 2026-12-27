@@ -503,6 +503,12 @@ fn end_device_sessions(
         )
         .map_err(|_| AuthError::Internal)?;
     coordination::end_leases_for_device(transaction, org_id, device_id)?;
+    crate::server::claims::end_claims_of_closed_sessions(
+        transaction,
+        "s.org_id = ?1 AND s.device_id = ?2",
+        &[org_id, device_id],
+        now_text,
+    )?;
     Ok(())
 }
 
@@ -522,6 +528,12 @@ fn end_account_sessions(
         )
         .map_err(|_| AuthError::Internal)?;
     coordination::end_leases_for_account(transaction, org_id, account_id)?;
+    crate::server::claims::end_claims_of_closed_sessions(
+        transaction,
+        "s.org_id = ?1 AND s.account_id = ?2",
+        &[org_id, account_id],
+        now_text,
+    )?;
     Ok(())
 }
 

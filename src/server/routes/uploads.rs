@@ -106,6 +106,19 @@ pub async fn create_upload(
     }
 }
 
+/// Whether the upload is still open and continues at this offset.
+fn takes_chunk(status: &uploads::UploadStatus, offset: u64) -> Result<(), AuthError> {
+    match status.state.as_str() {
+        "complete" => Err(AuthError::UploadNotComplete),
+        "expired" => Err(AuthError::UploadExpired),
+        "cancelled" | "failed" => Err(AuthError::NotFound),
+        _ if offset != status.offset => Err(AuthError::UploadOffsetMismatch {
+            offset: status.offset,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Append one chunk: `PATCH /v1/uploads/{upload_id}?offset=N`.
 pub async fn upload_chunk(
     State(state): State<AppState>,
@@ -140,20 +153,8 @@ pub async fn upload_chunk(
         Ok(status) => status,
         Err(error) => return error.into_response(),
     };
-    if status.state == "complete" {
-        return AuthError::UploadNotComplete.into_response();
-    }
-    if status.state == "expired" {
-        return AuthError::UploadExpired.into_response();
-    }
-    if status.state == "cancelled" || status.state == "failed" {
-        return AuthError::NotFound.into_response();
-    }
-    if offset != status.offset {
-        return AuthError::UploadOffsetMismatch {
-            offset: status.offset,
-        }
-        .into_response();
+    if let Err(error) = takes_chunk(&status, offset) {
+        return error.into_response();
     }
     if let Err(error) = uploads::prepare_channel_dirs(&data_dir, &status.channel_id) {
         tracing::error!(error = %error, "attachment directory could not be prepared");
@@ -162,17 +163,15 @@ pub async fn upload_chunk(
 
     let _guard = state.upload_locks().lock(&upload_id).await;
 
-    // Re-read under the lock: a concurrent chunk may have advanced the offset
-    // between the first read and the lock acquisition.
+    // Re-read under the lock: another request may have advanced the offset or
+    // ended the upload since. Opening the stage of an ended upload would leave
+    // a file that no sweep removes.
     let status = match read_status(&runtime.readers, context.clone(), upload_id.clone()).await {
         Ok(status) => status,
         Err(error) => return error.into_response(),
     };
-    if offset != status.offset {
-        return AuthError::UploadOffsetMismatch {
-            offset: status.offset,
-        }
-        .into_response();
+    if let Err(error) = takes_chunk(&status, offset) {
+        return error.into_response();
     }
 
     let stage = uploads::stage_path(&data_dir, &status.channel_id, &upload_id);
@@ -324,6 +323,10 @@ pub async fn complete_upload(
         };
     }
 
+    // Asked too early. The bytes sent so far are good, so keep them.
+    if status.offset != status.size_bytes {
+        return AuthError::UploadSizeMismatch.into_response();
+    }
     let stage = uploads::stage_path(&data_dir, &status.channel_id, &upload_id);
     let blob_id = uuid::Uuid::new_v4().to_string();
     let blob = uploads::blob_path(&data_dir, &status.channel_id, &blob_id);

@@ -45,7 +45,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// The bounded hint broadcast capacity. A subscriber more than this far behind
 /// is closed instead of being fed stale hints.
@@ -74,6 +74,8 @@ pub const CLOSE_LAGGED: u16 = 1013;
 /// Close code when the server itself could not check the caller. The client
 /// reconnects: nothing is known to be wrong with its sign-in.
 pub const CLOSE_UNAVAILABLE: u16 = 1011;
+/// The server stops or restarts; the client connects again.
+pub const CLOSE_RESTART: u16 = 1012;
 
 /// How long one frame may take to leave. A peer that stops reading would
 /// otherwise hold the socket open past its own expiry and every recheck.
@@ -105,6 +107,7 @@ pub struct ReadyChannel {
 pub struct StreamHub {
     sender: broadcast::Sender<Hint>,
     open: Arc<Mutex<HashMap<String, usize>>>,
+    stopping: watch::Sender<bool>,
 }
 
 /// How many live connections one account may hold at once: every computer, key
@@ -135,7 +138,18 @@ impl StreamHub {
         Self {
             sender,
             open: Arc::default(),
+            stopping: watch::Sender::new(false),
         }
+    }
+
+    /// The server stops: every open socket says goodbye and ends.
+    pub fn stop(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    pub fn any_open(&self) -> bool {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        !open.is_empty()
     }
 
     /// Count one more live connection, or `None` when the account has too many.
@@ -473,6 +487,7 @@ async fn handle_socket(
     // Subscribe before computing `ready`, so a hint published while the read
     // runs is queued rather than lost between the snapshot and the stream.
     let mut receiver = hub.subscribe();
+    let mut stopping = hub.stopping.subscribe();
 
     let mut reader = SocketReader::new(database);
     let prepared = tokio::task::spawn_blocking({
@@ -529,7 +544,13 @@ async fn handle_socket(
     reauth.tick().await;
 
     loop {
+        // A stop from before this socket subscribed is seen here.
+        if *stopping.borrow_and_update() {
+            let _ = close(&mut socket, CLOSE_RESTART, "server_stopping").await;
+            break;
+        }
         tokio::select! {
+            _ = stopping.changed() => {}
             // A revoked or expired access token must not keep the socket open
             // on a quiet server, with no hint to trigger a recheck. Expiry is a
             // quiet reconnect; a revocation or lapse is a policy close.
