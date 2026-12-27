@@ -38,6 +38,7 @@ const ABSENT_PARENT: &str = "25252525-2525-4525-8525-252525252525";
 const TRIM_QUESTION: &str = "26262626-2626-4626-8626-262626262626";
 const TRIM_ANSWER: &str = "27272727-2727-4727-8727-272727272727";
 const TRIM_RESOLUTION: &str = "28282828-2828-4828-8828-282828282828";
+const TRIM_PENDING: &str = "f901c173-098a-46d6-aed8-1b62ca83f75e";
 const MISSING_BYTES: &[u8] = b"synthetic-missing-attachment";
 const BODY_MARKER: &str = "SYNTHETIC_CUTOVER_BODY_5f056";
 const SUBJECT_MARKER: &str = "SYNTHETIC_CUTOVER_SUBJECT_5f056";
@@ -459,6 +460,7 @@ fn seed_resolved_thread_with_pending(home: &Path, channel: &str) {
             0,
             owner.as_str(),
         ),
+        (4, TRIM_PENDING, "question", None, 1, owner.as_str()),
     ];
     for (sequence, message_id, kind, parent, requires_response, sender) in rows {
         connection
@@ -487,7 +489,7 @@ fn seed_resolved_thread_with_pending(home: &Path, channel: &str) {
                 rusqlite::params![
                     channel_id,
                     message_id,
-                    TRIM_QUESTION,
+                    parent.unwrap_or(message_id),
                     parent,
                     sender,
                     if kind == "question" {
@@ -503,15 +505,21 @@ fn seed_resolved_thread_with_pending(home: &Path, channel: &str) {
                 ],
             )
             .expect("message");
+        // The share holds the whole resolved thread, and not the last question.
+        let state = if message_id == TRIM_PENDING {
+            "pending"
+        } else {
+            "published"
+        };
+        connection
+            .execute(
+                "INSERT INTO legacy_publish
+                 (channel_id, message_id, state, attempts, last_error, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 0, NULL, ?4, ?4)",
+                rusqlite::params![channel_id, message_id, state, now],
+            )
+            .expect("publish");
     }
-    connection
-        .execute(
-            "INSERT INTO legacy_publish
-             (channel_id, message_id, state, attempts, last_error, created_at, updated_at)
-             VALUES (?1, ?2, 'pending', 0, NULL, ?3, ?3)",
-            rusqlite::params![channel_id, TRIM_QUESTION, now],
-        )
-        .expect("publish");
 }
 
 /// Every entry, size, mode and modification time under the share root. Reading
@@ -1595,7 +1603,7 @@ fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start
     let body: String = journal(&node.home)
         .query_row(
             "SELECT body FROM messages WHERE channel_id = ?1 AND message_id = ?2",
-            rusqlite::params![channel, TRIM_QUESTION],
+            rusqlite::params![channel, TRIM_PENDING],
             |row| row.get(0),
         )
         .expect("body");
@@ -1610,7 +1618,7 @@ fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start
     assert_eq!(code, Some(0), "{planned}");
     let (frozen, code) = cutover(&node, "freeze", "guard");
     assert_eq!(code, Some(0), "{frozen}");
-    assert_eq!(publish_state(&node.home, &channel, TRIM_QUESTION), "held");
+    assert_eq!(publish_state(&node.home, &channel, TRIM_PENDING), "held");
     let (preview, code) = run_json(
         &node,
         &[

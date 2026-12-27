@@ -266,7 +266,7 @@ fn fresh_local_deployment_serve_and_client() {
 
     let doctor = ok(&state, &["doctor", "--json"]);
     assert_eq!(doctor["data"]["ok"].as_bool(), Some(true), "{doctor}");
-    assert_eq!(doctor["data"]["schema_version"].as_u64(), Some(19));
+    assert_eq!(doctor["data"]["schema_version"].as_u64(), Some(20));
     assert_eq!(doctor["data"]["protocol_major"].as_u64(), Some(1));
     let checks = doctor["data"]["checks"].as_array().expect("checks");
     assert_eq!(checks.len(), 10);

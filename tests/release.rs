@@ -212,7 +212,7 @@ fn fixture(directory: &Path, key_id: &str, release_seq: u64) -> Fixture {
             "--local-schema-min",
             "1",
             "--local-schema-max",
-            "19",
+            "20",
             "--protocol-major",
             "1",
         ])
@@ -482,7 +482,7 @@ fn tampered_archive_is_refused_before_execution() {
                 "--local-schema-min",
                 "1",
                 "--local-schema-max",
-                "19",
+                "20",
                 "--protocol-major",
                 "1",
             ])
@@ -552,7 +552,7 @@ fn wrong_size_target_version_and_schema_are_refused() {
         ("version", json!("9.9.9"), "release_incompatible", 2),
         ("channel", json!("beta"), "release_incompatible", 2),
         ("protocol_major", json!(2), "release_incompatible", 2),
-        ("local_schema_max", json!(18), "release_incompatible", 2),
+        ("local_schema_max", json!(19), "release_incompatible", 2),
     ];
     for (index, (field, value, code, exit)) in cases.into_iter().enumerate() {
         let manifest_value = with_field(&fixture.manifest, field, value);
@@ -574,9 +574,9 @@ fn wrong_size_target_version_and_schema_are_refused() {
 
     // A manifest that requires a newer local schema than this build carries.
     let newer = with_field(
-        &with_field(&fixture.manifest, "local_schema_min", json!(20)),
+        &with_field(&fixture.manifest, "local_schema_min", json!(21)),
         "local_schema_max",
-        json!(20),
+        json!(21),
     );
     let (manifest, signature) = sign_manifest(&directory, "newer-schema.json", &newer, &key);
     let output = run_verify(

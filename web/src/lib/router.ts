@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 
 const listeners = new Set<() => void>()
 
@@ -21,4 +21,11 @@ export function usePath(): string {
     },
     () => location.pathname,
   )
+}
+
+/** Name the browser tab after what it shows. */
+export function useTitle(title: string | undefined) {
+  useEffect(() => {
+    document.title = title ? `${title} - Postquay` : 'Postquay'
+  }, [title])
 }

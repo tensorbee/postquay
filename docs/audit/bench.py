@@ -34,6 +34,11 @@ class User:
         s.run('here','--channel',channel,'--agent',agent,'--yes',*x,cwd=d)
     def send(s,agent,to,body='b',subj='s',ok=True):
         return s.run('run',B,'agent','send','--stdin','--json',cwd=s.dir[agent],ok=ok,inp=json.dumps({'operation_id':str(uuid.uuid4()),'to':to,'kind':'question','subject':subj,'body':body,'requires_response':True}))
+    def batch(s,agent,cmds):
+        """Time commands inside one agent session, as a real agent runs them."""
+        r=s.run('run','python3','/tmp/sess.py',cwd=s.dir[agent],inp=json.dumps([B,cmds])); return json.loads(r.stdout)
+    def sends(s,agent,to,n,body='b'):
+        return s.batch(agent,[[['agent','send','--stdin','--json'],json.dumps({'operation_id':str(uuid.uuid4()),'to':to,'kind':'question','subject':'s','body':body,'requires_response':True})] for _ in range(n)])
     def db(s): return sqlite3.connect(f'file:{s.home}/pq/journal.sqlite?mode=ro',uri=True)
 def disk(u): return sum(os.path.getsize(os.path.join(p,f)) for p,_,fs in os.walk(u.home+'/pq') for f in fs)
 def timed(n,f):
@@ -48,19 +53,18 @@ u=User('local'); R['cli_version']=pct(timed(50,lambda:u.run('--version')))
 R['service_start_ms']=round(u.start()*1000,1)
 u.here('a','bench','api','--local'); u.here('b','bench','web','--local')
 R['idle_empty']=idle(u.p.pid)
-R['local_send_empty']=pct(timed(N,lambda:u.send('api','web')))
+R['run_wrapper']=pct(timed(30,lambda:u.run('run','true',cwd=u.dir['api'])))
+R['local_send_empty']=pct(u.sends('api','web',N))
 d0=disk(u); c0=u.db().execute('select count(*) from messages').fetchone()[0]
 def fill(k):
-    for _ in range(k): u.send('api','web','x'*1000)
+    u.sends('api','web',k,'x'*1000)
 t=time.time(); W=8; ts=[threading.Thread(target=fill,args=(HIST//W,)) for _ in range(W)]; [x.start() for x in ts]; [x.join() for x in ts]; dt=time.time()-t
 c1=u.db().execute('select count(*) from messages').fetchone()[0]
 R['concurrent']={'senders':W,'sent':HIST//W*W,'stored':c1-c0,'per_s':round((c1-c0)/dt,1)}
 R['disk_bytes_per_1000B_message']=round((disk(u)-d0)/max(1,c1-c0))
 R['history']=c1
-R['local_send_history']=pct(timed(N,lambda:u.send('api','web')))
-for k,a in {'inbox':('agent','inbox','--json'),'threads':('agent','threads','--json')}.items():
-    r=u.run('run',B,*a,cwd=u.dir['web'],ok=False)
-    R[k]={'exit':r.returncode,'bytes':len(r.stdout),**pct(timed(30,lambda:u.run('run',B,*a,cwd=u.dir['web'],ok=False)))}
+R['local_send_history']=pct(u.sends('api','web',N))
+R['inbox']=pct(u.batch('web',[[['agent','inbox','--json'],'']]*30))
 R['service_status']=pct(timed(30,lambda:u.run('service','status')))
 R['idle_history']=idle(u.p.pid)
 t=time.time(); u.p.send_signal(signal.SIGKILL); u.p.wait(); R['restart_after_kill_ms']=round(u.start()*1000,1)
@@ -79,13 +83,13 @@ def serve():
     while sp.run(['curl','-fs','-o','/dev/null','http://127.0.0.1:8799/readyz']).returncode: time.sleep(.01)
     return p,time.time()-t
 p,_=serve()
-link=lambda o:re.search(r'https?://[^"\s]+/join/[A-Z0-9]+',json.dumps(o))[0]
-L1=link(srv('setup','Acme','--name','Sam','--address','http://127.0.0.1:8799')); L2=link(srv('invite','Maya'))
+link=lambda o:(o.get('data') or o)['link']
+L1=link(srv('setup','--organisation','Acme','--name','Sam','--address','http://127.0.0.1:8799')); L2=link(srv('invite','Maya'))
 sam,maya=User('sam'),User('maya')
 for x,l in((sam,L1),(maya,L2)): x.start(); x.run('connect',l,'--yes')
 prof=json.loads(sam.run('profile','list','--json',ok=False).stdout or '{}')
 sam.here('api','checkout','api'); maya.here('web','checkout','web'); time.sleep(2)
-R['remote_send']=pct(timed(N//2,lambda:sam.send('api','web')))
+R['remote_send']=pct(sam.sends('api','web',N//2))
 q=lambda:maya.db().execute('select count(*) from messages').fetchone()[0]
 lat=[]
 for _ in range(60):

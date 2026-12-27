@@ -1,0 +1,12 @@
+-- Postquay journal schema 20 (PQ-021). Find the event that published a message.
+--
+-- A thread is shown in the order its messages were committed, and that order is
+-- on the event. Without this index every thread read the whole channel history.
+-- SQLite uses it only when the other side of the comparison has no column type,
+-- so queries write `= +m.message_id`.
+--
+-- A failed migration leaves schema 19 intact.
+
+CREATE INDEX events_by_message
+    ON events(channel_id, json_extract(payload, '$.message_id'), sequence)
+    WHERE kind = 'message_published';

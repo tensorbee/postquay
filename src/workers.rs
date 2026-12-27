@@ -40,6 +40,11 @@ pub const SESSION_RENEW_AFTER: Duration = Duration::from_secs(20);
 /// requests stay responsive while a remote call is in flight.
 pub const WORKER_POLL: Duration = Duration::from_millis(10);
 
+/// How long the service waits for a new local connection when no work is in
+/// flight. A connection ends the wait at once; only a change hint can wait
+/// this long.
+pub const IDLE_POLL: Duration = Duration::from_millis(100);
+
 /// Upper bound for one deferred remote command. A worker can spend one HTTP
 /// timeout on the call plus one refresh round trip; a client that already gave
 /// up is answered into a closed socket, which is harmless.
@@ -446,7 +451,10 @@ pub enum WorkerEvent {
 
 /// How long the worker waits for a job before servicing the socket. It keeps
 /// local commands responsive while the blocking socket is polled.
-pub const WORKER_SOCKET_POLL: Duration = Duration::from_millis(250);
+pub const WORKER_SOCKET_POLL: Duration = Duration::from_millis(100);
+
+/// The most frames read before the worker looks at its jobs again.
+const MAX_FRAMES_PER_VISIT: usize = 256;
 
 /// One committed server upload referenced by a publish (F-029).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1060,6 +1068,7 @@ fn run_worker(
     // A lapsed credential pauses only this profile. No reconnect is attempted
     // until re-login restarts the worker or sends a fresh `OpenStream`.
     let mut paused = false;
+    let mut serviced = Instant::now();
 
     loop {
         match receiver.recv_timeout(WORKER_SOCKET_POLL) {
@@ -1111,120 +1120,128 @@ fn run_worker(
                     Err(_) => WorkerReport::panicked(),
                 };
                 let _ = reply.send(report);
+                // A long run of jobs, such as a large upload, must not keep
+                // the socket waiting: change hints and pings stay on time.
+                if serviced.elapsed() < WORKER_SOCKET_POLL {
+                    continue;
+                }
             }
-            Err(RecvTimeoutError::Timeout) => {
-                let now = Instant::now();
-                if stream.is_none() && !paused && backoff.ready(now) {
-                    match try_open_stream(
-                        &mut cache,
-                        &identity,
-                        store.as_ref(),
-                        remote.as_ref(),
-                        stream_client.as_ref(),
-                        &events,
-                        &mut backoff,
-                        now,
-                    ) {
-                        StreamOpen::Open(transport) => {
-                            stream = Some(transport);
-                            last_ping = now;
-                        }
-                        StreamOpen::Paused => paused = true,
-                        StreamOpen::Retry => {}
-                    }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        let now = Instant::now();
+        serviced = now;
+        if stream.is_none() && !paused && backoff.ready(now) {
+            match try_open_stream(
+                &mut cache,
+                &identity,
+                store.as_ref(),
+                remote.as_ref(),
+                stream_client.as_ref(),
+                &events,
+                &mut backoff,
+                now,
+            ) {
+                StreamOpen::Open(transport) => {
+                    stream = Some(transport);
+                    last_ping = now;
                 }
+                StreamOpen::Paused => paused = true,
+                StreamOpen::Retry => {}
+            }
+        }
 
-                // A panic in frame handling is contained: drop the socket and
-                // schedule a reconnect instead of killing the worker thread.
-                let polled = match stream.as_mut() {
-                    Some(transport) => match guard(|| transport.poll()) {
-                        Some(Ok(Some(ws::StreamFrame::Ready(channels)))) => {
-                            PollOutcome::Ready(channels)
-                        }
-                        Some(Ok(Some(ws::StreamFrame::Hint(hint)))) => PollOutcome::Hint(hint),
-                        Some(Ok(None)) => PollOutcome::Idle,
-                        Some(Err(error)) => PollOutcome::Failed(error),
-                        None => PollOutcome::Panicked,
-                    },
-                    None => PollOutcome::Idle,
-                };
-                match polled {
-                    PollOutcome::Ready(channels) => {
-                        let _ = events.send(WorkerEvent::Ready {
-                            profile_id: identity.profile_id.clone(),
-                            channels,
-                        });
+        // Take every waiting frame. One frame per visit would leave a burst of
+        // hints to be fetched long after the messages they announce.
+        for _ in 0..MAX_FRAMES_PER_VISIT {
+            // A panic in frame handling is contained: drop the socket and
+            // schedule a reconnect instead of killing the worker thread.
+            let polled = match stream.as_mut() {
+                Some(transport) => match guard(|| transport.poll()) {
+                    Some(Ok(Some(ws::StreamFrame::Ready(channels)))) => {
+                        PollOutcome::Ready(channels)
                     }
-                    PollOutcome::Hint(hint) => {
-                        let _ = events.send(WorkerEvent::Hint {
-                            profile_id: identity.profile_id.clone(),
-                            hint,
-                        });
-                    }
-                    PollOutcome::Idle => {}
-                    PollOutcome::Failed(error) => {
-                        drop_stream(&mut stream);
-                        match error.failure {
-                            ws::StreamFailure::Auth { code } => {
-                                paused = true;
-                                note_stream_auth(&events, &identity.profile_id, code);
-                            }
-                            ws::StreamFailure::TokenExpired => {
-                                // The server closed because the access token
-                                // reached its own expiry. This is not a lapse:
-                                // clear the cached token so the next open
-                                // refreshes it, retry at the first rung and keep
-                                // the profile running. A failed refresh pauses
-                                // through the Auth path on the next attempt.
-                                cache.access_token = None;
-                                backoff.reconnect_now(now);
-                                let _ = events.send(WorkerEvent::Stream {
-                                    profile_id: identity.profile_id.clone(),
-                                    state: StreamState::Reconnecting,
-                                    backoff_ms: 0,
-                                });
-                            }
-                            ws::StreamFailure::Transport => {
-                                note_stream_retry(
-                                    &events,
-                                    &identity.profile_id,
-                                    &mut backoff,
-                                    now,
-                                    error.retry_after,
-                                );
-                            }
-                        }
-                    }
-                    PollOutcome::Panicked => {
-                        drop_stream(&mut stream);
-                        note_stream_retry(&events, &identity.profile_id, &mut backoff, now, None);
-                    }
+                    Some(Ok(Some(ws::StreamFrame::Hint(hint)))) => PollOutcome::Hint(hint),
+                    Some(Ok(None)) => PollOutcome::Idle,
+                    Some(Err(error)) => PollOutcome::Failed(error),
+                    None => PollOutcome::Panicked,
+                },
+                None => PollOutcome::Idle,
+            };
+            match polled {
+                PollOutcome::Ready(channels) => {
+                    let _ = events.send(WorkerEvent::Ready {
+                        profile_id: identity.profile_id.clone(),
+                        channels,
+                    });
                 }
-
-                let mut lost = false;
-                if let Some(transport) = stream.as_mut() {
-                    if now.saturating_duration_since(last_ping) >= ws::PING_INTERVAL {
-                        let pong = guard(|| transport.ping());
-                        last_ping = now;
-                        if !matches!(pong, Some(Ok(()))) {
-                            lost = true;
+                PollOutcome::Hint(hint) => {
+                    let _ = events.send(WorkerEvent::Hint {
+                        profile_id: identity.profile_id.clone(),
+                        hint,
+                    });
+                }
+                PollOutcome::Idle => break,
+                PollOutcome::Failed(error) => {
+                    drop_stream(&mut stream);
+                    match error.failure {
+                        ws::StreamFailure::Auth { code } => {
+                            paused = true;
+                            note_stream_auth(&events, &identity.profile_id, code);
+                        }
+                        ws::StreamFailure::TokenExpired => {
+                            // The server closed because the access token
+                            // reached its own expiry. This is not a lapse:
+                            // clear the cached token so the next open
+                            // refreshes it, retry at the first rung and keep
+                            // the profile running. A failed refresh pauses
+                            // through the Auth path on the next attempt.
+                            cache.access_token = None;
+                            backoff.reconnect_now(now);
+                            let _ = events.send(WorkerEvent::Stream {
+                                profile_id: identity.profile_id.clone(),
+                                state: StreamState::Reconnecting,
+                                backoff_ms: 0,
+                            });
+                        }
+                        ws::StreamFailure::Transport => {
+                            note_stream_retry(
+                                &events,
+                                &identity.profile_id,
+                                &mut backoff,
+                                now,
+                                error.retry_after,
+                            );
                         }
                     }
-                    if !lost
-                        && now.saturating_duration_since(transport.last_activity())
-                            >= ws::DEAD_AFTER
-                    {
-                        lost = true;
-                    }
+                    break;
                 }
-                if lost {
+                PollOutcome::Panicked => {
                     drop_stream(&mut stream);
                     note_stream_retry(&events, &identity.profile_id, &mut backoff, now, None);
-                } else if stream.is_some() {
-                    backoff.note_healthy(now);
+                    break;
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        let mut lost = false;
+        if let Some(transport) = stream.as_mut() {
+            if now.saturating_duration_since(last_ping) >= ws::PING_INTERVAL {
+                let pong = guard(|| transport.ping());
+                last_ping = now;
+                if !matches!(pong, Some(Ok(()))) {
+                    lost = true;
+                }
+            }
+            if !lost && now.saturating_duration_since(transport.last_activity()) >= ws::DEAD_AFTER {
+                lost = true;
+            }
+        }
+        if lost {
+            drop_stream(&mut stream);
+            note_stream_retry(&events, &identity.profile_id, &mut backoff, now, None);
+        } else if stream.is_some() {
+            backoff.note_healthy(now);
         }
     }
 }
@@ -4748,6 +4765,67 @@ mod tests {
             reply_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
             "the worker stopped serving jobs"
         );
+    }
+
+    #[test]
+    fn a_burst_of_change_hints_is_read_at_once() {
+        let burst = 100;
+        let frames = (1..=burst)
+            .map(|head_seq| {
+                Ok(Some(ws::StreamFrame::Hint(ws::Hint {
+                    channel_id: "channel".to_owned(),
+                    head_seq,
+                    generation: 1,
+                })))
+            })
+            .collect();
+        let client = Arc::new(SequencedStreamClient::new(vec![frames]));
+        let (jobs, events, handle) = spawn_stream_worker(client);
+        submit_stream_open(&jobs);
+        let started = Instant::now();
+        let mut hints = 0;
+        while hints < burst && started.elapsed() < Duration::from_secs(5) {
+            if let Ok(WorkerEvent::Hint { .. }) = events.recv_timeout(Duration::from_millis(100)) {
+                hints += 1;
+            }
+        }
+        assert_eq!(hints, burst, "hints were left waiting");
+        drop(jobs);
+        handle.join().expect("worker exits");
+    }
+
+    #[test]
+    fn a_long_run_of_jobs_does_not_delay_change_hints() {
+        let hint = ws::Hint {
+            channel_id: "channel".to_owned(),
+            head_seq: 1,
+            generation: 1,
+        };
+        let client = Arc::new(SequencedStreamClient::new(vec![vec![Ok(Some(
+            ws::StreamFrame::Hint(hint),
+        ))]]));
+        let (jobs, events, handle) = spawn_stream_worker(client);
+        submit_stream_open(&jobs);
+        // Keep the queue full for longer than it takes to look at the socket.
+        let (reply, _reply_rx) = mpsc::channel();
+        let started = Instant::now();
+        let mut hinted = false;
+        while !hinted && started.elapsed() < Duration::from_secs(5) {
+            for _ in 0..50 {
+                jobs.send(WorkerJob {
+                    request: WorkerRequest::Logout,
+                    reply: reply.clone(),
+                })
+                .expect("job");
+            }
+            thread::sleep(Duration::from_millis(1));
+            hinted = events
+                .try_iter()
+                .any(|event| matches!(event, WorkerEvent::Hint { .. }));
+        }
+        assert!(hinted, "the hint waited for the jobs to end");
+        drop(jobs);
+        handle.join().expect("worker exits");
     }
 
     #[test]

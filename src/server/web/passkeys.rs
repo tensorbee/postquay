@@ -226,12 +226,13 @@ impl Assertion {
 #[cfg(test)]
 pub mod testing {
     use super::*;
-    use p256::ecdsa::signature::Signer;
-    use p256::ecdsa::{Signature, SigningKey};
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
     use serde_json::json;
 
+    /// Each one has its own new key. The seed only names it.
     pub struct SoftPasskey {
-        key: SigningKey,
+        key: EcdsaKeyPair,
         pub id: Vec<u8>,
         pub count: u32,
         pub flags: u8,
@@ -239,8 +240,11 @@ pub mod testing {
 
     impl SoftPasskey {
         pub fn new(seed: u8) -> Self {
+            let random = SystemRandom::new();
+            let algorithm = &ECDSA_P256_SHA256_ASN1_SIGNING;
+            let document = EcdsaKeyPair::generate_pkcs8(algorithm, &random).expect("new key");
             Self {
-                key: SigningKey::from_slice(&[seed; 32]).expect("key"),
+                key: EcdsaKeyPair::from_pkcs8(algorithm, document.as_ref(), &random).expect("key"),
                 id: vec![seed; 20],
                 count: 0,
                 flags: FLAG_PRESENT | FLAG_VERIFIED,
@@ -266,8 +270,7 @@ pub mod testing {
         }
 
         pub fn create(&self, challenge: &str, site: &Site) -> Value {
-            let point = self.key.verifying_key().to_encoded_point(false);
-            let encoded = [&P256_HEADER[..], point.as_bytes()].concat();
+            let encoded = [&P256_HEADER[..], self.key.public_key().as_ref()].concat();
             json!({
                 "id": URL_SAFE_NO_PAD.encode(&self.id),
                 "client_data": URL_SAFE_NO_PAD.encode(Self::client_data(
@@ -283,12 +286,12 @@ pub mod testing {
             let data = self.data(&site.id, false);
             let mut signed = data.clone();
             signed.extend_from_slice(&Sha256::digest(&client_data));
-            let signature: Signature = self.key.sign(&signed);
+            let signature = self.key.sign(&SystemRandom::new(), &signed).expect("sign");
             json!({
                 "id": URL_SAFE_NO_PAD.encode(&self.id),
                 "client_data": URL_SAFE_NO_PAD.encode(client_data),
                 "authenticator_data": URL_SAFE_NO_PAD.encode(data),
-                "signature": URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes()),
+                "signature": URL_SAFE_NO_PAD.encode(signature.as_ref()),
             })
         }
     }

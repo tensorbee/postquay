@@ -221,7 +221,7 @@ fn doctor_reports_a_healthy_install_without_writing() {
     assert_eq!(value["data"]["ok"].as_bool(), Some(true));
     assert_eq!(value["data"]["status"].as_str(), Some("ok"));
     assert_eq!(value["data"]["version"].as_str(), Some("0.1.0"));
-    assert_eq!(value["data"]["schema_version"].as_i64(), Some(19));
+    assert_eq!(value["data"]["schema_version"].as_i64(), Some(20));
     assert_eq!(value["data"]["protocol_major"].as_u64(), Some(1));
     assert!(
         value["data"]["target"]
@@ -238,7 +238,7 @@ fn doctor_reports_a_healthy_install_without_writing() {
     assert!(
         check(&value, "journal")["detail"]
             .as_str()
-            .is_some_and(|detail| detail.contains("schema 19") && detail.contains("quick_check ok"))
+            .is_some_and(|detail| detail.contains("schema 20") && detail.contains("quick_check ok"))
     );
     assert_eq!(check(&value, "service")["status"].as_str(), Some("ok"));
     assert!(
@@ -404,7 +404,7 @@ fn doctor_reports_older_and_newer_schemas_without_migrating() {
     {
         let connection = rusqlite::Connection::open(&journal).expect("journal");
         connection
-            .pragma_update(None, "user_version", 18)
+            .pragma_update(None, "user_version", 19)
             .expect("set user_version");
     }
     let older = run(&home, &["doctor", "--json"]);
@@ -420,12 +420,12 @@ fn doctor_reports_older_and_newer_schemas_without_migrating() {
         check(&value, "journal")["code"].as_str(),
         Some("unsupported_schema")
     );
-    assert_eq!(user_version(&journal), 18, "the doctor must never migrate");
+    assert_eq!(user_version(&journal), 19, "the doctor must never migrate");
 
     {
         let connection = rusqlite::Connection::open(&journal).expect("journal");
         connection
-            .pragma_update(None, "user_version", 20)
+            .pragma_update(None, "user_version", 21)
             .expect("set user_version");
     }
     let newer = run(&home, &["doctor", "--json"]);
@@ -434,7 +434,7 @@ fn doctor_reports_older_and_newer_schemas_without_migrating() {
         envelope(&newer)["error"]["code"].as_str(),
         Some("schema_newer")
     );
-    assert_eq!(user_version(&journal), 20);
+    assert_eq!(user_version(&journal), 21);
 }
 
 /// Seed a synthetic journal with unique markers in every place a diagnostic

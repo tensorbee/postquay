@@ -7,6 +7,8 @@ import { defineConfig, type Plugin } from 'vite'
 /** The bundler lists only script licences, so add the font's. */
 const fontLicence: Plugin = {
   name: 'font-licence',
+  // Not for tests, which would add another copy each time.
+  apply: 'build',
   closeBundle() {
     const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
     const font = read('./node_modules/@fontsource-variable/schibsted-grotesk/LICENSE')

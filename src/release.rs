@@ -882,6 +882,17 @@ fn key_id_word(value: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// The updater refuses a release that says it cannot read this schema.
+    #[test]
+    fn the_release_script_names_the_current_schema() {
+        let script = include_str!("../scripts/release.py");
+        let line = format!(
+            "\nDEFAULT_LOCAL_SCHEMA_MAX = {}\n",
+            crate::journal::SCHEMA_VERSION
+        );
+        assert!(script.contains(&line), "scripts/release.py is out of date");
+    }
+
     #[test]
     fn canonical_manifest_is_sorted_and_stable() {
         let manifest = Manifest {

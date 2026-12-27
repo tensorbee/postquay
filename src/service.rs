@@ -27,7 +27,7 @@ use crate::spool::{self, Spool};
 use crate::supervisor::{self, SupervisorError};
 use crate::sync::{self, SyncRuntime};
 use crate::workers::{
-    AttachmentRef, DownloadOutcome, PublishRequest, QueueOutcome, QueueReconcileEntry,
+    AttachmentRef, DownloadOutcome, IDLE_POLL, PublishRequest, QueueOutcome, QueueReconcileEntry,
     ReconcileOutcome, ReplayOutcome, SESSION_HEARTBEAT, WORKER_POLL, WORKER_RESULT_TIMEOUT,
     WorkerEvent, WorkerFailure, WorkerIdentity, WorkerOutcome, WorkerRegistry, WorkerReport,
     WorkerRequest, WorkerStatus,
@@ -993,7 +993,16 @@ fn daemon_loop(
             });
         }
 
-        match connection_rx.recv_timeout(WORKER_POLL) {
+        // `pending_waits` is left out: a wait keeps its own, slower schedule.
+        let working = !(pending.is_empty()
+            && pending_attachments.is_empty()
+            && pending_uploads.is_empty()
+            && pending_hydrations.is_empty()
+            && pending_legacy_ingests.is_empty()
+            && pending_imports.is_empty()
+            && pending_cutovers.is_empty());
+        let wait = if working { WORKER_POLL } else { IDLE_POLL };
+        match connection_rx.recv_timeout(wait) {
             Ok(mut connection) => {
                 let result = handle_connection(
                     &mut connection,
@@ -3733,7 +3742,7 @@ enum WaitPoll {
 
 impl PendingWait {
     fn poll(&mut self, journal: &Journal, sessions: &mut Sessions) -> WaitPoll {
-        // The accept loop wakes every `WORKER_POLL`; a wait checks the journal
+        // The accept loop can wake every `WORKER_POLL`; a wait checks the journal
         // only on its own 250 ms cadence so a long wait does not scan the
         // addressed inbox thousands of times.
         let now = Instant::now();
@@ -11573,7 +11582,7 @@ fn history_retrieve_command(
                     "SELECT MIN(e.sequence) FROM events e
                      WHERE e.channel_id = ?1 AND e.kind = 'message_published'
                        AND json_extract(e.payload, '$.message_id') IN (
-                           SELECT message_id FROM messages
+                           SELECT +message_id FROM messages
                            WHERE channel_id = ?1 AND thread_id = ?2
                        )",
                     rusqlite::params![resolved.channel_id, thread_id],

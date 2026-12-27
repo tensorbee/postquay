@@ -12,6 +12,7 @@ import {
   type MessagePage,
 } from '@/lib/api'
 import { useLive } from '@/lib/live'
+import { useTitle } from '@/lib/router'
 import { groupThreads, mergeMessages, type Thread } from '@/lib/threads'
 import { ago, clock, cn, fileSize } from '@/lib/utils'
 
@@ -127,6 +128,7 @@ export function Channels({ channelId }: { channelId?: string }) {
   const shown = channels?.find((channel) => channel.channel_id === first) ?? channels?.[0]
   if (shown && shown.channel_id !== first) setFirst(shown.channel_id)
   const chosen = channelId ?? shown?.channel_id
+  useTitle(channels?.find((channel) => channel.channel_id === chosen)?.name ?? 'Channels')
   if (list.error && !channels) {
     return (
       <div className="p-5 md:p-10">
@@ -172,6 +174,17 @@ function ChannelView({
   const [chosen, setChosen] = useState<string>()
   const [reading, setReading] = useState(false)
   const thread = threads.find((entry) => entry.id === chosen) ?? threads[0]
+  // On a narrow screen the list and the conversation replace each other. The
+  // keyboard follows, or it would be left on something that is no longer shown.
+  const pane = useRef<HTMLDivElement>(null)
+  const pressed = useRef<HTMLButtonElement>(null)
+  const wasReading = useRef(false)
+  useEffect(() => {
+    if (reading === wasReading.current) return
+    wasReading.current = reading
+    if (reading) pane.current?.focus()
+    else pressed.current?.focus()
+  }, [reading])
   const live = useLive((changed) => {
     if (changed === undefined) onListChanged()
     if (changed === undefined || changed === channelId) {
@@ -226,6 +239,7 @@ function ChannelView({
             <li key={entry.id} className="border-b border-line">
               <button
                 type="button"
+                ref={entry === thread ? pressed : undefined}
                 aria-pressed={entry === thread}
                 onClick={() => {
                   setChosen(entry.id)
@@ -253,7 +267,16 @@ function ChannelView({
           </div>
         ) : null}
       </div>
-      <div className={cn('md:block md:min-h-0 md:overflow-y-auto', !reading && 'hidden')}>
+      <div
+        ref={pane}
+        role="region"
+        aria-label="Conversation"
+        tabIndex={0}
+        className={cn(
+          'focus-visible:-outline-offset-2 md:block md:min-h-0 md:overflow-y-auto',
+          !reading && 'hidden',
+        )}
+      >
         {thread ? (
           <Conversation
             key={thread.id}

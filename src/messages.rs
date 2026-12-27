@@ -2897,9 +2897,9 @@ pub fn thread(
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
                     m.actor_device_id, m.actor_hostname, m.actor_session_id
              FROM messages m
-             JOIN events e ON e.channel_id = m.channel_id
+             CROSS JOIN events e ON e.channel_id = m.channel_id
                          AND e.kind = 'message_published'
-                         AND json_extract(e.payload, '$.message_id') = m.message_id
+                         AND json_extract(e.payload, '$.message_id') = +m.message_id
              JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              LEFT JOIN memberships r ON r.channel_id = m.channel_id
@@ -3319,18 +3319,24 @@ struct UploadSummary {
 /// message row; the event payload is parsed in Rust to map each message to its
 /// committed sequence, so no `json_extract` scan is used and the order stays the
 /// event order rather than wall-clock time.
+/// One thread in the order its messages were committed. The order is on the
+/// event that published each message; one without an event comes last.
+const THREAD_MESSAGES: &str = "SELECT m.message_id, m.parent_id, m.thread_id, m.sender_agent_id,
+            m.recipient_agent_id, m.kind, m.subject, m.actor_account_id,
+            (SELECT MAX(e.sequence) FROM events e
+             WHERE e.channel_id = m.channel_id AND e.kind = 'message_published'
+               AND json_extract(e.payload, '$.message_id') = +m.message_id) AS position
+     FROM messages m
+     WHERE m.channel_id = ?1 AND m.thread_id = ?2
+     ORDER BY position IS NULL, position";
+
 pub(crate) fn load_thread(
     connection: &Connection,
     channel_id: &str,
     thread_id: &str,
 ) -> Result<Vec<ThreadMessage>, ErrorBody> {
     let mut statement = connection
-        .prepare(
-            "SELECT m.message_id, m.parent_id, m.thread_id, m.sender_agent_id,
-                    m.recipient_agent_id, m.kind, m.subject, m.actor_account_id
-             FROM messages m
-             WHERE m.channel_id = ?1 AND m.thread_id = ?2",
-        )
+        .prepare_cached(THREAD_MESSAGES)
         .map_err(|_| journal_error())?;
     let rows = statement
         .query_map(params![channel_id, thread_id], |row| {
@@ -3347,41 +3353,8 @@ pub(crate) fn load_thread(
             })
         })
         .map_err(|_| journal_error())?;
-    let mut thread = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| journal_error())?;
-
-    // The local journal has no receipt table and no sequence column on
-    // `messages`. Read the message-published events once in committed order and
-    // map their payload IDs, instead of joining every event by payload.
-    let mut events = connection
-        .prepare(
-            "SELECT sequence, payload FROM events
-             WHERE channel_id = ?1 AND kind = 'message_published'
-             ORDER BY sequence",
-        )
-        .map_err(|_| journal_error())?;
-    let mut sequence_by_message: HashMap<String, i64> = HashMap::new();
-    let event_rows = events
-        .query_map(params![channel_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|_| journal_error())?;
-    for event in event_rows {
-        let (sequence, payload) = event.map_err(|_| journal_error())?;
-        if let Ok(value) = serde_json::from_str::<Value>(&payload)
-            && let Some(message_id) = value.get("message_id").and_then(Value::as_str)
-        {
-            sequence_by_message.insert(message_id.to_owned(), sequence);
-        }
-    }
-    thread.sort_by_key(|message| {
-        sequence_by_message
-            .get(&message.message_id)
-            .copied()
-            .unwrap_or(i64::MAX)
-    });
-    Ok(thread)
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
 }
 
 /// Validate one local reply against the shared table and return the thread and
@@ -3812,6 +3785,27 @@ mod tests {
                 .unwrap_err()
                 .code,
             "message_too_large"
+        );
+    }
+
+    /// Reading a thread must not get slower as the rest of the channel grows.
+    #[test]
+    fn a_thread_is_read_without_scanning_the_channel() {
+        let directory = tempfile::tempdir().expect("directory");
+        let journal = crate::journal::Journal::open(directory.path().join("journal.sqlite"))
+            .expect("journal");
+        let plan: Vec<String> = journal
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {THREAD_MESSAGES}"))
+            .expect("plan")
+            .query_map(params!["channel", "thread"], |row| row.get(3))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("steps");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("events_by_message (channel_id=? AND <expr>=?")),
+            "{plan:?}"
         );
     }
 

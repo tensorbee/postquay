@@ -25,7 +25,8 @@
 //! the legacy share attachment, ingest dedup map and publish queue (F-054);
 //! schema 18 adds the idempotent legacy history import batches and provenance
 //! records (F-055); schema 19 adds the cutover state machine and its
-//! content-free quarantine (F-056).
+//! content-free quarantine (F-056); schema 20 indexes the event that published
+//! each message (PQ-021).
 //! Unknown future versions, nonempty unversioned databases and incomplete
 //! journals are refused before any migration runs. Each migration is one
 //! transaction, so a failure leaves the previous version intact.
@@ -34,7 +35,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema.sql")),
@@ -56,6 +57,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (17, include_str!("schema_017.sql")),
     (18, include_str!("schema_018.sql")),
     (19, include_str!("schema_019.sql")),
+    (20, include_str!("schema_020.sql")),
 ];
 
 #[derive(Debug)]
@@ -514,6 +516,8 @@ const V19_QUARANTINE_COLUMNS: &[&str] = &[
 ];
 const V19_INDEXES: &[&str] = &["legacy_cutover_one_open"];
 
+const V20_INDEXES: &[&str] = &["events_by_message"];
+
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
         return Err(JournalError::InvalidSchema { found: version });
@@ -785,6 +789,13 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             V19_QUARANTINE_COLUMNS,
         )?);
         for index in V19_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(*index);
+            }
+        }
+    }
+    if version >= 20 {
+        for index in V20_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(*index);
             }
@@ -1619,19 +1630,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_twenty_journal() {
+    fn refuses_a_version_twenty_one_journal() {
         let path = temp_path();
         {
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 20).unwrap();
+            connection.pragma_update(None, "user_version", 21).unwrap();
         }
         let error = match Journal::open(&path) {
-            Ok(_) => panic!("schema 20 must be refused"),
+            Ok(_) => panic!("schema 21 must be refused"),
             Err(error) => error,
         };
         match error {
             JournalError::UnsupportedSchema { found, supported } => {
-                assert_eq!(found, 20);
+                assert_eq!(found, 21);
                 assert_eq!(supported, SCHEMA_VERSION);
             }
             other => panic!("unexpected error: {other}"),
@@ -1883,6 +1894,42 @@ mod tests {
             let journal = Journal::open(&path).expect("reopen");
             assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
         }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn upgrades_nineteen_to_twenty_and_keeps_the_messages() {
+        let path = temp_path();
+        {
+            let mut connection = Connection::open(&path).unwrap();
+            for (version, sql) in &MIGRATIONS[..19] {
+                apply_migration(&mut connection, *version, sql).unwrap();
+            }
+            connection
+                .execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     INSERT INTO events (channel_id, sequence, event_id, kind, generation,
+                                         created_at, payload)
+                     VALUES ('c', 1, '11111111-1111-4111-8111-111111111111',
+                             'message_published', 1, '2026-01-01T00:00:00Z',
+                             '{\"message_id\":\"m\"}');",
+                )
+                .unwrap();
+        }
+        let journal = Journal::open(&path).expect("upgrade");
+        assert_eq!(journal.schema_version().unwrap(), 20);
+        let sequence: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT sequence FROM events INDEXED BY events_by_message
+                 WHERE channel_id = 'c' AND kind = 'message_published'
+                   AND json_extract(payload, '$.message_id') = 'm'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("found through the index");
+        assert_eq!(sequence, 1);
+        drop(journal);
         cleanup(&path);
     }
 

@@ -1,11 +1,13 @@
 import type { ReactNode } from 'react'
 import type { Me } from '@/lib/api'
+import { useTitle } from '@/lib/router'
 import { cn } from '@/lib/utils'
 import { Link } from './link'
 import { Logo } from './logo'
 
 /** Pages shown before someone has signed in. */
 export function Welcome({ title, children }: { title: string; children: ReactNode }) {
+  useTitle(title)
   return (
     <div className="grid min-h-dvh md:grid-cols-[minmax(16rem,2fr)_3fr]">
       <div className="on-ink flex items-start bg-ink p-6 text-white md:p-10">
@@ -100,6 +102,7 @@ export function Page({
   action?: ReactNode
   children: ReactNode
 }) {
+  useTitle(title)
   return (
     <div className="grid max-w-4xl gap-8 p-5 md:p-10">
       <div className="flex flex-wrap items-center justify-between gap-4">

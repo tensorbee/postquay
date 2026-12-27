@@ -886,8 +886,9 @@ mod tests {
     #[test]
     fn the_last_passkey_cannot_be_removed() {
         let (mut connection, outcome) = set_up();
+        let (old, new) = (SoftPasskey::new(7), SoftPasskey::new(8));
         let who = Registrant::Invite(outcome.code.clone());
-        let session = add(&mut connection, &who, &SoftPasskey::new(7), at(1)).expect("add");
+        let session = add(&mut connection, &who, &old, at(1)).expect("add");
         let context = lookup(&connection, &session.session, at(2))
             .expect("session")
             .context;
@@ -901,17 +902,17 @@ mod tests {
             signed_in_at: rfc3339_utc(at(1)),
         };
         assert_eq!(
-            add(&mut connection, &me, &SoftPasskey::new(8), at(601)).err(),
+            add(&mut connection, &me, &new, at(601)).err(),
             Some(AuthError::PasskeyRequired),
             "a browser left open cannot add one"
         );
-        let second = add(&mut connection, &me, &SoftPasskey::new(8), at(4)).expect("second");
+        let second = add(&mut connection, &me, &new, at(4)).expect("second");
         assert!(remove_passkey(&mut connection, &context, &first, at(5)).is_ok());
         // Only the browser opened with the removed passkey is signed out.
         assert!(lookup(&connection, &session.session, at(6)).is_err());
         assert!(lookup(&connection, &second.session, at(6)).is_ok());
-        assert!(enter(&mut connection, &SoftPasskey::new(7)).is_err());
-        assert!(enter(&mut connection, &SoftPasskey::new(8)).is_ok());
+        assert!(enter(&mut connection, &old).is_err());
+        assert!(enter(&mut connection, &new).is_ok());
     }
 
     /// The same account can belong to two organisations. Each one's
