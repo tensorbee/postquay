@@ -11,7 +11,7 @@ export function Welcome({ title, children }: { title: string; children: ReactNod
   return (
     <div className="grid min-h-dvh md:grid-cols-[minmax(16rem,2fr)_3fr]">
       <div className="on-ink flex items-start bg-ink p-6 text-white md:p-10">
-        <Logo className="w-16 md:w-40" />
+        <Logo className="w-14 md:w-32" />
       </div>
       <main className="p-6 md:p-10 lg:px-20">
         <div className="grid max-w-lg gap-6">
@@ -62,7 +62,7 @@ export function Frame({
     <div className="flex min-h-dvh flex-col md:h-dvh md:flex-row">
       <header className="on-ink flex shrink-0 flex-col gap-4 bg-ink p-4 text-white md:w-56 md:gap-8 md:p-6">
         <Link href="/" className="flex items-center gap-3">
-          <Logo className="w-9 shrink-0" />
+          <Logo className="w-8 shrink-0" />
           <span className="leading-tight font-bold">{me.organisation}</span>
         </Link>
         <nav aria-label="Main" className="-mx-2 flex gap-1 overflow-x-auto md:flex-col">

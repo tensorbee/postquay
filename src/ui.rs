@@ -1055,7 +1055,7 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ));
         }
     } else if loaded {
-        lines.push(Line::from("Who takes over your role".fg(MUTED)));
+        lines.push(Line::from("Who takes over your work".fg(MUTED)));
         let nobody = state.selection == 0;
         let mut line = Line::from(vec![
             tag(if nobody { "› " } else { "  " }, MINT),

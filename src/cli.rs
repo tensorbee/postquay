@@ -701,14 +701,8 @@ fn banner() -> String {
     if plain {
         String::new()
     } else {
-        paint_banner(include_str!("banner.txt"))
+        format!("\n{}\n", include_str!("banner.txt"))
     }
-}
-
-/// Fill the cells between braces with the terminal's own text colour.
-fn paint_banner(art: &str) -> String {
-    let painted = art.replace('{', "\x1b[7m").replace('}', "\x1b[0m");
-    format!("\n{painted}\n")
 }
 
 fn route(args: &[String], has_session: bool) -> Route {

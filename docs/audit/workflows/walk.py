@@ -175,7 +175,7 @@ try:
         screen.size(cols, rows); os.kill(screen.pid, signal.SIGWINCH); alive = screen.pump(0.8); shot(f"tui-3-size-{cols}x{rows}", screen); note("TUI", f"resize to {cols}x{rows}", alive and bool(screen.text().strip()), "")
     for key, name in (("c", "coordinator"), ("h", "handover"), ("t", "transfer"), ("j", "join"), ("v", "leave"), ("l", "detach"), ("z", "history"), ("w", "wake"), ("y", "lifecycle"), (",", "updates")):
         before = screen.text(); screen.type(key); screen.pump(0.7); shot("tui-4-" + name, screen); changed = screen.text() != before
-        screen.type("\x1b"); screen.pump(0.4); screen.type("\x1b" if name in ("join", "leave") else ""); alive = screen.pump(0.4); back = "checkout" in screen.text(); note("TUI", f"{key} opens {name}, Esc returns", changed and alive and back, "" if changed else "nothing changed")
+        screen.type("\x1b"); screen.pump(0.4); screen.type("\x1b" if name == "join" else ""); alive = screen.pump(0.4); back = "checkout" in screen.text(); note("TUI", f"{key} opens {name}, Esc returns", changed and alive and back, "" if changed else "nothing changed")
         if not alive: screen = Terminal(sam.env, sam.folder("api"), "postquay tui", 100, 30); screen.until("checkout", 10)
 
     # Server away, then back.
